@@ -165,7 +165,7 @@ def test_benchmark_3_wax_valve_close_and_mid_stroke_reversals() -> None:
         close_time_s=228.0,
         has_state=True,
     )
-    valve.set_switch(t_mono=60.0, is_on=False)
+    valve.set_switch(is_on=False, t_mono=60.0)
     u_eff = valve.close_window(t_mono=300.0, window_dt=300.0)
 
     assert math.isclose(u_eff, 0.580, rel_tol=0.0, abs_tol=1e-12)
@@ -178,10 +178,10 @@ def test_benchmark_3_wax_valve_close_and_mid_stroke_reversals() -> None:
         close_time_s=228.0,
         has_state=True,
     )
-    valve2.set_switch(t_mono=0.0, is_on=True)
-    valve2.set_switch(t_mono=114.0, is_on=False)
+    valve2.set_switch(is_on=True, t_mono=0.0)
+    valve2.set_switch(is_on=False, t_mono=114.0)
     assert math.isclose(valve2.position, 0.5, abs_tol=1e-12)
-    valve2.set_switch(t_mono=171.0, is_on=True)
+    valve2.set_switch(is_on=True, t_mono=171.0)
     assert math.isclose(valve2.position, 0.25, abs_tol=1e-12)
     u_eff_rev = valve2.close_window(t_mono=300.0, window_dt=300.0)
 
@@ -1385,7 +1385,7 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
         ]
         assert coord.fit_sensor_generation == 1
         assert coord.data is not None
-        assert coord.data["ringbuffer_rows"] == 4
+        assert coord.data.ringbuffer_rows == 4
 
     asyncio.run(_run_scenario())
 
@@ -1522,7 +1522,7 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
 
     class _CalEngineStub:
         def __init__(self) -> None:
-            self.cop_diagnostics: dict[str, Any] = {
+            self.cop_diagnostics = {
                 "n_cv_runs": 10,
                 "n_dhw_runs": 8,
                 "rmse_cop_14d": 0.49,

@@ -1,9 +1,10 @@
-"""Shared constants for the BetonBatterij integration (Layer 1 Digital Twin).
+"""Shared constants for the BetonBatterij integration (Layer 1 & Layer 2a).
 
 Owns shared domain identifiers, storage keys, manifold rotameter option keys,
 status bitmask flags, the canonical 60-column RingBuffer schema (2 uint32 +
-58 float32), and shared physical/runtime bounds (`FLOW_RATE_*`,
-`MAX_RESTART_BRIDGE_GAP_S`).
+58 float32), shared physical/runtime bounds (`FLOW_RATE_*`,
+`MAX_RESTART_BRIDGE_GAP_S`), and Layer 2a platform, zone, runtime store,
+HA Repairs, and OptionsFlow constants.
 
 Contains zero `homeassistant.*` imports so both `domain/` and offline tests can
 import it directly without Home Assistant installed.
@@ -12,10 +13,20 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.1.1"
+VERSION: str = "0.2.0"
+
+PLATFORMS: tuple[str, ...] = (
+    "sensor",
+    "switch",
+    "button",
+    "climate",
+    "number",
+    "select",
+    "datetime",
+    "binary_sensor",
+)
 
 DT_STEP_S: int = 300
-STEPS_PER_HOUR: int = 12
 STEPS_PER_DAY: int = 288
 MAX_RESTART_BRIDGE_GAP_S: float = 10_800.0  # 3.0 h max restart gap bridge
 FLOW_RATE_MIN_L_MIN: float = 0.1
@@ -32,15 +43,6 @@ STORAGE_KEY_RING_PREFIX: str = "betonbatterij.ringbuffer_w"
 EXPORT_DIR_DEFAULT: str = "/share/betonbatterij_export"
 
 OPT_FLOW_WK_L_MIN: str = "flow_wk_l_min"
-OPT_FLOW_GANG_L_MIN: str = "flow_gang_l_min"
-OPT_FLOW_SLAAPKAMER_L_MIN: str = "flow_slaapkamer_l_min"
-OPT_FLOW_BADKAMER_L_MIN: str = "flow_badkamer_l_min"
-OPT_FLOW_WERKKAMER_1E_L_MIN: str = "flow_werkkamer_1e_l_min"
-OPT_FLOW_KAMER_1E_MIDDEN_L_MIN: str = "flow_kamer_1e_midden_l_min"
-OPT_FLOW_KAMER_1E_ZUID_L_MIN: str = "flow_kamer_1e_zuid_l_min"
-OPT_FLOW_KANTOOR_L_MIN: str = "flow_kantoor_l_min"
-OPT_FLOW_BADKAMER_BOVEN_L_MIN: str = "flow_badkamer_boven_l_min"
-OPT_FLOW_LOGEERKAMER_L_MIN: str = "flow_logeerkamer_l_min"
 
 ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (
     "wk",
@@ -57,15 +59,15 @@ ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (
 
 FLOW_OPTION_KEYS: dict[str, str] = {
     "wk": OPT_FLOW_WK_L_MIN,
-    "gang": OPT_FLOW_GANG_L_MIN,
-    "slaapkamer": OPT_FLOW_SLAAPKAMER_L_MIN,
-    "badkamer": OPT_FLOW_BADKAMER_L_MIN,
-    "werkkamer_1e": OPT_FLOW_WERKKAMER_1E_L_MIN,
-    "kamer_1e_midden": OPT_FLOW_KAMER_1E_MIDDEN_L_MIN,
-    "kamer_1e_zuid": OPT_FLOW_KAMER_1E_ZUID_L_MIN,
-    "kantoor": OPT_FLOW_KANTOOR_L_MIN,
-    "badkamer_boven": OPT_FLOW_BADKAMER_BOVEN_L_MIN,
-    "logeerkamer": OPT_FLOW_LOGEERKAMER_L_MIN,
+    "gang": "flow_gang_l_min",
+    "slaapkamer": "flow_slaapkamer_l_min",
+    "badkamer": "flow_badkamer_l_min",
+    "werkkamer_1e": "flow_werkkamer_1e_l_min",
+    "kamer_1e_midden": "flow_kamer_1e_midden_l_min",
+    "kamer_1e_zuid": "flow_kamer_1e_zuid_l_min",
+    "kantoor": "flow_kantoor_l_min",
+    "badkamer_boven": "flow_badkamer_boven_l_min",
+    "logeerkamer": "flow_logeerkamer_l_min",
 }
 
 DEFAULT_FLOW_RATES_L_MIN: dict[str, float] = {
@@ -169,3 +171,95 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
 )
 
 RINGBUFFER_ALL_COLS: tuple[str, ...] = RINGBUFFER_INT_COLS + RINGBUFFER_FLOAT_COLS
+
+# ---------------------------------------------------------------------------
+# Layer 2a constants: zones, timing, atomic Store v2, Repairs & OptionsFlow
+# ---------------------------------------------------------------------------
+
+CANONICAL_ZONE_KEYS: tuple[str, ...] = (
+    "wk",
+    "slaapkamer",
+    "badkamer",
+    "werkkamer_1e",
+    "kamer_1e_midden",
+    "kamer_1e_zuid",
+    "kantoor",
+    "badkamer_boven",
+    "logeerkamer",
+)
+
+ZONE_DISPLAY_NAMES_NL: dict[str, str] = {
+    "wk": "Woonkamer",
+    "slaapkamer": "Slaapkamer",
+    "badkamer": "Badkamer",
+    "werkkamer_1e": "Werkkamer 1e",
+    "kamer_1e_midden": "Kamer 1e midden",
+    "kamer_1e_zuid": "Kamer 1e zuid",
+    "kantoor": "Kantoor",
+    "badkamer_boven": "Badkamer boven",
+    "logeerkamer": "Logeerkamer",
+}
+
+ZONE_DISPLAY_NAMES_EN: dict[str, str] = {
+    "wk": "Living room",
+    "slaapkamer": "Master bedroom",
+    "badkamer": "Bathroom",
+    "werkkamer_1e": "1st-floor study",
+    "kamer_1e_midden": "1st-floor middle room",
+    "kamer_1e_zuid": "1st-floor south room",
+    "kantoor": "Attic office",
+    "badkamer_boven": "Upper bathroom",
+    "logeerkamer": "Guest room",
+}
+
+DT_PLAN_S: int = 900
+HORIZON_MIN_SLOTS: int = 4
+HORIZON_NOMINAL_MIN_SLOTS: int = 48
+HORIZON_MAX_SLOTS: int = 144
+LEGIONELLA_MAX_RUN_S: int = 9000  # 150 min hard watchdog for 300 L tank
+
+RUNTIME_STORE_KEY: str = "betonbatterij.runtime_state"
+RUNTIME_STORE_VERSION: int = 2
+
+# Home Assistant Repairs issue IDs / prefixes (6 hard fault classes)
+REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX: str = "sensor_offline_"
+REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX: str = "hardware_offline_"
+REPAIR_ISSUE_EEPROM_DAILY_CAP: str = "eeprom_daily_cap"
+REPAIR_ISSUE_SONOFF_MAX_RUNTIME: str = "sonoff_max_runtime"
+REPAIR_ISSUE_HEATING_MODE_MISMATCH: str = "heating_mode_mismatch"
+REPAIR_ISSUE_FORECAST_OUTAGE_24H: str = "forecast_outage_24h"
+
+REPAIR_ISSUE_CLASSES: tuple[str, ...] = (
+    REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
+    REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX,
+    REPAIR_ISSUE_EEPROM_DAILY_CAP,
+    REPAIR_ISSUE_SONOFF_MAX_RUNTIME,
+    REPAIR_ISSUE_HEATING_MODE_MISMATCH,
+    REPAIR_ISSUE_FORECAST_OUTAGE_24H,
+)
+
+# OptionsFlow keys (4-menu OptionsFlow in config_flow.py)
+CONF_ZONE_SETTINGS: str = "zone_settings"
+CONF_COMFORT_VALUE_CT_H: str = "comfort_value_ct_per_c2h"
+CONF_BATHROOM_BONUS_DELTA_C: str = "bathroom_bonus_delta_c"
+CONF_SOLO_UPPER_DEFICIT_C: str = "solo_upper_deficit_c"
+CONF_SUMMER_ENTER_C: str = "summer_enter_72h_c"
+CONF_SUMMER_EXIT_C: str = "summer_exit_72h_c"
+CONF_SUMMER_EXIT_WK_DEFICIT_C: str = "summer_exit_wk_deficit_c"
+CONF_EEPROM_MIN_INTERVAL_S: str = "eeprom_min_interval_s"
+CONF_EEPROM_DAILY_CAP: str = "eeprom_daily_cap"
+CONF_DHW_BASE_TARGET_C: str = "dhw_base_target_c"
+CONF_DHW_GUEST_TARGET_C: str = "dhw_guest_target_c"
+CONF_LEGIONELLA_CUTOFF_C: str = "legionella_cutoff_c"
+CONF_WATCHDOG_FALLBACK_T_SUP_C: str = "watchdog_fallback_t_sup_c"
+
+# Comfort value slider bounds and presets [ct / (°C²·h)]
+COMFORT_VALUE_MIN_CT_H: float = 5.0
+COMFORT_VALUE_MAX_CT_H: float = 100.0
+COMFORT_VALUE_STEP_CT_H: float = 5.0
+COMFORT_VALUE_DEFAULT_CT_H: float = 25.0
+COMFORT_PRESETS_CT_H: dict[str, float] = {
+    "trui_aan": 10.0,
+    "gebalanceerd": 25.0,
+    "strak": 50.0,
+}

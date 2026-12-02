@@ -26,6 +26,7 @@ from custom_components.betonbatterij.domain import contracts, priors
 GAMMA_CAL_MIN: float = 0.75
 GAMMA_CAL_MAX: float = 1.25
 TELESCOPE_STEPS: int = 6  # 6 * 5 min = 30 min telescoped energy window.
+DEFAULT_V_PRIM_20HZ_L_MIN: float = 15.0
 _SNIFFING_CONSEC_STEPS: int = 4  # 4 * 5 min = 20 min mixed 0 Hz equilibration.
 _SNIFFING_MIN_SAMPLES: int = 6
 
@@ -297,6 +298,213 @@ def calibrate_buffer_sensor_offsets(
         buf_top_offset_c=top_off,
         buf_bot_offset_c=bot_off,
     )
+
+
+def zone_flow_l_min(
+    zone_key: str,
+    flow_rates_l_min: Mapping[str, float] | None = None,
+) -> float:
+    """Returns total secondary manifold flow [L/min] for a zone or group key.
+
+    Encapsulates Layer-1 hydraulic plumbing topology: `"wk"` and `"bg"` map to
+    `flow["wk"] + flow["gang"]` (shared ground-floor valve relay), and `"kt"`
+    maps to `flow["kantoor"]`.
+
+    Args:
+        zone_key: Canonical zone or hydraulic group identifier.
+        flow_rates_l_min: Optional active rotameter flow rates [L/min]
+            (defaults to `const.DEFAULT_FLOW_RATES_L_MIN`).
+
+    Returns:
+        Non-negative secondary manifold flow rate [L/min].
+    """
+    flows = (
+        flow_rates_l_min
+        if flow_rates_l_min is not None
+        else const.DEFAULT_FLOW_RATES_L_MIN
+    )
+
+    def _group_flow(group: str) -> float:
+        raw = flows.get(group, const.DEFAULT_FLOW_RATES_L_MIN.get(group, 0.0))
+        return max(0.0, float(raw)) if _is_valid_num(raw) else 0.0
+
+    if zone_key in ("wk", "bg"):
+        return _group_flow("wk") + _group_flow("gang")
+    if zone_key == "kt":
+        return _group_flow("kantoor")
+    return _group_flow(zone_key)
+
+
+def _normalize_open_zone_weights(
+    open_zones: Iterable[str] | Mapping[str, float],
+) -> dict[str, float]:
+    """Expands zone/group aliases (`bg`, `kt`) into `[0..1]` group weights."""
+    weights: dict[str, float] = {}
+    if isinstance(open_zones, Mapping):
+        for z, raw_u in open_zones.items():
+            if not _is_valid_num(raw_u):
+                continue
+            u_val = max(0.0, min(1.0, float(raw_u)))
+            if u_val <= 0.0:
+                continue
+            if z == "bg":
+                weights["wk"] = max(weights.get("wk", 0.0), u_val)
+                weights["gang"] = max(weights.get("gang", 0.0), u_val)
+            elif z == "kt":
+                weights["kantoor"] = max(weights.get("kantoor", 0.0), u_val)
+            elif z in const.ALL_HYDRAULIC_GROUPS:
+                weights[z] = max(weights.get(z, 0.0), u_val)
+        return weights
+
+    for z in open_zones:
+        if z == "bg":
+            weights["wk"] = 1.0
+            weights["gang"] = 1.0
+        elif z == "kt":
+            weights["kantoor"] = 1.0
+        elif z in const.ALL_HYDRAULIC_GROUPS:
+            weights[z] = 1.0
+    return weights
+
+
+def _group_floor_temp(
+    group: str,
+    t_floor_wk_c: float,
+    t_floor_kt_c: float,
+    t_floor_proxy_c: Mapping[str, float],
+) -> float:
+    """Returns slab core temperature [°C] for hydraulic group `group`."""
+    if group == "wk":
+        return float(t_floor_wk_c)
+    if group == "kantoor":
+        return float(t_floor_kt_c)
+    return float(t_floor_proxy_c[group])
+
+
+def _resolve_regime2_supply_temp(
+    t_sup: float,
+    weights: Mapping[str, float],
+    t_floor_wk_c: float,
+    t_floor_kt_c: float,
+    k_hx_by_group_w_k: Mapping[str, float],
+    t_floor_proxy_c: Mapping[str, float],
+    gamma: float,
+    flow_rates_l_min: Mapping[str, float] | None,
+    v_prim_l_min: float | None,
+) -> float:
+    """Computes effective secondary supply temp [°C] under Regime-2 bypass mixing."""
+    eff_v_prim = (
+        max(0.0, float(v_prim_l_min))
+        if (v_prim_l_min is not None and _is_valid_num(v_prim_l_min))
+        else DEFAULT_V_PRIM_20HZ_L_MIN
+    )
+    flows = (
+        flow_rates_l_min
+        if flow_rates_l_min is not None
+        else const.DEFAULT_FLOW_RATES_L_MIN
+    )
+    v_sec_l_min = sum(
+        u_val * max(0.0, float(flows.get(g, const.DEFAULT_FLOW_RATES_L_MIN[g])))
+        for g, u_val in weights.items()
+    )
+    if v_sec_l_min <= eff_v_prim or v_sec_l_min <= 1e-9:
+        return t_sup
+
+    alpha_mix = max(0.0, min(1.0, eff_v_prim / v_sec_l_min))
+    c_sec_w_k = priors.WATER_POWER_FACTOR_W_PER_LMIN_K * v_sec_l_min
+    sum_uk = 0.0
+    sum_uk_tfl = 0.0
+    for g, u_val in weights.items():
+        uk_g = u_val * float(k_hx_by_group_w_k[g])
+        sum_uk += uk_g
+        sum_uk_tfl += uk_g * _group_floor_temp(
+            g, t_floor_wk_c, t_floor_kt_c, t_floor_proxy_c
+        )
+    if sum_uk <= 1e-9:
+        return t_sup
+
+    k_tot_w_k = gamma * sum_uk
+    t_fl_bar = sum_uk_tfl / sum_uk
+    denom = alpha_mix * c_sec_w_k + (1.0 - alpha_mix) * k_tot_w_k
+    eta_reg2 = (alpha_mix * c_sec_w_k) / denom if denom > 1e-12 else 0.0
+    return t_fl_bar + eta_reg2 * (t_sup - t_fl_bar)
+
+
+def estimate_sink_capacity_w(
+    t_supply_sec_c: float,
+    open_zones: Iterable[str] | Mapping[str, float],
+    t_floor_wk_c: float,
+    t_floor_kt_c: float,
+    k_hx_by_group_w_k: Mapping[str, float],
+    t_floor_proxy_c: Mapping[str, float],
+    gamma_cal: float = 1.0,
+    flow_rates_l_min: Mapping[str, float] | None = None,
+    v_prim_l_min: float | None = None,
+    *,
+    apply_regime2_mixing: bool | None = None,
+) -> float:
+    """Pure waterside sink uptake [W] across open loops with optional Regime 2.
+
+    When Regime-2 mixing is enabled (either via `v_prim_l_min` being provided
+    while `apply_regime2_mixing is None`, or via `apply_regime2_mixing=True`)
+    and total open secondary flow `v_sec` exceeds `v_prim`, solves the exact
+    closed-form 200 L buffer return-bypass mixing equilibrium (`eta_reg2`).
+
+    Args:
+        t_supply_sec_c: Candidate primary/secondary supply temperature [°C].
+        open_zones: Iterable of open zone/group keys or `{group: u_eff}` map.
+        t_floor_wk_c: Current `wk` slab core temperature [°C].
+        t_floor_kt_c: Current `kt` slab core temperature [°C].
+        k_hx_by_group_w_k: Effective pipe conductances [W/K] per group.
+        t_floor_proxy_c: 1-node slab proxies [°C] for unmodeled groups.
+        gamma_cal: Active 30-min telescoped calorimetric scaling factor [-].
+        flow_rates_l_min: Active rotameter flow rates [L/min] per group.
+        v_prim_l_min: Optional primary heat-pump flow [L/min] enabling Regime-2
+            bypass mixing when `apply_regime2_mixing` is not explicitly `False`.
+        apply_regime2_mixing: Optional explicit Regime-2 switch (`None` enables
+            Regime 2 iff `v_prim_l_min is not None`; `True` defaults `v_prim`
+            to `15.0` L/min; `False` forces Regime 1).
+
+    Returns:
+        Estimated total instantaneous secondary sink uptake [W] (`>= 0.0`).
+    """
+    if not _is_valid_num(t_supply_sec_c):
+        return 0.0
+
+    weights = _normalize_open_zone_weights(open_zones)
+    if not weights:
+        return 0.0
+
+    t_sup = float(t_supply_sec_c)
+    gamma = float(gamma_cal)
+    use_regime2 = (
+        bool(apply_regime2_mixing)
+        if apply_regime2_mixing is not None
+        else (v_prim_l_min is not None)
+    )
+    t_sup_eff = (
+        _resolve_regime2_supply_temp(
+            t_sup,
+            weights,
+            t_floor_wk_c,
+            t_floor_kt_c,
+            k_hx_by_group_w_k,
+            t_floor_proxy_c,
+            gamma,
+            flow_rates_l_min,
+            v_prim_l_min,
+        )
+        if use_regime2
+        else t_sup
+    )
+
+    total_w = 0.0
+    for g, u_val in weights.items():
+        t_fl = _group_floor_temp(g, t_floor_wk_c, t_floor_kt_c, t_floor_proxy_c)
+        total_w += (
+            u_val * gamma * float(k_hx_by_group_w_k[g]) * max(0.0, t_sup_eff - t_fl)
+        )
+    return total_w
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -588,21 +796,32 @@ class HydraulicModel:
                     proxies[g] = float(r_val)
                     inited.add(g)
 
-    def _update_calorimetric_gamma(
+    def _update_telescoped_gamma_cal(
         self,
         *,
-        steady_cv_step: bool,
-        step_s: float,
+        threeway_room: bool,
+        wp_defrost: bool,
+        f_hz: float,
+        u_pump: float,
+        sum_q_c2_w: float,
         p_prim_into_buf_w: float,
         t_buf_mean_start: float,
         t_buf_mean_end: float,
-        sum_q_c2_w: float,
+        step_s: float,
     ) -> None:
-        """Updates telescoped 30-min calorimetric watcher during steady CV runs."""
+        """Updates 30-min telescoped calorimetric watcher during steady CV runs."""
+        steady_cv_step = (
+            threeway_room
+            and not wp_defrost
+            and f_hz >= 15.0
+            and u_pump >= 0.90
+            and sum_q_c2_w >= 300.0
+        )
         if not steady_cv_step:
             # Hold gamma_cal during buffer harvesting, DHW runs, or defrosts.
             self._cal_window.clear()
             return
+
         self._cal_window.append(
             (
                 p_prim_into_buf_w * step_s,
@@ -624,14 +843,14 @@ class HydraulicModel:
 
     def _apply_bg_clamp_override(
         self,
-        q_fh_by_group_w: dict[str, float],
         u_pump: float,
         u_eff: Mapping[str, float],
+        q_fh_by_group_w: dict[str, float],
         t_bg_sup_c: float | None,
         t_bg_ret_c: float | None,
         bg_ret_offset_c: float,
     ) -> None:
-        """Applies optional direct BG manifold clamp-on 1-Wire override."""
+        """Applies optional direct BG manifold clamp-on 1-Wire override (wk + gang)."""
         if not (
             u_pump > 0.01 and _is_valid_num(t_bg_sup_c) and _is_valid_num(t_bg_ret_c)
         ):
@@ -653,7 +872,7 @@ class HydraulicModel:
             q_fh_by_group_w["wk"] = 0.0
             q_fh_by_group_w["gang"] = 0.0
 
-    def _advance_floor_proxies(
+    def _advance_slab_proxies(
         self,
         step_s: float,
         room_temps_c: Mapping[str, float | None],
@@ -731,7 +950,6 @@ class HydraulicModel:
             else max(0.0, min(1.0, float(u_pump_sec)))
         )
 
-        # Fast path when secondary circulation pump is off (`u_pump == 0.0`).
         if u_pump == 0.0:
             return self._step_pump_off(
                 step_s, t_buf_top_start_c, t_buf_top_end_c, room_temps_c
@@ -778,49 +996,36 @@ class HydraulicModel:
         q_sec_calorimetric_w = (p_prim_into_buf_w - d_e_buf_w) if u_pump > 0.01 else 0.0
 
         # Unscaled epsilon-NTU group heat transfers.
-        q_c2_by_group: dict[str, float] = {}
-        for g in const.ALL_HYDRAULIC_GROUPS:
-            if g == "wk":
-                t_fl = float(t_floor_wk_c)
-            elif g == "kantoor":
-                t_fl = float(t_floor_kt_c)
-            else:
-                t_fl = self.t_floor_proxy_c[g]
-            q_c2_by_group[g] = (
-                u_pump * u_eff[g] * self.k_hx_by_group_w_k[g] * (t_sup_sec_c - t_fl)
+        q_c2_by_group: dict[str, float] = {
+            g: u_pump
+            * u_eff[g]
+            * self.k_hx_by_group_w_k[g]
+            * (
+                t_sup_sec_c
+                - _group_floor_temp(g, t_floor_wk_c, t_floor_kt_c, self.t_floor_proxy_c)
             )
+            for g in const.ALL_HYDRAULIC_GROUPS
+        }
 
         sum_q_c2_w = sum(q_c2_by_group.values())
         f_hz = 0.0 if not _is_valid_num(f_comp_hz) else float(f_comp_hz)
-
-        # Telescoped 30-min (6-step) calorimetric watcher during steady CV runs.
-        steady_cv_step = (
-            threeway_room
-            and not wp_defrost
-            and f_hz >= 15.0
-            and u_pump >= 0.90
-            and sum_q_c2_w >= 300.0
-        )
-        self._update_calorimetric_gamma(
-            steady_cv_step=steady_cv_step,
-            step_s=step_s,
+        self._update_telescoped_gamma_cal(
+            threeway_room=threeway_room,
+            wp_defrost=wp_defrost,
+            f_hz=f_hz,
+            u_pump=u_pump,
+            sum_q_c2_w=sum_q_c2_w,
             p_prim_into_buf_w=p_prim_into_buf_w,
             t_buf_mean_start=t_buf_mean_start,
             t_buf_mean_end=t_buf_mean_end,
-            sum_q_c2_w=sum_q_c2_w,
+            step_s=step_s,
         )
 
         q_fh_by_group_w: dict[str, float] = {
             g: self.gamma_cal * q_c2_by_group[g] for g in const.ALL_HYDRAULIC_GROUPS
         }
-
         self._apply_bg_clamp_override(
-            q_fh_by_group_w,
-            u_pump,
-            u_eff,
-            t_bg_sup_c,
-            t_bg_ret_c,
-            bg_ret_offset_c,
+            u_pump, u_eff, q_fh_by_group_w, t_bg_sup_c, t_bg_ret_c, bg_ret_offset_c
         )
 
         # Downward thermal leak from active 1st-floor loops above living room.
@@ -830,7 +1035,7 @@ class HydraulicModel:
             + q_fh_by_group_w["werkkamer_1e"]
         )
 
-        self._advance_floor_proxies(step_s, room_temps_c, q_fh_by_group_w)
+        self._advance_slab_proxies(step_s, room_temps_c, q_fh_by_group_w)
 
         return HydraulicStepResult(
             q_fh_by_group_w=q_fh_by_group_w,
@@ -844,12 +1049,24 @@ class HydraulicModel:
             f_flow_kt=f_flow_kt,
         )
 
+    def effective_k_hx_by_group_w_k(self) -> dict[str, float]:
+        """Returns gamma-calibrated effective pipe conductances [W/K]."""
+        gamma = float(self.gamma_cal)
+        return {g: float(k) * gamma for g, k in self.k_hx_by_group_w_k.items()}
+
+    def zone_flow_l_min(self, zone_key: str) -> float:
+        """Returns total secondary manifold flow [L/min] for `zone_key`."""
+        return zone_flow_l_min(zone_key, self.flow_rates_l_min)
+
     def estimate_total_sink_capacity_w(
         self,
         t_supply_sec_c: float,
         open_zones: Iterable[str] | Mapping[str, float],
         t_floor_wk_c: float,
         t_floor_kt_c: float,
+        v_prim_l_min: float | None = None,
+        *,
+        apply_regime2_mixing: bool | None = None,
     ) -> float:
         """Estimates waterside sink absorption [W] for anti-short-cycling checks.
 
@@ -860,51 +1077,26 @@ class HydraulicModel:
                 `kt` maps to `kantoor`).
             t_floor_wk_c: Current `wk` slab core temperature [°C].
             t_floor_kt_c: Current `kt` slab core temperature [°C].
+            v_prim_l_min: Optional primary heat-pump water flow [L/min] to
+                enable closed-form Regime-2 buffer bypass mixing.
+            apply_regime2_mixing: Optional explicit Regime-2 toggle (`None`
+                enables Regime 2 iff `v_prim_l_min is not None`).
 
         Returns:
             Total instantaneous heat absorption capacity [W] across open loops.
         """
-        weights: dict[str, float] = {}
-        if isinstance(open_zones, Mapping):
-            for z, raw_u in open_zones.items():
-                if not _is_valid_num(raw_u):
-                    continue
-                u_val = max(0.0, min(1.0, float(raw_u)))
-                if u_val <= 0.0:
-                    continue
-                if z == "bg":
-                    weights["wk"] = max(weights.get("wk", 0.0), u_val)
-                    weights["gang"] = max(weights.get("gang", 0.0), u_val)
-                elif z == "kt":
-                    weights["kantoor"] = max(weights.get("kantoor", 0.0), u_val)
-                elif z in const.ALL_HYDRAULIC_GROUPS:
-                    weights[z] = max(weights.get(z, 0.0), u_val)
-        else:
-            for z in open_zones:
-                if z == "bg":
-                    weights["wk"] = 1.0
-                    weights["gang"] = 1.0
-                elif z == "kt":
-                    weights["kantoor"] = 1.0
-                elif z in const.ALL_HYDRAULIC_GROUPS:
-                    weights[z] = 1.0
-
-        total_w = 0.0
-        t_sup = float(t_supply_sec_c)
-        for g, u_val in weights.items():
-            if g == "wk":
-                t_fl = float(t_floor_wk_c)
-            elif g == "kantoor":
-                t_fl = float(t_floor_kt_c)
-            else:
-                t_fl = self.t_floor_proxy_c[g]
-            total_w += (
-                u_val
-                * self.gamma_cal
-                * self.k_hx_by_group_w_k[g]
-                * max(0.0, t_sup - t_fl)
-            )
-        return total_w
+        return estimate_sink_capacity_w(
+            t_supply_sec_c=t_supply_sec_c,
+            open_zones=open_zones,
+            t_floor_wk_c=t_floor_wk_c,
+            t_floor_kt_c=t_floor_kt_c,
+            k_hx_by_group_w_k=self.k_hx_by_group_w_k,
+            t_floor_proxy_c=self.t_floor_proxy_c,
+            gamma_cal=self.gamma_cal,
+            flow_rates_l_min=self.flow_rates_l_min,
+            v_prim_l_min=v_prim_l_min,
+            apply_regime2_mixing=apply_regime2_mixing,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes hydraulic model state to a JSON-compatible dictionary.

@@ -49,62 +49,87 @@
     "bg_manifold_supply_temp": null,
     "bg_manifold_return_temp": null,
     "bg_manifold_return_offset_c": 0.0,
-    "floor_surface_sensor_wk": null
+    "floor_surface_sensor_wk": null,
+    "energyzero_config_entry_id": null,
+    "forecast_solar_config_entry_id": null,
+    "weather_forecast_entity": null,
+    "workday_sensor": "binary_sensor.workday_sensor",
+    "pv_forecast_peak_kwp": null,
+    "pv_forecast_tilt_deg": null,
+    "pv_forecast_azimuth_deg": null,
+    "sonoff_dhw_heater_switch": "switch.sww_extern_element",
+    "sonoff_dhw_power_w": "sensor.sww_extern_element_vermogen",
+    "wp_water_heater": "water_heater.panasonic_heat_pump_main_dhw_target_temp",
+    "wp_force_dhw_switch": "switch.panasonic_heat_pump_main_force_dhw_state",
+    "wp_heating_mode": "sensor.panasonic_heat_pump_main_heating_mode",
+    "wp_operations_counter": "sensor.panasonic_heat_pump_main_operations_counter",
+    "wp_dhw_temp_ntc": "sensor.panasonic_heat_pump_main_dhw_temp",
+    "esphome_1e_status": "",
+    "esphome_2e_status": ""
   },
   "room_sensors": {
     "wk": {
       "temp_entity_id": "sensor.thermostaat_woonkamer_temperatuur",
       "humidity_entity_id": "sensor.thermostaat_woonkamer_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "slaapkamer": {
       "temp_entity_id": "sensor.thermostaat_slaapkamer_temperatuur",
       "humidity_entity_id": "sensor.thermostaat_slaapkamer_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "badkamer": {
       "temp_entity_id": "sensor.thermometer_badkamer_temperatuur",
       "humidity_entity_id": "sensor.thermometer_badkamer_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "werkkamer_1e": {
       "temp_entity_id": "sensor.thermometer_werkkamer_1e_temperatuur",
       "humidity_entity_id": "sensor.thermometer_werkkamer_1e_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "kamer_1e_midden": {
       "temp_entity_id": "sensor.thermometer_kamer_1e_midden_temperatuur",
       "humidity_entity_id": "sensor.thermometer_kamer_1e_midden_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "kamer_1e_zuid": {
       "temp_entity_id": "sensor.thermometer_kamer_1e_zuid_temperatuur",
       "humidity_entity_id": "sensor.thermometer_kamer_1e_zuid_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "kantoor": {
       "temp_entity_id": "sensor.thermometer_kantoor_temperatuur",
       "humidity_entity_id": "sensor.thermometer_kantoor_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "badkamer_boven": {
       "temp_entity_id": "sensor.thermometer_badkamer_boven_temperatuur",
       "humidity_entity_id": "sensor.thermometer_badkamer_boven_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     },
     "logeerkamer": {
       "temp_entity_id": "sensor.thermometer_logeerkamer_temperatuur",
       "humidity_entity_id": "sensor.thermometer_logeerkamer_luchtvochtigheid",
       "pre_swap_temp_entity_id": null,
-      "swap_timestamp_utc": null
+      "swap_timestamp_utc": null,
+      "resolution_c": 0.1
     }
   }
 }

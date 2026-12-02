@@ -203,6 +203,73 @@ def _angular_diff_deg(az1_deg: float, az2_deg: float) -> float:
     return ((az1_deg - az2_deg + 180.0) % 360.0) - 180.0
 
 
+def _clear_sky_poa_components(
+    elev_deg: float,
+    az_deg: float,
+    tilt_deg: float,
+    panel_az_deg: float,
+) -> tuple[float, float, float]:
+    """Returns `(i_poa_clear_wm2, dni_clear_wm2, cos_inc_pos)` for `elev > 0`."""
+    alpha_rad = math.radians(elev_deg)
+    sin_alpha = math.sin(alpha_rad)
+    cos_alpha = math.cos(alpha_rad)
+    beta_rad = math.radians(tilt_deg)
+    d_az_deg = _angular_diff_deg(az_deg, panel_az_deg)
+    cos_poa_pos = max(
+        0.0,
+        sin_alpha * math.cos(beta_rad)
+        + cos_alpha * math.sin(beta_rad) * math.cos(math.radians(d_az_deg)),
+    )
+    # Kasten-Young air mass + Meinel direct normal irradiance + isotropic SVF.
+    air_mass = 1.0 / (sin_alpha + 0.50572 * ((elev_deg + 6.07995) ** -1.6364))
+    dni_clear = 1361.0 * (0.7 ** (air_mass**0.678))
+    dhi_clear = 0.12 * 1361.0 * sin_alpha
+    svf = 0.5 * (1.0 + math.cos(beta_rad))
+    i_poa_clear = max(0.0, dni_clear * cos_poa_pos + dhi_clear * svf)
+    return i_poa_clear, dni_clear, cos_poa_pos
+
+
+def clear_sky_poa_wm2(
+    elev_deg: float,
+    az_deg: float,
+    tilt_deg: float = priors.PV_TILT_DEG,
+    panel_az_deg: float = priors.PV_AZIMUTH_DEG,
+) -> float:
+    """Computes analytical clear-sky plane-of-array irradiance [W/m²].
+
+    Single pure-physics implementation shared by Layer-1 irradiance projection
+    and Layer-2 PV forecast disaggregation (Kasten-Young air mass, Meinel DNI,
+    and isotropic sky-view-factor diffuse term).
+
+    Args:
+        elev_deg: Solar elevation angle above horizon [deg].
+        az_deg: Solar azimuth clockwise from true North [deg].
+        tilt_deg: Plane tilt from horizontal [deg] in `[0, 90]`.
+        panel_az_deg: Plane azimuth clockwise from true North [deg] in
+            `[0, 360]`.
+
+    Returns:
+        Clear-sky plane-of-array irradiance [W/m²] (`0.0` at/below horizon).
+    """
+    if not (_is_valid_number(elev_deg) and _is_valid_number(az_deg)):
+        return 0.0
+    elev = float(elev_deg)
+    if elev <= 0.0:
+        return 0.0
+    eff_tilt = (
+        float(tilt_deg)
+        if _is_valid_number(tilt_deg) and 0.0 <= float(tilt_deg) <= 90.0
+        else priors.PV_TILT_DEG
+    )
+    eff_az = (
+        float(panel_az_deg)
+        if _is_valid_number(panel_az_deg) and 0.0 <= float(panel_az_deg) <= 360.0
+        else priors.PV_AZIMUTH_DEG
+    )
+    i_poa_clear, _, _ = _clear_sky_poa_components(elev, float(az_deg), eff_tilt, eff_az)
+    return i_poa_clear
+
+
 def project_solar_irradiance(
     ts_utc: int,
     p_pv_w: float,
@@ -214,14 +281,17 @@ def project_solar_irradiance(
     pv_stale: bool = False,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
+    pv_peak_kwp: float | None = None,
+    pv_tilt_deg: float | None = None,
+    pv_azimuth_deg: float | None = None,
 ) -> tuple[float, float, float, bool]:
     """Projects roof PV output onto living-room glazing and attic roof planes.
 
-    Decomposes `30°/175°` 5.74 kWp roof plane-of-array irradiance via clear-sky
-    index `k_c` into direct beam and diffuse sky components, projects onto the
-    `90°/175°` vertical South facade (with HR++ vs PV IAM ratio, horizon taper
-    `< 5°`, and `0.35/0.65` exterior screen attenuation) and `38°` attic roof,
-    and detects negative-EPEX curtailment or stale inverter telemetry.
+    Decomposes roof plane-of-array irradiance via clear-sky index `k_c` into
+    direct beam and diffuse sky components, projects onto the `90°/175°`
+    vertical South facade (with HR++ vs PV IAM ratio, horizon taper `< 5°`,
+    and `0.35/0.65` exterior screen attenuation) and `38°` attic roof, and
+    detects negative-EPEX curtailment or stale inverter telemetry.
 
     Args:
         ts_utc: Unix timestamp in seconds (UTC).
@@ -233,6 +303,12 @@ def project_solar_irradiance(
         pv_stale: True when PV telemetry has been stale for more than 20 min.
         lat_deg: Observer latitude in degrees North.
         lon_deg: Observer longitude in degrees East.
+        pv_peak_kwp: Optional PV reference peak capacity [kWp] (defaults to
+            `priors.PV_PEAK_KWP`).
+        pv_tilt_deg: Optional PV reference tilt [deg] in `[0, 90]` (defaults
+            to `priors.PV_TILT_DEG`).
+        pv_azimuth_deg: Optional PV reference azimuth [deg] in `[0, 360]`
+            (defaults to `priors.PV_AZIMUTH_DEG`).
 
     Returns:
         A tuple `(i_sol_wk_wm2, i_sol_kt_wm2, tau_screen_wk, pv_fallback_used)`,
@@ -287,20 +363,33 @@ def project_solar_irradiance(
     if elev_deg <= 0.0:
         return 0.0, 0.0, eta_scr_dir, pv_fallback_used
 
-    i_dak_wm2 = p_eff_w / priors.PV_PEAK_KWP
+    eff_pv_kwp = (
+        float(pv_peak_kwp)
+        if _is_valid_number(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
+        else priors.PV_PEAK_KWP
+    )
+    eff_pv_tilt_deg = (
+        float(pv_tilt_deg)
+        if _is_valid_number(pv_tilt_deg) and 0.0 <= float(pv_tilt_deg) <= 90.0
+        else priors.PV_TILT_DEG
+    )
+    eff_pv_az_deg = (
+        float(pv_azimuth_deg)
+        if _is_valid_number(pv_azimuth_deg) and 0.0 <= float(pv_azimuth_deg) <= 360.0
+        else priors.PV_AZIMUTH_DEG
+    )
+
+    i_dak_wm2 = p_eff_w / eff_pv_kwp
 
     alpha_rad = math.radians(elev_deg)
     sin_alpha = math.sin(alpha_rad)
     cos_alpha = math.cos(alpha_rad)
+    beta_pv_rad = math.radians(eff_pv_tilt_deg)
 
-    beta_pv_rad = math.radians(priors.PV_TILT_DEG)
-    d_az_pv_deg = _angular_diff_deg(az_deg, priors.PV_AZIMUTH_DEG)
-    cos_d_az_pv = math.cos(math.radians(d_az_pv_deg))
-    cos_dak_pos = max(
-        0.0,
-        sin_alpha * math.cos(beta_pv_rad)
-        + cos_alpha * math.sin(beta_pv_rad) * cos_d_az_pv,
+    i_poa_clear, dni_clear, cos_dak_pos = _clear_sky_poa_components(
+        elev_deg, az_deg, eff_pv_tilt_deg, eff_pv_az_deg
     )
+    i_dak_clear = max(25.0, i_poa_clear)
 
     d_az_wk_deg = _angular_diff_deg(az_deg, priors.WINDOW_WK_AZIMUTH_DEG)
     if abs(d_az_wk_deg) >= 90.0:
@@ -309,18 +398,13 @@ def project_solar_irradiance(
         cos_wk_pos = max(0.0, cos_alpha * math.cos(math.radians(d_az_wk_deg)))
 
     beta_kt_rad = math.radians(priors.ROOF_KT_TILT_DEG)
+    d_az_kt_deg = _angular_diff_deg(az_deg, priors.PV_AZIMUTH_DEG)
+    cos_d_az_kt = math.cos(math.radians(d_az_kt_deg))
     cos_kt_pos = max(
         0.0,
         sin_alpha * math.cos(beta_kt_rad)
-        + cos_alpha * math.sin(beta_kt_rad) * cos_d_az_pv,
+        + cos_alpha * math.sin(beta_kt_rad) * cos_d_az_kt,
     )
-
-    # Clear-sky POA reference on 30°/175° roof (Kasten-Young AM + Meinel DNI).
-    air_mass = 1.0 / (sin_alpha + 0.50572 * ((elev_deg + 6.07995) ** -1.6364))
-    dni_clear = 1361.0 * (0.7 ** (air_mass**0.678))
-    dhi_clear = 0.12 * 1361.0 * sin_alpha
-    svf_pv = 0.5 * (1.0 + math.cos(beta_pv_rad))
-    i_dak_clear = max(25.0, dni_clear * cos_dak_pos + dhi_clear * svf_pv)
 
     # Smooth clear-sky index decomposition into direct and diffuse irradiance.
     k_c = max(0.0, min(1.15, i_dak_wm2 / i_dak_clear))
@@ -346,8 +430,14 @@ def project_solar_irradiance(
     else:
         geom_wk = 0.0
 
+    if eff_pv_tilt_deg == priors.PV_TILT_DEG:
+        wk_diff_factor = 0.54
+    else:
+        ref_svf = 1.0 + math.cos(math.radians(priors.PV_TILT_DEG))
+        wk_diff_factor = 0.54 * ref_svf / max(1e-6, 1.0 + math.cos(beta_pv_rad))
+
     i_wk_dir_open = geom_wk * i_dir_dak
-    i_wk_diff_open = 0.54 * i_diff_dak
+    i_wk_diff_open = wk_diff_factor * i_diff_dak
     i_wk_open = i_wk_dir_open + i_wk_diff_open
 
     i_sol_wk_wm2 = eta_scr_dir * i_wk_dir_open + eta_scr_diff * i_wk_diff_open
@@ -413,20 +503,25 @@ def select_outdoor_temp(
 
 def compute_interfloor_boundaries(
     room_temps_c: Mapping[str, float | None],
-    last_valid_cache: dict[str, tuple[float, int]] | None = None,
+    last_valid_cache: Mapping[str, tuple[float, int]] | None = None,
     ts_utc: int = 0,
+    *,
+    mutate_cache: bool = True,
 ) -> tuple[float, float]:
     """Computes soft 1st-floor boundary temperatures `(t_up_wk_c, t_down_kt_c)`.
 
     Holds each 1st-floor ZHA sensor value for up to 12 hours (`43200 s`) in
-    `last_valid_cache` (mutated in place when provided) and falls back to
-    North/South 1st-floor peer averages during longer dropouts.
+    `last_valid_cache` (updated in place only when `mutate_cache=True` and
+    `last_valid_cache` is a mutable `dict`) and falls back to North/South
+    1st-floor peer averages during longer dropouts.
 
     Args:
         room_temps_c: Mapping from room name (or `t_air_<room>_c`) to [°C].
-        last_valid_cache: Optional mutable cache mapping room name to
+        last_valid_cache: Optional cache mapping room name to
             `(last_temp_c, last_ts_utc)`.
         ts_utc: Current Unix timestamp in seconds (UTC).
+        mutate_cache: When `False`, performs a read-only cache lookup without
+            mutating `last_valid_cache`.
 
     Returns:
         A tuple `(t_up_wk_c, t_down_kt_c)`, where `t_up_wk_c` is the weighted
@@ -444,7 +539,7 @@ def compute_interfloor_boundaries(
         if _is_valid_number(raw_val):
             val = float(raw_val)
             resolved[room] = val
-            if last_valid_cache is not None:
+            if mutate_cache and isinstance(last_valid_cache, dict):
                 last_valid_cache[room] = (val, ts_utc)
         elif last_valid_cache is not None and room in last_valid_cache:
             cached_temp, cached_ts = last_valid_cache[room]

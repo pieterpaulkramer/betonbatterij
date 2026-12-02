@@ -1,11 +1,13 @@
 """Heat-pump COP curve model, P1 electrical bias calibration, and MAP fitter.
 
 Owns the Panasonic 9 kW T-CAP Carnot COP model for space heating
-(`predict_cop_cv`), two-stage domestic hot water (`predict_cop_dhw`), smooth
-evaporator frost penalty (`frost_penalty_factor`), authoritative live expected
-CV-COP evaluation from raw telemetry (`predict_live_expected_cop_from_row`),
-nocturnal P1 electrical power bias identification (`calibrate_p1_power_bias`),
-and Huber IRLS/LM parameter fitting (`fit_cop_parameters`).
+(`predict_cop_cv`, `predict_cop_cv_grid`), two-stage domestic hot water
+(`predict_cop_dhw`), 19-20 Hz minimum steady thermal output
+(`tcap_min_thermal_power_w`), smooth evaporator frost penalty
+(`frost_penalty_factor`), authoritative live expected CV-COP evaluation from
+raw telemetry (`predict_live_expected_cop_from_row`), nocturnal P1 electrical
+power bias identification (`calibrate_p1_power_bias`), and Huber IRLS/LM
+parameter fitting (`fit_cop_parameters`).
 
 Does not own zone thermal 2R2C dynamics (`zoh_kalman.py`), waterside manifold
 hydraulics (`hydraulics.py`), or Home Assistant sensor publishing.
@@ -34,6 +36,10 @@ DHW_COMP_MAX_TEMP_C: float = 51.0
 DHW_FIT_MAX_TEMP_C: float = 50.5
 BACKUP_HEATER_POWER_W: float = 3000.0
 MEMORY_DECAY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
+TCAP_MIN_TH_REF_W: float = 3550.0  # 19-20 Hz ref output @ (7 °C, 27 °C).
+TCAP_MIN_TH_MIN_W: float = 3100.0
+TCAP_MIN_TH_MAX_W: float = 4300.0
+_COP_SKIP_FLAGS: int = const.FLAG_GAP_BRIDGED | const.FLAG_SUMMER
 
 type _CvRunSample = tuple[int, float, float, float, float]
 type _DhwRunSample = tuple[int, float, float, float, float, float]
@@ -103,6 +109,70 @@ def predict_cop_cv(
         params.eta_carnot_cv * (t_cond_k / lift_k) * (1.0 - params.beta_defrost * frost)
     )
     return max(1.0, cop)
+
+
+def predict_cop_cv_grid(
+    t_out_c: float,
+    rh_out_pct: float,
+    t_sup_values: Sequence[float],
+    params: contracts.CopParameters,
+) -> tuple[float, ...]:
+    """Predicts net space-heating COP across a grid of supply temperatures.
+
+    Evaluates `frost_penalty_factor(t_out_c, rh_out_pct)` exactly once per slot
+    and applies it across all candidate supply temperatures (~6x faster on RPi 4
+    than calling `predict_cop_cv` repeatedly for the same outdoor conditions).
+
+    Args:
+        t_out_c: Outdoor air temperature [°C].
+        rh_out_pct: Outdoor relative humidity [%].
+        t_sup_values: Sequence of candidate supply water temperatures [°C].
+        params: Calibrated Carnot and defrost `CopParameters`.
+
+    Returns:
+        Tuple of expected net space-heating COPs (`>= 1.0`), aligned with
+        `t_sup_values`.
+    """
+    if not t_sup_values:
+        return ()
+    t_out = float(t_out_c)
+    t_evap_c = t_out - 4.0
+    t_evap_k = t_evap_c + 273.15
+    frost = frost_penalty_factor(t_out, rh_out_pct)
+    eff_eta = params.eta_carnot_cv * (1.0 - params.beta_defrost * frost)
+    out: list[float] = []
+    for raw_sup in t_sup_values:
+        lift_k = (float(raw_sup) + 3.0) - t_evap_c
+        if lift_k < 14.0:
+            lift_k = 14.0
+        cop = eff_eta * ((t_evap_k + lift_k) / lift_k)
+        out.append(1.0 if cop < 1.0 else cop)
+    return tuple(out)
+
+
+def tcap_min_thermal_power_w(
+    t_out_c: float,
+    t_sup_c: float,
+) -> float:
+    """Estimates steady 19-20 Hz minimum thermal output [W] of the 9 kW T-CAP.
+
+    Models the suction-gas-pressure increase of minimum compressor thermal
+    output with outdoor temperature and slight decrease with supply water
+    temperature, clamped to `[3100.0, 4300.0]` W.
+
+    Args:
+        t_out_c: Outdoor dry-bulb air temperature [°C].
+        t_sup_c: Heat-pump target supply water temperature [°C].
+
+    Returns:
+        Minimum steady 19-20 Hz thermal power [W] in `[3100.0, 4300.0]`.
+    """
+    t_out = 7.0 if not _is_finite(t_out_c) else float(t_out_c)
+    t_sup = 27.0 if not _is_finite(t_sup_c) else float(t_sup_c)
+    out_factor = max(0.0, 1.0 + 0.024 * (t_out - 7.0))
+    sup_factor = max(0.0, 1.0 - 0.008 * (t_sup - 27.0))
+    raw_w = TCAP_MIN_TH_REF_W * out_factor * sup_factor
+    return max(TCAP_MIN_TH_MIN_W, min(TCAP_MIN_TH_MAX_W, raw_w))
 
 
 def predict_live_expected_cop_from_row(
@@ -276,14 +346,14 @@ def corrected_wp_electrical_power_w(
 
 def _classify_nocturnal_p1_steps(
     columns: Mapping[str, Sequence[float | int]],
-    f_comp: Sequence[float | int],
-    p_raw: Sequence[float | int],
-    p_p1: Sequence[float | int],
-    ts_col: Sequence[float | int] | None,
     n: int,
     tz_name: str,
 ) -> tuple[list[bool], list[bool], list[float]]:
-    """Classifies clean nocturnal OFF/ON steps and computes `(P1 - AC) - P_raw`."""
+    """Classifies clean nocturnal compressor OFF/ON steps and residual power."""
+    f_comp = columns["f_comp_hz"]
+    p_raw = columns["p_wp_raw_el_w"]
+    p_p1 = columns["p_p1_net_w"]
+    ts_col = columns.get("ts_utc")
     flags_col = columns.get("flags")
     p_ac_col = columns.get("p_el_ac_kt_w")
     is_lts_row, _ = preprocessing.detect_lts_and_missing_prim_rows(columns)
@@ -297,13 +367,12 @@ def _classify_nocturnal_p1_steps(
             continue
         if ts_col is not None:
             hr, mn = preprocessing.local_hour_minute(int(ts_col[i]), tz_name)
-            mins = hr * 60 + mn
-            night_ok = 30 <= mins < 360  # 00:30..06:00 local time.
+            night_ok = 30 <= (hr * 60 + mn) < 360  # 00:30..06:00 local time.
         else:
             night_ok = True
 
-        fl = int(flags_col[i]) if flags_col is not None and i < len(flags_col) else 0
-        if (fl & const.FLAG_GAP_BRIDGED) != 0:
+        fl = _row_flags_at(flags_col, i)
+        if (fl & (_COP_SKIP_FLAGS | const.FLAG_FLOOR_COOL)) != 0:
             continue
         if (fl & (const.FLAG_INTERNAL_HEATER | const.FLAG_DEFROST_WP)) != 0:
             continue
@@ -311,16 +380,15 @@ def _classify_nocturnal_p1_steps(
         f_i = float(f_comp[i])
         pr_i = float(p_raw[i])
         p1_i = float(p_p1[i])
-        ac_i = (
-            float(p_ac_col[i])
-            if p_ac_col is not None and i < len(p_ac_col) and _is_finite(p_ac_col[i])
-            else 0.0
-        )
-
         if not (night_ok and _is_finite(f_i) and _is_finite(pr_i) and _is_finite(p1_i)):
             continue
 
-        p_house_minus_raw[i] = (p1_i - ac_i) - pr_i
+        ac_i = (
+            _optional_float_at(columns, "p_el_ac_kt_w", i)
+            if p_ac_col is not None
+            else None
+        )
+        p_house_minus_raw[i] = (p1_i - (ac_i if ac_i is not None else 0.0)) - pr_i
         if f_i <= 0.5 and pr_i <= 20.0:
             is_off[i] = True
         elif f_i >= 12.0:
@@ -336,7 +404,7 @@ def _estimate_start_flank_bias(
     is_on: Sequence[bool],
     p_house_minus_raw: Sequence[float],
 ) -> float | None:
-    """Estimates bias from a clean nocturnal OFF -> steady ON transition at `i`."""
+    """Estimates bias [W] from a clean OFF -> steady ON nocturnal flank."""
     if not (
         is_off[i - 1] and is_off[i - 2] and (is_on[i] or (i + 1 < n and is_on[i + 1]))
     ):
@@ -392,7 +460,7 @@ def _estimate_stop_flank_bias(
     is_on: Sequence[bool],
     p_house_minus_raw: Sequence[float],
 ) -> float | None:
-    """Estimates bias from a steady nocturnal ON -> clean OFF transition at `i`."""
+    """Estimates bias [W] from a steady ON -> clean OFF nocturnal flank."""
     if not (
         is_on[i - 1] and is_on[i - 2] and (is_off[i] or (i + 1 < n and is_off[i + 1]))
     ):
@@ -418,7 +486,6 @@ def _estimate_stop_flank_bias(
 
     on_end = i - 1 if i >= 3 and is_on[i - 3] else i
     on_idxs = [j for j in range(max(0, on_end - 4), on_end) if is_on[j]]
-
     if len(off_idxs) < 2 or len(on_idxs) < 2:
         return None
 
@@ -465,11 +532,9 @@ def calibrate_p1_power_bias(
     if n < 4:
         return None
 
-    is_off, is_on, p_house_minus_raw = _classify_nocturnal_p1_steps(
-        columns, f_comp, p_raw, p_p1, ts_col, n, tz_name
-    )
-
+    is_off, is_on, p_house_minus_raw = _classify_nocturnal_p1_steps(columns, n, tz_name)
     flank_estimates: list[float] = []
+
     for i in range(2, n - 1):
         start_est = _estimate_start_flank_bias(i, n, is_off, is_on, p_house_minus_raw)
         if start_est is not None:
@@ -535,38 +600,49 @@ def _step_primary_th_w(
     return 0.0
 
 
-def _step_flag(flags_col: Sequence[float | int] | None, idx: int) -> int:
-    """Returns integer flag bitmask at `idx` or `0` when absent."""
+def _row_flags_at(
+    flags_col: Sequence[float | int] | None,
+    idx: int,
+) -> int:
+    """Returns integer flag bitmask at `idx` (or `0` when absent)."""
     return int(flags_col[idx]) if flags_col is not None and idx < len(flags_col) else 0
 
 
-def _is_cop_step_excluded(
+def _is_cop_row_skipped(
     idx: int,
     fl: int,
     is_lts_row: Sequence[bool],
     missing_prim_th: Sequence[bool],
 ) -> bool:
-    """Returns True when step `idx` cannot participate in COP run extraction."""
+    """Returns True when row `idx` must be excluded from COP run extraction."""
     return (
         (idx < len(is_lts_row) and is_lts_row[idx])
         or (idx < len(missing_prim_th) and missing_prim_th[idx])
-        or (fl & const.FLAG_GAP_BRIDGED) != 0
+        or (fl & _COP_SKIP_FLAGS) != 0
     )
 
 
-def _scan_cv_run_end(
+def _extract_single_cv_run(
+    columns: Mapping[str, Sequence[float | int]],
     start_i: int,
     n: int,
     f_comp: Sequence[float | int],
+    p_raw: Sequence[float | int],
+    ts_col: Sequence[float | int] | None,
     flags_col: Sequence[float | int] | None,
     is_lts_row: Sequence[bool],
     missing_prim_th: Sequence[bool],
-) -> int:
-    """Finds exclusive end index of a continuous space-heating run from `start_i`."""
+    t_sup_key: str,
+    bias_ref_params: contracts.CopParameters,
+    dt_h: float,
+    lat_deg: float,
+    lon_deg: float,
+) -> tuple[int, _CvRunSample | None]:
+    """Scans and aggregates one continuous CV run starting at `start_i`."""
     end_i = start_i + 1
     while end_i < n:
-        fl_e = _step_flag(flags_col, end_i)
-        if _is_cop_step_excluded(end_i, fl_e, is_lts_row, missing_prim_th):
+        fl_e = _row_flags_at(flags_col, end_i)
+        if _is_cop_row_skipped(end_i, fl_e, is_lts_row, missing_prim_th):
             break
         if (fl_e & (const.FLAG_DHW_TANK | const.FLAG_FLOOR_COOL)) != 0:
             break
@@ -575,26 +651,10 @@ def _scan_cv_run_end(
             end_i += 1
         else:
             break
-    return end_i
 
-
-def _summarize_cv_run(
-    columns: Mapping[str, Sequence[float | int]],
-    start_i: int,
-    end_i: int,
-    f_comp: Sequence[float | int],
-    p_raw: Sequence[float | int],
-    ts_col: Sequence[float | int] | None,
-    flags_col: Sequence[float | int] | None,
-    t_sup_key: str,
-    bias_ref_params: contracts.CopParameters,
-    dt_h: float,
-    lat_deg: float,
-    lon_deg: float,
-) -> _CvRunSample | None:
-    """Aggregates a steady CV run `[start_i, end_i)` into a `_CvRunSample`."""
     if end_i - start_i < MIN_CV_RUN_STEPS:
-        return None
+        return end_i, None
+
     e_th_wh = 0.0
     e_el_wh = 0.0
     t_outs: list[float] = []
@@ -602,16 +662,17 @@ def _summarize_cv_run(
     rhs: list[float] = []
     for k in range(start_i + 3, end_i):
         ts_k = int(ts_col[k]) if ts_col is not None else k * const.DT_STEP_S
-        fl_k = _step_flag(flags_col, k)
-        p_th = _step_primary_th_w(columns, k)
-        p_el = corrected_wp_electrical_power_w(
-            bias_ref_params,
-            float(p_raw[k]),
-            float(f_comp[k]),
-            internal_heater_on=(fl_k & const.FLAG_INTERNAL_HEATER) != 0,
+        fl_k = _row_flags_at(flags_col, k)
+        e_th_wh += _step_primary_th_w(columns, k) * dt_h
+        e_el_wh += (
+            corrected_wp_electrical_power_w(
+                bias_ref_params,
+                float(p_raw[k]),
+                float(f_comp[k]),
+                internal_heater_on=(fl_k & const.FLAG_INTERNAL_HEATER) != 0,
+            )
+            * dt_h
         )
-        e_th_wh += p_th * dt_h
-        e_el_wh += p_el * dt_h
         t_outs.append(
             _step_outdoor_temp(columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg)
         )
@@ -622,16 +683,17 @@ def _summarize_cv_run(
         rh_k = _optional_float_at(columns, "rh_out_pct", k)
         rhs.append(rh_k if rh_k is not None else 80.0)
 
-    if not (e_el_wh > 80.0 and e_th_wh > 80.0 and t_outs):
-        return None
+    if e_el_wh <= 80.0 or e_th_wh <= 80.0 or not t_outs:
+        return end_i, None
     cop_obs = e_th_wh / e_el_wh
     if not (1.0 <= cop_obs <= 9.0):
-        return None
+        return end_i, None
+
     ts_end = (
         int(ts_col[end_i - 1]) if ts_col is not None else (end_i - 1) * const.DT_STEP_S
     )
     t_sup_mean = (sum(t_sups) / len(t_sups)) if t_sups else 28.0
-    return (
+    return end_i, (
         ts_end,
         sum(t_outs) / len(t_outs),
         t_sup_mean,
@@ -640,7 +702,7 @@ def _summarize_cv_run(
     )
 
 
-def _scan_dhw_run_end(
+def _find_dhw_run_end(
     start_i: int,
     n: int,
     f_comp: Sequence[float | int],
@@ -648,11 +710,11 @@ def _scan_dhw_run_end(
     is_lts_row: Sequence[bool],
     missing_prim_th: Sequence[bool],
 ) -> int:
-    """Finds exclusive end index of a continuous DHW run from `start_i`."""
+    """Finds the exclusive end index of a continuous DHW run starting at `start_i`."""
     end_i = start_i + 1
     while end_i < n:
-        fl_e = _step_flag(flags_col, end_i)
-        if _is_cop_step_excluded(end_i, fl_e, is_lts_row, missing_prim_th):
+        fl_e = _row_flags_at(flags_col, end_i)
+        if _is_cop_row_skipped(end_i, fl_e, is_lts_row, missing_prim_th):
             break
         if (fl_e & const.FLAG_DHW_TANK) == 0:
             break
@@ -667,41 +729,50 @@ def _scan_dhw_run_end(
     return end_i
 
 
-def _summarize_dhw_run(
+def _resolve_dhw_tank_temp(
+    columns: Mapping[str, Sequence[float | int]],
+    k: int,
+    t_sup_key: str,
+) -> float:
+    """Resolves DHW tank mean temperature [°C] at step `k`."""
+    t_top = _optional_float_at(columns, "t_dhw_top_c", k)
+    t_bot = _optional_float_at(columns, "t_dhw_bot_c", k)
+    if t_top is not None:
+        return 0.5 * (t_top + t_bot) if t_bot is not None else t_top
+    sup_k = _optional_float_at(columns, t_sup_key, k)
+    return (sup_k - 8.5) if sup_k is not None else 45.0
+
+
+def _extract_single_dhw_run(
     columns: Mapping[str, Sequence[float | int]],
     start_i: int,
-    end_i: int,
+    n: int,
     f_comp: Sequence[float | int],
     p_raw: Sequence[float | int],
     ts_col: Sequence[float | int] | None,
     flags_col: Sequence[float | int] | None,
+    is_lts_row: Sequence[bool],
+    missing_prim_th: Sequence[bool],
     t_sup_key: str,
     bias_ref_params: contracts.CopParameters,
     dt_h: float,
     lat_deg: float,
     lon_deg: float,
-) -> _DhwRunSample | None:
-    """Aggregates compressor-only DHW steps (`<= 50.5 °C`) into `_DhwRunSample`."""
+) -> tuple[int, _DhwRunSample | None]:
+    """Scans and aggregates one continuous DHW compressor run starting at `start_i`."""
+    end_i = _find_dhw_run_end(
+        start_i, n, f_comp, flags_col, is_lts_row, missing_prim_th
+    )
     comp_steps: list[int] = []
     dhw_temps: list[float] = []
     for k in range(start_i, end_i):
-        fl_k = _step_flag(flags_col, k)
+        fl_k = _row_flags_at(flags_col, k)
         if (fl_k & const.FLAG_INTERNAL_HEATER) != 0:
             continue
         f_k = float(f_comp[k]) if _is_finite(f_comp[k]) else 0.0
         if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
             continue
-
-        t_top = _optional_float_at(columns, "t_dhw_top_c", k)
-        t_bot = _optional_float_at(columns, "t_dhw_bot_c", k)
-        sup_k = _optional_float_at(columns, t_sup_key, k)
-        if t_top is not None:
-            t_tank = 0.5 * (t_top + t_bot) if t_bot is not None else t_top
-        elif sup_k is not None:
-            t_tank = sup_k - 8.5
-        else:
-            t_tank = 45.0
-
+        t_tank = _resolve_dhw_tank_temp(columns, k, t_sup_key)
         if t_tank <= DHW_FIT_MAX_TEMP_C:
             comp_steps.append(k)
             dhw_temps.append(t_tank)
@@ -709,9 +780,8 @@ def _summarize_dhw_run(
     if len(comp_steps) >= 4:
         comp_steps = comp_steps[1:]
         dhw_temps = dhw_temps[1:]
-
     if len(comp_steps) < 2:
-        return None
+        return end_i, None
 
     e_th_wh = 0.0
     e_el_wh = 0.0
@@ -735,11 +805,12 @@ def _summarize_dhw_run(
         rh_k = _optional_float_at(columns, "rh_out_pct", k)
         rhs_d.append(rh_k if rh_k is not None else 80.0)
 
-    if not (e_el_wh > 50.0 and e_th_wh > 50.0):
-        return None
+    if e_el_wh <= 50.0 or e_th_wh <= 50.0:
+        return end_i, None
     cop_obs = e_th_wh / e_el_wh
     if not (1.0 <= cop_obs <= 6.5):
-        return None
+        return end_i, None
+
     ts_end = (
         int(ts_col[comp_steps[-1]])
         if ts_col is not None
@@ -747,7 +818,7 @@ def _summarize_dhw_run(
     )
     t_s = dhw_temps[0]
     t_e = max(t_s + 1.0, min(DHW_FIT_MAX_TEMP_C, dhw_temps[-1]))
-    return (
+    return end_i, (
         ts_end,
         sum(t_outs_d) / len(t_outs_d),
         t_s,
@@ -783,8 +854,8 @@ def _extract_cop_runs(
     dt_h = const.DT_STEP_S / 3600.0
     idx = 0
     while idx < n:
-        fl = _step_flag(flags_col, idx)
-        if _is_cop_step_excluded(idx, fl, is_lts_row, missing_prim_th):
+        fl = _row_flags_at(flags_col, idx)
+        if _is_cop_row_skipped(idx, fl, is_lts_row, missing_prim_th):
             idx += 1
             continue
         is_dhw = (fl & const.FLAG_DHW_TANK) != 0
@@ -793,17 +864,16 @@ def _extract_cop_runs(
         f_val = float(f_comp[idx]) if _is_finite(f_comp[idx]) else 0.0
 
         if not is_dhw and not is_cool and f_val > 5.0:
-            end_i = _scan_cv_run_end(
-                idx, n, f_comp, flags_col, is_lts_row, missing_prim_th
-            )
-            cv_sample = _summarize_cv_run(
+            idx, cv_sample = _extract_single_cv_run(
                 columns,
                 idx,
-                end_i,
+                n,
                 f_comp,
                 p_raw,
                 ts_col,
                 flags_col,
+                is_lts_row,
+                missing_prim_th,
                 t_sup_key,
                 bias_ref_params,
                 dt_h,
@@ -812,21 +882,19 @@ def _extract_cop_runs(
             )
             if cv_sample is not None:
                 cv_runs.append(cv_sample)
-            idx = end_i
             continue
 
         if is_dhw and (f_val > 5.0 or is_defrost):
-            end_i = _scan_dhw_run_end(
-                idx, n, f_comp, flags_col, is_lts_row, missing_prim_th
-            )
-            dhw_sample = _summarize_dhw_run(
+            idx, dhw_sample = _extract_single_dhw_run(
                 columns,
                 idx,
-                end_i,
+                n,
                 f_comp,
                 p_raw,
                 ts_col,
                 flags_col,
+                is_lts_row,
+                missing_prim_th,
                 t_sup_key,
                 bias_ref_params,
                 dt_h,
@@ -835,7 +903,6 @@ def _extract_cop_runs(
             )
             if dhw_sample is not None:
                 dhw_runs.append(dhw_sample)
-            idx = end_i
             continue
 
         idx += 1

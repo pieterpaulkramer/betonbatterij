@@ -20,6 +20,7 @@ import collections
 import dataclasses
 import math
 import pathlib
+import types
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -303,27 +304,56 @@ def _fit_cop_with_mode(
     return final_cop, updated_mem, diag
 
 
-def _prepare_calibration_split_histories(
+def _damp_buffer_offsets(
+    buf_offsets_in: contracts.BufferSensorOffsets,
+    raw_buf_offsets: contracts.BufferSensorOffsets,
+    mode: Literal["manual", "auto_weekly"],
+) -> contracts.BufferSensorOffsets:
+    """Applies `0.80 / 0.20` damping to buffer sensor offsets in `auto_weekly`."""
+    if mode != "auto_weekly" or raw_buf_offsets == buf_offsets_in:
+        return raw_buf_offsets
+    return contracts.BufferSensorOffsets(
+        buf_top_offset_c=min(
+            priors.BUF_SENSOR_OFFSET_MAX_C,
+            max(
+                priors.BUF_SENSOR_OFFSET_MIN_C,
+                0.80 * buf_offsets_in.buf_top_offset_c
+                + 0.20 * raw_buf_offsets.buf_top_offset_c,
+            ),
+        ),
+        buf_bot_offset_c=min(
+            priors.BUF_SENSOR_OFFSET_MAX_C,
+            max(
+                priors.BUF_SENSOR_OFFSET_MIN_C,
+                0.80 * buf_offsets_in.buf_bot_offset_c
+                + 0.20 * raw_buf_offsets.buf_bot_offset_c,
+            ),
+        ),
+    )
+
+
+def _build_calibration_split_histories(
     columns: Mapping[str, Sequence[float | int]],
     train_slice: Mapping[str, Sequence[float | int]],
     train_end: int,
     n_total: int,
-    hist_train_init: preprocessing.PreprocessedHistory | None,
+    *,
     flow_rates: Mapping[str, float],
     k_hx_by_group: Mapping[str, float],
     cand_khx: Mapping[str, float],
-    buf_offsets_in: contracts.BufferSensorOffsets,
-    cand_buf_offsets: contracts.BufferSensorOffsets,
     eta_ac_ref: float,
     lat_deg: float,
     lon_deg: float,
+    buf_offsets_in: contracts.BufferSensorOffsets,
+    cand_buf_offsets: contracts.BufferSensorOffsets,
+    hist_train_init: preprocessing.PreprocessedHistory | None,
 ) -> tuple[
     preprocessing.PreprocessedHistory,
     preprocessing.PreprocessedHistory,
     preprocessing.PreprocessedHistory,
     preprocessing.PreprocessedHistory,
 ]:
-    """Precomputes shared train/holdout histories for `wk` and `kt` calibration."""
+    """Builds shared train/holdout histories for `wk` and `kt` calibration."""
     if hist_train_init is not None and cand_khx == k_hx_by_group:
         hist_train_cand = hist_train_init
     elif hist_train_init is not None:
@@ -407,14 +437,14 @@ def _prepare_calibration_split_histories(
             lon_deg=lon_deg,
             buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
         )
-
     return hist_train_cand, hist_hold_cand, hist_hold_before, hist_hold_prior
 
 
-def _resolve_post_calibration_evals(
+def _resolve_post_calibration_eval_14d(
     columns: Mapping[str, Sequence[float | int]],
     n_total: int,
     train_end: int,
+    *,
     out_wk: contracts.CalibrationZoneOutcome,
     out_kt: contracts.CalibrationZoneOutcome,
     next_params_wk: contracts.ZoneParameters,
@@ -429,7 +459,7 @@ def _resolve_post_calibration_evals(
     hist_hold_cand: preprocessing.PreprocessedHistory | None,
     hist_hold_prior: preprocessing.PreprocessedHistory | None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
-    """Reuses holdout evaluation reports when eligible or computes fresh 14d evals."""
+    """Reuses qualifying holdout reports or evaluates 14d hindcasts."""
     can_reuse_14d = (
         n_total >= evaluation.SPINUP_48H_STEPS
         and (n_total - train_end) == evaluation.EVAL_14D_STEPS
@@ -492,7 +522,494 @@ def _resolve_post_calibration_evals(
     )
 
 
-class DigitalTwinEngine:
+def _parse_finite_float_map(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return {
+        str(k): float(v) for k, v in raw.items() if preprocessing.is_finite_number(v)
+    }
+
+
+def _parse_nested_float_map(raw: Any) -> dict[str, dict[str, float]] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return {
+        str(k): {
+            str(m): float(val)
+            for m, val in row.items()
+            if preprocessing.is_finite_number(val)
+        }
+        for k, row in raw.items()
+        if isinstance(row, Mapping)
+    }
+
+
+def _parse_str_list(raw: Any) -> list[str] | None:
+    if not isinstance(raw, Sequence):
+        return None
+    return [str(x) for x in raw]
+
+
+class _ThermalTwinBase:
+    """Shared read-only `ThermalTwinProtocol` implementation.
+
+    Both `TwinPlanningSnapshot` (`_planning_snapshot() -> self`) and
+    `DigitalTwinEngine` (`_planning_snapshot() -> cached frozen snapshot`)
+    inherit from this stateless mixin so every read-only Layer-1 query,
+    rollout, stepper, COP, and hydraulic method has a single source of truth.
+    """
+
+    __slots__ = ()
+
+    def _planning_snapshot(self) -> TwinPlanningSnapshot:
+        """Returns the immutable `TwinPlanningSnapshot` backing queries."""
+        raise NotImplementedError
+
+    def capture_planning_snapshot(self) -> TwinPlanningSnapshot:
+        """Captures an immutable, thread-safe `TwinPlanningSnapshot` (`< 0.5 ms`)."""
+        return self._planning_snapshot()
+
+    def get_zone_snapshot(
+        self,
+        zone: contracts.ZoneId,
+    ) -> contracts.ZoneSnapshot:
+        """Returns the immutable `ZoneSnapshot` for `zone`."""
+        snap = self._planning_snapshot()
+        return snap.snap_wk if zone == "wk" else snap.snap_kt
+
+    def simulate_step(
+        self,
+        zone: contracts.ZoneId,
+        state: contracts.ThermalState | None,
+        exog: contracts.ExogenousStepInput,
+        actuator: contracts.ActuatorStepInput | None = None,
+        dt_s: float = 300.0,
+        step_index: int = 0,
+    ) -> contracts.SimulationStepResult:
+        """Executes one side-effect-free forward ZOH step from `state`."""
+        ps = self._planning_snapshot()
+        zsnap = ps.snap_wk if zone == "wk" else ps.snap_kt
+        st = state if state is not None else zsnap.state
+        params = zsnap.params
+
+        q_fh = 0.0
+        q_ac = 0.0
+        if actuator is not None:
+            if actuator.q_fh_w is not None:
+                q_fh = float(actuator.q_fh_w)
+            elif actuator.t_supply_sec_c is not None:
+                q_fh = (
+                    max(0.0, float(actuator.u_eff))
+                    * params.k_hx_w_k
+                    * float(ps.gamma_cal)
+                    * max(0.0, float(actuator.t_supply_sec_c) - st.t_floor_c)
+                )
+            if zone == "kt" and actuator.p_el_ac_w > 25.0:
+                q_ac = solar_weather.compute_ac_heating_power_w(
+                    p_el_ac_w=float(actuator.p_el_ac_w),
+                    ac_mode_code=1.0,
+                    ac_defrost=False,
+                    t_out_c=exog.t_out_c,
+                    eta_ac=params.eta_ac,
+                )
+
+        st_next = zoh_kalman.propagate_open_loop_step(
+            state=st,
+            params=params,
+            exog=exog,
+            q_fh_w=q_fh,
+            q_ac_w=q_ac,
+            dt_s=dt_s,
+        )
+        t_surf = zoh_kalman.estimate_zone_surface_temp(
+            zone, st_next.t_air_c, st_next.t_floor_c, params
+        )
+        q_fl_to_air = (st_next.t_floor_c - st_next.t_air_c) * (
+            1000.0 / params.r_fh_k_kw
+        )
+        h_oa = params.h_loss_w_k * (
+            1.0 + params.c_wind * max(0.0, exog.v_wind_ms - 3.0)
+        )
+        return contracts.SimulationStepResult(
+            step_index=step_index,
+            state=st_next,
+            t_surface_est_c=t_surf,
+            q_fh_applied_w=q_fh,
+            q_ac_applied_w=q_ac,
+            q_floor_to_air_w=q_fl_to_air,
+            q_shell_loss_w=h_oa * (st_next.t_air_c - exog.t_out_c),
+        )
+
+    def simulate_horizon(
+        self,
+        zone: contracts.ZoneId,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        actuators: (
+            Sequence[contracts.ActuatorStepInput] | contracts.ActuatorStepInput | None
+        ) = None,
+        initial_state: contracts.ThermalState | None = None,
+        dt_s: float = 300.0,
+    ) -> list[contracts.SimulationStepResult]:
+        """Runs a side-effect-free multi-step ZOH rollout over `exog_forecast`."""
+        ps = self._planning_snapshot()
+        zsnap = ps.snap_wk if zone == "wk" else ps.snap_kt
+        st = initial_state if initial_state is not None else zsnap.state
+        results: list[contracts.SimulationStepResult] = []
+        for idx, exog in enumerate(exog_forecast):
+            if isinstance(actuators, Sequence):
+                act: contracts.ActuatorStepInput | None = (
+                    actuators[idx]
+                    if idx < len(actuators)
+                    else contracts.ActuatorStepInput()
+                )
+            else:
+                act = actuators
+            res = ps.simulate_step(
+                zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
+            )
+            results.append(res)
+            st = res.state
+        return results
+
+    def compile_horizon_stepper(
+        self,
+        zone: contracts.ZoneId,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        dt_s: float = 900.0,
+    ) -> contracts.CompiledHorizonStepper:
+        """Compiles a zero-allocation ZOH stepper over `exog_forecast`."""
+        ps = self._planning_snapshot()
+        params = (ps.snap_wk if zone == "wk" else ps.snap_kt).params
+        step_s = float(dt_s)
+        c_wind = params.c_wind
+        rows: list[contracts.CompiledZohRow] = []
+        for exog in exog_forecast:
+            v_exc = (
+                0.0
+                if (c_wind == 0.0 or exog.v_wind_ms <= 3.0)
+                else float(exog.v_wind_ms) - 3.0
+            )
+            a_d, b_d, _, _, _ = zoh_kalman.discretize_ab_cached(params, step_s, v_exc)
+            b0, b1 = b_d[0], b_d[1]
+            ex_air = (
+                b0[0] * exog.t_out_c
+                + b0[1] * exog.t_up_c
+                + b0[2] * exog.t_down_c
+                + b0[3] * exog.i_sol_wm2
+                + b0[5] * exog.q_int_known_w
+            )
+            ex_fl = (
+                b1[0] * exog.t_out_c
+                + b1[1] * exog.t_up_c
+                + b1[2] * exog.t_down_c
+                + b1[3] * exog.i_sol_wm2
+                + b1[5] * exog.q_int_known_w
+            )
+            rows.append(
+                (
+                    a_d[0][0],
+                    a_d[0][1],
+                    a_d[0][2],
+                    a_d[1][0],
+                    a_d[1][1],
+                    a_d[1][2],
+                    a_d[2][2],
+                    b0[4],
+                    b1[4],
+                    b0[6],
+                    b1[6],
+                    ex_air,
+                    ex_fl,
+                )
+            )
+        return contracts.CompiledHorizonStepper(
+            n_steps=len(rows),
+            dt_s=step_s,
+            params=params,
+            k_hx_eff_w_k=float(params.k_hx_w_k) * float(ps.gamma_cal),
+            gamma_surface=zoh_kalman.surface_temp_divider_gamma(zone, params.r_fh_k_kw),
+            _rows=tuple(rows),
+        )
+
+    def estimate_coast_duration(
+        self,
+        zone: contracts.ZoneId,
+        floor_temp_min_air_c: float,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        initial_state: contracts.ThermalState | None = None,
+        dt_s: float = 300.0,
+    ) -> contracts.CoastEstimate:
+        """Estimates passive coasting duration (`Q_fh=0, P_ac=0`) & overshoot."""
+        ps = self._planning_snapshot()
+        zsnap = ps.snap_wk if zone == "wk" else ps.snap_kt
+        st0 = initial_state if initial_state is not None else zsnap.state
+        if not exog_forecast:
+            return contracts.CoastEstimate(0, st0.t_air_c, st0.t_air_c)
+
+        t_air_seq, _, _ = ps.compile_horizon_stepper(
+            zone, exog_forecast, dt_s=dt_s
+        ).rollout_passive(st0)
+        step_min = max(1, round(dt_s / 60.0))
+        peak_air = st0.t_air_c
+        min_air = st0.t_air_c
+        coast_min: int | None = 0 if st0.t_air_c < floor_temp_min_air_c else None
+        for idx, t_air in enumerate(t_air_seq):
+            if t_air > peak_air:
+                peak_air = t_air
+            if t_air < min_air:
+                min_air = t_air
+            if coast_min is None and t_air < floor_temp_min_air_c:
+                coast_min = idx * step_min
+        return contracts.CoastEstimate(
+            coast_duration_min=(
+                coast_min if coast_min is not None else len(exog_forecast) * step_min
+            ),
+            min_t_air_horizon_c=min_air,
+            peak_t_air_overshoot_c=peak_air,
+        )
+
+    def estimate_preheat_lead_time(
+        self,
+        zone: contracts.ZoneId,
+        target_temp_c: float,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        t_supply_sec_c: float = 30.0,
+        q_fh_max_w: float | None = None,
+        p_el_ac_w: float = 0.0,
+        initial_state: contracts.ThermalState | None = None,
+        max_surface_temp_c: float = 27.5,
+        dt_s: float = 300.0,
+    ) -> contracts.PreheatEstimate:
+        """Estimates preheat lead time (multiples of `dt_s`) to `target_temp_c`."""
+        ps = self._planning_snapshot()
+        zsnap = ps.snap_wk if zone == "wk" else ps.snap_kt
+        st = initial_state if initial_state is not None else zsnap.state
+        params = zsnap.params
+        if st.t_air_c >= target_temp_c:
+            return contracts.PreheatEstimate(
+                reachable=True,
+                lead_time_min=0,
+                predicted_t_air_end_c=st.t_air_c,
+                predicted_t_floor_end_c=st.t_floor_c,
+                total_thermal_energy_kwh=0.0,
+            )
+        if not exog_forecast:
+            return contracts.PreheatEstimate(
+                reachable=False,
+                lead_time_min=0,
+                predicted_t_air_end_c=st.t_air_c,
+                predicted_t_floor_end_c=st.t_floor_c,
+                total_thermal_energy_kwh=0.0,
+            )
+
+        step_min = max(1, round(dt_s / 60.0))
+        dt_h = dt_s / 3600.0
+        energy_kwh = 0.0
+        for idx, exog in enumerate(exog_forecast):
+            t_surf_now = zoh_kalman.estimate_zone_surface_temp(
+                zone, st.t_air_c, st.t_floor_c, params
+            )
+            u_eff = 0.0 if t_surf_now >= max_surface_temp_c else 1.0
+            act = contracts.ActuatorStepInput(
+                q_fh_w=(q_fh_max_w * u_eff) if q_fh_max_w is not None else None,
+                t_supply_sec_c=t_supply_sec_c if q_fh_max_w is None else None,
+                u_eff=u_eff,
+                p_el_ac_w=p_el_ac_w if zone == "kt" else 0.0,
+            )
+            res = ps.simulate_step(
+                zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
+            )
+            st = res.state
+            energy_kwh += (res.q_fh_applied_w + res.q_ac_applied_w) * dt_h / 1000.0
+            if st.t_air_c >= target_temp_c:
+                return contracts.PreheatEstimate(
+                    reachable=True,
+                    lead_time_min=(idx + 1) * step_min,
+                    predicted_t_air_end_c=st.t_air_c,
+                    predicted_t_floor_end_c=st.t_floor_c,
+                    total_thermal_energy_kwh=energy_kwh,
+                )
+        return contracts.PreheatEstimate(
+            reachable=False,
+            lead_time_min=len(exog_forecast) * step_min,
+            predicted_t_air_end_c=st.t_air_c,
+            predicted_t_floor_end_c=st.t_floor_c,
+            total_thermal_energy_kwh=energy_kwh,
+        )
+
+    def tcap_min_thermal_power_w(self, t_out_c: float, t_sup_c: float) -> float:
+        """Estimates steady 19-20 Hz minimum thermal output [W] of T-CAP."""
+        return cop_model.tcap_min_thermal_power_w(t_out_c, t_sup_c)
+
+    def estimate_total_sink_capacity_w(
+        self,
+        t_supply_sec_c: float,
+        open_zones: Sequence[str] | Mapping[str, float],
+        v_prim_l_min: float | None = None,
+        *,
+        apply_regime2_mixing: bool | None = None,
+    ) -> float:
+        """Estimates secondary floor sink uptake [W] across `open_zones`."""
+        ps = self._planning_snapshot()
+        return hydraulics.estimate_sink_capacity_w(
+            t_supply_sec_c=t_supply_sec_c,
+            open_zones=open_zones,
+            t_floor_wk_c=ps.snap_wk.state.t_floor_c,
+            t_floor_kt_c=ps.snap_kt.state.t_floor_c,
+            k_hx_by_group_w_k=ps.k_hx_by_group_w_k,
+            t_floor_proxy_c=ps.t_floor_proxy_c,
+            gamma_cal=ps.gamma_cal,
+            flow_rates_l_min=ps.flow_rates_l_min,
+            v_prim_l_min=v_prim_l_min,
+            apply_regime2_mixing=apply_regime2_mixing,
+        )
+
+    def predict_cop_cv(
+        self,
+        t_out_c: float,
+        t_sup_c: float,
+        rh_out_pct: float = 80.0,
+    ) -> float:
+        """Predicts calibrated space-heating COP for `(t_out_c, t_sup_c, rh)`."""
+        return cop_model.predict_cop_cv(
+            self._planning_snapshot().cop_params, t_out_c, t_sup_c, rh_out_pct
+        )
+
+    def predict_cop_cv_grid(
+        self,
+        t_out_c: float,
+        rh_out_pct: float,
+        t_sup_values: Sequence[float],
+    ) -> tuple[float, ...]:
+        """Predicts calibrated space-heating COP across `t_sup_values`."""
+        return cop_model.predict_cop_cv_grid(
+            t_out_c, rh_out_pct, t_sup_values, self._planning_snapshot().cop_params
+        )
+
+    def predict_cop_dhw(
+        self,
+        t_out_c: float,
+        t_dhw_start_c: float,
+        t_dhw_target_c: float,
+        rh_out_pct: float = 80.0,
+    ) -> float:
+        """Predicts calibrated 2-stage DHW COP across `[start_c -> target_c]`."""
+        return cop_model.predict_cop_dhw(
+            self._planning_snapshot().cop_params,
+            t_out_c,
+            t_dhw_start_c,
+            t_dhw_target_c,
+            rh_out_pct,
+        )
+
+    def get_unmodeled_floor_proxies(self) -> dict[str, float]:
+        """Returns a defensive copy of 1-node slab proxies [°C] for 8 groups."""
+        return dict(self._planning_snapshot().t_floor_proxy_c)
+
+    def get_flow_rates_l_min(self) -> dict[str, float]:
+        """Returns a defensive copy of active rotameter flow rates [L/min]."""
+        return dict(self._planning_snapshot().flow_rates_l_min)
+
+    def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
+        """Returns a read-only view of the 1st-floor interfloor temp cache."""
+        return self._planning_snapshot().interfloor_cache
+
+    def effective_k_hx_by_group_w_k(self) -> dict[str, float]:
+        """Returns gamma-calibrated effective pipe conductances [W/K]."""
+        ps = self._planning_snapshot()
+        gamma = float(ps.gamma_cal)
+        return {g: float(k) * gamma for g, k in ps.k_hx_by_group_w_k.items()}
+
+    def zone_flow_l_min(self, zone_key: str) -> float:
+        """Returns total secondary manifold flow [L/min] for `zone_key`."""
+        return hydraulics.zone_flow_l_min(
+            zone_key, self._planning_snapshot().flow_rates_l_min
+        )
+
+    def export_solver_model(
+        self,
+        zone: contracts.ZoneId,
+        dt_s: float = 1800.0,
+    ) -> contracts.LinearizedDiscreteModel:
+        """Exports discrete 2x2 `(Phi_2x2, Gamma_fh, Gamma_ac)` for MILP/MPC."""
+        ps = self._planning_snapshot()
+        params = (ps.snap_wk if zone == "wk" else ps.snap_kt).params
+        base_model = zoh_kalman.export_2r2c_solver_model(zone, params, dt_s=dt_s)
+        gamma = float(ps.gamma_cal)
+        return dataclasses.replace(
+            base_model,
+            gamma_cal=gamma,
+            k_hx_eff_w_k=float(params.k_hx_w_k) * gamma,
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TwinPlanningSnapshot(_ThermalTwinBase):
+    """Frozen, 100% thread-safe `ThermalTwinProtocol` snapshot for Layer 2.
+
+    Captured under `_processing_lock` in `< 0.5 ms` via
+    `DigitalTwinEngine.capture_planning_snapshot()`. All mapping attributes
+    are defensively copied and exposed through read-only `MappingProxyType`
+    views so background executor threads are completely isolated from live
+    engine mutations (`twin_tick` or calibration commits).
+    """
+
+    snap_wk: contracts.ZoneSnapshot
+    snap_kt: contracts.ZoneSnapshot
+    cop_params: contracts.CopParameters
+    buffer_offsets: contracts.BufferSensorOffsets
+    param_epoch: int
+    gamma_cal: float
+    flow_rates_l_min: Mapping[str, float]
+    k_hx_by_group_w_k: Mapping[str, float]
+    t_floor_proxy_c: Mapping[str, float]
+    interfloor_cache: Mapping[str, tuple[float, int]]
+    lat_deg: float = priors.LATITUDE_DEG
+    lon_deg: float = priors.LONGITUDE_DEG
+    pv_peak_kwp: float = priors.PV_PEAK_KWP
+    pv_tilt_deg: float = priors.PV_TILT_DEG
+    pv_azimuth_deg: float = priors.PV_AZIMUTH_DEG
+
+    def __post_init__(self) -> None:
+        """Freezes defensive copies of all mapping fields into read-only views."""
+        for attr in ("flow_rates_l_min", "k_hx_by_group_w_k", "t_floor_proxy_c"):
+            raw = getattr(self, attr)
+            object.__setattr__(
+                self,
+                attr,
+                types.MappingProxyType({str(k): float(v) for k, v in raw.items()}),
+            )
+        object.__setattr__(
+            self,
+            "interfloor_cache",
+            types.MappingProxyType(
+                {
+                    str(k): (float(v[0]), int(v[1]))
+                    for k, v in self.interfloor_cache.items()
+                }
+            ),
+        )
+
+    @property
+    def latitude_deg(self) -> float:
+        """Site latitude in degrees North."""
+        return self.lat_deg
+
+    @property
+    def longitude_deg(self) -> float:
+        """Site longitude in degrees East."""
+        return self.lon_deg
+
+    @property
+    def pv_kwp(self) -> float:
+        """Alias for `pv_peak_kwp` [kWp]."""
+        return self.pv_peak_kwp
+
+    def _planning_snapshot(self) -> TwinPlanningSnapshot:
+        return self
+
+
+class DigitalTwinEngine(_ThermalTwinBase):
     """Complete pure-Python Layer-1 Digital Twin facade for `ha_bridge` & Layer 2.
 
     Attributes:
@@ -523,6 +1040,9 @@ class DigitalTwinEngine:
         latitude_deg: float | None = None,
         longitude_deg: float | None = None,
         buffer_offsets: contracts.BufferSensorOffsets | None = None,
+        pv_peak_kwp: float | None = None,
+        pv_tilt_deg: float | None = None,
+        pv_azimuth_deg: float | None = None,
     ) -> None:
         """Initializes `DigitalTwinEngine` with Day-1 priors or custom overrides.
 
@@ -537,6 +1057,9 @@ class DigitalTwinEngine:
             longitude_deg: Optional site longitude [deg E] (non-zero overrides
                 `priors.LONGITUDE_DEG`).
             buffer_offsets: Optional 1-Wire `BufferSensorOffsets` override.
+            pv_peak_kwp: Optional PV peak capacity [kWp] (`priors.PV_PEAK_KWP`).
+            pv_tilt_deg: Optional PV roof tilt [deg] (`priors.PV_TILT_DEG`).
+            pv_azimuth_deg: Optional PV azimuth [deg] (`priors.PV_AZIMUTH_DEG`).
         """
         self.latitude_deg: float = (
             float(latitude_deg)
@@ -551,6 +1074,23 @@ class DigitalTwinEngine:
             and math.isfinite(longitude_deg)
             and float(longitude_deg) != 0.0
             else priors.LONGITUDE_DEG
+        )
+        self.pv_peak_kwp: float = (
+            float(pv_peak_kwp)
+            if preprocessing.is_finite_number(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
+            else priors.PV_PEAK_KWP
+        )
+        self.pv_tilt_deg: float = (
+            float(pv_tilt_deg)
+            if preprocessing.is_finite_number(pv_tilt_deg)
+            and 0.0 <= float(pv_tilt_deg) <= 90.0
+            else priors.PV_TILT_DEG
+        )
+        self.pv_azimuth_deg: float = (
+            float(pv_azimuth_deg)
+            if preprocessing.is_finite_number(pv_azimuth_deg)
+            and 0.0 <= float(pv_azimuth_deg) <= 360.0
+            else priors.PV_AZIMUTH_DEG
         )
         self._flow_rates_l_min: dict[str, float] = dict(const.DEFAULT_FLOW_RATES_L_MIN)
         if flow_rates_l_min:
@@ -648,6 +1188,7 @@ class DigitalTwinEngine:
         self._param_epoch: int = 0
         self._snapshot_wk: contracts.ZoneSnapshot | None = None
         self._snapshot_kt: contracts.ZoneSnapshot | None = None
+        self._cached_planning_snapshot: TwinPlanningSnapshot | None = None
 
     @property
     def param_epoch(self) -> int:
@@ -663,6 +1204,10 @@ class DigitalTwinEngine:
     def prev_buffer_offsets(self) -> contracts.BufferSensorOffsets | None:
         """Previous 1-Wire buffer tank sensor offsets prior to last update."""
         return self._prev_buffer_offsets
+
+    def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
+        """Returns a shallow-safe read-only view of the interfloor temp cache."""
+        return types.MappingProxyType(dict(self._interfloor_cache))
 
     def _build_snapshot(
         self,
@@ -708,9 +1253,10 @@ class DigitalTwinEngine:
         )
 
     def _refresh_cached_snapshots(self) -> None:
-        """Refreshes cached O(1) snapshots for both zones."""
+        """Refreshes cached O(1) snapshots and invalidates planning cache."""
         self._snapshot_wk = self._build_snapshot("wk")
         self._snapshot_kt = self._build_snapshot("kt")
+        self._cached_planning_snapshot = None
 
     # ========================================================================
     # Real-Time 5-Minute Pipeline & 48-Hour Parameter Replay
@@ -794,6 +1340,9 @@ class DigitalTwinEngine:
                 pv_stale=pv_fb_hint,
                 lat_deg=self.latitude_deg,
                 lon_deg=self.longitude_deg,
+                pv_peak_kwp=self.pv_peak_kwp,
+                pv_tilt_deg=self.pv_tilt_deg,
+                pv_azimuth_deg=self.pv_azimuth_deg,
             )
             i_sol_wk = max(0.0, i_wk_raw)
             i_sol_kt = max(0.0, i_kt_raw)
@@ -1193,6 +1742,8 @@ class DigitalTwinEngine:
         columns: Mapping[str, Sequence[float | int]],
         context: Mapping[str, Any],
         mode: Literal["manual", "auto_weekly"] = "manual",
+        *,
+        inhibit_reason: str | None = None,
     ) -> dict[str, Any]:
         """Computes a lock-free calibration plan with zero state mutation.
 
@@ -1253,6 +1804,7 @@ class DigitalTwinEngine:
                 columns,
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
+                inhibit_reason=inhibit_reason,
             )
             if not gate_ok:
                 eval_wk_blk, eval_kt_blk = _evaluate_both_zones_14d(
@@ -1324,27 +1876,7 @@ class DigitalTwinEngine:
             current_offsets=buf_offsets_in,
             is_lts_row=is_lts_train,
         )
-        if mode == "auto_weekly" and raw_buf_offsets != buf_offsets_in:
-            cand_buf_offsets = contracts.BufferSensorOffsets(
-                buf_top_offset_c=min(
-                    priors.BUF_SENSOR_OFFSET_MAX_C,
-                    max(
-                        priors.BUF_SENSOR_OFFSET_MIN_C,
-                        0.80 * buf_offsets_in.buf_top_offset_c
-                        + 0.20 * raw_buf_offsets.buf_top_offset_c,
-                    ),
-                ),
-                buf_bot_offset_c=min(
-                    priors.BUF_SENSOR_OFFSET_MAX_C,
-                    max(
-                        priors.BUF_SENSOR_OFFSET_MIN_C,
-                        0.80 * buf_offsets_in.buf_bot_offset_c
-                        + 0.20 * raw_buf_offsets.buf_bot_offset_c,
-                    ),
-                ),
-            )
-        else:
-            cand_buf_offsets = raw_buf_offsets
+        cand_buf_offsets = _damp_buffer_offsets(buf_offsets_in, raw_buf_offsets, mode)
 
         # Curate EpisodeBank strictly from training split (no holdout leakage)
         hist_train_init: preprocessing.PreprocessedHistory | None = None
@@ -1399,20 +1931,20 @@ class DigitalTwinEngine:
                 hist_hold_cand,
                 hist_hold_before,
                 hist_hold_prior,
-            ) = _prepare_calibration_split_histories(
+            ) = _build_calibration_split_histories(
                 columns,
                 train_slice,
                 train_end,
                 n_total,
-                hist_train_init,
-                flow_rates,
-                k_hx_by_group,
-                cand_khx,
-                buf_offsets_in,
-                cand_buf_offsets,
-                params_kt.eta_ac,
-                lat_deg,
-                lon_deg,
+                flow_rates=flow_rates,
+                k_hx_by_group=k_hx_by_group,
+                cand_khx=cand_khx,
+                eta_ac_ref=params_kt.eta_ac,
+                lat_deg=lat_deg,
+                lon_deg=lon_deg,
+                buf_offsets_in=buf_offsets_in,
+                cand_buf_offsets=cand_buf_offsets,
+                hist_train_init=hist_train_init,
             )
 
         # 2. Calibrate `wk` and `kt` (Joint Trajectory MAP + Holdout Gate)
@@ -1491,23 +2023,23 @@ class DigitalTwinEngine:
             next_khx["kantoor"] = next_params_kt.k_hx_w_k
         next_buf_offsets = cand_buf_offsets if accepted_any else buf_offsets_in
 
-        eval_wk, eval_kt = _resolve_post_calibration_evals(
+        eval_wk, eval_kt = _resolve_post_calibration_eval_14d(
             columns,
             n_total,
             train_end,
-            out_wk,
-            out_kt,
-            next_params_wk,
-            next_params_kt,
-            flow_rates,
-            cand_khx,
-            next_khx,
-            cand_buf_offsets,
-            next_buf_offsets,
-            lat_deg,
-            lon_deg,
-            hist_hold_cand,
-            hist_hold_prior,
+            out_wk=out_wk,
+            out_kt=out_kt,
+            next_params_wk=next_params_wk,
+            next_params_kt=next_params_kt,
+            flow_rates=flow_rates,
+            cand_khx=cand_khx,
+            next_khx=next_khx,
+            cand_buf_offsets=cand_buf_offsets,
+            next_buf_offsets=next_buf_offsets,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            hist_hold_cand=hist_hold_cand,
+            hist_hold_prior=hist_hold_prior,
         )
 
         hist_entry = {
@@ -1682,12 +2214,16 @@ class DigitalTwinEngine:
         self,
         columns: Mapping[str, Sequence[float | int]],
         mode: Literal["manual", "auto_weekly"] = "manual",
+        *,
+        inhibit_reason: str | None = None,
     ) -> dict[str, Any]:
         """Runs synchronous 3-phase batch calibration (`ctx -> plan -> apply`).
 
         Args:
             columns: Full RingBuffer telemetry column dictionary.
             mode: `"manual"` or `"auto_weekly"`.
+            inhibit_reason: Optional external inhibit reason for `auto_weekly`
+                runs (e.g., `"Zomer"` or `"cooling"`).
 
         Returns:
             Summary dictionary with `accepted_any`, `accepted_wk`,
@@ -1695,7 +2231,9 @@ class DigitalTwinEngine:
             `snapshot_depth`.
         """
         ctx = self.capture_calibration_context()
-        plan = self.compute_calibration_plan(columns, ctx, mode=mode)
+        plan = self.compute_calibration_plan(
+            columns, ctx, mode=mode, inhibit_reason=inhibit_reason
+        )
         return self.apply_calibration_plan(plan, columns)
 
     def rollback_parameters(
@@ -2134,343 +2672,71 @@ class DigitalTwinEngine:
             self._snapshot_kt = snap
         return snap
 
-    def simulate_step(
+    def _planning_snapshot(self) -> TwinPlanningSnapshot:
+        """Returns cached frozen `TwinPlanningSnapshot`, rebuilding if stale."""
+        snap = self._cached_planning_snapshot
+        if (
+            snap is not None
+            and snap.param_epoch == self._param_epoch
+            and snap.snap_wk.ts_utc == self._last_ts_utc
+            and snap.snap_wk.state == self.estimator_wk.state
+            and snap.snap_kt.state == self.estimator_kt.state
+            and snap.snap_wk.params == self._params_wk
+            and snap.snap_kt.params == self._params_kt
+            and snap.cop_params == self.cop_params
+            and snap.buffer_offsets == self._buffer_offsets
+            and snap.gamma_cal == self.hydraulics.gamma_cal
+            and snap.lat_deg == self.latitude_deg
+            and snap.lon_deg == self.longitude_deg
+            and snap.pv_peak_kwp == self.pv_peak_kwp
+            and snap.pv_tilt_deg == self.pv_tilt_deg
+            and snap.pv_azimuth_deg == self.pv_azimuth_deg
+            and snap.flow_rates_l_min == self._flow_rates_l_min
+            and snap.k_hx_by_group_w_k == self.hydraulics.k_hx_by_group_w_k
+            and snap.t_floor_proxy_c == self.hydraulics.t_floor_proxy_c
+            and snap.interfloor_cache == self._interfloor_cache
+        ):
+            return snap
+        snap = TwinPlanningSnapshot(
+            snap_wk=self._build_snapshot("wk"),
+            snap_kt=self._build_snapshot("kt"),
+            cop_params=self.cop_params,
+            buffer_offsets=self._buffer_offsets,
+            param_epoch=int(self._param_epoch),
+            gamma_cal=float(self.hydraulics.gamma_cal),
+            flow_rates_l_min=self._flow_rates_l_min,
+            k_hx_by_group_w_k=self.hydraulics.k_hx_by_group_w_k,
+            t_floor_proxy_c=self.hydraulics.t_floor_proxy_c,
+            interfloor_cache=self._interfloor_cache,
+            lat_deg=float(self.latitude_deg),
+            lon_deg=float(self.longitude_deg),
+            pv_peak_kwp=float(self.pv_peak_kwp),
+            pv_tilt_deg=float(self.pv_tilt_deg),
+            pv_azimuth_deg=float(self.pv_azimuth_deg),
+        )
+        self._cached_planning_snapshot = snap
+        return snap
+
+    def update_pv_geometry(
         self,
-        zone: contracts.ZoneId,
-        state: contracts.ThermalState | None,
-        exog: contracts.ExogenousStepInput,
-        actuator: contracts.ActuatorStepInput | None = None,
-        dt_s: float = 300.0,
-        step_index: int = 0,
-    ) -> contracts.SimulationStepResult:
-        """Executes one side-effect-free forward ZOH step from `state`.
-
-        Args:
-            zone: Zone identifier (`"wk"` or `"kt"`).
-            state: Starting `ThermalState` (defaults to current zone snapshot).
-            exog: Exogenous boundary conditions for the step.
-            actuator: Optional floor/split-AC actuator command.
-            dt_s: Step duration in seconds (default `300.0`).
-            step_index: 1-based rollout index tag for the returned result.
-
-        Returns:
-            `SimulationStepResult` with propagated state and heat fluxes.
-        """
-        st_in = state if state is not None else self.get_zone_snapshot(zone).state
-        params = self._params_wk if zone == "wk" else self._params_kt
-
-        q_fh = 0.0
-        q_ac = 0.0
-        if actuator is not None:
-            if actuator.q_fh_w is not None:
-                q_fh = float(actuator.q_fh_w)
-            elif actuator.t_supply_sec_c is not None:
-                q_fh = (
-                    max(0.0, float(actuator.u_eff))
-                    * params.k_hx_w_k
-                    * self.hydraulics.gamma_cal
-                    * max(0.0, float(actuator.t_supply_sec_c) - st_in.t_floor_c)
-                )
-            if zone == "kt" and actuator.p_el_ac_w > 25.0:
-                q_ac = solar_weather.compute_ac_heating_power_w(
-                    p_el_ac_w=float(actuator.p_el_ac_w),
-                    ac_mode_code=1.0,
-                    ac_defrost=False,
-                    t_out_c=exog.t_out_c,
-                    eta_ac=params.eta_ac,
-                )
-
-        st_next = zoh_kalman.propagate_open_loop_step(
-            state=st_in,
-            params=params,
-            exog=exog,
-            q_fh_w=q_fh,
-            q_ac_w=q_ac,
-            dt_s=dt_s,
-        )
-        t_surf = zoh_kalman.estimate_zone_surface_temp(
-            zone, st_next.t_air_c, st_next.t_floor_c, params
-        )
-        q_fl_to_air = (st_next.t_floor_c - st_next.t_air_c) * (
-            1000.0 / params.r_fh_k_kw
-        )
-        h_oa = params.h_loss_w_k * (
-            1.0 + params.c_wind * max(0.0, exog.v_wind_ms - 3.0)
-        )
-        q_shell = h_oa * (st_next.t_air_c - exog.t_out_c)
-
-        return contracts.SimulationStepResult(
-            step_index=step_index,
-            state=st_next,
-            t_surface_est_c=t_surf,
-            q_fh_applied_w=q_fh,
-            q_ac_applied_w=q_ac,
-            q_floor_to_air_w=q_fl_to_air,
-            q_shell_loss_w=q_shell,
-        )
-
-    def simulate_horizon(
-        self,
-        zone: contracts.ZoneId,
-        exog_forecast: Sequence[contracts.ExogenousStepInput],
-        actuators: (
-            Sequence[contracts.ActuatorStepInput] | contracts.ActuatorStepInput | None
-        ) = None,
-        initial_state: contracts.ThermalState | None = None,
-        dt_s: float = 300.0,
-    ) -> list[contracts.SimulationStepResult]:
-        """Runs side-effect-free multi-step ZOH rollout over `exog_forecast`.
-
-        Args:
-            zone: Zone identifier (`"wk"` or `"kt"`).
-            exog_forecast: Sequence of future exogenous inputs.
-            actuators: Per-step sequence, constant `ActuatorStepInput`, or
-                `None` (passive coasting).
-            initial_state: Optional starting `ThermalState`.
-            dt_s: Step duration in seconds (default `300.0`).
-
-        Returns:
-            List of `SimulationStepResult` aligned with `exog_forecast`.
-        """
-        st = (
-            initial_state
-            if initial_state is not None
-            else self.get_zone_snapshot(zone).state
-        )
-        results: list[contracts.SimulationStepResult] = []
-        for idx, exog in enumerate(exog_forecast):
-            if isinstance(actuators, Sequence):
-                act: contracts.ActuatorStepInput | None = (
-                    actuators[idx]
-                    if idx < len(actuators)
-                    else contracts.ActuatorStepInput()
-                )
-            else:
-                act = actuators
-            res = self.simulate_step(
-                zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
-            )
-            results.append(res)
-            st = res.state
-        return results
-
-    def estimate_coast_duration(
-        self,
-        zone: contracts.ZoneId,
-        floor_temp_min_air_c: float,
-        exog_forecast: Sequence[contracts.ExogenousStepInput],
-        initial_state: contracts.ThermalState | None = None,
-        dt_s: float = 300.0,
-    ) -> contracts.CoastEstimate:
-        """Estimates passive coasting time (`Q_fh=0, P_ac=0`) & slab overshoot.
-
-        Args:
-            zone: Zone identifier (`"wk"` or `"kt"`).
-            floor_temp_min_air_c: Lower comfort threshold for `T_air` [°C].
-            exog_forecast: Forecast sequence of exogenous inputs.
-            initial_state: Optional starting `ThermalState`.
-            dt_s: Step duration in seconds (default `300.0`).
-
-        Returns:
-            `CoastEstimate` with coast duration, horizon min, and peak air temp.
-        """
-        st0 = (
-            initial_state
-            if initial_state is not None
-            else self.get_zone_snapshot(zone).state
-        )
-        if not exog_forecast:
-            return contracts.CoastEstimate(
-                coast_duration_min=0,
-                min_t_air_horizon_c=st0.t_air_c,
-                peak_t_air_overshoot_c=st0.t_air_c,
-            )
-
-        step_min = max(1, round(dt_s / 60.0))
-        already_below = st0.t_air_c < floor_temp_min_air_c
-        peak_air = st0.t_air_c
-        min_air = st0.t_air_c
-        coast_min: int | None = 0 if already_below else None
-
-        st = st0
-        for idx, exog in enumerate(exog_forecast):
-            res = self.simulate_step(
-                zone, st, exog, actuator=None, dt_s=dt_s, step_index=idx + 1
-            )
-            st = res.state
-            if st.t_air_c > peak_air:
-                peak_air = st.t_air_c
-            if st.t_air_c < min_air:
-                min_air = st.t_air_c
-            if coast_min is None and st.t_air_c < floor_temp_min_air_c:
-                coast_min = idx * step_min
-
-        if coast_min is None:
-            coast_min = len(exog_forecast) * step_min
-
-        return contracts.CoastEstimate(
-            coast_duration_min=coast_min,
-            min_t_air_horizon_c=min_air,
-            peak_t_air_overshoot_c=peak_air,
-        )
-
-    def estimate_preheat_lead_time(
-        self,
-        zone: contracts.ZoneId,
-        target_temp_c: float,
-        exog_forecast: Sequence[contracts.ExogenousStepInput],
-        t_supply_sec_c: float = 30.0,
-        q_fh_max_w: float | None = None,
-        p_el_ac_w: float = 0.0,
-        initial_state: contracts.ThermalState | None = None,
-        max_surface_temp_c: float = 27.5,
-        dt_s: float = 300.0,
-    ) -> contracts.PreheatEstimate:
-        """Estimates preheat lead time (multiples of 5 min) to `target_temp_c`.
-
-        Args:
-            zone: Zone identifier (`"wk"` or `"kt"`).
-            target_temp_c: Target room air temperature [°C].
-            exog_forecast: Forecast sequence of exogenous inputs.
-            t_supply_sec_c: Assumed secondary supply water temperature [°C].
-            q_fh_max_w: Optional explicit floor power override [W].
-            p_el_ac_w: Optional split-AC electrical assist power for `kt` [W].
-            initial_state: Optional starting `ThermalState`.
-            max_surface_temp_c: PVC surface comfort cap [°C] (default `27.5`).
-            dt_s: Step duration in seconds (default `300.0`).
-
-        Returns:
-            `PreheatEstimate` with reachability, lead time, and thermal kWh.
-        """
-        st = (
-            initial_state
-            if initial_state is not None
-            else self.get_zone_snapshot(zone).state
-        )
-        if st.t_air_c >= target_temp_c:
-            return contracts.PreheatEstimate(
-                reachable=True,
-                lead_time_min=0,
-                predicted_t_air_end_c=st.t_air_c,
-                predicted_t_floor_end_c=st.t_floor_c,
-                total_thermal_energy_kwh=0.0,
-            )
-
-        if not exog_forecast:
-            return contracts.PreheatEstimate(
-                reachable=False,
-                lead_time_min=0,
-                predicted_t_air_end_c=st.t_air_c,
-                predicted_t_floor_end_c=st.t_floor_c,
-                total_thermal_energy_kwh=0.0,
-            )
-
-        params = self._params_wk if zone == "wk" else self._params_kt
-        step_min = max(1, round(dt_s / 60.0))
-        dt_h = dt_s / 3600.0
-        energy_kwh = 0.0
-
-        for idx, exog in enumerate(exog_forecast):
-            t_surf_now = zoh_kalman.estimate_zone_surface_temp(
-                zone, st.t_air_c, st.t_floor_c, params
-            )
-            u_eff = 0.0 if t_surf_now >= max_surface_temp_c else 1.0
-            act = contracts.ActuatorStepInput(
-                q_fh_w=(q_fh_max_w * u_eff) if q_fh_max_w is not None else None,
-                t_supply_sec_c=t_supply_sec_c if q_fh_max_w is None else None,
-                u_eff=u_eff,
-                p_el_ac_w=p_el_ac_w if zone == "kt" else 0.0,
-            )
-            res = self.simulate_step(
-                zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
-            )
-            st = res.state
-            energy_kwh += (res.q_fh_applied_w + res.q_ac_applied_w) * dt_h / 1000.0
-
-            if st.t_air_c >= target_temp_c:
-                return contracts.PreheatEstimate(
-                    reachable=True,
-                    lead_time_min=(idx + 1) * step_min,
-                    predicted_t_air_end_c=st.t_air_c,
-                    predicted_t_floor_end_c=st.t_floor_c,
-                    total_thermal_energy_kwh=energy_kwh,
-                )
-
-        return contracts.PreheatEstimate(
-            reachable=False,
-            lead_time_min=len(exog_forecast) * step_min,
-            predicted_t_air_end_c=st.t_air_c,
-            predicted_t_floor_end_c=st.t_floor_c,
-            total_thermal_energy_kwh=energy_kwh,
-        )
-
-    def estimate_total_sink_capacity_w(
-        self,
-        t_supply_sec_c: float,
-        open_zones: Sequence[str] | Mapping[str, float],
-    ) -> float:
-        """Estimates total floor heat uptake [W] across `open_zones`.
-
-        Args:
-            t_supply_sec_c: Secondary manifold supply temperature [°C].
-            open_zones: Open zone names or `{group: u_eff}` mapping.
-
-        Returns:
-            Estimated secondary sink power [W] for anti-short-cycling checks.
-        """
-        return float(
-            self.hydraulics.estimate_total_sink_capacity_w(
-                t_supply_sec_c,
-                open_zones,
-                self.estimator_wk.state.t_floor_c,
-                self.estimator_kt.state.t_floor_c,
-            )
-        )
-
-    def predict_cop_cv(
-        self,
-        t_out_c: float,
-        t_sup_c: float,
-        rh_out_pct: float = 80.0,
-    ) -> float:
-        """Predicts calibrated space-heating COP for `(t_out_c, t_sup_c, rh)`."""
-        return cop_model.predict_cop_cv(self.cop_params, t_out_c, t_sup_c, rh_out_pct)
-
-    def predict_cop_dhw(
-        self,
-        t_out_c: float,
-        t_dhw_start_c: float,
-        t_dhw_target_c: float,
-        rh_out_pct: float = 80.0,
-    ) -> float:
-        """Predicts calibrated 2-stage DHW COP across `[start_c -> target_c]`."""
-        return cop_model.predict_cop_dhw(
-            self.cop_params, t_out_c, t_dhw_start_c, t_dhw_target_c, rh_out_pct
-        )
-
-    def export_solver_model(
-        self,
-        zone: contracts.ZoneId,
-        dt_s: float = 1800.0,
-    ) -> contracts.LinearizedDiscreteModel:
-        """Exports discrete 2x2 `(Phi_2x2, Gamma_fh, Gamma_ac)` for MILP/MPC.
-
-        Args:
-            zone: Zone identifier (`"wk"` or `"kt"`).
-            dt_s: Solver time step in seconds (default `1800.0` = 30 min).
-
-        Returns:
-            `LinearizedDiscreteModel` with exact ZOH matrices, `tau_coast`,
-            active `gamma_cal`, and `k_hx_eff_w_k`.
-        """
-        params = self._params_wk if zone == "wk" else self._params_kt
-        base_model = zoh_kalman.export_2r2c_solver_model(zone, params, dt_s=dt_s)
-        gamma_cal = float(self.hydraulics.gamma_cal)
-        return dataclasses.replace(
-            base_model,
-            gamma_cal=gamma_cal,
-            k_hx_eff_w_k=float(params.k_hx_w_k) * gamma_cal,
-        )
+        pv_peak_kwp: float | None = None,
+        pv_tilt_deg: float | None = None,
+        pv_azimuth_deg: float | None = None,
+    ) -> None:
+        """Updates PV array geometry and invalidates cached planning snapshot."""
+        if preprocessing.is_finite_number(pv_peak_kwp) and float(pv_peak_kwp) > 0.0:
+            self.pv_peak_kwp = float(pv_peak_kwp)
+        if (
+            preprocessing.is_finite_number(pv_tilt_deg)
+            and 0.0 <= float(pv_tilt_deg) <= 90.0
+        ):
+            self.pv_tilt_deg = float(pv_tilt_deg)
+        if (
+            preprocessing.is_finite_number(pv_azimuth_deg)
+            and 0.0 <= float(pv_azimuth_deg) <= 360.0
+        ):
+            self.pv_azimuth_deg = float(pv_azimuth_deg)
+        self._cached_planning_snapshot = None
 
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates manifold rotameter flow rates [L/min] from HA OptionsFlow."""
@@ -2544,34 +2810,7 @@ class DigitalTwinEngine:
         sanitized["episode_bank"] = self.episode_bank.to_dict()
         return sanitized
 
-    @staticmethod
-    def _parse_finite_float_map(raw: Any) -> dict[str, float] | None:
-        """Parses a mapping of string keys to finite float values."""
-        if not isinstance(raw, Mapping):
-            return None
-        return {
-            str(k): float(v)
-            for k, v in raw.items()
-            if preprocessing.is_finite_number(v)
-        }
-
-    @staticmethod
-    def _parse_corr_map(raw: Any) -> dict[str, dict[str, float]] | None:
-        """Parses a nested correlation matrix mapping."""
-        if not isinstance(raw, Mapping):
-            return None
-        return {
-            str(k): {
-                str(m): float(val)
-                for m, val in row.items()
-                if preprocessing.is_finite_number(val)
-            }
-            for k, row in raw.items()
-            if isinstance(row, Mapping)
-        }
-
-    def _load_runtime_caches(self, data: Mapping[str, Any]) -> None:
-        """Restores timestamps, sensor caches, flow rates, and buffer offsets."""
+    def _load_basic_telemetry_state(self, data: Mapping[str, Any]) -> None:
         ts_raw = data.get("last_ts_utc")
         if preprocessing.is_finite_number(ts_raw):
             self._last_ts_utc = int(ts_raw)
@@ -2580,26 +2819,26 @@ class DigitalTwinEngine:
             self._hm_ema_c = (
                 float(hm_raw) if preprocessing.is_finite_number(hm_raw) else None
             )
-
         if isinstance(data.get("interfloor_cache"), Mapping):
-            self._interfloor_cache = {
-                str(k): (float(pair[0]), int(pair[1]))
-                for k, pair in data["interfloor_cache"].items()
-                if isinstance(pair, Sequence)
-                and len(pair) == 2
-                and preprocessing.is_finite_number(pair[0])
-                and preprocessing.is_finite_number(pair[1])
-            }
+            self._interfloor_cache = {}
+            for k, pair in data["interfloor_cache"].items():
+                if (
+                    isinstance(pair, Sequence)
+                    and len(pair) == 2
+                    and preprocessing.is_finite_number(pair[0])
+                    and preprocessing.is_finite_number(pair[1])
+                ):
+                    self._interfloor_cache[str(k)] = (float(pair[0]), int(pair[1]))
         if isinstance(data.get("desk_state_kt"), Mapping):
             self._desk_state_kt = dict(data["desk_state_kt"])
-
-        flow_map = self._parse_finite_float_map(data.get("flow_rates_l_min"))
+        flow_map = _parse_finite_float_map(data.get("flow_rates_l_min"))
         if flow_map is not None:
             self._flow_rates_l_min.update(flow_map)
-        khx_map = self._parse_finite_float_map(data.get("k_hx_by_group_w_k"))
+        khx_map = _parse_finite_float_map(data.get("k_hx_by_group_w_k"))
         if khx_map is not None:
             self._k_hx_by_group_w_k.update(khx_map)
 
+    def _load_buffer_and_zone_params_state(self, data: Mapping[str, Any]) -> None:
         if "buffer_offsets" in data:
             self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
                 data.get("buffer_offsets"), defaults=priors.DAY1_BUFFER_OFFSETS
@@ -2622,8 +2861,6 @@ class DigitalTwinEngine:
         else:
             self._prev_buffer_offsets = None
 
-    def _load_models_and_trackers(self, data: Mapping[str, Any]) -> None:
-        """Restores zone parameters, estimators, hydraulics, COP, and trackers."""
         if isinstance(data.get("params_wk"), Mapping):
             self._params_wk = _sync_fixed_zone_params(
                 "wk",
@@ -2668,6 +2905,7 @@ class DigitalTwinEngine:
                 data.get("cop_params"), defaults=priors.DAY1_COP_PARAMS
             )
 
+    def _load_history_and_fit_diagnostics_state(self, data: Mapping[str, Any]) -> None:
         if isinstance(data.get("hindcast_wk"), Mapping):
             self.hindcast_wk = evaluation.LiveHindcastTracker.from_dict(
                 data["hindcast_wk"]
@@ -2676,7 +2914,6 @@ class DigitalTwinEngine:
             self.hindcast_kt = evaluation.LiveHindcastTracker.from_dict(
                 data["hindcast_kt"]
             )
-
         if isinstance(data.get("episode_bank"), Mapping):
             self.episode_bank = calibration.SeasonalEpisodeBank.from_dict(
                 data["episode_bank"]
@@ -2693,8 +2930,6 @@ class DigitalTwinEngine:
             data.get("eval_report_kt")
         )
 
-    def _load_diagnostics_and_history(self, data: Mapping[str, Any]) -> None:
-        """Restores diagnostics, calibration history, snapshots, and telemetry."""
         if isinstance(data.get("cop_diagnostics"), Mapping):
             self.cop_diagnostics = dict(data["cop_diagnostics"])
         if isinstance(data.get("calibration_history"), Sequence):
@@ -2719,33 +2954,40 @@ class DigitalTwinEngine:
             float(m_kt) if preprocessing.is_finite_number(m_kt) else None
         )
 
-        std_wk = self._parse_finite_float_map(data.get("posterior_std_wk"))
+        self._load_fit_uncertainty_fields(data)
+
+    def _load_fit_uncertainty_fields(self, data: Mapping[str, Any]) -> None:
+        std_wk = _parse_finite_float_map(data.get("posterior_std_wk"))
         if std_wk is not None:
             self._last_posterior_std_wk = std_wk
-        std_kt = self._parse_finite_float_map(data.get("posterior_std_kt"))
+        std_kt = _parse_finite_float_map(data.get("posterior_std_kt"))
         if std_kt is not None:
             self._last_posterior_std_kt = std_kt
-        corr_wk = self._parse_corr_map(data.get("corr_wk"))
+        corr_wk = _parse_nested_float_map(data.get("corr_wk"))
         if corr_wk is not None:
             self._last_corr_wk = corr_wk
-        corr_kt = self._parse_corr_map(data.get("corr_kt"))
+        corr_kt = _parse_nested_float_map(data.get("corr_kt"))
         if corr_kt is not None:
             self._last_corr_kt = corr_kt
-        if isinstance(data.get("collinear_wk"), Sequence):
-            self._last_collinear_wk = [str(x) for x in data["collinear_wk"]]
-        if isinstance(data.get("collinear_kt"), Sequence):
-            self._last_collinear_kt = [str(x) for x in data["collinear_kt"]]
-        if isinstance(data.get("bound_warnings_wk"), Sequence):
-            self._last_bound_warnings_wk = [str(x) for x in data["bound_warnings_wk"]]
-        if isinstance(data.get("bound_warnings_kt"), Sequence):
-            self._last_bound_warnings_kt = [str(x) for x in data["bound_warnings_kt"]]
+        col_wk = _parse_str_list(data.get("collinear_wk"))
+        if col_wk is not None:
+            self._last_collinear_wk = col_wk
+        col_kt = _parse_str_list(data.get("collinear_kt"))
+        if col_kt is not None:
+            self._last_collinear_kt = col_kt
+        bw_wk = _parse_str_list(data.get("bound_warnings_wk"))
+        if bw_wk is not None:
+            self._last_bound_warnings_wk = bw_wk
+        bw_kt = _parse_str_list(data.get("bound_warnings_kt"))
+        if bw_kt is not None:
+            self._last_bound_warnings_kt = bw_kt
 
     def load_state_dict(self, data: Mapping[str, Any]) -> None:
         """Restores complete engine state from `betonbatterij.state` dict."""
         if not data:
             return
-        self._load_runtime_caches(data)
-        self._load_models_and_trackers(data)
-        self._load_diagnostics_and_history(data)
+        self._load_basic_telemetry_state(data)
+        self._load_buffer_and_zone_params_state(data)
+        self._load_history_and_fit_diagnostics_state(data)
         self._param_epoch += 1
         self._refresh_cached_snapshots()

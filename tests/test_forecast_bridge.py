@@ -1,0 +1,1410 @@
+"""Unit tests for `mode_controller.py`, `forecast_bridge.py` & `schedule_projection.py`.
+
+Covers:
+1. `mode_controller.py`:
+   - 72h rolling outdoor ring, `> 16 °C` / `< 14 °C` summer hysteresis & 30m wk exit.
+   - Fix P1-8c: manual exit from `ZOMER` does NOT bounce back after 60 s (24h guard).
+   - Direct WP cooling (`wp_cooling_active=True`) & `manual_summer_lock` emergency
+     unlock at `T_air,wk < 15.0 °C`.
+2. `forecast_bridge.py`:
+   - Fix P0-6: EPEX outage / `h_epex < 4` or expired weather always synthesizes a
+     valid 96-slot (24h) `Basis` horizon so `wk` never freezes.
+   - Fix P1-10b: exact `solar_period_s=900` vs `3600` (and `300`) Wh->W scaling
+     plus Kasten-Czeplak cloud fallback (`c=1 == 0.25x`) & PV geometry.
+   - Fix P1-10c: per-timestamp `weather_anchors` cache merge preserves a 46h cache
+     across short updates.
+   - 23h spring & 25h autumn EU-DST transitions (incl. `fold=0`/`fold=1` EPEX),
+     hourly EPEX ZOH expansion, retry schedule (`13:05/13:30/14:05/15:05`), and
+     pure-Python NL workdays/holidays.
+   - Wind unit conversions, 5-tier RH `condition` fallback (`96/92/85/78/70/80`),
+     and bounded `±2.5 °C` live outdoor start-anchoring.
+   - `project_horizon_exogenous`: time-based screen decay (`7200..10800 s`),
+     `BETA_DOWN_1E_LEAK`, `kt` decay, read-only interfloor cache, custom twin PV
+     geometry, and `planner_objective.clip_planner_initial_state`.
+3. `schedule_projection.py`:
+   - `ScheduleContext` -> `ZoneDemand` sum-types (`GlobalStop`, `SensorLockout`,
+     `ManualOff`, `ActiveTarget`) across all 6 priority layers.
+   - Strict "Uit is uit" `ManualOff()` (no `< 10 °C` frost; beaten by stale/offline).
+   - Fix P1-5b: active `wk` `BoostOverride` sets `wk_boost_active=True`.
+   - Fix P1-2: `BASIS` / `FALLBACK_BASIS` keeps `t_warm_anchor_c == t_comfort_day_c`.
+   - Vacation-return preheat (`t_comfort_day_c=19.5`, `dt_s=900.0`,
+     `max_surface_temp_c=27.0`) and upper-room leads.
+   - Downward/upward `wk` overrides (`tot 23:00`) without corrupting `t_comfort_day_c`.
+   - `werkkamer_1e` unmodeled preheat lead slots & bundled/urgent windows (`120m` flex).
+4. Pure-Python AST purity & acyclic DAG boundaries for all 3 modules.
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from custom_components.betonbatterij.domain import (
+    contracts,
+    forecast_bridge,
+    mode_controller,
+    planner_objective,
+    priors,
+    schedule_projection,
+    time_utils,
+    zones,
+)
+from custom_components.betonbatterij.domain import layer2_contracts as l2
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _utc_epoch(
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+    second: int = 0,
+) -> int:
+    """Returns integer UTC Unix epoch seconds."""
+    return int(
+        datetime.datetime(
+            year, month, day, hour, minute, second, tzinfo=datetime.UTC
+        ).timestamp()
+    )
+
+
+def _local_utc(day: datetime.date, hour: int, minute: int = 0) -> int:
+    """Converts an Europe/Amsterdam local wall time to UTC epoch seconds."""
+    return time_utils.local_wall_to_utc(day.year, day.month, day.day, hour, minute)
+
+
+def _make_epex_quarters(
+    t0_utc: int, n_slots: int, base_price: float = 0.12
+) -> dict[int, float]:
+    """Builds a contiguous 15-minute EPEX price dictionary."""
+    return {
+        t0_utc + k * 900: round(base_price + 0.001 * (k % 12), 5)
+        for k in range(n_slots)
+    }
+
+
+def _make_weather_anchors(
+    t0_utc: int,
+    n_hours: int,
+    *,
+    t_out_c: float = 7.0,
+    rh_pct: float | None = 80.0,
+    rh_source: l2.RhSource = "forecast",
+    v_wind_ms: float = 3.0,
+    cloud_cover_frac: float = 0.2,
+    condition: str = "partlycloudy",
+) -> tuple[l2.WeatherAnchor, ...]:
+    """Builds contiguous hourly `WeatherAnchor` tuples starting at `t0_utc`."""
+    return tuple(
+        l2.WeatherAnchor(
+            ts_utc=t0_utc + h * 3600,
+            t_out_c=t_out_c,
+            v_wind_ms=v_wind_ms,
+            rh_pct=rh_pct,
+            rh_source=rh_source,
+            cloud_cover_frac=cloud_cover_frac,
+            condition=condition,
+        )
+        for h in range(n_hours)
+    )
+
+
+def _make_live_state(
+    zone_key: zones.ZoneKey,
+    *,
+    t_air_c: float | None = 19.0,
+    sensor_stale: bool = False,
+    manifold_offline: bool = False,
+    valve_open: bool = False,
+    hvac_off: bool = False,
+) -> l2.ZoneLiveState:
+    """Builds a `ZoneLiveState` with sensible defaults."""
+    return l2.ZoneLiveState(
+        zone_key=zone_key,
+        t_air_c=t_air_c,
+        sensor_stale=sensor_stale,
+        manifold_offline=manifold_offline,
+        valve_open=valve_open,
+        hvac_off=hvac_off,
+    )
+
+
+def _standard_schedules() -> dict[str, l2.WeeklySchedule]:
+    """Standard schedules for `wk` (07:00-23:00 daily) and offices (09:00-17:00)."""
+    wk_sched = l2.WeeklySchedule(days={d: (l2.TimeBlock(420, 1380),) for d in range(7)})
+    office_sched = l2.WeeklySchedule(
+        days={d: (l2.TimeBlock(540, 1020),) for d in range(5)}
+    )
+    return {
+        "schedule.woonkamer": wk_sched,
+        "schedule.werkkamer_1e_werktijden": office_sched,
+        "schedule.kantoor_werktijden": office_sched,
+    }
+
+
+def _make_mode(
+    effective: l2.SystemMode = l2.SystemMode.SLIM,
+    *,
+    configured: l2.SystemMode | None = None,
+    fallback_basis: bool = False,
+    cooling_active: bool = False,
+) -> l2.EffectiveModeSnapshot:
+    """Builds an `EffectiveModeSnapshot` for `ScheduleContext` tests."""
+    reason = (
+        l2.ReasonCode.WP_COOLING
+        if cooling_active
+        else l2.ReasonCode.SUMMER
+        if effective is l2.SystemMode.ZOMER
+        else l2.ReasonCode.AWAY
+        if effective is l2.SystemMode.AFWEZIG
+        else l2.ReasonCode.BASIC_MODE
+        if effective is l2.SystemMode.BASIS
+        else l2.ReasonCode.EPEX_CHARGING
+    )
+    return l2.EffectiveModeSnapshot(
+        configured_mode=configured or effective,
+        effective_mode=effective,
+        fallback_basis=fallback_basis,
+        cooling_active=cooling_active,
+        manual_summer_lock=False,
+        reason=reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. mode_controller.py: P1-8c, 72h Summer Hysteresis, Cool & Emergency Unlock
+# ---------------------------------------------------------------------------
+
+
+def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None:
+    """P1-8c: manual exit from Zomer must NOT bounce back after 60 s; 72h >16/<14."""
+    opts = l2.UserPlannerOptions()
+    t0 = _utc_epoch(2026, 5, 20, 12, 0)
+
+    # Build a 200-sample 72h ring at 17.5 °C (> 16.0 °C enter threshold).
+    warm_ring = tuple((t0 - (199 - i) * 900, 17.5) for i in range(200))
+    # Ring update prunes old (> 72h) and non-finite entries.
+    pruned = mode_controller.update_t_out_72h_ring(
+        ((t0 - 80 * 3600, 9.0), (t0 - 900, float("nan")), *warm_ring[:10]),
+        t0,
+        18.0,
+    )
+    assert all(ts >= t0 - 72 * 3600 for ts, _ in pruned)
+    assert pruned[-1] == (t0, 18.0)
+
+    # Insufficient samples (< 192) -> rolling average is None -> no auto-Zomer.
+    avg_short, cnt_short = mode_controller.compute_t_out_72h_average(
+        warm_ring[:191], t0
+    )
+    assert avg_short is None
+    assert cnt_short == 191
+
+    # >= 192 samples at 17.5 °C -> SLIM enters ZOMER automatically.
+    st_slim = l2.ModeState(system_mode=l2.SystemMode.SLIM, t_out_72h_ring=warm_ring)
+    r_enter = mode_controller.evaluate_mode_step(
+        st_slim,
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=20.0,
+        t_set_wk_c=19.5,
+        now_utc=t0,
+    )
+    assert r_enter.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert r_enter.mode_state.previous_heating_mode is l2.SystemMode.SLIM
+    assert r_enter.mode_state.manual_summer_lock is False
+    assert r_enter.reason == "t_out_72h_above_enter"
+
+    # P1-8c: User manually exits ZOMER -> SLIM while T_out_72h is still 17.5 °C.
+    st_after_exit, exit_ts = mode_controller.apply_manual_mode_selection(
+        r_enter.mode_state, l2.SystemMode.SLIM, t0 + 10
+    )
+    assert st_after_exit.system_mode is l2.SystemMode.SLIM
+    assert exit_ts == t0 + 10
+
+    # 60 seconds later (and 12 hours later): MUST stay in SLIM, NOT bounce to ZOMER!
+    for delta_s in (60, 3600, 12 * 3600):
+        t_check = t0 + 10 + delta_s
+        ring_now = mode_controller.update_t_out_72h_ring(warm_ring, t_check, 17.5)
+        res = mode_controller.evaluate_mode_step(
+            replace(st_after_exit, t_out_72h_ring=ring_now),
+            opts,
+            wp_cooling_active=False,
+            t_air_wk_c=20.0,
+            t_set_wk_c=19.5,
+            now_utc=t_check,
+            manual_summer_exit_utc=exit_ts,
+        )
+        assert res.mode_state.system_mode is l2.SystemMode.SLIM
+        assert res.manual_summer_exit_utc == exit_ts
+        assert res.reason == "manual_exit_cooldown"
+
+    # After 24h cooldown expires while still > 16 °C -> auto-Zomer may re-engage.
+    t_after_24h = t0 + 10 + mode_controller.MANUAL_SUMMER_EXIT_COOLDOWN_S
+    ring_24h = tuple((t_after_24h - (199 - i) * 900, 17.5) for i in range(200))
+    res_24h = mode_controller.evaluate_mode_step(
+        replace(st_after_exit, t_out_72h_ring=ring_24h),
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=20.0,
+        t_set_wk_c=19.5,
+        now_utc=t_after_24h,
+        manual_summer_exit_utc=exit_ts,
+    )
+    assert res_24h.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert res_24h.reason == "t_out_72h_above_enter"
+
+    # Deadband (15.0 °C between 14 and 16 °C): holds ZOMER; < 14.0 °C exits to BASIS.
+    mid_ring = tuple((t0 - (199 - i) * 900, 15.0) for i in range(200))
+    cool_ring = tuple((t0 - (199 - i) * 900, 13.5) for i in range(200))
+    st_zomer_basis = l2.ModeState(
+        system_mode=l2.SystemMode.ZOMER,
+        previous_heating_mode=l2.SystemMode.BASIS,
+        t_out_72h_ring=mid_ring,
+    )
+    r_hold = mode_controller.evaluate_mode_step(
+        st_zomer_basis,
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=19.5,
+        t_set_wk_c=19.5,
+        now_utc=t0,
+    )
+    assert r_hold.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert r_hold.reason == "summer_hold"
+
+    # 30-min continuous wk deficit (> 0.8 °C below target) exits auto-Zomer in deadband.
+    r_def = mode_controller.evaluate_mode_step(
+        st_zomer_basis,
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=18.5,
+        t_set_wk_c=19.5,
+        now_utc=t0,
+        wk_cold_streak_s=1740,
+        dt_s=60,
+    )
+    assert r_def.mode_state.system_mode is l2.SystemMode.BASIS
+    assert r_def.reason == "wk_deficit_30m"
+    assert r_def.manual_summer_exit_utc == t0
+
+    # Rolling mean < 14.0 °C exits auto-Zomer cleanly back to previous heating mode.
+    r_cool = mode_controller.evaluate_mode_step(
+        replace(st_zomer_basis, t_out_72h_ring=cool_ring),
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=19.5,
+        t_set_wk_c=19.5,
+        now_utc=t0,
+    )
+    assert r_cool.mode_state.system_mode is l2.SystemMode.BASIS
+    assert r_cool.reason == "t_out_72h_below_exit"
+
+
+def test_mode_controller_wp_cooling_direct_and_manual_lock_emergency_unlock() -> None:
+    """Verifies direct WP Cool -> Zomer, manual lock hold & `< 15 °C` unlock."""
+    opts = l2.UserPlannerOptions()
+    t0 = _utc_epoch(2026, 6, 15, 14, 0)
+    cool_ring = tuple((t0 - (199 - i) * 900, 12.0) for i in range(200))
+
+    # Active WP cooling forces ZOMER immediately even on empty/cold ring.
+    st_slim = l2.ModeState(system_mode=l2.SystemMode.SLIM, t_out_72h_ring=cool_ring)
+    r_wp_cool = mode_controller.evaluate_mode_step(
+        st_slim,
+        opts,
+        wp_cooling_active=True,
+        t_air_wk_c=23.0,
+        t_set_wk_c=19.5,
+        now_utc=t0,
+    )
+    assert r_wp_cool.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert r_wp_cool.mode_state.previous_heating_mode is l2.SystemMode.SLIM
+    assert r_wp_cool.reason == "wp_cooling"
+
+    eff_cool = mode_controller.resolve_effective_mode(st_slim, wp_cooling_active=True)
+    assert eff_cool.effective_mode is l2.SystemMode.ZOMER
+    assert eff_cool.cooling_active is True
+    assert eff_cool.reason is l2.ReasonCode.WP_COOLING
+
+    # Manual ZOMER selection sets `manual_summer_lock=True`, resisting < 14 °C exit.
+    st_locked, _ = mode_controller.apply_manual_mode_selection(
+        st_slim, l2.SystemMode.ZOMER, t0
+    )
+    assert st_locked.manual_summer_lock is True
+    r_locked = mode_controller.evaluate_mode_step(
+        st_locked,
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=16.0,
+        t_set_wk_c=19.5,
+        now_utc=t0 + 60,
+        wk_cold_streak_s=3600,
+    )
+    assert r_locked.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert r_locked.mode_state.manual_summer_lock is True
+    assert r_locked.reason == "manual_summer_lock"
+
+    # Emergency unlock: T_air,wk < 15.0 °C breaks manual_summer_lock immediately!
+    r_emerg = mode_controller.evaluate_mode_step(
+        st_locked,
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=14.8,
+        t_set_wk_c=19.5,
+        now_utc=t0 + 120,
+    )
+    assert r_emerg.mode_state.system_mode is l2.SystemMode.SLIM
+    assert r_emerg.mode_state.manual_summer_lock is False
+    assert r_emerg.reason == "wk_emergency_unlock"
+    assert r_emerg.manual_summer_exit_utc == t0 + 120
+
+    # AFWEZIG is unaffected by summer logic; resolve_effective_mode handles fallback.
+    st_away, _ = mode_controller.apply_manual_mode_selection(
+        st_slim, l2.SystemMode.AFWEZIG, t0
+    )
+    assert st_away.away_started_utc == t0
+    assert (
+        mode_controller.evaluate_mode_step(
+            st_away,
+            opts,
+            wp_cooling_active=True,
+            t_air_wk_c=22.0,
+            t_set_wk_c=15.5,
+            now_utc=t0 + 60,
+        ).mode_state.system_mode
+        is l2.SystemMode.AFWEZIG
+    )
+    eff_fb = mode_controller.resolve_effective_mode(
+        st_slim, fallback_basis_required=True
+    )
+    assert eff_fb.configured_mode is l2.SystemMode.SLIM
+    assert eff_fb.effective_mode is l2.SystemMode.BASIS
+    assert eff_fb.fallback_basis is True
+
+
+def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None:
+    """Manual exit cooldown persists via Store v2 `ModeState` across restarts."""
+    opts = l2.UserPlannerOptions()
+    t0 = _utc_epoch(2026, 5, 22, 12, 0)
+    warm_ring = tuple((t0 - (199 - i) * 900, 17.8) for i in range(200))
+    st_zomer = l2.ModeState(
+        system_mode=l2.SystemMode.ZOMER,
+        previous_heating_mode=l2.SystemMode.SLIM,
+        t_out_72h_ring=warm_ring,
+    )
+
+    st_exited, exit_utc = mode_controller.apply_manual_mode_selection(
+        st_zomer, l2.SystemMode.SLIM, t0
+    )
+    assert exit_utc == t0
+    assert st_exited.manual_summer_exit_utc == t0
+
+    # Round-trip through RuntimePersistenceState Store v2 JSON (simulating HA restart).
+    rt_before = l2.RuntimePersistenceState(active_control=True, mode=st_exited)
+    payload = json.loads(json.dumps(rt_before.to_dict(), allow_nan=False))
+    rt_after = l2.RuntimePersistenceState.from_dict(payload)
+    assert rt_after.mode.manual_summer_exit_utc == t0
+
+    # Evaluate WITHOUT `manual_summer_exit_utc` kwarg (relies on persisted ModeState).
+    t_check = t0 + 3600
+    ring_later = mode_controller.update_t_out_72h_ring(
+        rt_after.mode.t_out_72h_ring, t_check, 18.0
+    )
+    res_hold = mode_controller.evaluate_mode_step(
+        replace(rt_after.mode, t_out_72h_ring=ring_later),
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=20.0,
+        t_set_wk_c=19.5,
+        now_utc=t_check,
+    )
+    assert res_hold.mode_state.system_mode is l2.SystemMode.SLIM
+    assert res_hold.mode_state.manual_summer_exit_utc == t0
+    assert res_hold.manual_summer_exit_utc == t0
+    assert res_hold.reason == "manual_exit_cooldown"
+
+    # After 24 h cooldown expires, persisted guard clears and auto-summer engages.
+    t_exp = t0 + mode_controller.MANUAL_SUMMER_EXIT_COOLDOWN_S
+    ring_exp = tuple((t_exp - (199 - i) * 900, 18.0) for i in range(200))
+    res_exp = mode_controller.evaluate_mode_step(
+        replace(res_hold.mode_state, t_out_72h_ring=ring_exp),
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=20.0,
+        t_set_wk_c=19.5,
+        now_utc=t_exp,
+    )
+    assert res_exp.mode_state.system_mode is l2.SystemMode.ZOMER
+    assert res_exp.mode_state.manual_summer_exit_utc is None
+    assert res_exp.reason == "t_out_72h_above_enter"
+
+
+# ---------------------------------------------------------------------------
+# 2. forecast_bridge.py: P0-6, P1-10b, P1-10c, DST, Weather & Exogenous
+# ---------------------------------------------------------------------------
+
+
+def test_forecast_bridge_p0_6_synthesizes_96_slot_basis_horizon_on_outages() -> None:
+    """P0-6: EPEX outage (< 4 slots) or expired weather yields 96-slot Basis horizon."""
+    t0 = _utc_epoch(2026, 2, 10, 12, 0)
+    weather_12h = _make_weather_anchors(t0, 13, t_out_c=3.0, rh_pct=78.0)
+
+    # Case A: Total EPEX outage (0 slots) with fresh weather -> 96-slot Basis!
+    cache_no_epex = l2.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={},
+        weather_anchors=weather_12h,
+        weather_fetched_utc=t0,
+    )
+    hf_no_epex = forecast_bridge.build_horizon_forecast(
+        cache_no_epex, now_utc=t0 + 217, t_out_live_c=2.0
+    )
+    assert hf_no_epex.t0_utc == t0
+    assert len(hf_no_epex.slots) == 96
+    assert hf_no_epex.quality is l2.ForecastQuality.FALLBACK_BASIS
+    assert hf_no_epex.fallback_basis_required is True
+    assert hf_no_epex.synthesized_basis is True
+    assert all(s.p_kaal_eur_kwh == pytest.approx(0.10) for s in hf_no_epex.slots)
+    assert hf_no_epex.slots[0].t_out_c == pytest.approx(2.0)  # live start-anchor
+    assert hf_no_epex.slots[4].t_out_c == pytest.approx(3.0)  # fresh weather
+    assert hf_no_epex.slots[-1].t_out_c == pytest.approx(2.0)  # tail uses live temp
+
+    # Case B: h_epex == 3 (< 4) -> still synthesizes 96-slot Basis horizon!
+    cache_3 = replace(cache_no_epex, epex_prices_eur_kwh=_make_epex_quarters(t0, 3))
+    hf_3 = forecast_bridge.build_horizon_forecast(cache_3, now_utc=t0)
+    assert len(hf_3.slots) == 96
+    assert hf_3.synthesized_basis is True
+    assert hf_3.fallback_basis_required is True
+
+    # Case C: Expired weather cache (> 24h) even with 48 EPEX slots -> 96-slot Basis!
+    cache_exp = l2.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=_make_epex_quarters(t0, 48),
+        epex_fetched_utc=t0,
+        weather_anchors=weather_12h,
+        weather_fetched_utc=t0 - 25 * 3600,
+    )
+    hf_exp = forecast_bridge.build_horizon_forecast(
+        cache_exp, now_utc=t0, t_out_live_c=None
+    )
+    assert len(hf_exp.slots) == 96
+    assert hf_exp.synthesized_basis is True
+    assert hf_exp.quality is l2.ForecastQuality.FALLBACK_BASIS
+    assert hf_exp.slots[0].t_out_c == pytest.approx(
+        forecast_bridge.SYNTHESIZED_BASIS_TEMP_C
+    )
+
+    # Case D: Exactly 4 valid slots -> SHORT_HORIZON (not synthesized); >=48 -> FULL.
+    cache_4 = replace(cache_no_epex, epex_prices_eur_kwh=_make_epex_quarters(t0, 4))
+    hf_4 = forecast_bridge.build_horizon_forecast(cache_4, now_utc=t0)
+    assert len(hf_4.slots) == 4
+    assert hf_4.quality is l2.ForecastQuality.SHORT_HORIZON
+    assert hf_4.fallback_basis_required is False
+    assert hf_4.synthesized_basis is False
+
+    cache_160 = l2.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=_make_epex_quarters(t0, 160),
+        epex_fetched_utc=t0,
+        weather_anchors=_make_weather_anchors(t0, 45, rh_pct=75.0),
+        weather_fetched_utc=t0,
+        solar_wh_by_ts={t0 + h * 3600: 100.0 for h in range(45)},
+        solar_period_s=3600,
+        solar_fetched_utc=t0,
+    )
+    hf_full = forecast_bridge.build_horizon_forecast(cache_160, now_utc=t0)
+    assert len(hf_full.slots) == 144
+    assert hf_full.quality is l2.ForecastQuality.FULL
+    assert hf_full.synthesized_basis is False
+
+
+def test_forecast_bridge_p1_10b_solar_period_scaling_and_cloud_fallback() -> None:
+    """P1-10b: exact Wh->W scaling for `solar_period_s=900`, `3600`, `300` & clouds."""
+    # Vernal equinox sunrise hour 2026-03-20 06:00-07:00 UTC.
+    t_sunrise = _utc_epoch(2026, 3, 20, 6, 0)
+    epex = _make_epex_quarters(t_sunrise, 8)
+    weather = _make_weather_anchors(
+        t_sunrise, 3, cloud_cover_frac=0.0, condition="sunny"
+    )
+
+    # 1. solar_period_s=900 (15-min Wh buckets): 250 Wh in 15 min == 1000.0 W exact!
+    cache_900 = l2.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=epex,
+        weather_anchors=weather,
+        weather_fetched_utc=t_sunrise,
+        solar_wh_by_ts={t_sunrise + k * 900: 250.0 for k in range(8)},
+        solar_period_s=900,
+        solar_fetched_utc=t_sunrise,
+    )
+    hf_900 = forecast_bridge.build_horizon_forecast(cache_900, now_utc=t_sunrise)
+    for k in range(4):
+        assert hf_900.slots[k].solar_source == "forecast_solar"
+        assert hf_900.slots[k].p_pv_forecast_w == pytest.approx(1000.0, abs=1e-9)
+
+    # 2. solar_period_s=3600 (1h Wh bucket): 1000 Wh across 4 rising sunrise quarters
+    #    conserves exact energy (mean == 1000 W) with 0 < P0 < P1 < P2 < P3!
+    cache_3600 = replace(
+        cache_900,
+        solar_wh_by_ts={t_sunrise: 1000.0, t_sunrise + 3600: 2000.0},
+        solar_period_s=3600,
+    )
+    hf_3600 = forecast_bridge.build_horizon_forecast(cache_3600, now_utc=t_sunrise)
+    p0, p1, p2, p3 = (hf_3600.slots[k].p_pv_forecast_w for k in range(4))
+    assert 0.25 * (p0 + p1 + p2 + p3) == pytest.approx(1000.0, abs=1e-6)
+    assert 0.0 < p0 < p1 < p2 < p3
+
+    # 3. solar_period_s=300 (5-min Wh buckets): 3 x 50 Wh = 150 Wh/quarter -> 600 W!
+    cache_300 = replace(
+        cache_900,
+        solar_wh_by_ts={t_sunrise + i * 300: 50.0 for i in range(12)},
+        solar_period_s=300,
+    )
+    hf_300 = forecast_bridge.build_horizon_forecast(cache_300, now_utc=t_sunrise)
+    assert hf_300.slots[0].p_pv_forecast_w == pytest.approx(600.0, abs=1e-9)
+
+    # 4. Empty solar -> Kasten-Czeplak cloud fallback (c=1.0 == 0.25x clear sky).
+    noon = _utc_epoch(2026, 3, 20, 12, 0)
+    p_clear = forecast_bridge.kasten_czeplak_pv_fallback_w(noon + 450, 0.0)
+    p_overcast = forecast_bridge.kasten_czeplak_pv_fallback_w(noon + 450, 1.0)
+    p_custom = forecast_bridge.kasten_czeplak_pv_fallback_w(
+        noon + 450, 0.0, pv_peak_kwp=5.5, pv_tilt_deg=38.0, pv_azimuth_deg=180.0
+    )
+    assert p_clear > 1000.0
+    assert p_overcast == pytest.approx(0.25 * p_clear, rel=1e-9)
+    assert p_custom != pytest.approx(p_clear, rel=1e-3)
+
+
+def test_forecast_bridge_p1_10c_timestamp_cache_merge_preserves_46h_weather() -> None:
+    """P1-10c: short weather update merges by `ts_utc` without wiping 46h cache."""
+    t0 = _utc_epoch(2026, 2, 10, 12, 0)
+    anchors_48h = _make_weather_anchors(t0, 48, t_out_c=6.0)
+    old_ts = t0 - 7200
+
+    cache_1 = forecast_bridge.merge_forecast_cache(
+        None,
+        now_utc=t0,
+        new_epex={old_ts: 0.99, **_make_epex_quarters(t0, 12)},
+        new_weather_anchors=(
+            l2.WeatherAnchor(old_ts, 1.0, 2.0, 80.0, "forecast", 0.5),
+            *anchors_48h,
+        ),
+        new_solar_wh={old_ts: 100.0, t0: 250.0},
+        solar_period_s=900,
+    )
+    assert old_ts not in cache_1.epex_prices_eur_kwh
+    assert old_ts not in cache_1.solar_wh_by_ts
+    assert len(cache_1.weather_anchors) == 48
+
+    # Short 4-hour weather update + EnergyZero outage (`new_epex=None`).
+    short_4h = _make_weather_anchors(t0 + 3600, 4, t_out_c=9.5)
+    cache_2 = forecast_bridge.merge_forecast_cache(
+        cache_1,
+        now_utc=t0 + 900,
+        new_epex=None,
+        new_weather_anchors=short_4h,
+    )
+    # Full 48h horizon preserved; overlapping 4 hours updated to 9.5 °C!
+    assert len(cache_2.weather_anchors) == 48
+    by_ts = {a.ts_utc: a for a in cache_2.weather_anchors}
+    assert by_ts[t0].t_out_c == pytest.approx(6.0)
+    assert by_ts[t0 + 3600].t_out_c == pytest.approx(9.5)
+    assert by_ts[t0 + 4 * 3600].t_out_c == pytest.approx(9.5)
+    assert by_ts[t0 + 47 * 3600].t_out_c == pytest.approx(6.0)
+    # Cached EPEX survives EnergyZero outage untouched.
+    assert len(cache_2.epex_prices_eur_kwh) == 12
+    assert cache_2.epex_fetched_utc == t0
+    assert cache_2.weather_fetched_utc == t0 + 900
+
+    # Changing `solar_period_s` replaces old buckets cleanly (no mixed-period bug).
+    cache_3 = forecast_bridge.merge_forecast_cache(
+        cache_2,
+        now_utc=t0 + 1800,
+        new_solar_wh={t0 + 3600: 1200.0},
+        solar_period_s=3600,
+    )
+    assert cache_3.solar_period_s == 3600
+    assert cache_3.solar_wh_by_ts == {t0 + 3600: 1200.0}
+
+
+def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> None:
+    """Verifies 23h/25h EU-DST, hourly EPEX expansion, polling, and NL holidays."""
+    # Spring DST 2026-03-29 (23h = 92 quarters) & Autumn DST 2026-10-25 (25h = 100).
+    spr_start = _utc_epoch(2026, 3, 28, 23, 0)
+    spr_end = _utc_epoch(2026, 3, 29, 22, 0)
+    assert (spr_end - spr_start) // 900 == 92
+    spr_grid = forecast_bridge.build_quarter_grid_utc(spr_start, 92)
+    assert len(spr_grid) == 92
+    assert all(time_utils.utc_to_local_dt(ts).hour != 2 for ts in spr_grid)
+
+    aut_start = _utc_epoch(2026, 10, 24, 22, 0)
+    aut_end = _utc_epoch(2026, 10, 25, 23, 0)
+    assert (aut_end - aut_start) // 900 == 100
+    aut_grid = forecast_bridge.build_quarter_grid_utc(aut_start, 100)
+    ts_f0 = _utc_epoch(2026, 10, 25, 0, 15)  # 02:15 CEST (fold=0)
+    ts_f1 = _utc_epoch(2026, 10, 25, 1, 15)  # 02:15 CET  (fold=1)
+    aut_epex = {ts: 0.08 for ts in aut_grid}
+    aut_epex[ts_f0] = 0.111
+    aut_epex[ts_f1] = 0.222
+    hf_aut = forecast_bridge.build_horizon_forecast(
+        l2.ForecastCacheSnapshot(
+            epex_prices_eur_kwh=aut_epex,
+            weather_anchors=_make_weather_anchors(aut_start, 26),
+            weather_fetched_utc=aut_start,
+        ),
+        now_utc=aut_start,
+    )
+    assert len(hf_aut.slots) == 100
+    aut_by_ts = {s.ts_utc: s for s in hf_aut.slots}
+    assert aut_by_ts[ts_f0].p_kaal_eur_kwh == pytest.approx(0.111)
+    assert aut_by_ts[ts_f1].p_kaal_eur_kwh == pytest.approx(0.222)
+
+    # Hourly EPEX ZOH expansion -> 96 quarters, no double-expansion on re-merge.
+    t0 = _utc_epoch(2026, 2, 10, 0, 0)
+    hourly_epex = {t0 + h * 3600: round(0.08 + 0.01 * h, 4) for h in range(24)}
+    c_hr = forecast_bridge.merge_forecast_cache(
+        None,
+        now_utc=t0,
+        new_epex=hourly_epex,
+        new_weather_anchors=_make_weather_anchors(t0, 25),
+        new_solar_wh={t0 + h * 3600: 0.0 for h in range(25)},
+    )
+    assert c_hr.epex_resolution == "hour_expanded"
+    assert len(c_hr.epex_prices_eur_kwh) == 96
+    hf_hr = forecast_bridge.build_horizon_forecast(c_hr, now_utc=t0)
+    assert hf_hr.epex_resolution == "hour_expanded"
+    assert hf_hr.quality is l2.ForecastQuality.DEGRADED_SOLAR_OR_RH
+    assert hf_hr.slots[5].p_kaal_eur_kwh == pytest.approx(0.09)
+
+    # Retry schedule 13:05 / 13:30 / 14:05 / 15:05 + 3h normal refresh.
+    day = datetime.date(2026, 2, 10)
+    fetched = _local_utc(day, 12, 0)
+    assert (
+        forecast_bridge.should_poll_epex(
+            _local_utc(day, 13, 4), fetched, covers_tomorrow=False
+        )
+        is False
+    )
+    for h, m in ((13, 5), (13, 30), (14, 5), (15, 5)):
+        trig = _local_utc(day, h, m)
+        assert (
+            forecast_bridge.should_poll_epex(trig, fetched, covers_tomorrow=False)
+            is True
+        )
+        fetched = trig
+        assert (
+            forecast_bridge.should_poll_epex(trig + 300, fetched, covers_tomorrow=False)
+            is False
+        )
+    tmrw_23 = _local_utc(day + datetime.timedelta(days=1), 23, 0)
+    assert forecast_bridge.epex_covers_tomorrow({tmrw_23 - 900: 0.1}, fetched) is False
+    assert forecast_bridge.epex_covers_tomorrow({tmrw_23: 0.1}, fetched) is True
+    assert (
+        forecast_bridge.should_poll_epex(
+            _local_utc(day, 18, 4), fetched, covers_tomorrow=True
+        )
+        is False
+    )
+    assert (
+        forecast_bridge.should_poll_epex(
+            _local_utc(day, 18, 5), fetched, covers_tomorrow=True
+        )
+        is True
+    )
+
+    # NL holidays & workday resolver (Easter, King's Day Sunday rule, 5-yr May 5).
+    assert forecast_bridge.easter_sunday(2026) == datetime.date(2026, 4, 5)
+    assert forecast_bridge.is_nl_workday(datetime.date(2026, 4, 6)) is False
+    assert datetime.date(2025, 4, 26) in forecast_bridge.nl_public_holidays(2025)
+    assert forecast_bridge.is_nl_workday(datetime.date(2025, 5, 5)) is False
+    assert forecast_bridge.is_nl_workday(datetime.date(2026, 5, 5)) is True
+    wed, thu = datetime.date(2026, 2, 11), datetime.date(2026, 2, 12)
+    assert (
+        forecast_bridge.resolve_workday_flag(wed, wed, ha_workday_today=False) is False
+    )
+    assert (
+        forecast_bridge.resolve_workday_flag(thu, wed, ha_workday_today=False) is True
+    )
+
+
+def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
+    """Verifies wind conversions, 5-tier RH fallback & bounded ±2.5 °C anchor."""
+    assert forecast_bridge.convert_wind_speed_to_ms(36.0, "km/h") == pytest.approx(10.0)
+    assert forecast_bridge.convert_wind_speed_to_ms(10.0, "mph") == pytest.approx(
+        4.4704
+    )
+    assert forecast_bridge.convert_wind_speed_to_ms(10.0, "kn") == pytest.approx(
+        5.14444
+    )
+    assert forecast_bridge.convert_wind_speed_to_ms(12.0, "unknown") == pytest.approx(
+        3.0
+    )
+
+    t0 = _utc_epoch(2026, 1, 15, 6, 0)
+    conds = ("fog", "rainy", "cloudy", "partlycloudy", "sunny", "windy")
+    exp_rh = (96.0, 92.0, 85.0, 78.0, 70.0, 80.0)
+    exp_src = (
+        "condition_fallback",
+        "condition_fallback",
+        "condition_fallback",
+        "condition_fallback",
+        "condition_fallback",
+        "default",
+    )
+    anchors = [
+        forecast_bridge.parse_weather_anchor(
+            {
+                "ts_utc": t0 + h * 3600,
+                "temperature": 4.0,
+                "wind_speed": 36.0,
+                "condition": cond,
+            },
+            wind_unit="km/h",
+        )
+        for h, cond in enumerate(conds)
+    ]
+    anchors.append(
+        forecast_bridge.parse_weather_anchor(
+            {
+                "ts_utc": t0 + 6 * 3600,
+                "temperature": 4.0,
+                "humidity": 63.5,
+                "wind_speed": 36.0,
+                "condition": "fog",
+            },
+            wind_unit="km/h",
+        )
+    )
+    clean_anchors = tuple(a for a in anchors if a is not None)
+    assert len(clean_anchors) == 7
+
+    hf = forecast_bridge.build_horizon_forecast(
+        l2.ForecastCacheSnapshot(
+            epex_prices_eur_kwh=_make_epex_quarters(t0, 28),
+            weather_anchors=clean_anchors,
+            weather_fetched_utc=t0,
+        ),
+        now_utc=t0,
+        t_out_live_c=8.0,  # +4.0 °C above 4.0 -> clamped to +2.5 °C
+    )
+    for h in range(6):
+        slot = hf.slots[h * 4]
+        assert slot.v_wind_ms == pytest.approx(10.0)
+        assert slot.rh_out_pct == pytest.approx(exp_rh[h])
+        assert slot.rh_source == exp_src[h]
+    assert hf.slots[6 * 4].rh_out_pct == pytest.approx(63.5)
+    assert hf.slots[6 * 4].rh_source == "forecast"
+
+    # Linear start-anchor decay: 1.00, 0.75, 0.50, 0.25, 0.00.
+    for k, frac in enumerate((1.0, 0.75, 0.5, 0.25, 0.0)):
+        assert hf.slots[k].t_out_c == pytest.approx(4.0 + 2.5 * frac)
+
+
+def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() -> None:
+    """Verifies screen decay 7200..10800 s, leaks, cache & clip_planner_initial."""
+    # Direct time-based screen decay: hold 0..7200 s, linear 7200..10800 s.
+    assert forecast_bridge.project_screen_position(0.0, 0.0, 10.0) == pytest.approx(0.0)
+    assert forecast_bridge.project_screen_position(7200.0, 0.0, 10.0) == pytest.approx(
+        0.0
+    )
+    assert forecast_bridge.project_screen_position(8100.0, 0.0, 10.0) == pytest.approx(
+        25.0
+    )
+    assert forecast_bridge.project_screen_position(9000.0, 0.0, 10.0) == pytest.approx(
+        50.0
+    )
+    assert forecast_bridge.project_screen_position(9900.0, 0.0, 10.0) == pytest.approx(
+        75.0
+    )
+    assert forecast_bridge.project_screen_position(10800.0, 0.0, 10.0) == pytest.approx(
+        100.0
+    )
+    # Warm season (T_out >= 16 °C): stays closed across full horizon.
+    assert forecast_bridge.project_screen_position(14400.0, 0.0, 20.0) == pytest.approx(
+        0.0
+    )
+
+    class _StubTwin:
+        def __init__(self, pv_kwp: float = priors.PV_PEAK_KWP) -> None:
+            self._lat = priors.LATITUDE_DEG
+            self._lon = priors.LONGITUDE_DEG
+            self._pv_kwp = pv_kwp
+            self._pv_tilt = priors.PV_TILT_DEG
+            self._pv_az = priors.PV_AZIMUTH_DEG
+            self._interfloor_cache: dict[str, tuple[float, int]] = {
+                "slaapkamer": (17.2, _utc_epoch(2026, 3, 20, 8, 0)),
+            }
+
+        @property
+        def latitude_deg(self) -> float:
+            return self._lat
+
+        @property
+        def longitude_deg(self) -> float:
+            return self._lon
+
+        @property
+        def pv_peak_kwp(self) -> float:
+            return self._pv_kwp
+
+        @property
+        def pv_tilt_deg(self) -> float:
+            return self._pv_tilt
+
+        @property
+        def pv_azimuth_deg(self) -> float:
+            return self._pv_az
+
+        def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
+            return dict(self._interfloor_cache)
+
+    t0 = _utc_epoch(2026, 3, 20, 9, 0)
+    slots_cool = tuple(
+        l2.ForecastSlot(
+            t0 + k * 900,
+            0.10,
+            10.0,
+            3.0,
+            75.0,
+            "forecast",
+            4000.0,
+            "forecast_solar",
+            0.1,
+        )
+        for k in range(14)
+    )
+    slots_warm = tuple(replace(s, t_out_c=20.0) for s in slots_cool)
+    hf_cool = l2.HorizonForecast(
+        t0_utc=t0,
+        slots=slots_cool,
+        quality=l2.ForecastQuality.FULL,
+        fallback_basis_required=False,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+    )
+    hf_warm = replace(hf_cool, slots=slots_warm)
+
+    twin = _StubTwin()
+    cache_before = dict(twin.get_interfloor_cache())
+    ex_wk_closed, ex_kt = forecast_bridge.project_horizon_exogenous(
+        hf_cool,
+        twin,  # type: ignore[arg-type]
+        current_screen_small_pos=0.0,
+        current_screen_large_pos=0.0,
+        live_room_temps_c={"slaapkamer": 18.0, "badkamer": 22.0},
+        q_int_kt_now_w=200.0,
+        planned_q_fh_1e_w=(1200.0, 400.0, 0.0),
+    )
+    ex_wk_open, _ = forecast_bridge.project_horizon_exogenous(
+        hf_cool,
+        twin,  # type: ignore[arg-type]
+        current_screen_small_pos=100.0,
+        current_screen_large_pos=100.0,
+    )
+    ex_wk_warm, _ = forecast_bridge.project_horizon_exogenous(
+        hf_warm,
+        twin,  # type: ignore[arg-type]
+        current_screen_small_pos=0.0,
+        current_screen_large_pos=0.0,
+    )
+
+    # Read-only interfloor cache is NEVER mutated!
+    assert twin.get_interfloor_cache() == cache_before
+    # Hold k=0..8 (0..7200 s): attenuated; k>=12 (>=10800 s): matches open when cool.
+    for k in range(9):
+        assert ex_wk_closed[k].i_sol_wm2 < 0.30 * ex_wk_open[k].i_sol_wm2
+    for k in (12, 13):
+        assert ex_wk_closed[k].i_sol_wm2 == pytest.approx(
+            ex_wk_open[k].i_sol_wm2, rel=1e-9
+        )
+        assert ex_wk_warm[k].i_sol_wm2 < 0.30 * ex_wk_open[k].i_sol_wm2
+
+    # BETA_DOWN_1E_LEAK (25%) + BASELOAD_WK_W (50 W) and kt exponential decay.
+    assert ex_wk_closed[0].q_int_known_w == pytest.approx(50.0 + 300.0)
+    assert ex_wk_closed[1].q_int_known_w == pytest.approx(50.0 + 100.0)
+    assert ex_wk_closed[2].q_int_known_w == pytest.approx(50.0)
+    assert ex_kt[0].q_int_known_w == pytest.approx(200.0 * math.exp(-450.0 / 3600.0))
+    assert ex_kt[4].q_int_known_w < ex_kt[0].q_int_known_w
+
+    # Custom twin PV geometry halves kWp -> higher inferred irradiance.
+    ex_wk_half, _ = forecast_bridge.project_horizon_exogenous(
+        hf_cool,
+        _StubTwin(pv_kwp=priors.PV_PEAK_KWP * 0.5),  # type: ignore[arg-type]
+    )
+    assert ex_wk_half[0].i_sol_wm2 > 1.5 * ex_wk_open[0].i_sol_wm2
+
+    # Deleted duplicate helpers removed; single owner is planner_objective.
+    assert not hasattr(forecast_bridge, "clip_d_init_w")
+    assert not hasattr(forecast_bridge, "planner_initial_state")
+    for raw_d, open_win, exp_d in (
+        (-900.0, False, -250.0),
+        (1000.0, False, 350.0),
+        (120.0, False, 120.0),
+        (200.0, True, 0.0),
+        (float("nan"), False, 0.0),
+    ):
+        snap = contracts.ZoneSnapshot(
+            zone="wk",
+            ts_utc=t0,
+            state=contracts.ThermalState(19.5, 22.0, raw_d),
+            t_surface_est_c=21.2,
+            t_air_meas_c=19.5,
+            t_floor_std_c=0.3,
+            q_fh_now_w=0.0,
+            t_hindcast_6h_c=None,
+            sensor_stale=False,
+            open_window_active=open_win,
+            stored_slab_energy_wh=15_000.0,
+            params=priors.DAY1_PRIORS_WK,
+            rmse_6h_c=None,
+        )
+        assert planner_objective.clip_planner_initial_state(
+            snap
+        ).d_est_w == pytest.approx(exp_d)
+
+
+# ---------------------------------------------------------------------------
+# 3. schedule_projection.py: ZoneDemand Sum-Types, Frost, P1-5b, Vacation, Leads
+# ---------------------------------------------------------------------------
+
+
+def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
+    """Verifies `ScheduleContext` -> `ZoneDemand` sum-types & strict ManualOff."""
+    opts = l2.UserPlannerOptions()
+    day = datetime.date(2026, 2, 10)  # Workday Tuesday
+    t_now = _local_utc(day, 14, 0)
+    t_exp = schedule_projection.compute_override_expiry_utc(t_now)
+    assert t_exp == _local_utc(day, 23, 0)
+
+    def _ctx(
+        live: l2.ZoneLiveState,
+        *,
+        mode: l2.EffectiveModeSnapshot | None = None,
+        overrides: Sequence[l2.ZoneOverride] = (),
+        guests_active: bool = False,
+        guests_until_utc: int | None = None,
+    ) -> schedule_projection.ScheduleContext:
+        return schedule_projection.ScheduleContext(
+            now_utc=t_now,
+            mode=mode or _make_mode(l2.SystemMode.SLIM),
+            options=opts,
+            live_states={live.zone_key: live},
+            zone_overrides=overrides,
+            schedules_by_entity=_standard_schedules(),
+            guests_active=guests_active,
+            guests_until_utc=guests_until_utc,
+        )
+
+    gk = zones.ZoneKey.LOGEERKAMER
+    ovr = l2.ManualTempOverride(gk, 21.5, t_now, t_exp)
+
+    # Layer 1a: GlobalStop (Zomer / WP Cool) beats stale, off, override.
+    live_bad = _make_live_state(
+        gk, t_air_c=8.5, sensor_stale=True, manifold_offline=True, hvac_off=True
+    )
+    assert schedule_projection.resolve_zone_demand(
+        _ctx(
+            live_bad,
+            mode=_make_mode(l2.SystemMode.ZOMER),
+            overrides=(ovr,),
+            guests_active=True,
+        ),
+        gk,
+    ) == l2.GlobalStop(l2.ReasonCode.SUMMER)
+    assert schedule_projection.resolve_zone_demand(
+        _ctx(live_bad, mode=_make_mode(l2.SystemMode.ZOMER, cooling_active=True)),
+        gk,
+    ) == l2.GlobalStop(l2.ReasonCode.WP_COOLING)
+
+    # Layer 2: SensorLockout beats Layer 1b ManualOff!
+    assert schedule_projection.resolve_zone_demand(
+        _ctx(live_bad), gk
+    ) == l2.SensorLockout(l2.ReasonCode.MANIFOLD_OFFLINE)
+    assert schedule_projection.resolve_zone_demand(
+        _ctx(_make_live_state(gk, t_air_c=8.5, sensor_stale=True, hvac_off=True)), gk
+    ) == l2.SensorLockout(l2.ReasonCode.SENSOR_STALE)
+
+    # Layer 1b: ManualOff ("Uit is uit") stays ManualOff() even at < 10 °C.
+    assert (
+        schedule_projection.resolve_zone_demand(
+            _ctx(_make_live_state(gk, t_air_c=8.5, hvac_off=True)), gk
+        )
+        == l2.ManualOff()
+    )
+    assert (
+        schedule_projection.resolve_zone_demand(
+            _ctx(_make_live_state(gk, t_air_c=18.0, hvac_off=True)), gk
+        )
+        == l2.ManualOff()
+    )
+
+    # Layer 3 (AFWEZIG) beats Layer 4 (override) & Layer 5 (Logees).
+    live_ok = _make_live_state(gk, t_air_c=18.0)
+    d_away = schedule_projection.resolve_zone_demand(
+        _ctx(
+            live_ok,
+            mode=_make_mode(l2.SystemMode.AFWEZIG),
+            overrides=(ovr,),
+            guests_active=True,
+        ),
+        gk,
+    )
+    assert isinstance(d_away, l2.ActiveTarget)
+    assert d_away.source is l2.SetpointSource.AWAY
+    assert d_away.t_set_c == pytest.approx(15.5)
+
+    # Layer 4 (override) beats Layer 5 (Logees); Layer 5 beats Layer 6 (15.5 °C).
+    d_ovr = schedule_projection.resolve_zone_demand(
+        _ctx(live_ok, overrides=(ovr,), guests_active=True), gk
+    )
+    assert isinstance(d_ovr, l2.ActiveTarget)
+    assert d_ovr.source is l2.SetpointSource.OVERRIDE
+    assert d_ovr.t_set_c == pytest.approx(21.5)
+
+    d_guests = schedule_projection.resolve_zone_demand(
+        _ctx(live_ok, guests_active=True, guests_until_utc=t_now + 3600), gk
+    )
+    assert isinstance(d_guests, l2.ActiveTarget)
+    assert d_guests.source is l2.SetpointSource.GUESTS
+    assert d_guests.t_set_c == pytest.approx(19.5)
+
+    d_fixed = schedule_projection.resolve_zone_demand(
+        _ctx(live_ok, guests_active=True, guests_until_utc=t_now), gk
+    )
+    assert isinstance(d_fixed, l2.ActiveTarget)
+    assert d_fixed.source is l2.SetpointSource.FIXED_COMFORT
+    assert d_fixed.t_set_c == pytest.approx(15.5)
+
+    # Per-zone Workday separation on Easter Monday 2026-04-06 10:00.
+    t_easter = _local_utc(datetime.date(2026, 4, 6), 10, 0)
+    all_live = {zk: _make_live_state(zk) for zk in opts.zone_profiles}
+    ctx_easter = schedule_projection.ScheduleContext(
+        now_utc=t_easter,
+        mode=_make_mode(l2.SystemMode.SLIM),
+        options=opts,
+        live_states=all_live,
+        schedules_by_entity=_standard_schedules(),
+    )
+    demands = schedule_projection.resolve_all_zone_demands(ctx_easter)
+    wk_d = demands[zones.ZoneKey.WK]
+    kt_d = demands[zones.ZoneKey.KANTOOR]
+    wk1_d = demands[zones.ZoneKey.WERKKAMER_1E]
+    assert isinstance(wk_d, l2.ActiveTarget)
+    assert wk_d.t_set_c == pytest.approx(19.5)
+    assert isinstance(kt_d, l2.ActiveTarget)
+    assert kt_d.t_set_c == pytest.approx(16.0)
+    assert isinstance(wk1_d, l2.ActiveTarget)
+    assert wk1_d.t_set_c == pytest.approx(16.5)
+
+
+def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() -> None:
+    """P1-5b: `wk` boost sets flag; downward override keeps `t_comfort_day_c`."""
+    opts = l2.UserPlannerOptions()
+    day = datetime.date(2026, 2, 10)
+    t_2100 = _local_utc(day, 21, 0)
+    t_2300 = _local_utc(day, 23, 0)
+    grid = forecast_bridge.build_quarter_grid_utc(t_2100, 16)  # 21:00..00:45
+    horizon = l2.HorizonForecast(
+        t0_utc=t_2100,
+        slots=tuple(
+            l2.ForecastSlot(
+                ts, 0.10, 5.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
+            )
+            for ts in grid
+        ),
+        quality=l2.ForecastQuality.SHORT_HORIZON,
+        fallback_basis_required=False,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+    )
+    live_wk = {zones.ZoneKey.WK: _make_live_state(zones.ZoneKey.WK)}
+
+    # 1. P1-5b: BoostOverride on `wk` sets `wk_boost_active=True`; newest tiebreak wins.
+    ov_old = l2.ManualTempOverride(zones.ZoneKey.WK, 22.0, t_2100 + 60, t_2300)
+    ov_boost = l2.BoostOverride(zones.ZoneKey.WK, 20.5, t_2100 + 120, t_2300)
+    ctx_boost = schedule_projection.ScheduleContext(
+        now_utc=t_2100,
+        mode=_make_mode(l2.SystemMode.SLIM),
+        options=opts,
+        live_states=live_wk,
+        zone_overrides=(ov_old, ov_boost),
+        schedules_by_entity=_standard_schedules(),
+    )
+    sched_boost = schedule_projection.build_wk_horizon_schedule(ctx_boost, horizon)
+    assert sched_boost.wk_boost_active is True
+    assert sched_boost.t_comfort_day_c == pytest.approx(19.5)
+    assert all(sched_boost.t_set_c[k] == pytest.approx(20.5) for k in range(8))
+    assert all(sched_boost.t_warm_anchor_c[k] == pytest.approx(20.5) for k in range(8))
+    assert sched_boost.t_set_c[8] == pytest.approx(17.5)
+    assert sched_boost.t_warm_anchor_c[8] == pytest.approx(19.5)
+
+    # 2. Downward override (17.0 °C tot 23:00) does NOT corrupt 36h `t_comfort_day_c`!
+    ov_down = l2.ManualTempOverride(zones.ZoneKey.WK, 17.0, t_2100, t_2300)
+    ctx_down = replace(ctx_boost, zone_overrides=(ov_down,))
+    sched_down = schedule_projection.build_wk_horizon_schedule(ctx_down, horizon)
+    assert sched_down.wk_boost_active is False
+    assert sched_down.t_comfort_day_c == pytest.approx(19.5)
+    assert all(sched_down.t_set_c[k] == pytest.approx(17.0) for k in range(8))
+    assert all(sched_down.t_warm_anchor_c[k] == pytest.approx(17.0) for k in range(8))
+    assert sched_down.t_set_c[8] == pytest.approx(17.5)
+    assert sched_down.t_warm_anchor_c[8] == pytest.approx(19.5)
+
+    # 3. P1-2: BASIS and FALLBACK_BASIS keep night `t_warm_anchor_c == t_comfort_day_c`
+    #    (19.5 °C, NOT 17.5 °C) so morning preheat is never clipped by air_ceiling_c!
+    t_0100 = _local_utc(day, 1, 0)
+    night_grid = forecast_bridge.build_quarter_grid_utc(t_0100, 32)  # 01:00..08:45
+    night_horizon = l2.HorizonForecast(
+        t0_utc=t_0100,
+        slots=tuple(
+            l2.ForecastSlot(
+                ts, 0.10, 3.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
+            )
+            for ts in night_grid
+        ),
+        quality=l2.ForecastQuality.FULL,
+        fallback_basis_required=False,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+    )
+    for mode in (
+        _make_mode(l2.SystemMode.BASIS),
+        _make_mode(
+            l2.SystemMode.BASIS,
+            configured=l2.SystemMode.SLIM,
+            fallback_basis=True,
+        ),
+    ):
+        ctx_basis = schedule_projection.ScheduleContext(
+            now_utc=t_0100,
+            mode=mode,
+            options=opts,
+            live_states=live_wk,
+            schedules_by_entity=_standard_schedules(),
+        )
+        sched_basis = schedule_projection.build_wk_horizon_schedule(
+            ctx_basis, night_horizon
+        )
+        assert sched_basis.t_comfort_day_c == pytest.approx(19.5)
+        # 01:00..06:45 (slots 0..23): inactive -> t_set=17.5, anchor stays 19.5!
+        assert all(sched_basis.t_set_c[k] == pytest.approx(17.5) for k in range(24))
+        assert all(
+            sched_basis.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(24)
+        )
+        # 07:00..08:45 (slots 24..31): schedule active -> t_set=19.5, anchor=19.5.
+        assert all(sched_basis.t_set_c[k] == pytest.approx(19.5) for k in range(24, 32))
+        assert all(
+            sched_basis.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(24, 32)
+        )
+
+
+def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
+    """Verifies vacation preheat (`19.5 °C`, `dt_s=900`, `27 °C`) & werkkamer_1e."""
+
+    class _SpyTwin:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def estimate_preheat_lead_time(
+            self,
+            zone: contracts.ZoneId,
+            target_temp_c: float,
+            exog_forecast: Sequence[contracts.ExogenousStepInput],
+            t_supply_sec_c: float = 30.0,
+            q_fh_max_w: float | None = None,
+            p_el_ac_w: float = 0.0,
+            initial_state: contracts.ThermalState | None = None,
+            max_surface_temp_c: float = 27.5,
+            dt_s: float = 300.0,
+        ) -> contracts.PreheatEstimate:
+            self.calls.append(
+                {
+                    "zone": zone,
+                    "target_temp_c": target_temp_c,
+                    "t_supply_sec_c": t_supply_sec_c,
+                    "q_fh_max_w": q_fh_max_w,
+                    "p_el_ac_w": p_el_ac_w,
+                    "max_surface_temp_c": max_surface_temp_c,
+                    "dt_s": dt_s,
+                }
+            )
+            return contracts.PreheatEstimate(
+                reachable=True,
+                lead_time_min=450 if zone == "wk" else 20,
+                predicted_t_air_end_c=target_temp_c,
+                predicted_t_floor_end_c=24.0,
+                total_thermal_energy_kwh=10.0,
+            )
+
+    opts = l2.UserPlannerOptions()
+    day = datetime.date(2026, 2, 10)  # Workday Tuesday
+    t_now = _local_utc(day, 6, 0)
+    t_return = t_now + 10 * 3600  # 16:00 local
+    grid = forecast_bridge.build_quarter_grid_utc(t_now, 48)
+    horizon = l2.HorizonForecast(
+        t0_utc=t_now,
+        slots=tuple(
+            l2.ForecastSlot(
+                ts, 0.10, 2.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
+            )
+            for ts in grid
+        ),
+        quality=l2.ForecastQuality.FULL,
+        fallback_basis_required=False,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+    )
+    spy = _SpyTwin()
+    ctx_vac = schedule_projection.ScheduleContext(
+        now_utc=t_now,
+        mode=_make_mode(l2.SystemMode.AFWEZIG),
+        options=opts,
+        live_states={
+            zk: _make_live_state(zk, t_air_c=15.5) for zk in opts.zone_profiles
+        },
+        schedules_by_entity=_standard_schedules(),
+        vacation_return_utc=t_return,
+        twin=spy,  # type: ignore[arg-type]
+        exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
+        exog_kt=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
+    )
+
+    leads = schedule_projection.compute_vacation_lead_times_min(ctx_vac)
+    assert leads[zones.ZoneKey.WK] == 480  # ceil15(450 + 30)
+    assert leads[zones.ZoneKey.KANTOOR] == 25  # 20 + 5
+    assert leads[zones.ZoneKey.LOGEERKAMER] == 0
+    assert leads[zones.ZoneKey.WERKKAMER_1E] == 360
+
+    wk_call = next(c for c in spy.calls if c["zone"] == "wk")
+    kt_call = next(c for c in spy.calls if c["zone"] == "kt")
+    assert wk_call["target_temp_c"] == pytest.approx(19.5)
+    assert wk_call["max_surface_temp_c"] == pytest.approx(27.0)
+    assert wk_call["dt_s"] == pytest.approx(900.0)
+    assert kt_call["q_fh_max_w"] == pytest.approx(0.0)
+    assert kt_call["p_el_ac_w"] == pytest.approx(900.0)
+    assert kt_call["max_surface_temp_c"] == pytest.approx(27.0)
+    assert kt_call["dt_s"] == pytest.approx(900.0)
+
+    # Inside preheat window (08:00 local = slot 8): promoted to t_comfort_day_c = 19.5!
+    d_in = schedule_projection.resolve_zone_demand(
+        ctx_vac, zones.ZoneKey.WK, ts_utc=grid[8], vacation_lead_time_min=480
+    )
+    assert isinstance(d_in, l2.ActiveTarget)
+    assert d_in.source is l2.SetpointSource.VACATION_PREHEAT
+    assert d_in.t_set_c == pytest.approx(19.5)
+    assert d_in.t_comfort_day_c == pytest.approx(19.5)
+
+    wk_sched = schedule_projection.build_wk_horizon_schedule(
+        ctx_vac, horizon, wk_lead_time_min=480
+    )
+    assert all(not wk_sched.vacation_preheat_slots[k] for k in range(8))
+    assert all(wk_sched.vacation_preheat_slots[k] for k in range(8, 48))
+    assert all(wk_sched.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(8, 48))
+
+    # `werkkamer_1e` unmodeled preheat lead slots [2..24] & bundled/urgent windows.
+    assert (
+        schedule_projection.compute_unmodeled_preheat_lead_slots(17.5, 19.0, 0.45, 30)
+        == 16
+    )
+    assert (
+        schedule_projection.compute_unmodeled_preheat_lead_slots(16.5, 19.0, 0.45, 30)
+        == 24
+    )
+    assert (
+        schedule_projection.compute_unmodeled_preheat_lead_slots(18.9, 19.0, 0.45, 30)
+        == 3
+    )
+    assert (
+        schedule_projection.compute_unmodeled_preheat_lead_slots(19.5, 19.0, 0.45, 30)
+        == 2
+    )
+
+    prof_wk1 = replace(
+        opts.zone_profiles[zones.ZoneKey.WERKKAMER_1E], comfort_temp_c=19.0
+    )
+    opts_wk1 = replace(
+        opts, zone_profiles={**opts.zone_profiles, zones.ZoneKey.WERKKAMER_1E: prof_wk1}
+    )
+
+    def _demand_wk1(h: int, m: int, t_air: float) -> l2.ActiveTarget:
+        ts = _local_utc(day, h, m)
+        ctx = schedule_projection.ScheduleContext(
+            now_utc=ts,
+            mode=_make_mode(l2.SystemMode.SLIM),
+            options=opts_wk1,
+            live_states={
+                zones.ZoneKey.WERKKAMER_1E: _make_live_state(
+                    zones.ZoneKey.WERKKAMER_1E, t_air_c=t_air
+                )
+            },
+            schedules_by_entity=_standard_schedules(),
+        )
+        dem = schedule_projection.resolve_zone_demand(ctx, zones.ZoneKey.WERKKAMER_1E)
+        assert isinstance(dem, l2.ActiveTarget)
+        return dem
+
+    # Lead = 240 min, BUNDLE_FLEX_WINDOW_MIN = 120 min -> flex at 03:00 (360 min).
+    assert schedule_projection.BUNDLE_FLEX_WINDOW_MIN == 120
+    d_0245 = _demand_wk1(2, 45, 17.5)
+    assert d_0245.preheat_bundled_window is False
+    assert d_0245.preheat_urgent is False
+    d_0330 = _demand_wk1(3, 30, 17.5)
+    assert d_0330.preheat_bundled_window is True
+    assert d_0330.preheat_urgent is False
+    d_0500 = _demand_wk1(5, 0, 17.5)
+    assert d_0500.preheat_bundled_window is True
+    assert d_0500.preheat_urgent is True
+    assert d_0500.reason is l2.ReasonCode.SCHEDULE_PREHEAT
+    # Already within 0.15 °C (18.9 >= 18.85) at 08:30 -> NOT urgent.
+    assert _demand_wk1(8, 30, 18.9).preheat_urgent is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Pure-Python AST Purity & Acyclic DAG Guard
+# ---------------------------------------------------------------------------
+
+
+def test_mode_forecast_schedule_ast_purity_and_dag() -> None:
+    """Ensures zero HA/numpy/scipy/engine/I/O imports and strict acyclic DAG."""
+    domain_dir = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "betonbatterij"
+        / "domain"
+    )
+    forbidden = {
+        "homeassistant",
+        "numpy",
+        "scipy",
+        "house_config",
+        "engine",
+        "aiohttp",
+        "requests",
+        "urllib",
+        "socket",
+        "subprocess",
+    }
+    for fname in ("mode_controller.py", "forecast_bridge.py", "schedule_projection.py"):
+        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not (set(alias.name.split(".")) & forbidden)
+            elif isinstance(node, ast.ImportFrom):
+                mod_parts = set(node.module.split(".")) if node.module else set()
+                assert not (mod_parts & forbidden)
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden
+                    if fname == "mode_controller.py":
+                        assert alias.name not in (
+                            "forecast_bridge",
+                            "schedule_projection",
+                        )
+                    elif fname == "forecast_bridge.py":
+                        assert alias.name != "schedule_projection"

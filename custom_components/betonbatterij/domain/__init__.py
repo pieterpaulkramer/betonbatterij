@@ -1,44 +1,35 @@
-"""Pure-Python Domain Layer for BetonBatterij (Layer-1 Digital Twin).
+"""Pure-Python Domain Layer for BetonBatterij (Layer-1 Twin & Layer-2a Control).
 
-Exports the curated public Layer-1 / Layer-2 domain API (`DigitalTwinEngine`,
-`ThermalTwinProtocol`, and immutable domain contracts). Contains zero
-`homeassistant.*`, `numpy`, `scipy`, or `house_config` dependencies.
+Exposes core domain submodules plus the top-level Layer-1 facade types
+(`DigitalTwinEngine`, `ThermalTwinProtocol`, `TwinPlanningSnapshot`). Contains
+zero `homeassistant.*`, `numpy`, `scipy`, or `house_config` dependencies.
 """
 
 from __future__ import annotations
 
-from custom_components.betonbatterij.domain import contracts, engine
+from custom_components.betonbatterij.domain import (
+    contracts,
+    engine,
+    layer2_codec,
+    layer2_contracts,
+    priors,
+    time_utils,
+    zones,
+)
 
-ActuatorStepInput = contracts.ActuatorStepInput
-BufferSensorOffsets = contracts.BufferSensorOffsets
-CoastEstimate = contracts.CoastEstimate
-CopParameters = contracts.CopParameters
 DigitalTwinEngine = engine.DigitalTwinEngine
-ExogenousStepInput = contracts.ExogenousStepInput
-LinearizedDiscreteModel = contracts.LinearizedDiscreteModel
-PreheatEstimate = contracts.PreheatEstimate
-SimulationStepResult = contracts.SimulationStepResult
-ThermalState = contracts.ThermalState
 ThermalTwinProtocol = contracts.ThermalTwinProtocol
-ZoneEvaluationReport = contracts.ZoneEvaluationReport
-ZoneId = contracts.ZoneId
-ZoneParameters = contracts.ZoneParameters
-ZoneSnapshot = contracts.ZoneSnapshot
+TwinPlanningSnapshot = contracts.TwinPlanningSnapshot
 
 __all__ = [
-    "ActuatorStepInput",
-    "BufferSensorOffsets",
-    "CoastEstimate",
-    "CopParameters",
     "DigitalTwinEngine",
-    "ExogenousStepInput",
-    "LinearizedDiscreteModel",
-    "PreheatEstimate",
-    "SimulationStepResult",
-    "ThermalState",
     "ThermalTwinProtocol",
-    "ZoneEvaluationReport",
-    "ZoneId",
-    "ZoneParameters",
-    "ZoneSnapshot",
+    "TwinPlanningSnapshot",
+    "contracts",
+    "engine",
+    "layer2_codec",
+    "layer2_contracts",
+    "priors",
+    "time_utils",
+    "zones",
 ]

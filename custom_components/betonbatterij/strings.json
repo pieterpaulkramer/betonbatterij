@@ -2,8 +2,8 @@
   "config": {
     "step": {
       "user": {
-        "title": "BetonBatterij — Laag 1 Shadow Mode",
-        "description": "Configure the BetonBatterij Layer 1 Digital Twin (2R2C thermal slab estimator, sub-5-minute ZOH accumulator, and 90-day ring buffer). Default rotameter flow rates will be seeded and can be adjusted anytime via Configure."
+        "title": "BetonBatterij",
+        "description": "Configure the BetonBatterij Digital Twin and EPEX heating controller (2R2C thermal slab estimator, 15-minute receding-horizon planner, 9-zone arbiter, with Active control safely disabled by default). Default rotameter flow rates will be seeded and can be adjusted anytime via Configure."
       }
     },
     "abort": {
@@ -13,8 +13,50 @@
   "options": {
     "step": {
       "init": {
-        "title": "Manifold rotameter flow rates",
-        "description": "Enter the measured manifold rotameter flow rates (0.1–25.0 L/min) for each hydraulic floor-heating group.",
+        "title": "BetonBatterij settings",
+        "description": "Choose a category to configure. Saving one submenu preserves all settings from the other submenus.",
+        "menu_options": {
+          "zones": "Zones and schedules",
+          "hydraulics": "Hydraulics and flow rates",
+          "comfort_and_seasons": "Comfort and seasons",
+          "hardware_limits": "Hardware limits and hot water"
+        }
+      },
+      "zones": {
+        "title": "Select zone",
+        "description": "Choose one of the 9 heating zones to adjust its comfort setpoints, schedule link, and preheat settings.",
+        "data": {
+          "zone_key": "Zone"
+        },
+        "data_description": {
+          "zone_key": "Canonical heating zone to configure."
+        }
+      },
+      "zone_edit": {
+        "title": "Zone settings",
+        "description": "Configure comfort, inactive, and away setpoints, optional schedule and workday coupling, and preheat parameters for {zone_name}.",
+        "data": {
+          "comfort_temp_c": "Comfort temperature (°C)",
+          "inactive_temp_c": "Inactive temperature (°C)",
+          "away_temp_c": "Away temperature (°C)",
+          "schedule_entity_id": "Schedule entity",
+          "use_workday": "Follow workday sensor",
+          "bathroom_bonus_enabled": "Allow bathroom piggyback bonus",
+          "preheat_rate_c_per_h": "Preheat slope (°C/h)"
+        },
+        "data_description": {
+          "comfort_temp_c": "Target temperature during active comfort hours (15.0–24.0 °C).",
+          "inactive_temp_c": "Setback temperature outside active schedule blocks (15.0–22.0 °C).",
+          "away_temp_c": "Target temperature while system mode is Away (15.0–19.0 °C).",
+          "schedule_entity_id": "Optional Home Assistant schedule.* entity defining active comfort blocks. Leave empty for constant comfort.",
+          "use_workday": "Skip scheduled comfort blocks on non-workdays and holidays.",
+          "bathroom_bonus_enabled": "Allow extra warmth piggybacking when the heat pump is already running for space heating.",
+          "preheat_rate_c_per_h": "Expected room warm-up rate for lead-time calculation on unmodeled floor zones (0.1–3.0 °C/h)."
+        }
+      },
+      "hydraulics": {
+        "title": "Hydraulics and manifold flow rates",
+        "description": "Enter the measured manifold rotameter flow rates (0.1–25.0 L/min).",
         "data": {
           "flow_wk_l_min": "Ground floor — Living room (Woonkamer)",
           "flow_gang_l_min": "Ground floor — Hallway (Gang)",
@@ -39,54 +81,152 @@
           "flow_badkamer_boven_l_min": "Measured manifold rotameter flow rate in L/min (0.1–25.0).",
           "flow_logeerkamer_l_min": "Measured manifold rotameter flow rate in L/min (0.1–25.0)."
         }
+      },
+      "comfort_and_seasons": {
+        "title": "Comfort and seasons",
+        "description": "Tune upper-zone offsets and automatic 72-hour Summer mode hysteresis.",
+        "data": {
+          "bathroom_bonus_delta_c": "Bathroom piggyback offset (°C)",
+          "solo_upper_deficit_c": "Solo upper-zone deficit threshold (°C)",
+          "summer_enter_72h_c": "Summer mode enter threshold (72h avg °C)",
+          "summer_exit_72h_c": "Summer mode exit threshold (72h avg °C)",
+          "summer_exit_wk_deficit_c": "Living room deficit for Summer exit (°C)"
+        },
+        "data_description": {
+          "bathroom_bonus_delta_c": "Extra target temperature allowed in enabled bathrooms while the heat pump runs (0.0–3.0 °C).",
+          "solo_upper_deficit_c": "Temperature deficit before an upper zone forces a solo heat-pump run (0.2–2.0 °C).",
+          "summer_enter_72h_c": "72-hour mean outdoor temperature above which Summer mode activates automatically (12.0–22.0 °C).",
+          "summer_exit_72h_c": "72-hour mean outdoor temperature below which heating season resumes automatically (8.0–20.0 °C).",
+          "summer_exit_wk_deficit_c": "Living room drop below setpoint for 30 minutes that exits Summer mode (0.3–2.0 °C)."
+        }
+      },
+      "hardware_limits": {
+        "title": "Hardware limits and hot water",
+        "description": "Configure heat-pump EEPROM protection, domestic hot water targets, legionella cutoff, and watchdog fallback supply temperature.",
+        "data": {
+          "eeprom_min_interval_s": "EEPROM minimum write interval (s)",
+          "eeprom_daily_cap": "EEPROM maximum writes per 24h",
+          "dhw_base_target_c": "Hot water base target (°C)",
+          "dhw_guest_target_c": "Hot water guest target (°C)",
+          "legionella_cutoff_c": "Legionella element cutoff (°C)",
+          "watchdog_fallback_t_sup_c": "Watchdog safe supply temperature (°C)"
+        },
+        "data_description": {
+          "eeprom_min_interval_s": "Minimum seconds between heat-pump setpoint writes to protect EEPROM (900–1800 s).",
+          "eeprom_daily_cap": "Hard 24-hour cap on heat-pump EEPROM setpoint writes (10–80).",
+          "dhw_base_target_c": "Normal daily domestic hot water target temperature (45.0–60.0 °C).",
+          "dhw_guest_target_c": "Elevated domestic hot water target when Guest mode is active (48.0–62.0 °C).",
+          "legionella_cutoff_c": "Upper tank temperature where the external legionella heater turns off (60.0–65.0 °C).",
+          "watchdog_fallback_t_sup_c": "Safe fallback supply water temperature used during failsafe recovery (24–34 °C)."
+        }
+      }
+    },
+    "error": {
+      "summer_exit_must_be_below_enter": "Summer exit temperature must be strictly lower than the Summer enter temperature.",
+      "invalid_zone": "Selected zone is not valid.",
+      "invalid_zone_temperatures": "Temperatures must satisfy: away <= inactive <= comfort.",
+      "invalid_dhw_targets": "Guest hot water target temperature must be greater than or equal to the base target."
+    }
+  },
+  "selector": {
+    "zone_key": {
+      "options": {
+        "wk": "Living room",
+        "slaapkamer": "Master bedroom",
+        "badkamer": "Bathroom",
+        "werkkamer_1e": "1st-floor study",
+        "kamer_1e_midden": "1st-floor middle room",
+        "kamer_1e_zuid": "1st-floor south room",
+        "kantoor": "Attic office",
+        "badkamer_boven": "Upper bathroom",
+        "logeerkamer": "Guest room"
       }
     }
   },
   "entity": {
     "sensor": {
       "woonkamer_geschatte_vloertemperatuur": {
-        "name": "Living room estimated floor temperature"
+        "name": "Estimated floor temperature"
       },
       "woonkamer_geschatte_pvc_oppervlaktetemperatuur": {
-        "name": "Living room estimated PVC surface temperature"
+        "name": "Estimated PVC surface temperature"
       },
       "woonkamer_ongeplande_warmtelast": {
-        "name": "Living room unplanned heat load"
+        "name": "Unplanned heat load"
       },
       "woonkamer_vloer_afgiftevermogen": {
-        "name": "Living room floor thermal power"
+        "name": "Floor thermal power"
       },
       "woonkamer_hindcast_6u": {
-        "name": "Living room 6h hindcast"
+        "name": "6h hindcast"
       },
       "kantoor_geschatte_vloertemperatuur": {
-        "name": "Office estimated floor temperature"
+        "name": "Estimated floor temperature"
       },
       "kantoor_geschatte_pvc_oppervlaktetemperatuur": {
-        "name": "Office estimated PVC surface temperature"
+        "name": "Estimated PVC surface temperature"
       },
       "kantoor_ongeplande_warmtelast": {
-        "name": "Office unplanned heat load"
+        "name": "Unplanned heat load"
       },
       "kantoor_vloer_afgiftevermogen": {
-        "name": "Office floor thermal power"
+        "name": "Floor thermal power"
       },
       "kantoor_hindcast_6u": {
-        "name": "Office 6h hindcast"
+        "name": "6h hindcast"
       },
       "fit_woonkamer": {
-        "name": "Living room 6h hindcast RMSE"
+        "name": "6h hindcast RMSE"
       },
       "fit_kantoor": {
-        "name": "Office 6h hindcast RMSE"
+        "name": "6h hindcast RMSE"
       },
       "fit_warmtepomp_cop": {
         "name": "Heat pump expected COP"
+      },
+      "status": {
+        "name": "Status"
+      },
+      "dagplan": {
+        "name": "Day plan"
+      },
+      "lading": {
+        "name": "Thermal charge"
+      },
+      "autonomie": {
+        "name": "Coasting autonomy"
+      },
+      "kpi_epex_gewogen": {
+        "name": "Weighted EPEX heating price"
+      },
+      "kpi_starts_vandaag": {
+        "name": "Compressor starts today"
+      },
+      "kpi_comfort_pct": {
+        "name": "Comfort in target band"
+      },
+      "heartbeat": {
+        "name": "Watchdog heartbeat"
+      },
+      "sww_status": {
+        "name": "Status"
+      },
+      "sww_gepland_slot": {
+        "name": "Next scheduled slot"
+      },
+      "legionella_laatste_60c": {
+        "name": "Last 60 °C sterilization"
       }
     },
     "switch": {
       "auto_kalibratie": {
         "name": "Automatic weekly calibration"
+      },
+      "actieve_sturing": {
+        "name": "Active control"
+      },
+      "logees": {
+        "name": "Guests"
       }
     },
     "button": {
@@ -101,7 +241,87 @@
       },
       "exporteer_csv": {
         "name": "Export diagnostics CSV"
+      },
+      "terug_op_slim": {
+        "name": "Back to Smart"
       }
+    },
+    "select": {
+      "systeem_modus": {
+        "name": "System mode",
+        "state": {
+          "slim": "Smart",
+          "basis": "Basic",
+          "afwezig": "Away",
+          "zomer": "Summer"
+        }
+      }
+    },
+    "number": {
+      "comfort_waarde": {
+        "name": "Comfort value"
+      }
+    },
+    "datetime": {
+      "logees_tot": {
+        "name": "Guests until"
+      },
+      "vakantie_terugkeer": {
+        "name": "Vacation return"
+      }
+    },
+    "binary_sensor": {
+      "probleem": {
+        "name": "Problem"
+      },
+      "override_actief": {
+        "name": "Manual override active"
+      },
+      "sww_actief": {
+        "name": "Heating active"
+      },
+      "legionella_actief": {
+        "name": "Legionella cycle active"
+      }
+    },
+    "climate": {
+      "zone_thermostat": {
+        "name": "Thermostat",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "none": "Normal",
+              "boost": "Warm now"
+            }
+          }
+        }
+      }
+    }
+  },
+  "issues": {
+    "sensor_offline": {
+      "title": "Room thermometer offline or frozen ({zone})",
+      "description": "The room temperature sensor for zone `{zone}` has been unavailable or frozen for an extended period. Its valve has been locked closed to prevent overheating. Check the thermometer battery or Zigbee connection."
+    },
+    "hardware_offline": {
+      "title": "Heating hardware offline ({device})",
+      "description": "Critical heating hardware `{device}` has been unavailable for more than 1 hour. Check power, Wi-Fi, ESPHome, or HeishaMon connectivity."
+    },
+    "eeprom_daily_cap": {
+      "title": "Heat-pump EEPROM daily write limit reached",
+      "description": "BetonBatterij reached {writes} of {cap} allowed heat-pump setpoint writes in the last 24 hours. Further setpoint writes are paused until the rolling 24-hour count drops below the safety threshold."
+    },
+    "sonoff_max_runtime": {
+      "title": "External legionella heater watchdog fault",
+      "description": "The external domestic hot water legionella heater either reached its 150-minute safety cutoff without achieving 62 °C or drew less than 100 W after 5 minutes while switched on. The heater has been turned off; inspect the element, thermostat, and smart switch."
+    },
+    "heating_mode_mismatch": {
+      "title": "Heat pump is not in direct heating mode",
+      "description": "The heat pump currently reports heating mode `{mode}` instead of `direct`. BetonBatterij has entered safe hold and paused supply-temperature writes until `direct` mode is restored."
+    },
+    "forecast_outage_24h": {
+      "title": "EPEX or weather forecast unavailable for 24 hours",
+      "description": "BetonBatterij has been running in Basic fallback mode for more than 24 hours because valid EPEX prices or weather forecasts could not be refreshed. Check your EnergyZero and weather integrations."
     }
   }
 }

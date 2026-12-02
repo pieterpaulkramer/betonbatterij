@@ -69,40 +69,23 @@ def _power_attrs(friendly_name: str, unit: str = "W") -> dict[str, Any]:
     }
 
 
-def build_scenario_states(
-    scenario: str,
+def _build_baseline_states(
     entities: house_config.HouseEntityConfig,
     room_sensors: Mapping[str, house_config.RoomSensorConfig],
 ) -> dict[str, tuple[str | int | float, dict[str, Any]]]:
-    """Build a complete map of `entity_id -> (state, attributes)` for a scenario.
-
-    Args:
-        scenario: One of `SCENARIO_NAMES`.
-        entities: Resolved `HouseEntityConfig` entity mapping.
-        room_sensors: Resolved `ROOM_SENSORS` mapping.
-
-    Returns:
-        Dictionary mapping each HA `entity_id` to `(state_value, attributes)`.
-
-    Raises:
-        ValueError: If `scenario` is not recognized.
-    """
-    if scenario not in SCENARIO_NAMES:
-        raise ValueError(
-            f"Unknown scenario '{scenario}'. Valid: {', '.join(SCENARIO_NAMES)}"
-        )
-
+    """Build baseline winter idle entity states before scenario overrides."""
     e = entities
-    # Baseline winter idle state.
     states: dict[str, tuple[str | int | float, dict[str, Any]]] = {
         e.presence_boolean: ("on", {"friendly_name": "Aanwezig (Test)"}),
+        e.workday_sensor: ("on", {"friendly_name": "Werkdag"}),
+        e.wp_heating_mode: ("direct", {"friendly_name": "WP Verwarmingsmodus"}),
         e.wp_z1_climate: (
             "off",
-            {"friendly_name": "WP Z1 Verwarming", "temperature": 0.0},
+            {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
         ),
         e.wp_z1_cooling_climate: (
             "off",
-            {"friendly_name": "WP Z1 Koeling", "temperature": 0.0},
+            {"friendly_name": "WP Z1 Koeling", "temperature": 19.0},
         ),
         e.wp_operating_mode: (
             "Heat",
@@ -114,6 +97,31 @@ def build_scenario_states(
         e.wp_threeway_valve: ("Room", {"friendly_name": "WP 3-wegklep"}),
         e.wp_defrosting: ("off", {"friendly_name": "WP Ontdooien"}),
         e.wp_internal_heater: ("off", {"friendly_name": "WP Back-up Heater"}),
+        e.wp_operations_counter: (
+            1750,
+            {
+                "friendly_name": "WP Compressor Starts",
+                "state_class": "total_increasing",
+            },
+        ),
+        e.wp_dhw_temp_ntc: (48.0, _temp_attrs("WP SWW Boiler NTC")),
+        e.wp_water_heater: (
+            "eco",
+            {
+                "friendly_name": "WP SWW Boiler",
+                "temperature": 52.0,
+                "operation_list": ["off", "eco", "performance"],
+            },
+        ),
+        e.wp_force_dhw_switch: ("off", {"friendly_name": "WP Forceer SWW"}),
+        e.sonoff_dhw_heater_switch: (
+            "off",
+            {"friendly_name": "SWW Extern Element"},
+        ),
+        e.sonoff_dhw_power_w: (
+            0.0,
+            _power_attrs("SWW Extern Element Vermogen", "W"),
+        ),
         e.wp_pump_flow: (
             0.0,
             {
@@ -197,7 +205,14 @@ def build_scenario_states(
         e.p1_power_produced_kw: (0.0, _power_attrs("P1 Teruglevering", "kW")),
         e.ac_kantoor_climate: (
             "off",
-            {"friendly_name": "Airco Kantoor", "temperature": 20.0},
+            {
+                "friendly_name": "Airco Kantoor",
+                "temperature": 20.0,
+                "fan_mode": "low",
+                "fan_modes": ["auto", "quiet", "low", "medium", "high"],
+                "swing_mode": "normal",
+                "swing_modes": ["auto", "lowest", "normal"],
+            },
         ),
         e.ac_kantoor_power_w: (2.0, _power_attrs("Airco Kantoor Vermogen")),
         e.ac_kantoor_defrosting: ("off", {"friendly_name": "Airco Ontdooien"}),
@@ -209,6 +224,16 @@ def build_scenario_states(
     }
 
     # Optional hardware sensors if configured in local JSON.
+    if e.esphome_1e_status:
+        states[e.esphome_1e_status] = (
+            "on",
+            {"friendly_name": "Verdeler 1e Status"},
+        )
+    if e.esphome_2e_status:
+        states[e.esphome_2e_status] = (
+            "on",
+            {"friendly_name": "Verdeler 2e Status"},
+        )
     if e.desk_kantoor_power_w:
         states[e.desk_kantoor_power_w] = (
             15.0,
@@ -254,11 +279,21 @@ def build_scenario_states(
                 _hum_attrs(f"Luchtvochtigheid {room_key}"),
             )
 
-    # Apply scenario-specific overrides.
+    return states
+
+
+def _apply_scenario_overrides(
+    scenario: str,
+    states: dict[str, tuple[str | int | float, dict[str, Any]]],
+    entities: house_config.HouseEntityConfig,
+    room_sensors: Mapping[str, house_config.RoomSensorConfig],
+) -> None:
+    """Mutate baseline `states` in place with scenario-specific overrides."""
+    e = entities
     if scenario == "cv_heating":
         states[e.wp_z1_climate] = (
             "heat",
-            {"friendly_name": "WP Z1 Verwarming", "temperature": 2.0},
+            {"friendly_name": "WP Z1 Verwarming", "temperature": 28.0},
         )
         states[e.wp_operating_mode] = ("Heat+Tank", states[e.wp_operating_mode][1])
         states[e.wp_threeway_valve] = ("Room", states[e.wp_threeway_valve][1])
@@ -288,10 +323,11 @@ def build_scenario_states(
         # detects DHW via threeway_valve=='Tank' (not z1_temp).
         states[e.wp_z1_climate] = (
             "heat",
-            {"friendly_name": "WP Z1 Verwarming", "temperature": 0.0},
+            {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
         )
         states[e.wp_operating_mode] = ("Heat+Tank", states[e.wp_operating_mode][1])
         states[e.wp_threeway_valve] = ("Tank", states[e.wp_threeway_valve][1])
+        states[e.wp_force_dhw_switch] = ("on", states[e.wp_force_dhw_switch][1])
         states[e.wp_pump_flow] = (16.5, states[e.wp_pump_flow][1])
         states[e.wp_outlet_temp] = (58.0, states[e.wp_outlet_temp][1])
         states[e.wp_inlet_temp] = (51.0, states[e.wp_inlet_temp][1])
@@ -301,12 +337,13 @@ def build_scenario_states(
         states[e.buf_bot_temp] = (24.0, states[e.buf_bot_temp][1])
         states[e.dhw_top_temp] = (52.0, states[e.dhw_top_temp][1])
         states[e.dhw_bot_temp] = (46.0, states[e.dhw_bot_temp][1])
+        states[e.wp_dhw_temp_ntc] = (52.0, states[e.wp_dhw_temp_ntc][1])
         states[e.p1_power_consumed_kw] = (2.65, states[e.p1_power_consumed_kw][1])
 
     elif scenario == "defrost":
         states[e.wp_z1_climate] = (
             "heat",
-            {"friendly_name": "WP Z1 Verwarming", "temperature": 0.0},
+            {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
         )
         states[e.wp_threeway_valve] = ("Room", states[e.wp_threeway_valve][1])
         states[e.wp_defrosting] = ("on", states[e.wp_defrosting][1])
@@ -333,7 +370,7 @@ def build_scenario_states(
     elif scenario == "ac_kantoor_heat":
         states[e.ac_kantoor_climate] = (
             "heat",
-            {"friendly_name": "Airco Kantoor", "temperature": 21.0},
+            {**states[e.ac_kantoor_climate][1], "temperature": 21.0},
         )
         states[e.ac_kantoor_power_w] = (480.0, states[e.ac_kantoor_power_w][1])
         states[e.ac_kantoor_occupancy] = ("on", states[e.ac_kantoor_occupancy][1])
@@ -393,7 +430,7 @@ def build_scenario_states(
         )
         states[e.ac_kantoor_climate] = (
             "cool",
-            {"friendly_name": "Airco Kantoor", "temperature": 22.0},
+            {**states[e.ac_kantoor_climate][1], "temperature": 22.0},
         )
         states[e.ac_kantoor_power_w] = (650.0, states[e.ac_kantoor_power_w][1])
         states[e.screen_small_cover] = (
@@ -417,6 +454,31 @@ def build_scenario_states(
         )
         states[e.weather_entity] = ("unavailable", {"friendly_name": "Weer"})
 
+
+def build_scenario_states(
+    scenario: str,
+    entities: house_config.HouseEntityConfig,
+    room_sensors: Mapping[str, house_config.RoomSensorConfig],
+) -> dict[str, tuple[str | int | float, dict[str, Any]]]:
+    """Build a complete map of `entity_id -> (state, attributes)` for a scenario.
+
+    Args:
+        scenario: One of `SCENARIO_NAMES`.
+        entities: Resolved `HouseEntityConfig` entity mapping.
+        room_sensors: Resolved `ROOM_SENSORS` mapping.
+
+    Returns:
+        Dictionary mapping each HA `entity_id` to `(state_value, attributes)`.
+
+    Raises:
+        ValueError: If `scenario` is not recognized.
+    """
+    if scenario not in SCENARIO_NAMES:
+        raise ValueError(
+            f"Unknown scenario '{scenario}'. Valid: {', '.join(SCENARIO_NAMES)}"
+        )
+    states = _build_baseline_states(entities, room_sensors)
+    _apply_scenario_overrides(scenario, states, entities, room_sensors)
     return states
 
 

@@ -15,6 +15,22 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 type ZoneId = Literal["wk", "kt"]
 
+type CompiledZohRow = tuple[
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+]
+
 
 def _parse_finite_float(raw: Any) -> float | None:
     """Returns `float(raw)` if `raw` is a finite non-boolean number, else None."""
@@ -330,6 +346,108 @@ class LinearizedDiscreteModel:
 
 
 @dataclass(frozen=True, slots=True)
+class CompiledHorizonStepper:
+    """Pre-discretized zero-allocation ZOH horizon stepper compiled by Layer 1.
+
+    Encapsulates Layer-1 3x3 ZOH state-transition matrices and exogenous input
+    contributions across a fixed horizon so Layer-2 planners evaluate hundreds
+    of actuator schedules in pure float arithmetic without importing
+    `zoh_kalman.py` or hardcoding internal `B_d` column layouts.
+
+    Attributes:
+        n_steps: Number of compiled horizon steps.
+        dt_s: Uniform step duration in seconds.
+        params: Active immutable `ZoneParameters` for the compiled zone.
+        k_hx_eff_w_k: Effective gamma-calibrated pipe conductance [W/K].
+        gamma_surface: Clamped PVC floor-surface divider ratio [-].
+    """
+
+    n_steps: int
+    dt_s: float
+    params: ZoneParameters
+    k_hx_eff_w_k: float
+    gamma_surface: float
+    _rows: tuple[CompiledZohRow, ...] = field(repr=False)
+
+    def surface_temp(self, t_air: float, t_floor: float) -> float:
+        """Estimates top-of-PVC floor surface temperature [°C]."""
+        return t_air + self.gamma_surface * (t_floor - t_air)
+
+    def step(
+        self,
+        k: int,
+        t_air: float,
+        t_floor: float,
+        d_est: float,
+        q_fh_w: float,
+        q_ac_w: float = 0.0,
+    ) -> tuple[float, float, float]:
+        """Advances `[t_air, t_floor, d_est]` by one compiled ZOH step `k`."""
+        (
+            a00,
+            a01,
+            a02,
+            a10,
+            a11,
+            a12,
+            a22,
+            b0_qfh,
+            b1_qfh,
+            b0_qac,
+            b1_qac,
+            ex_air,
+            ex_fl,
+        ) = self._rows[k]
+        return (
+            a00 * t_air
+            + a01 * t_floor
+            + a02 * d_est
+            + b0_qfh * q_fh_w
+            + b0_qac * q_ac_w
+            + ex_air,
+            a10 * t_air
+            + a11 * t_floor
+            + a12 * d_est
+            + b1_qfh * q_fh_w
+            + b1_qac * q_ac_w
+            + ex_fl,
+            a22 * d_est,
+        )
+
+    def rollout_passive(
+        self,
+        initial_state: ThermalState,
+    ) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+        """Runs a passive (`q_fh_w=0, q_ac_w=0`) rollout over all steps.
+
+        Args:
+            initial_state: Starting `ThermalState` `[T_air, T_floor, d_est]`.
+
+        Returns:
+            Tuple `(t_air_c, t_floor_c, d_est_w)` of equal-length `n_steps`
+            tuples containing end-of-slot states.
+        """
+        t_air = float(initial_state.t_air_c)
+        t_floor = float(initial_state.t_floor_c)
+        d_est = float(initial_state.d_est_w)
+        air_out: list[float] = []
+        fl_out: list[float] = []
+        d_out: list[float] = []
+        for row in self._rows:
+            a00, a01, a02, a10, a11, a12, a22, _, _, _, _, ex_air, ex_fl = row
+            t_air_n = a00 * t_air + a01 * t_floor + a02 * d_est + ex_air
+            t_floor_n = a10 * t_air + a11 * t_floor + a12 * d_est + ex_fl
+            d_est_n = a22 * d_est
+            air_out.append(t_air_n)
+            fl_out.append(t_floor_n)
+            d_out.append(d_est_n)
+            t_air = t_air_n
+            t_floor = t_floor_n
+            d_est = d_est_n
+        return tuple(air_out), tuple(fl_out), tuple(d_out)
+
+
+@dataclass(frozen=True, slots=True)
 class RegimeHindcastMetrics:
     """Open-loop hindcast metrics for a single physical regime."""
 
@@ -398,6 +516,45 @@ class ThermalTwinProtocol(Protocol):
         """Active calibrated heat-pump `CopParameters`."""
         ...
 
+    @property
+    def buffer_offsets(self) -> BufferSensorOffsets:
+        """Active calibrated 1-Wire buffer tank sensor offsets [°C]."""
+        ...
+
+    @property
+    def param_epoch(self) -> int:
+        """Monotonic counter incremented on every parameter mutation."""
+        ...
+
+    @property
+    def latitude_deg(self) -> float:
+        """Site latitude in degrees North."""
+        ...
+
+    @property
+    def longitude_deg(self) -> float:
+        """Site longitude in degrees East."""
+        ...
+
+    @property
+    def pv_peak_kwp(self) -> float:
+        """Configured PV reference peak capacity [kWp]."""
+        ...
+
+    @property
+    def pv_tilt_deg(self) -> float:
+        """Configured PV roof tilt angle [deg]."""
+        ...
+
+    @property
+    def pv_azimuth_deg(self) -> float:
+        """Configured PV roof azimuth angle [deg] (180 = South)."""
+        ...
+
+    def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
+        """Returns read-only view of 1st-floor interfloor `(temp_c, ts_utc)` cache."""
+        ...
+
     def get_zone_snapshot(self, zone: ZoneId) -> ZoneSnapshot:
         """Returns the latest O(1) immutable `ZoneSnapshot` for `zone`."""
         ...
@@ -423,6 +580,15 @@ class ThermalTwinProtocol(Protocol):
         dt_s: float = 300.0,
     ) -> list[SimulationStepResult]:
         """Runs a side-effect-free multi-step ZOH rollout over `exog_forecast`."""
+        ...
+
+    def compile_horizon_stepper(
+        self,
+        zone: ZoneId,
+        exog_forecast: Sequence[ExogenousStepInput],
+        dt_s: float = 900.0,
+    ) -> CompiledHorizonStepper:
+        """Compiles a zero-allocation ZOH stepper over `exog_forecast`."""
         ...
 
     def estimate_coast_duration(
@@ -451,10 +617,21 @@ class ThermalTwinProtocol(Protocol):
         """Estimates preheat lead time to reach `target_temp_c`."""
         ...
 
+    def tcap_min_thermal_power_w(
+        self,
+        t_out_c: float,
+        t_sup_c: float,
+    ) -> float:
+        """Estimates steady 19-20 Hz minimum thermal output [W] of the T-CAP."""
+        ...
+
     def estimate_total_sink_capacity_w(
         self,
         t_supply_sec_c: float,
         open_zones: Sequence[str] | Mapping[str, float],
+        v_prim_l_min: float | None = None,
+        *,
+        apply_regime2_mixing: bool | None = None,
     ) -> float:
         """Estimates total secondary floor heat uptake [W] across `open_zones`."""
         ...
@@ -468,6 +645,15 @@ class ThermalTwinProtocol(Protocol):
         """Predicts calibrated space-heating COP for `(t_out_c, t_sup_c, rh)`."""
         ...
 
+    def predict_cop_cv_grid(
+        self,
+        t_out_c: float,
+        rh_out_pct: float,
+        t_sup_values: Sequence[float],
+    ) -> tuple[float, ...]:
+        """Predicts calibrated space-heating COP across `t_sup_values`."""
+        ...
+
     def predict_cop_dhw(
         self,
         t_out_c: float,
@@ -478,6 +664,26 @@ class ThermalTwinProtocol(Protocol):
         """Predicts calibrated 2-stage DHW COP across `[start_c -> target_c]`."""
         ...
 
+    def get_unmodeled_floor_proxies(self) -> dict[str, float]:
+        """Returns defensive copy of 1-node slab proxies [°C] for 8 groups."""
+        ...
+
+    def get_flow_rates_l_min(self) -> dict[str, float]:
+        """Returns defensive copy of active rotameter flow rates [L/min]."""
+        ...
+
+    def effective_k_hx_by_group_w_k(self) -> Mapping[str, float]:
+        """Returns gamma-calibrated effective pipe conductances [W/K]."""
+        ...
+
+    def zone_flow_l_min(self, zone_key: str) -> float:
+        """Returns total secondary manifold flow [L/min] for `zone_key`."""
+        ...
+
+    def capture_planning_snapshot(self) -> TwinPlanningSnapshot:
+        """Captures a frozen, thread-safe read-only planning snapshot."""
+        ...
+
     def export_solver_model(
         self,
         zone: ZoneId,
@@ -485,3 +691,14 @@ class ThermalTwinProtocol(Protocol):
     ) -> LinearizedDiscreteModel:
         """Exports linearized 2x2 ZOH matrices for external MILP/MPC solvers."""
         ...
+
+
+@runtime_checkable
+class TwinPlanningSnapshot(ThermalTwinProtocol, Protocol):
+    """Frozen, thread-safe read-only `ThermalTwinProtocol` planning snapshot.
+
+    The concrete immutable dataclass implementation lives in `domain/engine.py`
+    (`DigitalTwinEngine.capture_planning_snapshot()`), allowing Layer-2 modules
+    to type against `contracts.TwinPlanningSnapshot` without importing
+    `domain/engine.py`.
+    """

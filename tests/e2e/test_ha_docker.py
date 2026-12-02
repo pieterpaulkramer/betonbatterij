@@ -27,11 +27,11 @@ from tests.e2e import conftest  # noqa: E402
 
 
 @pytest.mark.e2e
-def test_all_18_entities_registered_and_valid(
+def test_all_49_entities_registered_and_valid(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,
 ) -> None:
-    """All 13 sensors, 1 switch, and 4 buttons register with valid units."""
+    """All 49 entities (18 L1 + 31 L2a across 8 platforms) register cleanly."""
     assert betonbatterij_entry_id
     e2e_smoke_test._verify_entities(ha_client_session)
 
@@ -41,7 +41,7 @@ def test_options_flow_validation_and_update(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,
 ) -> None:
-    """OptionsFlow rejects out-of-range flow rates and persists valid edits."""
+    """4-menu OptionsFlow validates bounds and merges submenus cleanly."""
     e2e_smoke_test._verify_options_flow(ha_client_session, betonbatterij_entry_id)
 
 
@@ -57,11 +57,21 @@ def test_auto_calibrate_switch_and_action_buttons(
 
 
 @pytest.mark.e2e
+def test_layer2a_controls_overrides_and_active_control(
+    ha_client_session: ha_client.LocalHomeAssistantClient,
+    betonbatterij_entry_id: str,
+) -> None:
+    """Layer 2a Active Control, climate overrides, reset, select & slider work."""
+    del betonbatterij_entry_id  # Ensures integration is loaded first.
+    e2e_smoke_test._verify_layer2a_controls(ha_client_session)
+
+
+@pytest.mark.e2e
 def test_diagnostics_payload_structure(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,
 ) -> None:
-    """Diagnostics endpoint returns complete, redacted integration state."""
+    """Diagnostics endpoint returns complete, redacted L1 + L2a state."""
     e2e_smoke_test._verify_diagnostics(ha_client_session, betonbatterij_entry_id)
 
 
@@ -82,7 +92,7 @@ def test_config_entry_reload_and_storage_persistence(
     betonbatterij_entry_id: str,
     ha_env: conftest.DockerHAEnv,
 ) -> None:
-    """In-place reload flushes `.storage/betonbatterij.state` and recovers."""
+    """In-place reload flushes L1 state & L2a runtime_state stores cleanly."""
     e2e_smoke_test._verify_reload_and_storage(
         ha_client_session, betonbatterij_entry_id, ha_env.config_dir
     )

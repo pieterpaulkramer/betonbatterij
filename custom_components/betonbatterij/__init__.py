@@ -1,22 +1,37 @@
-"""BetonBatterij Home Assistant Custom Integration (Layer 1 Digital Twin).
+"""BetonBatterij Home Assistant Custom Integration (Layer 1 + Layer 2a).
 
-Runtime `homeassistant.*` imports are guarded so offline `pytest` suites can
-import `custom_components.betonbatterij.domain.*` and `ha_bridge.*` directly on
-machines without Home Assistant installed.
+Runtime `homeassistant.*` imports are guarded strictly on `ModuleNotFoundError`
+so offline pure-Python `domain/` imports succeed without Home Assistant while
+real Home Assistant Core setups fail loudly on any renamed API symbol.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from .const import DOMAIN, VERSION
-from .ha_bridge._ha_compat import callback
+from .const import DOMAIN
+from .const import PLATFORMS as _CONST_PLATFORMS
+
+try:
+    from .device_info import (
+        async_register_hub_device,
+        build_device_info,
+        build_dhw_device_info,
+        build_hub_device_info,
+        build_zone_device_info,
+        canonical_zone_key,
+    )
+except ModuleNotFoundError as _err:
+    if _err.name != "homeassistant" and not str(_err.name or "").startswith(
+        "homeassistant."
+    ):
+        raise
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.const import Platform
     from homeassistant.core import HomeAssistant
-    from homeassistant.helpers.device_registry import DeviceInfo
 
     from .domain.engine import DigitalTwinEngine
     from .ha_bridge.coordinator import BetonBatterijCoordinator
@@ -26,46 +41,36 @@ else:
     type BetonBatterijConfigEntry = Any
 
 try:
+    from homeassistant.core import callback
+except ModuleNotFoundError:
+
+    def callback[F: Callable[..., Any]](func: F) -> F:
+        """No-op decorator when importing pure-Python domain modules offline."""
+        return func
+
+
+try:
     from homeassistant.const import Platform as _HAPlatform
 
-    PLATFORMS: list[Platform] = [
-        _HAPlatform.SENSOR,
-        _HAPlatform.SWITCH,
-        _HAPlatform.BUTTON,
-    ]
+    PLATFORMS: tuple[Platform, ...] = tuple(
+        _HAPlatform(platform_name) for platform_name in _CONST_PLATFORMS
+    )
 except ModuleNotFoundError:
-    PLATFORMS = ["sensor", "switch", "button"]
+    PLATFORMS = _CONST_PLATFORMS
 
-
-def build_device_info(entry_id: str) -> DeviceInfo:
-    """Build the shared Home Assistant `DeviceInfo` for BetonBatterij.
-
-    Args:
-        entry_id: Active `ConfigEntry.entry_id`.
-
-    Returns:
-        `DeviceInfo` dictionary grouping all Layer 1 entities under one device.
-    """
-    try:
-        from homeassistant.helpers.device_registry import (
-            DeviceInfo as HADeviceInfo,
-        )
-
-        return HADeviceInfo(
-            identifiers={(DOMAIN, entry_id)},
-            name="BetonBatterij",
-            manufacturer="BetonBatterij",
-            model="Laag 1 Digital Twin (2R2C + ZOH Kalman)",
-            sw_version=VERSION,
-        )
-    except ModuleNotFoundError:
-        return {
-            "identifiers": {(DOMAIN, entry_id)},
-            "name": "BetonBatterij",
-            "manufacturer": "BetonBatterij",
-            "model": "Laag 1 Digital Twin (2R2C + ZOH Kalman)",
-            "sw_version": VERSION,
-        }
+__all__ = [
+    "PLATFORMS",
+    "BetonBatterijConfigEntry",
+    "async_get_engine",
+    "async_register_hub_device",
+    "async_setup_entry",
+    "async_unload_entry",
+    "build_device_info",
+    "build_dhw_device_info",
+    "build_hub_device_info",
+    "build_zone_device_info",
+    "canonical_zone_key",
+]
 
 
 @callback
@@ -85,23 +90,21 @@ def async_get_engine(hass: HomeAssistant) -> DigitalTwinEngine | None:
 async def async_setup_entry(
     hass: HomeAssistant, entry: BetonBatterijConfigEntry
 ) -> bool:
-    """Set up BetonBatterij Layer 1 Digital Twin from a config entry."""
+    """Set up BetonBatterij Layer 1 + Layer 2a from a config entry."""
     from .ha_bridge.coordinator import BetonBatterijCoordinator
-    from .ha_bridge.row_utils import extract_flow_rates_from_entry
 
     coordinator = BetonBatterijCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
+    await async_register_hub_device(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def _async_update_options(
         hass_instance: HomeAssistant, updated_entry: BetonBatterijConfigEntry
     ) -> None:
-        del hass_instance  # Unused.
-        await coordinator.async_update_flow_rates(
-            extract_flow_rates_from_entry(updated_entry)
-        )
+        del hass_instance
+        await coordinator.async_reload_options(updated_entry.options)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
     return True

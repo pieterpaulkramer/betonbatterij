@@ -586,13 +586,22 @@ class PreprocessedHistory:
     final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
 
 
-def _is_legacy_lts_hour_abc_ok(
+def _is_aligned_hourly_grid(ts_seq: Sequence[float | int], k0: int) -> bool:
+    """Returns True if `ts_seq[k0 : k0 + 13]` starts on an hour at 300s spacing."""
+    if int(ts_seq[k0]) % 3600 != 0:
+        return False
+    return all(
+        int(ts_seq[k0 + j]) - int(ts_seq[k0 + j - 1]) == 300 for j in range(1, 13)
+    )
+
+
+def _window_passes_legacy_lts_abc(
     k0: int,
     flags_seq: Sequence[float | int] | None,
     wea_seq: Sequence[float | int] | None,
     valve_seqs: Sequence[Sequence[float | int]],
 ) -> bool:
-    """Checks legacy LTS structural criteria (A/B/C) across `[k0, k0 + 12]`."""
+    """Checks legacy v0.1.0 LTS flag, weather-NaN, and zero-valve criteria."""
     if flags_seq is not None:
         for m in range(k0, k0 + 13):
             if (
@@ -619,11 +628,8 @@ def _is_legacy_lts_hour_abc_ok(
     return True
 
 
-def _is_series_linear_on_hour(
-    yseq: Sequence[float | int],
-    k0: int,
-) -> bool:
-    """Returns True if `yseq[k0 : k0 + 13]` is finite and linearly interpolated."""
+def _is_series_linear_13(yseq: Sequence[float | int], k0: int) -> bool:
+    """Checks whether 13 consecutive points in `yseq` are finite and linear."""
     vals_13 = [0.0] * 13
     for j in range(13):
         vj_raw = yseq[k0 + j]
@@ -641,11 +647,11 @@ def _is_series_linear_on_hour(
     return True
 
 
-def _check_legacy_lts_hour_linearity(
+def _classify_legacy_lts_linearity(
     k0: int,
     indep_seqs: Sequence[Sequence[float | int]],
 ) -> tuple[int, bool]:
-    """Counts changing channels and checks linearity across `[k0, k0 + 12]`."""
+    """Counts changing independent channels and verifies linear interpolation."""
     n_changing = 0
     for yseq in indep_seqs:
         if k0 + 12 >= len(yseq):
@@ -660,50 +666,16 @@ def _check_legacy_lts_hour_linearity(
             continue
         if abs(y12 - y0) > 1e-3:
             n_changing += 1
-            if not _is_series_linear_on_hour(yseq, k0):
+            if not _is_series_linear_13(yseq, k0):
                 return n_changing, False
     return n_changing, True
 
 
-def _mark_legacy_lts_hours(
-    columns: Mapping[str, Sequence[float | int]],
-    ts_seq: Sequence[float | int],
-    flags_seq: Sequence[float | int] | None,
-    is_lts_row: list[bool],
-) -> None:
-    """Marks legacy `v0.1.0` hourly-interpolated LTS rows in `is_lts_row`."""
-    n = len(is_lts_row)
-    wea_seq = columns.get("t_out_weather_c")
-    valve_seqs = [columns[c] for c in _LEGACY_LTS_UPSTAIRS_VALVE_COLS if c in columns]
-    indep_seqs: list[Sequence[float | int]] = []
-    for ch_name in _LEGACY_LTS_INDEP_CHANNELS:
-        if ch_name in columns:
-            indep_seqs.append(columns[ch_name])
-        elif ch_name == "t_air_kantoor_c" and "t_air_kt_c" in columns:
-            indep_seqs.append(columns["t_air_kt_c"])
-
-    detected_k0: set[int] = set()
-    flat_candidate_k0: set[int] = set()
-
-    for k0 in range(n - 12):
-        ts0 = int(ts_seq[k0])
-        if ts0 % 3600 != 0:
-            continue
-        if any(
-            int(ts_seq[k0 + j]) - int(ts_seq[k0 + j - 1]) != 300 for j in range(1, 13)
-        ):
-            continue
-        if not _is_legacy_lts_hour_abc_ok(k0, flags_seq, wea_seq, valve_seqs):
-            continue
-
-        n_changing, all_changing_linear = _check_legacy_lts_hour_linearity(
-            k0, indep_seqs
-        )
-        if n_changing >= 2 and all_changing_linear:
-            detected_k0.add(k0)
-        elif all_changing_linear:
-            flat_candidate_k0.add(k0)
-
+def _bridge_flat_lts_windows(
+    detected_k0: set[int],
+    flat_candidate_k0: set[int],
+) -> set[int]:
+    """Bridges flat candidate runs bounded on both ends by detected LTS hours."""
     bridged_k0: set[int] = set()
     visited_flat: set[int] = set()
     for k0 in sorted(flat_candidate_k0):
@@ -717,18 +689,61 @@ def _mark_legacy_lts_hours(
             cur += 12
         if (k0 - 12) in detected_k0 and cur in detected_k0:
             bridged_k0.update(run)
+    return bridged_k0
 
+
+def _mark_legacy_v010_lts_rows(
+    columns: Mapping[str, Sequence[float | int]],
+    n: int,
+    is_lts_row: list[bool],
+) -> None:
+    """Marks legacy v0.1.0 hourly-interpolated LTS backfill windows in place."""
+    ts_seq = columns.get("ts_utc")
+    if ts_seq is None or n < 13:
+        return
+    flags_seq = columns.get("flags")
+    wea_seq = columns.get("t_out_weather_c")
+    valve_seqs = [columns[c] for c in _LEGACY_LTS_UPSTAIRS_VALVE_COLS if c in columns]
+    indep_seqs: list[Sequence[float | int]] = []
+    for ch_name in _LEGACY_LTS_INDEP_CHANNELS:
+        if ch_name in columns:
+            indep_seqs.append(columns[ch_name])
+        elif ch_name == "t_air_kantoor_c" and "t_air_kt_c" in columns:
+            indep_seqs.append(columns["t_air_kt_c"])
+
+    detected_k0: set[int] = set()
+    flat_candidate_k0: set[int] = set()
+    for k0 in range(n - 12):
+        if not _is_aligned_hourly_grid(ts_seq, k0):
+            continue
+        if not _window_passes_legacy_lts_abc(k0, flags_seq, wea_seq, valve_seqs):
+            continue
+        n_changing, all_changing_linear = _classify_legacy_lts_linearity(k0, indep_seqs)
+        if n_changing >= 2 and all_changing_linear:
+            detected_k0.add(k0)
+        elif all_changing_linear:
+            flat_candidate_k0.add(k0)
+
+    bridged_k0 = _bridge_flat_lts_windows(detected_k0, flat_candidate_k0)
     for k0 in detected_k0 | bridged_k0:
         for m in range(k0, k0 + 13):
             is_lts_row[m] = True
 
 
-def _detect_missing_prim_rows(
+def _is_finite_entry(seq: Sequence[float | int] | None, k: int) -> bool:
+    """Returns True when `seq[k]` exists, is not None, and is finite."""
+    if seq is None or k >= len(seq):
+        return False
+    val = seq[k]
+    return val is not None and math.isfinite(float(val))
+
+
+def _detect_missing_prim_th_rows(
     columns: Mapping[str, Sequence[float | int]],
+    n: int,
     is_lts_row: Sequence[bool],
 ) -> list[bool]:
-    """Detects rows missing primary thermal power or valid WP flow/return temps."""
-    n = len(is_lts_row)
+    """Returns per-row mask where primary thermal power or WP temps are missing."""
     p_prim_seq = columns.get("p_prim_th_w")
     has_both_wp_temps = ("t_wp_out_c" in columns) and ("t_wp_in_c" in columns)
     wp_out_seq = columns.get("t_wp_out_c") if has_both_wp_temps else None
@@ -736,26 +751,18 @@ def _detect_missing_prim_rows(
 
     missing_prim_th: list[bool] = [False] * n
     for k in range(n):
-        if is_lts_row[k] or p_prim_seq is None or k >= len(p_prim_seq):
+        if is_lts_row[k] or not _is_finite_entry(p_prim_seq, k):
             missing_prim_th[k] = True
             continue
-        pv = p_prim_seq[k]
-        if pv is None or not math.isfinite(float(pv)):
+        if (
+            wp_out_seq is not None
+            and wp_in_seq is not None
+            and (
+                not _is_finite_entry(wp_out_seq, k)
+                or not _is_finite_entry(wp_in_seq, k)
+            )
+        ):
             missing_prim_th[k] = True
-            continue
-        if wp_out_seq is not None and wp_in_seq is not None:
-            if k >= len(wp_out_seq) or k >= len(wp_in_seq):
-                missing_prim_th[k] = True
-                continue
-            vo = wp_out_seq[k]
-            vi = wp_in_seq[k]
-            if (
-                vo is None
-                or vi is None
-                or not math.isfinite(float(vo))
-                or not math.isfinite(float(vi))
-            ):
-                missing_prim_th[k] = True
     return missing_prim_th
 
 
@@ -788,11 +795,8 @@ def detect_lts_and_missing_prim_rows(
             if fv is not None and (int(fv) & const.FLAG_LTS_BACKFILL) != 0:
                 is_lts_row[k] = True
 
-    ts_seq = columns.get("ts_utc")
-    if ts_seq is not None and n >= 13:
-        _mark_legacy_lts_hours(columns, ts_seq, flags_seq, is_lts_row)
-
-    missing_prim_th = _detect_missing_prim_rows(columns, is_lts_row)
+    _mark_legacy_v010_lts_rows(columns, n, is_lts_row)
+    missing_prim_th = _detect_missing_prim_th_rows(columns, n, is_lts_row)
     return is_lts_row, missing_prim_th
 
 
@@ -1161,7 +1165,7 @@ def preprocess_history_columns(
     buf_bot_off = buffer_offsets.buf_bot_offset_c
     baseload_wk = priors.BASELOAD_WK_W
     ac_cool_modes = (int(const.AC_MODE_COOL), int(const.AC_MODE_DRY))
-    cool_flags_mask = const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT
+    cool_flags_mask = const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT | const.FLAG_SUMMER
 
     room_temps: dict[str, float | None] = {
         "wk": 19.5,

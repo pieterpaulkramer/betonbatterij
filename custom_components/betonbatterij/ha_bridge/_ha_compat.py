@@ -1,218 +1,119 @@
-"""Internal Home Assistant compatibility shims for offline unit testing.
+"""Direct Home Assistant Core re-exports for `ha_bridge/` and platforms.
 
-Centralizes guarded `homeassistant.*` imports and lightweight offline fallback
-stubs used by `coordinator.py`, `persistence.py`, `sensor.py`, and `__init__.py`
-so pure-Python `pytest` suites run without Home Assistant Core installed.
+Zero fake in-memory stubs and zero `except ImportError` fallbacks (Fix P0-9):
+production Home Assistant Core imports real `homeassistant.*` unconditionally;
+offline `pytest` runs inject test stubs via `tests/conftest.py` before collection.
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable
-from datetime import UTC, datetime
-from typing import Any
-
-try:
-    from homeassistant.config_entries import ConfigEntry
-    from homeassistant.const import (
-        EVENT_HOMEASSISTANT_STOP,
-        EntityCategory,
-        UnitOfPower,
-        UnitOfTemperature,
-    )
-    from homeassistant.core import Event, HomeAssistant, State, callback
-    from homeassistant.helpers.event import (
-        async_track_state_change_event,
-        async_track_time_change,
-        async_track_utc_time_change,
-    )
-    from homeassistant.helpers.storage import Store
-    from homeassistant.helpers.update_coordinator import (
-        CoordinatorEntity,
-        DataUpdateCoordinator,
-    )
-    from homeassistant.util import dt as dt_util
-
-    HA_AVAILABLE: bool = True
-except ModuleNotFoundError:  # Offline pytest fallback stubs.
-    HA_AVAILABLE = False
-    ConfigEntry = Any
-    Event = Any
-    HomeAssistant = Any
-    State = Any
-    EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
-
-    class _CoreEnumStub:
-        """Offline enum fallback matching Home Assistant Core string values."""
-
-        DIAGNOSTIC = "diagnostic"
-        CONFIG = "config"
-        CELSIUS = "°C"
-        WATT = "W"
-
-    EntityCategory = _CoreEnumStub
-    UnitOfTemperature = _CoreEnumStub
-    UnitOfPower = _CoreEnumStub
-
-    def callback(
-        func: Callable[..., Any],
-    ) -> Callable[..., Any]:
-        """No-op decorator stub for Home Assistant `@callback`."""
-        return func
-
-    def async_track_state_change_event(*args: Any, **kwargs: Any) -> Callable[[], None]:
-        """No-op state-change listener stub."""
-        del args, kwargs  # Unused.
-        return lambda: None
-
-    def async_track_time_change(*args: Any, **kwargs: Any) -> Callable[[], None]:
-        """No-op local time-change listener stub."""
-        del args, kwargs  # Unused.
-        return lambda: None
-
-    def async_track_utc_time_change(*args: Any, **kwargs: Any) -> Callable[[], None]:
-        """No-op UTC time-change listener stub."""
-        del args, kwargs  # Unused.
-        return lambda: None
-
-    class Store:  # type: ignore[no-redef]
-        """In-memory stub mirroring `homeassistant.helpers.storage.Store`."""
-
-        def __class_getitem__(cls, item: Any) -> type:
-            del item  # Unused.
-            return cls
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args, kwargs  # Unused.
-            self.saved_data: Any = None
-
-        async def async_load(self) -> Any:
-            return self.saved_data
-
-        async def async_save(self, data: Any) -> None:
-            self.saved_data = data
-
-    class CoordinatorEntity:  # type: ignore[no-redef]
-        """Minimal offline stub for `CoordinatorEntity`."""
-
-        def __class_getitem__(cls, item: Any) -> type:
-            del item  # Unused.
-            return cls
-
-        def __init__(self, coordinator: Any) -> None:
-            self.coordinator = coordinator
-
-        @property
-        def available(self) -> bool:
-            return True
-
-        async def async_added_to_hass(self) -> None:
-            return None
-
-    class DataUpdateCoordinator:  # type: ignore[no-redef]
-        """Minimal offline stub for `DataUpdateCoordinator`."""
-
-        def __class_getitem__(cls, item: Any) -> type:
-            del item  # Unused.
-            return cls
-
-        def __init__(
-            self,
-            hass: Any,
-            logger: logging.Logger,
-            *,
-            name: str,
-            config_entry: Any = None,
-            update_interval: Any = None,
-            always_update: bool = True,
-        ) -> None:
-            del update_interval, always_update  # Unused.
-            self.hass = hass
-            self.logger = logger
-            self.name = name
-            self.config_entry = config_entry
-            self.data: Any = None
-
-        def async_set_updated_data(self, data: Any) -> None:
-            self.data = data
-
-    class _DtUtilStub:
-        """Minimal offline stub for `homeassistant.util.dt`."""
-
-        @staticmethod
-        def utcnow() -> datetime:
-            return datetime.now(UTC)
-
-        @staticmethod
-        def as_local(dt_val: datetime) -> datetime:
-            return dt_val
-
-    dt_util = _DtUtilStub()
-
-
-try:
-    from homeassistant.components.sensor import (
-        SensorDeviceClass,
-        SensorEntity,
-        SensorStateClass,
-    )
-
-    try:
-        from homeassistant.helpers.entity_platform import (
-            AddConfigEntryEntitiesCallback,
-        )
-    except ImportError:
-        from homeassistant.helpers.entity_platform import (
-            AddEntitiesCallback as AddConfigEntryEntitiesCallback,
-        )
-except ModuleNotFoundError:  # Offline pytest fallback stubs.
-    AddConfigEntryEntitiesCallback = Any
-
-    class _SensorEnumStub:
-        """Offline enum fallback matching Home Assistant sensor constants."""
-
-        TEMPERATURE = "temperature"
-        POWER = "power"
-        MEASUREMENT = "measurement"
-
-    SensorDeviceClass = _SensorEnumStub
-    SensorStateClass = _SensorEnumStub
-
-    class SensorEntity:  # type: ignore[no-redef]
-        """Minimal offline stub for `SensorEntity`."""
-
-        entity_id: str | None = None
-        _attr_native_value: Any = None
-        _attr_extra_state_attributes: dict[str, Any] | None = None
-
-        @property
-        def native_value(self) -> Any:
-            return self._attr_native_value
-
-        def async_write_ha_state(self) -> None:
-            return None
-
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
+from homeassistant.components.button import (
+    ButtonDeviceClass,
+    ButtonEntity,
+    ButtonEntityDescription,
+)
+from homeassistant.components.climate import (
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.components.datetime import DateTimeEntity
+from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.select import SelectEntity
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfPower,
+    UnitOfTemperature,
+    UnitOfTime,
+)
+from homeassistant.core import Context, Event, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry, issue_registry
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_change,
+    async_track_time_interval,
+    async_track_utc_time_change,
+)
+from homeassistant.helpers.issue_registry import (
+    IssueSeverity,
+    async_create_issue,
+    async_delete_issue,
+)
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+)
+from homeassistant.util import dt as dt_util
 
 __all__ = [
     "EVENT_HOMEASSISTANT_STOP",
-    "HA_AVAILABLE",
+    "PERCENTAGE",
     "AddConfigEntryEntitiesCallback",
+    "BinarySensorDeviceClass",
+    "BinarySensorEntity",
+    "ButtonDeviceClass",
+    "ButtonEntity",
+    "ButtonEntityDescription",
+    "ClimateEntity",
+    "ClimateEntityFeature",
     "ConfigEntry",
+    "Context",
     "CoordinatorEntity",
     "DataUpdateCoordinator",
+    "DateTimeEntity",
+    "DeviceInfo",
     "EntityCategory",
     "Event",
+    "HVACAction",
+    "HVACMode",
     "HomeAssistant",
+    "HomeAssistantError",
+    "IssueSeverity",
+    "NumberEntity",
+    "NumberMode",
+    "RestoreEntity",
+    "SelectEntity",
     "SensorDeviceClass",
     "SensorEntity",
+    "SensorEntityDescription",
     "SensorStateClass",
+    "ServiceValidationError",
     "State",
     "Store",
+    "SwitchEntity",
     "UnitOfPower",
     "UnitOfTemperature",
+    "UnitOfTime",
+    "async_call_later",
+    "async_create_issue",
+    "async_delete_issue",
     "async_track_state_change_event",
     "async_track_time_change",
+    "async_track_time_interval",
     "async_track_utc_time_change",
     "callback",
+    "device_registry",
     "dt_util",
+    "issue_registry",
 ]

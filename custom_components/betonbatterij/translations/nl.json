@@ -2,8 +2,8 @@
   "config": {
     "step": {
       "user": {
-        "title": "BetonBatterij — Laag 1 Shadow Mode",
-        "description": "Installeer de BetonBatterij Laag 1 Digital Twin (2R2C betonvloer-toestandschatter, sub-5-minuten ZOH-accumulator en 90-dagen ringbuffer). De rotameter-debieten worden vooringevuld met de standaardwaarden en zijn op elk moment aan te passen via Configureren."
+        "title": "BetonBatterij",
+        "description": "Installeer de BetonBatterij Digital Twin en EPEX-verwarmingsregelaar (2R2C betonvloer-toestandschatter, 15-minuten EPEX-planner, 9-zone arbiter, met Actieve sturing standaard veilig uitgeschakeld). De rotameter-debieten worden vooringevuld met standaardwaarden en zijn op elk moment aan te passen via Configureren."
       }
     },
     "abort": {
@@ -13,8 +13,50 @@
   "options": {
     "step": {
       "init": {
-        "title": "Verdeler rotameter-debieten",
-        "description": "Vul de afgelezen rotameter-debieten (0,1–25,0 L/min) in voor alle 10 hydraulische vloerverwarmingsgroepen.",
+        "title": "BetonBatterij instellingen",
+        "description": "Kies een categorie om te wijzigen. Het opslaan van één submenu behoudt alle instellingen uit de overige submenu's.",
+        "menu_options": {
+          "zones": "Kamers en schema's",
+          "hydraulics": "Hydrauliek en rotameter-debieten",
+          "comfort_and_seasons": "Comfort en seizoen",
+          "hardware_limits": "Hardware-limieten en warmtapwater"
+        }
+      },
+      "zones": {
+        "title": "Kies een kamer",
+        "description": "Selecteer één van de 9 verwarmingszones om doeltemperaturen, schemakoppeling en voorverwarming in te stellen.",
+        "data": {
+          "zone_key": "Kamer"
+        },
+        "data_description": {
+          "zone_key": "Kies de verwarmingszone die je wilt aanpassen."
+        }
+      },
+      "zone_edit": {
+        "title": "Kamerinstellingen",
+        "description": "Stel comfort-, inactieve- en afwezig-doeltemperaturen, optionele schemakoppeling en voorloopparameters in voor {zone_name}.",
+        "data": {
+          "comfort_temp_c": "Comforttemperatuur (°C)",
+          "inactive_temp_c": "Inactieve temperatuur (°C)",
+          "away_temp_c": "Afwezig-temperatuur (°C)",
+          "schedule_entity_id": "Schema-entiteit",
+          "use_workday": "Volg werkdag-sensor",
+          "bathroom_bonus_enabled": "Badkamer-meelift toestaan",
+          "preheat_rate_c_per_h": "Opwarmsnelheid voorloop (°C/u)"
+        },
+        "data_description": {
+          "comfort_temp_c": "Gewenste kamertemperatuur tijdens actieve comforturen (15,0–24,0 °C).",
+          "inactive_temp_c": "Verlaagde temperatuur buiten actieve schemablokken (15,0–22,0 °C).",
+          "away_temp_c": "Doeltemperatuur in systeemmodus Afwezig (15,0–19,0 °C).",
+          "schedule_entity_id": "Optionele Home Assistant schedule.*-entiteit voor actieve blokken. Laat leeg voor vast comfort.",
+          "use_workday": "Sla geplande comfortblokken over op vrije dagen en feestdagen.",
+          "bathroom_bonus_enabled": "Sta extra voorverwarmen toe wanneer de warmtepomp toch al draait voor ruimteverwarming.",
+          "preheat_rate_c_per_h": "Verwachte opwarmsnelheid voor voorlooptijd van ongemodelleerde vloerkamers (0,1–3,0 °C/u)."
+        }
+      },
+      "hydraulics": {
+        "title": "Hydrauliek en rotameter-debieten",
+        "description": "Vul de afgelezen rotameter-debieten op de verdeler in (0,1–25,0 L/min).",
         "data": {
           "flow_wk_l_min": "Begane grond — Woonkamer",
           "flow_gang_l_min": "Begane grond — Gang",
@@ -39,54 +81,152 @@
           "flow_badkamer_boven_l_min": "Afgelezen rotameter-debiet op de verdeler in L/min (0,1–25,0).",
           "flow_logeerkamer_l_min": "Afgelezen rotameter-debiet op de verdeler in L/min (0,1–25,0)."
         }
+      },
+      "comfort_and_seasons": {
+        "title": "Comfort en seizoen",
+        "description": "Stel de bovenkamer-drempels en automatische 72u Zomerstand-hysterese in.",
+        "data": {
+          "bathroom_bonus_delta_c": "Badkamer meelift-offset (°C)",
+          "solo_upper_deficit_c": "Solo-boven onderschrijdingsdrempel (°C)",
+          "summer_enter_72h_c": "Zomerstand in-drempel (72u gem. °C)",
+          "summer_exit_72h_c": "Zomerstand uit-drempel (72u gem. °C)",
+          "summer_exit_wk_deficit_c": "Woonkamer tekort voor Zomer-uit (°C)"
+        },
+        "data_description": {
+          "bathroom_bonus_delta_c": "Extra doeltemperatuur voor ingeschakelde badkamers tijdens een CV-run (0,0–3,0 °C).",
+          "solo_upper_deficit_c": "Temperatuurtekort voordat een bovenkamer zelfstandig een warmtepomprun start (0,2–2,0 °C).",
+          "summer_enter_72h_c": "72-uurs gemiddelde buitentemperatuur waarboven Zomerstand automatisch inschakelt (12,0–22,0 °C).",
+          "summer_exit_72h_c": "72-uurs gemiddelde buitentemperatuur waaronder het stookseizoen hervat (8,0–20,0 °C).",
+          "summer_exit_wk_deficit_c": "Woonkamer-daling onder doel (30 min) die Zomerstand automatisch beëindigt (0,3–2,0 °C)."
+        }
+      },
+      "hardware_limits": {
+        "title": "Hardware-limieten en warmtapwater",
+        "description": "Beheer EEPROM-bescherming, warmtapwater-doelen, legionella-afslag en veilige watchdog-aanvoertemperatuur.",
+        "data": {
+          "eeprom_min_interval_s": "EEPROM minimum schrijfinterval (s)",
+          "eeprom_daily_cap": "EEPROM maximum writes per 24u",
+          "dhw_base_target_c": "Warmtapwater basisdoel (°C)",
+          "dhw_guest_target_c": "Warmtapwater logees-doel (°C)",
+          "legionella_cutoff_c": "Legionella element-afslag (°C)",
+          "watchdog_fallback_t_sup_c": "Watchdog veilige aanvoertemperatuur (°C)"
+        },
+        "data_description": {
+          "eeprom_min_interval_s": "Minimum aantal seconden tussen setpoint-writes naar de warmtepomp ter bescherming van het EEPROM (900–1800 s).",
+          "eeprom_daily_cap": "Harde 24-uurs limiet op warmtepomp EEPROM setpoint-writes (10–80).",
+          "dhw_base_target_c": "Normale dagelijkse warmtapwater-doeltemperatuur (45,0–60,0 °C).",
+          "dhw_guest_target_c": "Verhoogde warmtapwater-doeltemperatuur wanneer Logees actief is (48,0–62,0 °C).",
+          "legionella_cutoff_c": "Boilertemperatuur waarbij het externe legionella-element direct uitschakelt (60,0–65,0 °C).",
+          "watchdog_fallback_t_sup_c": "Veilige aanvoertemperatuur voor noodherstel (24–34 °C)."
+        }
+      }
+    },
+    "error": {
+      "summer_exit_must_be_below_enter": "De Zomer-uit temperatuur moet strikt lager zijn dan de Zomer-in temperatuur.",
+      "invalid_zone": "De gekozen kamer is ongeldig.",
+      "invalid_zone_temperatures": "Temperaturen moeten voldoen aan: afwezig <= inactief <= comfort.",
+      "invalid_dhw_targets": "Het logees-doel voor warmtapwater moet hoger of gelijk zijn aan het basisdoel."
+    }
+  },
+  "selector": {
+    "zone_key": {
+      "options": {
+        "wk": "Woonkamer",
+        "slaapkamer": "Slaapkamer",
+        "badkamer": "Badkamer",
+        "werkkamer_1e": "Werkkamer 1e",
+        "kamer_1e_midden": "Kamer 1e midden",
+        "kamer_1e_zuid": "Kamer 1e zuid",
+        "kantoor": "Kantoor",
+        "badkamer_boven": "Badkamer boven",
+        "logeerkamer": "Logeerkamer"
       }
     }
   },
   "entity": {
     "sensor": {
       "woonkamer_geschatte_vloertemperatuur": {
-        "name": "Woonkamer geschatte vloertemperatuur"
+        "name": "Geschatte vloertemperatuur"
       },
       "woonkamer_geschatte_pvc_oppervlaktetemperatuur": {
-        "name": "Woonkamer geschatte PVC-oppervlaktetemperatuur"
+        "name": "Geschatte PVC-oppervlaktetemperatuur"
       },
       "woonkamer_ongeplande_warmtelast": {
-        "name": "Woonkamer ongeplande warmtelast"
+        "name": "Ongeplande warmtelast"
       },
       "woonkamer_vloer_afgiftevermogen": {
-        "name": "Woonkamer vloer afgiftevermogen"
+        "name": "Vloer afgiftevermogen"
       },
       "woonkamer_hindcast_6u": {
-        "name": "Woonkamer hindcast 6u"
+        "name": "Hindcast 6u"
       },
       "kantoor_geschatte_vloertemperatuur": {
-        "name": "Kantoor geschatte vloertemperatuur"
+        "name": "Geschatte vloertemperatuur"
       },
       "kantoor_geschatte_pvc_oppervlaktetemperatuur": {
-        "name": "Kantoor geschatte PVC-oppervlaktetemperatuur"
+        "name": "Geschatte PVC-oppervlaktetemperatuur"
       },
       "kantoor_ongeplande_warmtelast": {
-        "name": "Kantoor ongeplande warmtelast"
+        "name": "Ongeplande warmtelast"
       },
       "kantoor_vloer_afgiftevermogen": {
-        "name": "Kantoor vloer afgiftevermogen"
+        "name": "Vloer afgiftevermogen"
       },
       "kantoor_hindcast_6u": {
-        "name": "Kantoor hindcast 6u"
+        "name": "Hindcast 6u"
       },
       "fit_woonkamer": {
-        "name": "Fit woonkamer"
+        "name": "6u hindcast RMSE"
       },
       "fit_kantoor": {
-        "name": "Fit kantoor"
+        "name": "6u hindcast RMSE"
       },
       "fit_warmtepomp_cop": {
-        "name": "Fit warmtepomp COP"
+        "name": "Verwachte warmtepomp-COP"
+      },
+      "status": {
+        "name": "Status"
+      },
+      "dagplan": {
+        "name": "Dagplan"
+      },
+      "lading": {
+        "name": "Lading"
+      },
+      "autonomie": {
+        "name": "Autonomie"
+      },
+      "kpi_epex_gewogen": {
+        "name": "Gewogen EPEX-verwarmingsprijs"
+      },
+      "kpi_starts_vandaag": {
+        "name": "Compressorstarts vandaag"
+      },
+      "kpi_comfort_pct": {
+        "name": "Comfort binnen doelband"
+      },
+      "heartbeat": {
+        "name": "Watchdog heartbeat"
+      },
+      "sww_status": {
+        "name": "Status"
+      },
+      "sww_gepland_slot": {
+        "name": "Volgend gepland blok"
+      },
+      "legionella_laatste_60c": {
+        "name": "Laatste 60 °C sterilisatie"
       }
     },
     "switch": {
       "auto_kalibratie": {
         "name": "Automatische kalibratie"
+      },
+      "actieve_sturing": {
+        "name": "Actieve sturing"
+      },
+      "logees": {
+        "name": "Logees"
       }
     },
     "button": {
@@ -101,7 +241,87 @@
       },
       "exporteer_csv": {
         "name": "Exporteer CSV"
+      },
+      "terug_op_slim": {
+        "name": "Terug op Slim"
       }
+    },
+    "select": {
+      "systeem_modus": {
+        "name": "Systeemmodus",
+        "state": {
+          "slim": "Slim",
+          "basis": "Basis",
+          "afwezig": "Afwezig",
+          "zomer": "Zomer"
+        }
+      }
+    },
+    "number": {
+      "comfort_waarde": {
+        "name": "Comfortwaarde"
+      }
+    },
+    "datetime": {
+      "logees_tot": {
+        "name": "Logees tot"
+      },
+      "vakantie_terugkeer": {
+        "name": "Vakantie terugkeer"
+      }
+    },
+    "binary_sensor": {
+      "probleem": {
+        "name": "Probleem"
+      },
+      "override_actief": {
+        "name": "Handmatige stand actief"
+      },
+      "sww_actief": {
+        "name": "Opwarmen actief"
+      },
+      "legionella_actief": {
+        "name": "Legionellacyclus actief"
+      }
+    },
+    "climate": {
+      "zone_thermostat": {
+        "name": "Thermostaat",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "none": "Normaal",
+              "boost": "Nu warm"
+            }
+          }
+        }
+      }
+    }
+  },
+  "issues": {
+    "sensor_offline": {
+      "title": "Kamersensor offline of bevroren ({zone})",
+      "description": "De kamertemperatuursensor van zone `{zone}` is langdurig onbereikbaar of bevroren. De klep van deze kamer is veilig gesloten om oververhitting te voorkomen. Controleer de batterij of Zigbee-verbinding."
+    },
+    "hardware_offline": {
+      "title": "Verwarmingshardware offline ({device})",
+      "description": "Kritieke verwarmingshardware `{device}` is langer dan 1 uur onbereikbaar. Controleer voeding, Wi-Fi, ESPHome of HeishaMon."
+    },
+    "eeprom_daily_cap": {
+      "title": "EEPROM-daglimiet van de warmtepomp bereikt",
+      "description": "BetonBatterij heeft in de afgelopen 24 uur {writes} van de maximaal {cap} toegestane setpoint-writes uitgevoerd. Verdere writes worden gepauzeerd totdat de rollende 24-uursteller onder de veiligheidsdrempel zakt."
+    },
+    "sonoff_max_runtime": {
+      "title": "Storing extern legionella-element",
+      "description": "Het externe warmtapwater-element heeft de maximale veiligheidslooptijd van 150 minuten bereikt zonder 62 °C te halen, of trok na 5 minuten inschakeltijd minder dan 100 W. Het element is uitgeschakeld; controleer het element, de thermostaat en de slimme schakelaar."
+    },
+    "heating_mode_mismatch": {
+      "title": "Warmtepomp staat niet in direct-modus",
+      "description": "De warmtepomp meldt momenteel verwarmingsmodus `{mode}` in plaats van `direct`. BetonBatterij staat in veilige pauze en stuurt geen aanvoertemperaturen totdat `direct`-modus is hersteld."
+    },
+    "forecast_outage_24h": {
+      "title": "EPEX- of weersvoorspelling al 24 uur niet beschikbaar",
+      "description": "BetonBatterij draait al meer dan 24 uur in Basis-terugvalmodus omdat actuele EPEX-prijzen of weersvoorspellingen niet ververst konden worden. Controleer de EnergyZero- en weer-integraties."
     }
   }
 }

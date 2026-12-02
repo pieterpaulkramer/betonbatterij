@@ -1,15 +1,18 @@
 """End-to-end smoke & integration test suite against live Docker Home Assistant.
 
-Exercises the real Home Assistant Core runtime (ConfigFlow, OptionsFlow,
-18 registered entities, switch/button services, CSV/JSON export to `/share`,
-redacted diagnostics, multi-scenario event ingestion, config-entry reload,
-`.storage` persistence, and HA log inspection for errors or blocking calls).
+Exercises the real Home Assistant Core runtime (ConfigFlow, 4-menu OptionsFlow,
+all 49 registered entities across 8 platforms — 18 Layer 1 + 31 Layer 2a,
+Layer 2a Active Control, climate overrides & UI controls, switch/button services,
+CSV/JSON export to `/share`, redacted diagnostics, multi-scenario event
+ingestion, config-entry reload, `.storage` persistence, and HA log inspection
+for errors or blocking calls).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import json
 import logging
 import math
@@ -17,6 +20,7 @@ import pathlib
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -31,6 +35,7 @@ from scripts import ha_client, mock_house  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
 
+# Layer 1 frozen entities (18 total: 13 sensors + 1 switch + 4 buttons).
 EXPECTED_SENSORS: tuple[str, ...] = (
     "sensor.woonkamer_geschatte_vloertemperatuur",
     "sensor.woonkamer_geschatte_pvc_oppervlaktetemperatuur",
@@ -56,9 +61,86 @@ EXPECTED_BUTTONS: tuple[str, ...] = (
     "button.betonbatterij_exporteer_csv",
 )
 
-ALL_EXPECTED_ENTITIES: tuple[str, ...] = (
-    EXPECTED_SENSORS + EXPECTED_SWITCHES + EXPECTED_BUTTONS
+# Layer 2a entities (31 total across all 8 HA platforms).
+EXPECTED_L2_SENSORS: tuple[str, ...] = (
+    "sensor.betonbatterij_status",
+    "sensor.betonbatterij_dagplan",
+    "sensor.betonbatterij_lading",
+    "sensor.betonbatterij_autonomie",
+    "sensor.betonbatterij_kpi_epex_gewogen",
+    "sensor.betonbatterij_kpi_starts_vandaag",
+    "sensor.betonbatterij_kpi_comfort_pct",
+    "sensor.betonbatterij_heartbeat",
+    "sensor.betonbatterij_sww_status",
+    "sensor.betonbatterij_sww_gepland_slot",
+    "sensor.betonbatterij_legionella_laatste_60c",
 )
+
+EXPECTED_L2_SWITCHES: tuple[str, ...] = (
+    "switch.betonbatterij_actieve_sturing",
+    "switch.betonbatterij_logees",
+)
+
+EXPECTED_L2_BUTTONS: tuple[str, ...] = ("button.betonbatterij_terug_op_slim",)
+
+EXPECTED_CLIMATES: tuple[str, ...] = (
+    "climate.betonbatterij_wk",
+    "climate.betonbatterij_slaapkamer",
+    "climate.betonbatterij_badkamer",
+    "climate.betonbatterij_werkkamer_1e",
+    "climate.betonbatterij_kamer_1e_midden",
+    "climate.betonbatterij_kamer_1e_zuid",
+    "climate.betonbatterij_kantoor",
+    "climate.betonbatterij_badkamer_boven",
+    "climate.betonbatterij_logeerkamer",
+)
+
+EXPECTED_NUMBERS: tuple[str, ...] = ("number.betonbatterij_comfort_waarde",)
+
+EXPECTED_SELECTS: tuple[str, ...] = ("select.betonbatterij_systeem_modus",)
+
+EXPECTED_DATETIMES: tuple[str, ...] = (
+    "datetime.betonbatterij_logees_tot",
+    "datetime.betonbatterij_vakantie_terugkeer",
+)
+
+EXPECTED_BINARY_SENSORS: tuple[str, ...] = (
+    "binary_sensor.betonbatterij_probleem",
+    "binary_sensor.betonbatterij_override_actief",
+    "binary_sensor.betonbatterij_sww_actief",
+    "binary_sensor.betonbatterij_legionella_actief",
+)
+
+ALL_EXPECTED_ENTITIES: tuple[str, ...] = (
+    EXPECTED_SENSORS
+    + EXPECTED_SWITCHES
+    + EXPECTED_BUTTONS
+    + EXPECTED_L2_SENSORS
+    + EXPECTED_L2_SWITCHES
+    + EXPECTED_L2_BUTTONS
+    + EXPECTED_CLIMATES
+    + EXPECTED_NUMBERS
+    + EXPECTED_SELECTS
+    + EXPECTED_DATETIMES
+    + EXPECTED_BINARY_SENSORS
+)
+
+EXPECTED_OPTIONS_MENU_STEPS: frozenset[str] = frozenset(
+    {"zones", "hydraulics", "comfort_and_seasons", "hardware_limits"}
+)
+
+EXPECTED_PLATFORM_COUNTS: dict[str, int] = {
+    "sensor": len(EXPECTED_SENSORS) + len(EXPECTED_L2_SENSORS),
+    "switch": len(EXPECTED_SWITCHES) + len(EXPECTED_L2_SWITCHES),
+    "button": len(EXPECTED_BUTTONS) + len(EXPECTED_L2_BUTTONS),
+    "climate": len(EXPECTED_CLIMATES),
+    "number": len(EXPECTED_NUMBERS),
+    "select": len(EXPECTED_SELECTS),
+    "datetime": len(EXPECTED_DATETIMES),
+    "binary_sensor": len(EXPECTED_BINARY_SENSORS),
+}
+
+EXPECTED_DEVICE_COUNT: int = 11  # 1 Hub + 1 Warmtapwater + 9 Zones
 
 
 class E2EAssertionError(AssertionError):
@@ -130,15 +212,168 @@ def _ensure_betonbatterij_entry(
     return entry_id
 
 
+def _is_valid_iso_timestamp(state_val: Any) -> bool:
+    """Return True if `state_val` is a timezone-aware ISO-8601 timestamp."""
+    if not isinstance(state_val, str) or state_val in (
+        "",
+        "unknown",
+        "unavailable",
+    ):
+        return False
+    try:
+        parsed = datetime.datetime.fromisoformat(state_val)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def _wait_for_state(
+    client: ha_client.LocalHomeAssistantClient,
+    entity_id: str,
+    predicate: Callable[[dict[str, Any]], bool],
+    *,
+    timeout_s: float = 10.0,
+    poll_interval_s: float = 0.25,
+    description: str = "",
+) -> dict[str, Any]:
+    """Poll `entity_id` until `predicate(state_dict)` succeeds or times out."""
+    deadline = time.monotonic() + timeout_s
+    last_state: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        last_state = client.get_state(entity_id)
+        if last_state is not None and predicate(last_state):
+            return last_state
+        time.sleep(poll_interval_s)
+    detail = f" ({description})" if description else ""
+    raise E2EAssertionError(
+        f"Timed out waiting for {entity_id}{detail}; last state={last_state}"
+    )
+
+
+def _wait_for_diagnostics(
+    client: ha_client.LocalHomeAssistantClient,
+    entry_id: str,
+    predicate: Callable[[dict[str, Any]], bool],
+    *,
+    timeout_s: float = 10.0,
+    poll_interval_s: float = 0.25,
+    description: str = "",
+) -> dict[str, Any]:
+    """Poll diagnostics payload until `predicate(data)` succeeds or times out."""
+    deadline = time.monotonic() + timeout_s
+    last_data: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        diag = client.get_diagnostics(entry_id)
+        data = diag.get("data", diag)
+        if isinstance(data, dict):
+            last_data = data
+            if predicate(data):
+                return data
+        time.sleep(poll_interval_s)
+    detail = f" ({description})" if description else ""
+    raise E2EAssertionError(
+        f"Timed out waiting for diagnostics{detail}; last keys="
+        f"{sorted(last_data.keys())}"
+    )
+
+
+def _build_hydraulics_payload(*, wk_flow: float | None = None) -> dict[str, Any]:
+    """Build a complete valid payload for the `hydraulics` OptionsFlow form."""
+    payload: dict[str, Any] = {
+        opt_key: float(const.DEFAULT_FLOW_RATES_L_MIN[group])
+        for group, opt_key in const.FLOW_OPTION_KEYS.items()
+    }
+    if wk_flow is not None:
+        payload[const.OPT_FLOW_WK_L_MIN] = float(wk_flow)
+    return payload
+
+
+def _build_comfort_and_seasons_payload(
+    *,
+    bathroom_bonus_delta_c: float = 1.5,
+    solo_upper_deficit_c: float = 0.6,
+    summer_enter_c: float = 16.0,
+    summer_exit_c: float = 14.0,
+    summer_exit_wk_deficit_c: float = 0.8,
+) -> dict[str, Any]:
+    """Build a complete valid payload for the `comfort_and_seasons` form."""
+    return {
+        const.CONF_BATHROOM_BONUS_DELTA_C: float(bathroom_bonus_delta_c),
+        const.CONF_SOLO_UPPER_DEFICIT_C: float(solo_upper_deficit_c),
+        const.CONF_SUMMER_ENTER_C: float(summer_enter_c),
+        const.CONF_SUMMER_EXIT_C: float(summer_exit_c),
+        const.CONF_SUMMER_EXIT_WK_DEFICIT_C: float(summer_exit_wk_deficit_c),
+    }
+
+
+def _open_options_submenu(
+    client: ha_client.LocalHomeAssistantClient,
+    entry_id: str,
+    submenu_step_id: str,
+) -> str:
+    """Start the 4-menu OptionsFlow, validate menu options, and enter submenu."""
+    init = client.start_options_flow(entry_id)
+    _assert(
+        condition=init.get("type") == "menu",
+        message=f"Expected OptionsFlow init type='menu', got: {init}",
+    )
+    menu_options = init.get("menu_options") or ()
+    _assert(
+        condition=set(menu_options) == EXPECTED_OPTIONS_MENU_STEPS,
+        message=f"Unexpected OptionsFlow menu_options: {menu_options}",
+    )
+    flow_id = str(init["flow_id"])
+    form_resp = client.submit_options_flow(flow_id, {"next_step_id": submenu_step_id})
+    _assert(
+        condition=form_resp.get("type") == "form"
+        and form_resp.get("step_id") == submenu_step_id,
+        message=(
+            f"Expected OptionsFlow form step_id='{submenu_step_id}', got: {form_resp}"
+        ),
+    )
+    return flow_id
+
+
 def _verify_entities(
     client: ha_client.LocalHomeAssistantClient,
 ) -> dict[str, dict[str, Any]]:
+    _assert(
+        condition=len(ALL_EXPECTED_ENTITIES) == 49,
+        message=f"Expected 49 entity IDs in ALL_EXPECTED_ENTITIES, got "
+        f"{len(ALL_EXPECTED_ENTITIES)}",
+    )
+    _assert(
+        condition=set(EXPECTED_PLATFORM_COUNTS) == set(const.PLATFORMS)
+        and len(const.PLATFORMS) == 8,
+        message=f"Expected 8 platforms matching const.PLATFORMS, got "
+        f"{sorted(EXPECTED_PLATFORM_COUNTS)} vs {sorted(const.PLATFORMS)}",
+    )
+    _assert(
+        condition=len(EXPECTED_CLIMATES) == len(const.CANONICAL_ZONE_KEYS)
+        and 2 + len(const.CANONICAL_ZONE_KEYS) == EXPECTED_DEVICE_COUNT,
+        message=f"Expected 9 zone climates and 11 devices, got "
+        f"{len(EXPECTED_CLIMATES)} climates",
+    )
     _LOGGER.info(
-        "[STEP] Verifying all %d BetonBatterij entities...",
+        "[STEP] Verifying all %d BetonBatterij entities across %d platforms "
+        "(%d devices: 18 L1 + 31 L2a)...",
         len(ALL_EXPECTED_ENTITIES),
+        len(EXPECTED_PLATFORM_COUNTS),
+        EXPECTED_DEVICE_COUNT,
     )
     states = _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=30.0)
 
+    observed_by_platform: dict[str, int] = {}
+    for eid in states:
+        domain = eid.split(".", 1)[0]
+        observed_by_platform[domain] = observed_by_platform.get(domain, 0) + 1
+    _assert(
+        condition=observed_by_platform == EXPECTED_PLATFORM_COUNTS,
+        message=f"Entity platform count mismatch: observed={observed_by_platform}, "
+        f"expected={EXPECTED_PLATFORM_COUNTS}",
+    )
+
+    # Layer 1 core sensors.
     cop_state = states["sensor.betonbatterij_fit_warmtepomp_cop"]
     _assert(
         condition=cop_state["attributes"].get("unit_of_measurement") == "COP",
@@ -154,11 +389,120 @@ def _verify_entities(
         condition=wk_floor["attributes"].get("unit_of_measurement") == "°C",
         message=f"Unexpected WK floor sensor attributes: {wk_floor}",
     )
+
+    # Layer 2a safety & UX defaults.
+    active_ctrl_state = states["switch.betonbatterij_actieve_sturing"]
+    _assert(
+        condition=active_ctrl_state.get("state") == "off",
+        message=f"Active control must start fail-safe 'off', got: {active_ctrl_state}",
+    )
+
+    guests_state = states["switch.betonbatterij_logees"]
+    _assert(
+        condition=guests_state.get("state") == "off",
+        message=f"Guests switch must default to 'off', got: {guests_state}",
+    )
+
+    mode_state = states["select.betonbatterij_systeem_modus"]
+    _assert(
+        condition=mode_state.get("state") == "slim",
+        message=f"Expected system mode 'slim', got: {mode_state}",
+    )
+
+    comfort_state = states["number.betonbatterij_comfort_waarde"]
+    try:
+        comfort_val = float(comfort_state.get("state", "nan"))
+    except (TypeError, ValueError) as err:
+        raise E2EAssertionError(
+            f"Non-numeric comfort_waarde state: {comfort_state}"
+        ) from err
+    _assert(
+        condition=abs(comfort_val - 25.0) < 1e-6,
+        message=f"Expected default comfort_waarde=25.0, got: {comfort_state}",
+    )
+
+    # Heartbeat populates on the first 1-minute UTC execution tick (<= 60s).
+    hb_initial = states["sensor.betonbatterij_heartbeat"]
+    _assert(
+        condition=hb_initial["attributes"].get("device_class") == "timestamp",
+        message=f"Unexpected heartbeat sensor attributes: {hb_initial}",
+    )
+    if not _is_valid_iso_timestamp(hb_initial.get("state")):
+        _LOGGER.info(
+            "  Waiting for first 1-minute execution tick to publish "
+            "sensor.betonbatterij_heartbeat..."
+        )
+    hb_state = _wait_for_state(
+        client,
+        "sensor.betonbatterij_heartbeat",
+        lambda st: _is_valid_iso_timestamp(st.get("state")),
+        timeout_s=75.0,
+        poll_interval_s=1.0,
+        description="valid ISO-8601 UTC heartbeat timestamp",
+    )
+    states["sensor.betonbatterij_heartbeat"] = hb_state
+
+    # Battery SoC (%) & Day-plan summary sensors (allow startup 2s plan tick).
+    dagplan_state = _wait_for_state(
+        client,
+        "sensor.betonbatterij_dagplan",
+        lambda st: st.get("state") not in ("unavailable", "unknown", "", None),
+        timeout_s=10.0,
+        description="valid dagplan summary state",
+    )
+    states["sensor.betonbatterij_dagplan"] = dagplan_state
+
+    lading_state = client.get_state("sensor.betonbatterij_lading")
+    if lading_state is None:
+        raise AssertionError("Missing state for sensor.betonbatterij_lading")
+    _assert(
+        condition=lading_state["attributes"].get("unit_of_measurement") == "%",
+        message=f"Unexpected lading sensor attributes: {lading_state}",
+    )
+    _assert(
+        condition=lading_state.get("state") != "unavailable",
+        message=f"Lading sensor is unavailable: {lading_state}",
+    )
+    if lading_state.get("state") != "unknown":
+        lading_val = float(lading_state["state"])
+        _assert(
+            condition=0.0 <= lading_val <= 100.0,
+            message=f"Out-of-range lading percentage: {lading_state}",
+        )
+    states["sensor.betonbatterij_lading"] = lading_state
+
+    # Primary zone thermostat (`climate.betonbatterij_wk`): HA exposes
+    # `hvac_mode` as `state` and `target_temperature` as `attributes["temperature"]`.
+    def _wk_climate_ready(st: dict[str, Any]) -> bool:
+        target = st.get("attributes", {}).get("temperature")
+        return (
+            st.get("state") == "heat"
+            and isinstance(target, (int, float))
+            and not isinstance(target, bool)
+            and 15.0 <= float(target) <= 24.0
+        )
+
+    wk_climate = _wait_for_state(
+        client,
+        "climate.betonbatterij_wk",
+        _wk_climate_ready,
+        timeout_s=10.0,
+        description="climate.betonbatterij_wk heat mode with valid target",
+    )
+    wk_target = wk_climate["attributes"].get("temperature")
+    states["climate.betonbatterij_wk"] = wk_climate
+
     _LOGGER.info(
-        "  PASS: All %d entities online (live COP=%s, wk_floor=%s °C)",
+        "  PASS: All %d entities online (live COP=%s, wk_floor=%s °C, "
+        "active_control=%s, mode=%s, comfort=%s, wk_target=%s °C, heartbeat=%s)",
         len(ALL_EXPECTED_ENTITIES),
         cop_state["state"],
         wk_floor["state"],
+        active_ctrl_state["state"],
+        mode_state["state"],
+        comfort_state["state"],
+        wk_target,
+        hb_state["state"],
     )
     return states
 
@@ -166,20 +510,11 @@ def _verify_entities(
 def _verify_options_flow(
     client: ha_client.LocalHomeAssistantClient, entry_id: str
 ) -> None:
-    _LOGGER.info("[STEP] Testing OptionsFlow (rotameter flow rates)...")
-    init = client.start_options_flow(entry_id)
-    _assert(
-        condition=init.get("type") == "form",
-        message=f"Unexpected OptionsFlow init response: {init}",
-    )
-    flow_id = str(init["flow_id"])
+    _LOGGER.info("[STEP] Testing 4-menu OptionsFlow & non-destructive merge...")
+    flow_id = _open_options_submenu(client, entry_id, "hydraulics")
 
     # Out-of-range value must be rejected by Voluptuous validation.
-    invalid_payload = {
-        opt_key: float(const.DEFAULT_FLOW_RATES_L_MIN[group])
-        for group, opt_key in const.FLOW_OPTION_KEYS.items()
-    }
-    invalid_payload[const.OPT_FLOW_WK_L_MIN] = 99.0
+    invalid_payload = _build_hydraulics_payload(wk_flow=99.0)
     try:
         bad_resp = client.submit_options_flow(flow_id, invalid_payload)
         _assert(
@@ -194,41 +529,122 @@ def _verify_options_flow(
         )
     _LOGGER.info("  PASS: Out-of-range flow rate (99.0 L/min) rejected.")
 
-    # Submit valid update (wk: 5.0 -> 6.5 L/min).
-    updated_payload = {
-        opt_key: float(const.DEFAULT_FLOW_RATES_L_MIN[group])
-        for group, opt_key in const.FLOW_OPTION_KEYS.items()
-    }
-    updated_payload[const.OPT_FLOW_WK_L_MIN] = 6.5
-    ok_resp = client.submit_options_flow(flow_id, updated_payload)
+    # Submit valid update on `hydraulics` (wk: 5.0 -> 6.5 L/min).
+    ok_resp = client.submit_options_flow(
+        flow_id, _build_hydraulics_payload(wk_flow=6.5)
+    )
     _assert(
         condition=ok_resp.get("type") == "create_entry",
-        message=f"Valid OptionsFlow submit failed: {ok_resp}",
+        message=f"Valid hydraulics OptionsFlow submit failed: {ok_resp}",
     )
 
-    time.sleep(1.0)
-    diag = client.get_diagnostics(entry_id)
-    data = diag.get("data", diag)
-    flow_rates = data.get("flow_rates_l_min", {})
-    _assert(
-        condition=abs(float(flow_rates.get("wk", 0.0)) - 6.5) < 1e-6,
-        message=f"Updated wk flow rate not reflected in diagnostics: {flow_rates}",
+    _wait_for_diagnostics(
+        client,
+        entry_id,
+        lambda d: (
+            abs(float((d.get("flow_rates_l_min") or {}).get("wk", 0.0)) - 6.5) < 1e-6
+        ),
+        timeout_s=10.0,
+        description="wk flow_rate updated to 6.5 L/min",
     )
 
-    # Restore default flow rates cleanly.
-    restore_init = client.start_options_flow(entry_id)
-    restore_payload = {
-        opt_key: float(const.DEFAULT_FLOW_RATES_L_MIN[group])
-        for group, opt_key in const.FLOW_OPTION_KEYS.items()
-    }
-    restore_resp = client.submit_options_flow(
-        str(restore_init["flow_id"]), restore_payload
+    # Open second submenu `comfort_and_seasons`: verify summer validation
+    # (`summer_exit >= summer_enter` rejected), then save
+    # `bathroom_bonus_delta_c = 2.0` and verify `hydraulics` (wk = 6.5 L/min)
+    # is preserved without wiping.
+    cs_flow_id = _open_options_submenu(client, entry_id, "comfort_and_seasons")
+    bad_cs_resp = client.submit_options_flow(
+        cs_flow_id,
+        _build_comfort_and_seasons_payload(summer_enter_c=15.0, summer_exit_c=16.0),
     )
     _assert(
-        condition=restore_resp.get("type") == "create_entry",
-        message=f"Restoring default OptionsFlow failed: {restore_resp}",
+        condition=bad_cs_resp.get("type") == "form" and bool(bad_cs_resp.get("errors")),
+        message=f"Expected validation error when summer_exit >= summer_enter, "
+        f"got: {bad_cs_resp}",
     )
-    _LOGGER.info("  PASS: OptionsFlow update & restore verified.")
+
+    cs_resp = client.submit_options_flow(
+        cs_flow_id,
+        _build_comfort_and_seasons_payload(bathroom_bonus_delta_c=2.0),
+    )
+    _assert(
+        condition=cs_resp.get("type") == "create_entry",
+        message=f"Valid comfort_and_seasons OptionsFlow submit failed: {cs_resp}",
+    )
+
+    merged_diag = _wait_for_diagnostics(
+        client,
+        entry_id,
+        lambda d: (
+            abs(
+                float(
+                    (d.get("entry_options") or {}).get(
+                        const.CONF_BATHROOM_BONUS_DELTA_C, 0.0
+                    )
+                )
+                - 2.0
+            )
+            < 1e-6
+        ),
+        timeout_s=10.0,
+        description="bathroom_bonus_delta_c updated to 2.0",
+    )
+    merged_flows = merged_diag.get("flow_rates_l_min", {})
+    _assert(
+        condition=abs(float(merged_flows.get("wk", 0.0)) - 6.5) < 1e-6,
+        message="Saving comfort_and_seasons wiped earlier hydraulics flow rate "
+        f"(expected wk=6.5, got {merged_flows})",
+    )
+    _LOGGER.info(
+        "  PASS: 4-menu merge verified (bathroom_bonus_delta_c=2.0 preserved wk=6.5)."
+    )
+
+    # Restore default hydraulics (`wk = 5.0`) and comfort_and_seasons (`1.5`).
+    restore_hyd_id = _open_options_submenu(client, entry_id, "hydraulics")
+    restore_hyd = client.submit_options_flow(
+        restore_hyd_id,
+        _build_hydraulics_payload(wk_flow=const.DEFAULT_FLOW_RATES_L_MIN["wk"]),
+    )
+    _assert(
+        condition=restore_hyd.get("type") == "create_entry",
+        message=f"Restoring default hydraulics OptionsFlow failed: {restore_hyd}",
+    )
+
+    restore_cs_id = _open_options_submenu(client, entry_id, "comfort_and_seasons")
+    restore_cs = client.submit_options_flow(
+        restore_cs_id,
+        _build_comfort_and_seasons_payload(bathroom_bonus_delta_c=1.5),
+    )
+    _assert(
+        condition=restore_cs.get("type") == "create_entry",
+        message=(
+            f"Restoring default comfort_and_seasons OptionsFlow failed: {restore_cs}"
+        ),
+    )
+
+    _wait_for_diagnostics(
+        client,
+        entry_id,
+        lambda d: (
+            abs(
+                float((d.get("flow_rates_l_min") or {}).get("wk", 0.0))
+                - const.DEFAULT_FLOW_RATES_L_MIN["wk"]
+            )
+            < 1e-6
+            and abs(
+                float(
+                    (d.get("entry_options") or {}).get(
+                        const.CONF_BATHROOM_BONUS_DELTA_C, 0.0
+                    )
+                )
+                - 1.5
+            )
+            < 1e-6
+        ),
+        timeout_s=10.0,
+        description="wk flow_rate=5.0 & bathroom_bonus_delta_c=1.5 restored",
+    )
+    _LOGGER.info("  PASS: 4-menu OptionsFlow update, merge & restore verified.")
 
 
 def _verify_switch_and_buttons(
@@ -309,6 +725,202 @@ def _verify_switch_and_buttons(
     _LOGGER.info("  PASS: Rollback and reset buttons executed cleanly.")
 
 
+def _verify_layer2a_controls(
+    client: ha_client.LocalHomeAssistantClient,
+) -> None:
+    """Verify Layer 2a Active Control, climate overrides, reset, select & slider."""
+    _LOGGER.info(
+        "[STEP] Testing Layer 2a Active Control, overrides, select & slider..."
+    )
+
+    # 1. Fail-safe Active Control starts OFF, toggles ON -> OFF cleanly,
+    #    updating sensor.betonbatterij_status prefix and fsm_details.
+    active_ctrl_id = "switch.betonbatterij_actieve_sturing"
+    status_id = "sensor.betonbatterij_status"
+
+    def _status_matches(st: dict[str, Any], *, expected_active: bool) -> bool:
+        state_txt = str(st.get("state", ""))
+        fsm_details = st.get("attributes", {}).get("fsm_details")
+        if not isinstance(fsm_details, dict):
+            return False
+        if fsm_details.get("active_control") is not expected_active:
+            return False
+        if expected_active:
+            return (
+                bool(state_txt)
+                and state_txt not in ("unknown", "unavailable")
+                and not state_txt.startswith("[Sturing uit] ")
+            )
+        return state_txt.startswith("[Sturing uit] ")
+
+    active_ctrl = client.get_state(active_ctrl_id)
+    _assert(
+        condition=active_ctrl is not None and active_ctrl.get("state") == "off",
+        message=f"Expected {active_ctrl_id}=='off', got: {active_ctrl}",
+    )
+    _wait_for_state(
+        client,
+        status_id,
+        lambda st: _status_matches(st, expected_active=False),
+        timeout_s=5.0,
+        description=(
+            "status starts with '[Sturing uit] ' & "
+            "fsm_details['active_control'] is False while paused"
+        ),
+    )
+    client.call_service("switch", "turn_on", {"entity_id": active_ctrl_id})
+    _wait_for_state(
+        client,
+        active_ctrl_id,
+        lambda st: st.get("state") == "on",
+        timeout_s=5.0,
+        description="actieve_sturing=='on' after switch.turn_on",
+    )
+    _wait_for_state(
+        client,
+        status_id,
+        lambda st: _status_matches(st, expected_active=True),
+        timeout_s=5.0,
+        description=(
+            "status drops '[Sturing uit] ' prefix & "
+            "fsm_details['active_control'] is True when active"
+        ),
+    )
+    client.call_service("switch", "turn_off", {"entity_id": active_ctrl_id})
+    _wait_for_state(
+        client,
+        active_ctrl_id,
+        lambda st: st.get("state") == "off",
+        timeout_s=5.0,
+        description="actieve_sturing restored to 'off' after switch.turn_off",
+    )
+    _wait_for_state(
+        client,
+        status_id,
+        lambda st: _status_matches(st, expected_active=False),
+        timeout_s=5.0,
+        description=(
+            "status restores '[Sturing uit] ' prefix & "
+            "fsm_details['active_control'] is False after switch.turn_off"
+        ),
+    )
+    _LOGGER.info(
+        "  PASS: Active control switch & status prefix/fsm_details toggled "
+        "off -> on -> off."
+    )
+
+    # 2. Manual climate temperature override -> override_actief turns ON.
+    wk_climate_id = "climate.betonbatterij_wk"
+    override_bin_id = "binary_sensor.betonbatterij_override_actief"
+    client.call_service(
+        "climate",
+        "set_temperature",
+        {"entity_id": wk_climate_id, "temperature": 21.5},
+    )
+    _wait_for_state(
+        client,
+        override_bin_id,
+        lambda st: st.get("state") == "on",
+        timeout_s=5.0,
+        description="override_actief=='on' after climate.set_temperature",
+    )
+    wk_overridden = _wait_for_state(
+        client,
+        wk_climate_id,
+        lambda st: (
+            st.get("attributes", {}).get("override_active") is True
+            and abs(float(st.get("attributes", {}).get("temperature", -1.0)) - 21.5)
+            < 1e-6
+        ),
+        timeout_s=8.0,
+        description="wk climate override_active=True & temperature=21.5",
+    )
+    _LOGGER.info(
+        "  PASS: climate.set_temperature override active (wk=%s °C, "
+        "override_until=%s).",
+        wk_overridden["attributes"].get("temperature"),
+        wk_overridden["attributes"].get("override_until"),
+    )
+
+    # 3. Press button.betonbatterij_terug_op_slim -> clears all overrides.
+    client.call_service(
+        "button",
+        "press",
+        {"entity_id": "button.betonbatterij_terug_op_slim"},
+    )
+    _wait_for_state(
+        client,
+        override_bin_id,
+        lambda st: st.get("state") == "off",
+        timeout_s=5.0,
+        description="override_actief=='off' after terug_op_slim",
+    )
+    _wait_for_state(
+        client,
+        wk_climate_id,
+        lambda st: st.get("attributes", {}).get("override_active") is False,
+        timeout_s=5.0,
+        description="wk climate override_active=False after terug_op_slim",
+    )
+    _LOGGER.info("  PASS: Terug op Slim button cleared active override.")
+
+    # 4. System mode select (`slim` -> `basis` -> `slim`).
+    mode_id = "select.betonbatterij_systeem_modus"
+    client.call_service(
+        "select",
+        "select_option",
+        {"entity_id": mode_id, "option": "basis"},
+    )
+    _wait_for_state(
+        client,
+        mode_id,
+        lambda st: st.get("state") == "basis",
+        timeout_s=5.0,
+        description="systeem_modus=='basis'",
+    )
+    client.call_service(
+        "select",
+        "select_option",
+        {"entity_id": mode_id, "option": "slim"},
+    )
+    _wait_for_state(
+        client,
+        mode_id,
+        lambda st: st.get("state") == "slim",
+        timeout_s=5.0,
+        description="systeem_modus restored to 'slim'",
+    )
+    _LOGGER.info("  PASS: System mode select toggled slim -> basis -> slim.")
+
+    # 5. Comfort-value slider (`25` -> `35` -> `25`).
+    comfort_id = "number.betonbatterij_comfort_waarde"
+    client.call_service(
+        "number",
+        "set_value",
+        {"entity_id": comfort_id, "value": 35},
+    )
+    _wait_for_state(
+        client,
+        comfort_id,
+        lambda st: abs(float(st.get("state", "nan")) - 35.0) < 1e-6,
+        timeout_s=5.0,
+        description="comfort_waarde==35.0",
+    )
+    client.call_service(
+        "number",
+        "set_value",
+        {"entity_id": comfort_id, "value": 25},
+    )
+    _wait_for_state(
+        client,
+        comfort_id,
+        lambda st: abs(float(st.get("state", "nan")) - 25.0) < 1e-6,
+        timeout_s=5.0,
+        description="comfort_waarde restored to 25.0",
+    )
+    _LOGGER.info("  PASS: Comfort-value slider updated 25 -> 35 -> 25.")
+
+
 def _verify_diagnostics(
     client: ha_client.LocalHomeAssistantClient, entry_id: str
 ) -> None:
@@ -322,6 +934,7 @@ def _verify_diagnostics(
         "zones",
         "cop_params",
         "evaluation_14d",
+        "layer2a",
     ):
         _assert(
             condition=key in data, message=f"Missing '{key}' in diagnostics payload."
@@ -330,10 +943,42 @@ def _verify_diagnostics(
         condition="wk" in data["zones"] and "kt" in data["zones"],
         message=f"Missing wk/kt in diagnostics zones: {data['zones'].keys()}",
     )
+
+    l2_diag = data["layer2a"]
+    _assert(
+        condition=isinstance(l2_diag, dict),
+        message=f"Expected dict for diagnostics['layer2a'], got: {l2_diag}",
+    )
+    _assert(
+        condition=l2_diag.get("active_control") is False,
+        message=f"Expected layer2a.active_control=False in diagnostics: {l2_diag}",
+    )
+    _assert(
+        condition="dry_run" not in l2_diag,
+        message=f"Unexpected legacy dry_run key in diagnostics['layer2a']: {l2_diag}",
+    )
+    _assert(
+        condition=l2_diag.get("system_mode") in ("slim", "basis", "afwezig", "zomer"),
+        message=f"Unexpected layer2a.system_mode in diagnostics: {l2_diag}",
+    )
+    _assert(
+        condition="fsm_state" in l2_diag and l2_diag.get("fsm_state") is None,
+        message=(
+            f"Expected layer2a.fsm_state=None when paused in diagnostics: {l2_diag}"
+        ),
+    )
+    _assert(
+        condition=isinstance(l2_diag.get("kpi"), dict),
+        message=f"Missing or invalid layer2a.kpi in diagnostics: {l2_diag}",
+    )
     _LOGGER.info(
-        "  PASS: Diagnostics OK (ringbuffer rows=%s, local_config_loaded=%s).",
+        "  PASS: Diagnostics OK (ringbuffer rows=%s, local_config_loaded=%s, "
+        "l2_mode=%s, l2_fsm=%s, active_control=%s).",
         data["ringbuffer"].get("row_count"),
         data.get("local_config_loaded"),
+        l2_diag.get("system_mode"),
+        l2_diag.get("fsm_state"),
+        l2_diag.get("active_control"),
     )
 
 
@@ -364,17 +1009,46 @@ def _verify_reload_and_storage(
     config_dir: pathlib.Path,
 ) -> None:
     _LOGGER.info("[STEP] Reloading config entry & verifying .storage files...")
+    storage_dir = config_dir / ".storage"
+    runtime_file = storage_dir / const.RUNTIME_STORE_KEY
+    if not runtime_file.is_file():
+        # Allow the initial 2s debounced startup plan tick to stage runtime
+        # persistence when this check is invoked in isolation (`-k reload`).
+        time.sleep(2.5)
+
     client.reload_config_entry(entry_id)
     time.sleep(2.0)
-    _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=30.0)
+    reloaded = _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=30.0)
 
-    storage_dir = config_dir / ".storage"
+    active_after = reloaded["switch.betonbatterij_actieve_sturing"]
+    _assert(
+        condition=active_after.get("state") == "off",
+        message=(
+            f"Active control must remain fail-safe 'off' after reload: {active_after}"
+        ),
+    )
+
     state_file = storage_dir / const.STORAGE_KEY_STATE
     _assert(
         condition=state_file.is_file(),
         message=f"Expected persisted state file {state_file} after reload/flush.",
     )
-    _LOGGER.info("  PASS: Clean reload & persisted %s.", state_file.name)
+    _assert(
+        condition=runtime_file.is_file(),
+        message=f"Expected persisted runtime store {runtime_file} after reload/flush.",
+    )
+    persisted_rt = json.loads(runtime_file.read_text(encoding="utf-8"))
+    _assert(
+        condition=(persisted_rt.get("data") or {}).get("active_control") is False,
+        message=(
+            f"Expected active_control=False in persisted runtime store: {persisted_rt}"
+        ),
+    )
+    _LOGGER.info(
+        "  PASS: Clean reload & persisted %s + %s (active_control=off).",
+        state_file.name,
+        runtime_file.name,
+    )
 
 
 def _setup_temp_local_json(
@@ -495,8 +1169,7 @@ def _verify_real_5m_tick_and_csv(
     with csv_file.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
     _assert(
-        condition=len(rows) >= 1,
-        message="Expected >= 1 data row in telemetry_5m.csv.",
+        condition=len(rows) >= 1, message="Expected >= 1 data row in telemetry_5m.csv."
     )
     latest = rows[-1]
 
@@ -607,10 +1280,8 @@ def _verify_container_restart_persistence(
     restored_ts = int(rb_after.get("latest_ts_utc") or 0)
     _assert(
         condition=restored_rows >= expected_rows and restored_ts >= expected_ts,
-        message=(
-            f"Ringbuffer lost data across restart: before=({expected_rows}, "
-            f"{expected_ts}), after=({restored_rows}, {restored_ts})."
-        ),
+        message=f"Ringbuffer lost data across restart: before=({expected_rows}, "
+        f"{expected_ts}), after=({restored_rows}, {restored_ts}).",
     )
 
     sw_state = client.get_state("switch.betonbatterij_auto_kalibratie")
@@ -618,9 +1289,16 @@ def _verify_container_restart_persistence(
         condition=sw_state is not None and sw_state.get("state") == "on",
         message=f"Auto-kalibratie switch did not restore 'on': {sw_state}",
     )
+    active_state = client.get_state("switch.betonbatterij_actieve_sturing")
+    _assert(
+        condition=active_state is not None and active_state.get("state") == "off",
+        message=(
+            f"Active control switch did not restore fail-safe 'off': {active_state}"
+        ),
+    )
     _LOGGER.info(
         "  PASS: Cold-boot restart restored %d ringbuffer rows (ts=%d, "
-        "%d chunk file(s)) and switch state.",
+        "%d chunk file(s)), auto-kalibratie, and fail-safe active_control=off.",
         restored_rows,
         restored_ts,
         len(ring_chunks),
@@ -634,9 +1312,8 @@ def _check_ha_logs(
     log_text = client.get_error_log()
     log_file = config_dir / "home-assistant.log"
     if log_file.is_file():
-        log_text = (
-            f"{log_text}\n{log_file.read_text(encoding='utf-8', errors='replace')}"
-        )
+        file_log = log_file.read_text(encoding="utf-8", errors="replace")
+        log_text = f"{log_text}\n{file_log}"
 
     suspicious: list[str] = []
     for line in log_text.splitlines():
@@ -657,10 +1334,8 @@ def _check_ha_logs(
 
     _assert(
         condition=not suspicious,
-        message=(
-            "Found BetonBatterij errors/warnings in HA logs:\n"
-            + "\n".join(suspicious[:20])
-        ),
+        message="Found BetonBatterij errors/warnings in HA logs:\n"
+        + "\n".join(suspicious[:20]),
     )
     _LOGGER.info("  PASS: Zero BetonBatterij errors, tracebacks, or blocking calls.")
 
@@ -687,6 +1362,7 @@ def run_smoke_suite(
     _verify_entities(client)
     _verify_options_flow(client, entry_id)
     _verify_switch_and_buttons(client, share_dir)
+    _verify_layer2a_controls(client)
     _verify_diagnostics(client, entry_id)
     _exercise_scenarios(client, config_dir)
     _verify_reload_and_storage(client, entry_id, config_dir)

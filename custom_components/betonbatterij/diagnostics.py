@@ -1,8 +1,9 @@
 """Diagnostics support for BetonBatterij (Integration Quality Scale Gold).
 
-Exports a JSON-sanitized, location-redacted snapshot of coordinator configuration,
-clock-guard health, columnar ringbuffer status, active thermal zone states, COP
-curve parameters, and 14-day hindcast evaluation metrics.
+Exports a single-pass JSON-sanitized (`time_utils.to_jsonable`), redacted
+snapshot of coordinator configuration, clock-guard health, columnar ringbuffer
+status, active thermal zone states, COP parameters, 14-day hindcast metrics,
+and PII-free Layer 2a diagnostics read directly from typed `CoordinatorSnapshot`.
 """
 
 from __future__ import annotations
@@ -10,22 +11,114 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
-from homeassistant.core import HomeAssistant
 
 from . import BetonBatterijConfigEntry
-from .ha_bridge.row_utils import sanitize_json_value
+from .domain.time_utils import to_jsonable
+from .ha_bridge._ha_compat import HomeAssistant
+from .ha_bridge.snapshot import CoordinatorSnapshot
 
-TO_REDACT: frozenset[str] = frozenset({"latitude", "longitude", "unique_id"})
+# Include `schedule_entity_id` so personal schedule entity names are redacted.
+TO_REDACT: frozenset[str] = frozenset(
+    {"latitude", "longitude", "unique_id", "entity_id", "schedule_entity_id"}
+)
+
+
+def _build_layer2a_section(
+    snapshot: CoordinatorSnapshot | None,
+    *,
+    active_control_fallback: bool = False,
+) -> dict[str, Any]:
+    """Build PII-free Layer 2a diagnostics strictly from `CoordinatorSnapshot`."""
+    if snapshot is None:
+        return {
+            "system_mode": None,
+            "effective_mode": None,
+            "active_control": bool(active_control_fallback),
+            "dhw_active": False,
+            "legionella_active": False,
+            "fsm_state": None,
+            "eeprom_writes_24h": 0,
+            "active_problem_codes": [],
+            "active_override_zones": [],
+            "mhi_override_active": False,
+            "last_heartbeat_utc": None,
+            "status_summary_nl": "",
+            "kpi": None,
+            "battery_charge": None,
+            "day_plan_summary": None,
+            "dhw_plan": None,
+            "legionella_plan": None,
+        }
+
+    day_plan = snapshot.day_plan
+    if day_plan is not None:
+        day_plan_summary: dict[str, Any] | None = {
+            "created_ts_utc": day_plan.created_ts_utc,
+            "mode": day_plan.mode,
+            "param_epoch": day_plan.param_epoch,
+            "slot_count": len(day_plan.slots),
+            "block_count": len(day_plan.blocks),
+            "compute_time_ms": day_plan.compute_time_ms,
+            "eff_heat_now_ct_kwh": day_plan.eff_heat_now_ct_kwh,
+            "best_block_eff_heat_ct_kwh": day_plan.best_block_eff_heat_ct_kwh,
+            "best_block_start_utc": day_plan.best_block_start_utc,
+            "objective": day_plan.objective,
+        }
+    else:
+        day_plan_summary = None
+
+    if snapshot.step_plan is not None:
+        fsm_state = snapshot.step_plan.fsm_state
+        eeprom_writes_24h = snapshot.step_plan.eeprom_writes_24h
+    else:
+        fsm_state = None
+        eeprom_writes_24h = 0
+
+    return {
+        "system_mode": snapshot.mode.configured_mode,
+        "effective_mode": snapshot.mode.effective_mode,
+        "fallback_basis": snapshot.mode.fallback_basis,
+        "cooling_active": snapshot.mode.cooling_active,
+        "active_control": bool(snapshot.active_control),
+        "dhw_active": bool(snapshot.dhw_active),
+        "legionella_active": bool(snapshot.legionella_active),
+        "fsm_state": fsm_state,
+        "eeprom_writes_24h": eeprom_writes_24h,
+        "active_problem_codes": list(snapshot.active_problem_codes),
+        "active_override_zones": list(snapshot.active_override_zones),
+        "mhi_override_active": snapshot.mhi_override_active,
+        "last_heartbeat_utc": snapshot.heartbeat_utc,
+        "status_summary_nl": snapshot.status_summary_nl,
+        "kpi": snapshot.kpi,
+        "battery_charge": snapshot.battery_charge,
+        "day_plan_summary": day_plan_summary,
+        "dhw_plan": snapshot.dhw_plan,
+        "legionella_plan": snapshot.legionella_plan,
+    }
 
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: BetonBatterijConfigEntry
 ) -> dict[str, Any]:
-    """Return redacted diagnostics for a BetonBatterij config entry."""
-    del hass  # Unused.
+    """Return redacted, single-pass JSON-sanitized diagnostics."""
+    del hass
     coordinator = entry.runtime_data
     engine = coordinator.engine
-    rb = coordinator.ringbuffer
+    ringbuffer = coordinator.ringbuffer
+    if isinstance(coordinator.data, CoordinatorSnapshot):
+        snapshot: CoordinatorSnapshot | None = coordinator.data
+    else:
+        snapshot = None
+
+    runtime_state = getattr(coordinator, "runtime_state", None)
+    active_control_fallback = bool(getattr(runtime_state, "active_control", False))
+
+    if snapshot is not None:
+        wk_zone_snapshot = snapshot.wk
+        kt_zone_snapshot = snapshot.kt
+    else:
+        wk_zone_snapshot = engine.get_zone_snapshot("wk")
+        kt_zone_snapshot = engine.get_zone_snapshot("kt")
 
     payload: dict[str, Any] = {
         "local_config_loaded": bool(coordinator.local_config_loaded),
@@ -38,28 +131,31 @@ async def async_get_config_entry_diagnostics(
             "rejected_ticks": coordinator.clock_guard.rejected_ticks,
         },
         "ringbuffer": {
-            "row_count": rb.row_count,
-            "capacity": rb.capacity,
-            "oldest_ts_utc": rb.oldest_ts_utc,
-            "latest_ts_utc": rb.latest_ts_utc,
-            "dirty_slots": sorted(rb.dirty_slots),
-            "corrupt_chunks_recovered": rb.corrupt_chunks_recovered,
+            "row_count": ringbuffer.row_count,
+            "capacity": ringbuffer.capacity,
+            "oldest_ts_utc": ringbuffer.oldest_ts_utc,
+            "latest_ts_utc": ringbuffer.latest_ts_utc,
+            "dirty_slots": sorted(ringbuffer.dirty_slots),
+            "corrupt_chunks_recovered": ringbuffer.corrupt_chunks_recovered,
         },
         "zones": {
-            "wk": sanitize_json_value(engine.get_zone_snapshot("wk")),
-            "kt": sanitize_json_value(engine.get_zone_snapshot("kt")),
+            "wk": wk_zone_snapshot,
+            "kt": kt_zone_snapshot,
         },
         "zone_fit_diagnostics": {
-            "wk": sanitize_json_value(engine.get_zone_fit_diagnostics("wk")),
-            "kt": sanitize_json_value(engine.get_zone_fit_diagnostics("kt")),
+            "wk": engine.get_zone_fit_diagnostics("wk"),
+            "kt": engine.get_zone_fit_diagnostics("kt"),
         },
-        "buffer_offsets": sanitize_json_value(getattr(engine, "buffer_offsets", None)),
-        "cop_params": sanitize_json_value(engine.cop_params),
-        "cop_diagnostics": sanitize_json_value(engine.cop_diagnostics),
+        "buffer_offsets": engine.buffer_offsets,
+        "cop_params": engine.cop_params,
+        "cop_diagnostics": engine.cop_diagnostics,
         "evaluation_14d": {
-            "wk": sanitize_json_value(engine.eval_report_wk),
-            "kt": sanitize_json_value(engine.eval_report_kt),
+            "wk": engine.eval_report_wk,
+            "kt": engine.eval_report_kt,
         },
         "calibration_history_count": len(engine.calibration_history),
+        "layer2a": _build_layer2a_section(
+            snapshot, active_control_fallback=active_control_fallback
+        ),
     }
-    return async_redact_data(payload, TO_REDACT)
+    return async_redact_data(to_jsonable(payload), TO_REDACT)
