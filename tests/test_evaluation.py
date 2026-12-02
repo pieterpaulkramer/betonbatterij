@@ -15,6 +15,7 @@ Covers:
    `simulate_horizon`, `estimate_coast_duration`, `estimate_preheat_lead_time`,
    `export_solver_model`, `to_state_dict` / `load_state_dict`).
 """
+
 from __future__ import annotations
 
 import csv
@@ -26,16 +27,18 @@ import pathlib
 from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import calibration
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import engine
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import reporting
-from custom_components.betonbatterij.domain import solar_weather
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    calibration,
+    contracts,
+    engine,
+    evaluation,
+    hydraulics,
+    preprocessing,
+    priors,
+    reporting,
+    solar_weather,
+    zoh_kalman,
+)
 from custom_components.betonbatterij.ha_bridge import storage_ring
 
 
@@ -50,9 +53,7 @@ def _generate_synthetic_columns(
     """Generates physically exact multi-day 5-minute RingBuffer columns."""
     if start_ts_utc is None:
         start_ts_utc = int(
-            datetime.datetime(
-                2026, 1, 10, 0, 0, 0, tzinfo=datetime.timezone.utc
-            ).timestamp()
+            datetime.datetime(2026, 1, 10, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
         )
 
     n_steps = n_days * const.STEPS_PER_DAY
@@ -68,9 +69,7 @@ def _generate_synthetic_columns(
     k_hx_map["gang"] = params_wk.k_hx_w_k * (flows["gang"] / flows["wk"])
     k_hx_map["kantoor"] = params_kt.k_hx_w_k
 
-    hyd = hydraulics.HydraulicModel(
-        flow_rates_l_min=flows, k_hx_by_group_w_k=k_hx_map
-    )
+    hyd = hydraulics.HydraulicModel(flow_rates_l_min=flows, k_hx_by_group_w_k=k_hx_map)
     st_wk = contracts.ThermalState(t_air_c=19.8, t_floor_c=21.2, d_est_w=0.0)
     st_kt = contracts.ThermalState(t_air_c=18.8, t_floor_c=19.4, d_est_w=0.0)
     hm_ema: float | None = None
@@ -88,9 +87,7 @@ def _generate_synthetic_columns(
             fl &= ~const.FLAG_AANWEZIG  # Holiday day (`aanwezig == off`)
 
         # Diurnal winter outdoor temp (~0.8 °C night .. ~5.2 °C afternoon)
-        t_out_raw = 3.0 - 2.2 * math.cos(
-            2.0 * math.pi * (mins_loc - 210.0) / 1440.0
-        )
+        t_out_raw = 3.0 - 2.2 * math.cos(2.0 * math.pi * (mins_loc - 210.0) / 1440.0)
         alpha_s, _ = solar_weather.solar_position(ts_k)
 
         is_sunny_day = (day_idx % 3) == 2
@@ -171,20 +168,12 @@ def _generate_synthetic_columns(
             "logeerkamer": 17.5,
         }
 
-        q_exp_wk = (
-            u_pump * u_bg * k_hx_map["wk"] * max(0.0, t_top - st_wk.t_floor_c)
-        )
+        q_exp_wk = u_pump * u_bg * k_hx_map["wk"] * max(0.0, t_top - st_wk.t_floor_c)
         q_exp_gang = (
-            u_pump
-            * u_bg
-            * k_hx_map["gang"]
-            * max(0.0, t_top - (st_wk.t_floor_c - 0.5))
+            u_pump * u_bg * k_hx_map["gang"] * max(0.0, t_top - (st_wk.t_floor_c - 0.5))
         )
         q_exp_kt = (
-            u_pump
-            * u_kt
-            * k_hx_map["kantoor"]
-            * max(0.0, t_top - st_kt.t_floor_c)
+            u_pump * u_kt * k_hx_map["kantoor"] * max(0.0, t_top - st_kt.t_floor_c)
         )
         p_prim = (q_exp_wk + q_exp_gang + q_exp_kt) if f_hz > 0.0 else 0.0
         t_bot_raw = t_bot_cal - priors.BUF_BOT_SENSOR_OFFSET_C
@@ -210,9 +199,7 @@ def _generate_synthetic_columns(
         q_kt = hyd_res.q_fh_kt_w
 
         hm_ema = (
-            t_out_raw
-            if hm_ema is None
-            else (t_out_raw / 6.0) + (5.0 / 6.0) * hm_ema
+            t_out_raw if hm_ema is None else (t_out_raw / 6.0) + (5.0 / 6.0) * hm_ema
         )
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
@@ -235,9 +222,7 @@ def _generate_synthetic_columns(
             ts_utc=ts_k,
         )
         t_dn_wk = priors.T_GROUND_MEAN_C
-        q_int_wk = priors.BASELOAD_WK_W + max(
-            0.0, hyd_res.q_leak_1e_to_wk_w
-        )
+        q_int_wk = priors.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
         q_int_kt, q_ac_base = solar_weather.compute_internal_and_ac_loads_kt(
             p_desk_w=None,
             pir_occ=0.0,
@@ -357,9 +342,7 @@ def _generate_synthetic_columns(
 def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
     """Verifies `LiveHindcastTracker` matches offline 72-step ZOH bit-for-bit."""
     params = priors.DAY1_PRIORS_WK
-    tracker = evaluation.LiveHindcastTracker(
-        horizon_steps=evaluation.HORIZON_6H_STEPS
-    )
+    tracker = evaluation.LiveHindcastTracker(horizon_steps=evaluation.HORIZON_6H_STEPS)
 
     n_steps = 110
     posteriors: list[contracts.ThermalState] = []
@@ -460,7 +443,8 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
             }
         )
 
-    assert pub is not None and rem == 0
+    assert pub is not None
+    assert rem == 0
 
     restored = evaluation.LiveHindcastTracker.from_dict(tracker.to_dict())
     assert len(restored.queue) == evaluation.HORIZON_6H_STEPS
@@ -469,7 +453,8 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     # Short restart gap (15 min <= 3h) preserves the 6h comparison line
     restored.bridge_gap(900.0, params, ex, q_fh_avg_w=0.0)
     next_pub, next_rem = restored.step(st, params, ex, 0.0, 0.0, 300.0)
-    assert next_pub is not None and next_rem == 0
+    assert next_pub is not None
+    assert next_rem == 0
 
     # Long outage (> 3h = 14400s) clears the queue safely
     restored.bridge_gap(14400.0, params, ex, q_fh_avg_w=0.0)
@@ -505,16 +490,12 @@ def test_fair_x_prior_reconstruction_zero_enthalpy_jump() -> None:
     assert rep_clean.overall_6h.rmse_end_c is not None
     assert rep_clean.overall_6h.prior_rmse_end_c is not None
     assert rep_clean.overall_6h.rmse_end_c < 0.06
-    assert (
-        rep_clean.overall_6h.prior_rmse_end_c > rep_clean.overall_6h.rmse_end_c
-    )
+    assert rep_clean.overall_6h.prior_rmse_end_c > rep_clean.overall_6h.rmse_end_c
     assert (rep_clean.overall_6h.skill_score_pct or 0.0) > 50.0
 
     # Poison `t_floor_wk_c` with +8.0 °C offset: evaluation must be 100% immune
     cols_poisoned = {k: list(v) for k, v in cols.items()}
-    cols_poisoned["t_floor_wk_c"] = [
-        float(v) + 8.0 for v in cols["t_floor_wk_c"]
-    ]
+    cols_poisoned["t_floor_wk_c"] = [float(v) + 8.0 for v in cols["t_floor_wk_c"]]
     rep_poisoned = evaluation.evaluate_14d_hindcast(
         cols_poisoned, "wk", true_wk, priors.DAY1_PRIORS_WK
     )
@@ -568,9 +549,7 @@ def test_causal_mid_window_truncation_on_evening_cooking_spike() -> None:
     assert heat_metrics.rmse_end_c < 0.24
 
     cols_win = {k: list(v) for k, v in cols_clean_ref.items()}
-    cols_win["flags"][900] = (
-        int(cols_win["flags"][900]) | const.FLAG_OPEN_WIN_WK
-    )
+    cols_win["flags"][900] = int(cols_win["flags"][900]) | const.FLAG_OPEN_WIN_WK
     rep_win = evaluation.evaluate_14d_hindcast(
         cols_win, "wk", true_wk, priors.DAY1_PRIORS_WK
     )
@@ -598,7 +577,8 @@ def test_airco_heating_1h_hindcast_sensitivity_and_flank_trigger() -> None:
 
     assert ac_true.horizon_steps == evaluation.HORIZON_AC_1H_STEPS == 12
     assert ac_true.n_windows >= 2
-    assert ac_true.rmse_end_c is not None and ac_wrong.rmse_end_c is not None
+    assert ac_true.rmse_end_c is not None
+    assert ac_wrong.rmse_end_c is not None
     assert ac_true.rmse_end_c < 0.08
     assert ac_wrong.rmse_end_c > 0.25
     assert (ac_wrong.bias_end_c or 0.0) < -0.20
@@ -638,13 +618,15 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
         report = json.load(f_js)
 
     assert report["ringbuffer"]["n_rows"] == len(cols["ts_utc"])
-    assert "wk" in report["zones"] and "kt" in report["zones"]
+    assert "wk" in report["zones"]
+    assert "kt" in report["zones"]
     assert report["zones"]["wk"]["evaluation_14d"] is not None
 
     csv2, json2 = reporting.export_csv_and_report(
         tmp_path / "sub", {k: v[:20] for k, v in cols.items()}, report
     )
-    assert pathlib.Path(csv2).is_file() and pathlib.Path(json2).is_file()
+    assert pathlib.Path(csv2).is_file()
+    assert pathlib.Path(json2).is_file()
 
     # Verify calibrated `gang` K_hx in `fit_report["k_hx_by_group_w_k"]` is
     # preserved during CSV export (higher gang K_hx raises `q_sec_tot_w`).
@@ -656,9 +638,10 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
     csv3, _ = reporting.export_csv_and_report(
         tmp_path / "sub_gang", cols, report_high_gang
     )
-    with open(csv_path, encoding="utf-8", newline="") as f1, open(
-        csv3, encoding="utf-8", newline=""
-    ) as f3:
+    with (
+        open(csv_path, encoding="utf-8", newline="") as f1,
+        open(csv3, encoding="utf-8", newline="") as f3,
+    ):
         r1 = list(csv.reader(f1))
         r3 = list(csv.reader(f3))
     q_tot_idx = r1[0].index("q_sec_tot_w")
@@ -672,9 +655,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     eng = engine.DigitalTwinEngine()
 
     base_ts = int(
-        datetime.datetime(
-            2026, 1, 15, 6, 0, 0, tzinfo=datetime.timezone.utc
-        ).timestamp()
+        datetime.datetime(2026, 1, 15, 6, 0, 0, tzinfo=datetime.UTC).timestamp()
     )
     out: dict[str, float] = {}
     for step_i in range(80):
@@ -682,9 +663,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
             {
                 "ts_utc": base_ts + step_i * 300,
                 "flags": (
-                    const.FLAG_VALID_WK
-                    | const.FLAG_VALID_KT
-                    | const.FLAG_AANWEZIG
+                    const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
                 ),
                 "t_out_dak_c": 2.0,
                 "v_wind_ms": 3.0,
@@ -733,9 +712,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
         "wk",
         floor_temp_min_air_c=19.5,
         exog_forecast=forecast_6h,
-        initial_state=contracts.ThermalState(
-            t_air_c=19.8, t_floor_c=25.5, d_est_w=0.0
-        ),
+        initial_state=contracts.ThermalState(t_air_c=19.8, t_floor_c=25.5, d_est_w=0.0),
     )
     assert coast_charged.peak_t_air_overshoot_c > 19.95
     assert coast_charged.coast_duration_min == 360
@@ -748,10 +725,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
             t_air_c=20.1, t_floor_c=19.0, d_est_w=750.0
         ),
     )
-    assert (
-        coast_cooking_illusion.coast_duration_min
-        < coast_charged.coast_duration_min
-    )
+    assert coast_cooking_illusion.coast_duration_min < coast_charged.coast_duration_min
 
     fc_kt = [
         contracts.ExogenousStepInput(
@@ -764,9 +738,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
         )
         for _ in range(72)
     ]
-    st_cold_kt = contracts.ThermalState(
-        t_air_c=17.5, t_floor_c=18.0, d_est_w=0.0
-    )
+    st_cold_kt = contracts.ThermalState(t_air_c=17.5, t_floor_c=18.0, d_est_w=0.0)
     pre_floor = eng.estimate_preheat_lead_time(
         "kt",
         target_temp_c=19.5,
@@ -832,9 +804,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
         rel_tol=1e-9,
     )
 
-    sink_w = eng.estimate_total_sink_capacity_w(
-        32.0, ["wk", "gang", "kantoor"]
-    )
+    sink_w = eng.estimate_total_sink_capacity_w(32.0, ["wk", "gang", "kantoor"])
     assert sink_w > 1500.0
     assert 2.5 < eng.predict_cop_cv(7.0, 28.0, 80.0) < 6.5
     assert 1.0 <= eng.predict_cop_dhw(5.0, 40.0, 55.0, 85.0) < 5.0
@@ -868,12 +838,12 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     eng3 = engine.DigitalTwinEngine()
     eng3.load_state_dict(sanitized_none)
     assert eng3.get_zone_snapshot("wk").q_fh_now_w == 0.0
-    assert eng3.get_zone_fit_diagnostics("wk")["posterior_std"] == {
-        "r_fh_k_kw": 0.1
-    }
-    assert eng3.memory_wk is not None and "h_loss_w_k" in eng3.memory_wk.mean
+    assert eng3.get_zone_fit_diagnostics("wk")["posterior_std"] == {"r_fh_k_kw": 0.1}
+    assert eng3.memory_wk is not None
+    assert "h_loss_w_k" in eng3.memory_wk.mean
     assert "a_sol_m2" not in eng3.memory_wk.mean
-    assert eng3.memory_kt is not None and eng3.memory_kt.mean == {}
+    assert eng3.memory_kt is not None
+    assert eng3.memory_kt.mean == {}
     assert calibration.posterior_memory_from_dict(
         {"mean": {"x": 1.0}, "precision": {"x": None}}
     ) == contracts.ParameterPosteriorMemory(mean={}, precision={})
@@ -882,11 +852,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
 def test_ringbuffer_float32_roundtrip_legacy_lts_detection_and_flat_bridging() -> None:
     """Verifies float32-safe legacy v0.1.0 LTS detection & multi-hour flat bridge."""
     rb = storage_ring.ColumnarRingBuffer(chunk_rows=128, num_chunks=2)
-    t0 = int(
-        datetime.datetime(
-            2026, 1, 14, 0, 0, 0, tzinfo=datetime.timezone.utc
-        ).timestamp()
-    )
+    t0 = int(datetime.datetime(2026, 1, 14, 0, 0, 0, tzinfo=datetime.UTC).timestamp())
 
     # 4 legacy LTS hours (0..48): hour 0 linear with ~1200 W P1, hours 1 & 2
     # flat sandwiched, hour 3 linear; followed by 24 rows of real 5m Recorder.
@@ -971,7 +937,7 @@ def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
     }
     train_end = preprocessing.compute_train_holdout_split(cols)
     # 65% of 10d raw (= 6.5d = 1872 rows) in train, 35% (= 3.5d = 1008) holdout
-    assert train_end == n_tot - int(round(0.35 * n_raw))
+    assert train_end == n_tot - round(0.35 * n_raw)
     assert train_end == n_lts + (n_raw - 1008)
     assert sum(1 for f in cols["flags"][:train_end] if f == 0) == 1872
     assert all(f == 0 for f in cols["flags"][train_end:])
@@ -1059,7 +1025,8 @@ def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
     )
     ctx = eng.capture_calibration_context()
     rep_wk, rep_kt = eng.compute_14d_evaluation_reports(cols, ctx)
-    assert rep_wk.zone == "wk" and rep_kt.zone == "kt"
+    assert rep_wk.zone == "wk"
+    assert rep_kt.zone == "kt"
     assert rep_wk.overall_6h.n_windows > 0
     assert eng.eval_report_wk is None  # Pure: does not mutate engine state
 
@@ -1106,9 +1073,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     # Force steady 20 Hz BG-solo CV run on final 12 steps with ~1.18x power
     for k in range(len(cols["ts_utc"]) - 12, len(cols["ts_utc"])):
         cols["flags"][k] = (
-            const.FLAG_VALID_WK
-            | const.FLAG_VALID_KT
-            | const.FLAG_PUMP_SEC_ON
+            const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_PUMP_SEC_ON
         )
         cols["u_pump_sec"][k] = 1.0
         cols["u_eff_bg"][k] = 1.0
@@ -1132,16 +1097,11 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
         rel_tol=1e-9,
     )
     assert eng_replay.hydraulics.gamma_cal > 1.05
-    assert (
-        eng_replay.hydraulics.t_floor_proxy_c
-        == hist_ref.final_t_floor_proxy_c
-    )
+    assert eng_replay.hydraulics.t_floor_proxy_c == hist_ref.final_t_floor_proxy_c
 
     # 3. `export_solver_model` exposes `gamma_cal` and `k_hx_eff_w_k`
     lin_wk = eng_replay.export_solver_model("wk", dt_s=1800.0)
-    assert math.isclose(
-        lin_wk.gamma_cal, eng_replay.hydraulics.gamma_cal, rel_tol=1e-9
-    )
+    assert math.isclose(lin_wk.gamma_cal, eng_replay.hydraulics.gamma_cal, rel_tol=1e-9)
     assert math.isclose(
         lin_wk.k_hx_eff_w_k,
         priors.DAY1_PRIORS_WK.k_hx_w_k * eng_replay.hydraulics.gamma_cal,
@@ -1170,29 +1130,21 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
             cols["f_comp_hz"][k] = 0.0
             cols["p_prim_th_w"][k] = 0.0
             cols["v_prim_l_min"][k] = 0.0
-            cols["flags"][k] = (
-                int(cols["flags"][k]) | const.FLAG_Z1_OFF_HARVEST
-            )
+            cols["flags"][k] = int(cols["flags"][k]) | const.FLAG_Z1_OFF_HARVEST
 
     cal_offsets = contracts.BufferSensorOffsets(
         buf_top_offset_c=2.2,
         buf_bot_offset_c=priors.BUF_BOT_SENSOR_OFFSET_C - 0.9,
     )
-    cols_shifted: dict[str, list[float | int]] = {
-        k: list(v) for k, v in cols.items()
-    }
+    cols_shifted: dict[str, list[float | int]] = {k: list(v) for k, v in cols.items()}
     cols_shifted["t_buf_top_start_c"] = [
         float(v) - 2.2 for v in cols["t_buf_top_start_c"]
     ]
-    cols_shifted["t_buf_top_end_c"] = [
-        float(v) - 2.2 for v in cols["t_buf_top_end_c"]
-    ]
+    cols_shifted["t_buf_top_end_c"] = [float(v) - 2.2 for v in cols["t_buf_top_end_c"]]
     cols_shifted["t_buf_bot_start_c"] = [
         float(v) + 0.9 for v in cols["t_buf_bot_start_c"]
     ]
-    cols_shifted["t_buf_bot_end_c"] = [
-        float(v) + 0.9 for v in cols["t_buf_bot_end_c"]
-    ]
+    cols_shifted["t_buf_bot_end_c"] = [float(v) + 0.9 for v in cols["t_buf_bot_end_c"]]
     cols_shifted.pop("q_fh_wk_w", None)
 
     # 1. `evaluate_14d_hindcast(..., buffer_offsets=cal_offsets)` recovers exact
@@ -1268,18 +1220,17 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     )
 
     # 2. `export_diagnostics` applies calibrated `buffer_offsets` to CSV columns
-    eng_exp = engine.DigitalTwinEngine(
-        params_wk=true_wk, buffer_offsets=cal_offsets
-    )
+    eng_exp = engine.DigitalTwinEngine(params_wk=true_wk, buffer_offsets=cal_offsets)
     short_ref = {k: v[:48] for k, v in cols.items() if k != "q_fh_wk_w"}
     short_shf = {k: v[:48] for k, v in cols_shifted.items()}
     csv_ref, _ = engine.DigitalTwinEngine(params_wk=true_wk).export_diagnostics(
         tmp_path / "ref", short_ref
     )
     csv_cal, _ = eng_exp.export_diagnostics(tmp_path / "cal", short_shf)
-    with open(csv_ref, encoding="utf-8", newline="") as f_r, open(
-        csv_cal, encoding="utf-8", newline=""
-    ) as f_c:
+    with (
+        open(csv_ref, encoding="utf-8", newline="") as f_r,
+        open(csv_cal, encoding="utf-8", newline="") as f_c,
+    ):
         rows_r = list(csv.reader(f_r))
         rows_c = list(csv.reader(f_c))
     for col_name in ("t_buf_top_c", "t_buf_bot_c", "q_sec_tot_w", "q_fh_wk_w"):

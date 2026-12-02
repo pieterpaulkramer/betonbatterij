@@ -13,30 +13,33 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
 import math
-from pathlib import Path
 import sys
 import threading
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
-from custom_components.betonbatterij import const
-from custom_components.betonbatterij import house_config
-from custom_components.betonbatterij.domain import calibration
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import cop_model
-from custom_components.betonbatterij.domain import engine
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
-from custom_components.betonbatterij.ha_bridge import accumulator
-from custom_components.betonbatterij.ha_bridge import backfill
+from custom_components.betonbatterij import const, house_config
+from custom_components.betonbatterij.domain import (
+    calibration,
+    contracts,
+    cop_model,
+    engine,
+    evaluation,
+    preprocessing,
+    priors,
+    solar_weather,
+)
+from custom_components.betonbatterij.ha_bridge import (
+    accumulator,
+    backfill,
+    storage_ring,
+)
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
-from custom_components.betonbatterij.ha_bridge import storage_ring
 from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
 
 
@@ -44,9 +47,7 @@ def _minimal_row(ts_utc: int) -> dict[str, float | int]:
     """Builds a minimal valid 60-column RingBuffer row at `ts_utc`."""
     row: dict[str, float | int] = {col: 0.0 for col in const.RINGBUFFER_ALL_COLS}
     row["ts_utc"] = ts_utc
-    row["flags"] = (
-        const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-    )
+    row["flags"] = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     row["t_air_wk_c"] = 20.0
     row["t_air_kantoor_c"] = 19.0
     row["t_out_dak_c"] = 5.0
@@ -94,9 +95,9 @@ def _make_eval_report(
 # ============================================================================
 def test_foundation_const_contracts_priors_and_protocol() -> None:
     """Verifies Wave 1 foundation symbols, serialization, and Protocol."""
-    assert const.FLOW_RATE_MIN_L_MIN == pytest.approx(0.1)
-    assert const.FLOW_RATE_MAX_L_MIN == pytest.approx(25.0)
-    assert const.MAX_RESTART_BRIDGE_GAP_S == pytest.approx(10_800.0)
+    assert pytest.approx(0.1) == const.FLOW_RATE_MIN_L_MIN
+    assert pytest.approx(25.0) == const.FLOW_RATE_MAX_L_MIN
+    assert pytest.approx(10_800.0) == const.MAX_RESTART_BRIDGE_GAP_S
 
     # ZoneParameters to_dict / from_dict roundtrip + non-finite fallback
     p_dict = priors.DAY1_PRIORS_WK.to_dict()
@@ -110,7 +111,7 @@ def test_foundation_const_contracts_priors_and_protocol() -> None:
     )
     assert restored == priors.DAY1_PRIORS_WK
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Missing or non-finite ZoneParameters field"):
         contracts.ZoneParameters.from_dict({"h_loss_w_k": 50.0})
 
     # CopParameters to_dict / from_dict roundtrip + fallback
@@ -150,25 +151,18 @@ def test_house_config_optional_entity_field_validation_errors(
         house_config.load_house_config(bad_ent)
 
     bad_hum = tmp_path / "bad_hum.json"
-    bad_hum.write_text(
-        '{"room_sensors": {"wk": {"humidity_entity_id": 42}}}'
-    )
+    bad_hum.write_text('{"room_sensors": {"wk": {"humidity_entity_id": 42}}}')
     with pytest.raises(
         ValueError,
-        match="Expected string or null for room_sensors.wk.humidity_entity_id",
+        match=r"Expected string or null for room_sensors\.wk\.humidity_entity_id",
     ):
         house_config.load_house_config(bad_hum)
 
     bad_pre = tmp_path / "bad_pre.json"
-    bad_pre.write_text(
-        '{"room_sensors": {"wk": {"pre_swap_temp_entity_id": false}}}'
-    )
+    bad_pre.write_text('{"room_sensors": {"wk": {"pre_swap_temp_entity_id": false}}}')
     with pytest.raises(
         ValueError,
-        match=(
-            "Expected string or null for "
-            "room_sensors.wk.pre_swap_temp_entity_id"
-        ),
+        match=r"Expected string or null for room_sensors\.wk\.pre_swap_temp_entity_id",
     ):
         house_config.load_house_config(bad_pre)
 
@@ -192,9 +186,7 @@ def test_bug1_auto_weekly_khx_single_damping_consistency(
     base_ts = 1_763_000_000
     cols: dict[str, list[float | int]] = {
         "ts_utc": [base_ts + i * const.DT_STEP_S for i in range(n_rows)],
-        "flags": [
-            const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-        ]
+        "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG]
         * n_rows,
         "t_air_wk_c": [20.0] * n_rows,
         "t_air_kantoor_c": [19.0] * n_rows,
@@ -273,8 +265,7 @@ def test_bug1_auto_weekly_khx_single_damping_consistency(
         "fit_cop_parameters",
         lambda columns, current_params, memory, **kwargs: (
             current_params,
-            memory
-            or contracts.ParameterPosteriorMemory(mean={}, precision={}),
+            memory or contracts.ParameterPosteriorMemory(mean={}, precision={}),
             {},
         ),
     )
@@ -297,9 +288,7 @@ def test_bug3_p_desk_kt_w_negative_glitch_rejected_in_engine() -> None:
 
     cols = {k: [v] for k, v in row.items()}
     hist = preprocessing.preprocess_history_columns(cols)
-    assert hist.q_int_kt_w[0] == pytest.approx(
-        solar_weather.PIR_WORKPLACE_GAIN_W
-    )
+    assert hist.q_int_kt_w[0] == pytest.approx(solar_weather.PIR_WORKPLACE_GAIN_W)
 
     eng = engine.DigitalTwinEngine()
     eng.process_5m_window(row)
@@ -348,18 +337,12 @@ def test_bug5a_cop_fit_sensor_fallback_matches_domain_cop_model() -> None:
         coordinator=coord_stub,  # type: ignore[arg-type]
         entry_id="test_entry",
     )
-    got = sensor._compute_live_expected_cop(
-        priors.DAY1_COP_PARAMS.to_dict(), {}
-    )
-    expected = cop_model.predict_cop_cv(
-        priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0
-    )
+    got = sensor._compute_live_expected_cop(priors.DAY1_COP_PARAMS.to_dict(), {})
+    expected = cop_model.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
     assert got == pytest.approx(expected, abs=1e-9)
 
 
-def test_bug6_accumulator_preserves_raw_pv_and_does_not_override_domain_curtailment() -> (
-    None
-):
+def test_bug6_accumulator_preserves_raw_pv_and_defers_curtailment() -> None:
     """Bug 6: accumulator preserves raw `p_pv_w` and defers curtailment."""
     # (a) Small PV during negative EPEX with forecast=200 W (< 350 W domain
     # threshold): accumulator must NOT set FLAG_PV_FALLBACK.
@@ -385,9 +368,7 @@ def test_bug6_accumulator_preserves_raw_pv_and_does_not_override_domain_curtailm
         t_mono=0.0,
         is_initial_seed=True,
     )
-    res_a = core_a.close_window(
-        ts_utc=1_763_670_300, t_mono=300.0, window_dt=300.0
-    )
+    res_a = core_a.close_window(ts_utc=1_763_670_300, t_mono=300.0, window_dt=300.0)
     assert (int(res_a.raw_row["flags"]) & const.FLAG_PV_FALLBACK) == 0
     assert float(res_a.raw_row["p_pv_w"]) == pytest.approx(50.0)
 
@@ -400,9 +381,7 @@ def test_bug6_accumulator_preserves_raw_pv_and_does_not_override_domain_curtailm
         t_mono=0.0,
         is_initial_seed=True,
     )
-    res_b = core_b.close_window(
-        ts_utc=1_763_670_300, t_mono=300.0, window_dt=300.0
-    )
+    res_b = core_b.close_window(ts_utc=1_763_670_300, t_mono=300.0, window_dt=300.0)
     assert math.isnan(float(res_b.raw_row["p_pv_w"]))
 
 
@@ -455,9 +434,7 @@ def test_bug7_backfill_does_not_call_hass_states_get_from_executor_thread(
 
         monkeypatch.setitem(sys.modules, "homeassistant", ha_mod)
         monkeypatch.setitem(sys.modules, "homeassistant.components", comp_mod)
-        monkeypatch.setitem(
-            sys.modules, "homeassistant.components.recorder", rec_mod
-        )
+        monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", rec_mod)
         monkeypatch.setitem(
             sys.modules, "homeassistant.components.recorder.history", hist_mod
         )
@@ -469,9 +446,7 @@ def test_bug7_backfill_does_not_call_hass_states_get_from_executor_thread(
 
         rb = storage_ring.ColumnarRingBuffer(chunk_rows=16, num_chunks=2)
         eng = engine.DigitalTwinEngine()
-        ring_store_stub = SimpleNamespace(
-            async_save_dirty=lambda: asyncio.sleep(0)
-        )
+        ring_store_stub = SimpleNamespace(async_save_dirty=lambda: asyncio.sleep(0))
         await backfill.async_run_cold_start_backfill(
             hass=hass_stub,  # type: ignore[arg-type]
             engine=eng,
@@ -484,9 +459,7 @@ def test_bug7_backfill_does_not_call_hass_states_get_from_executor_thread(
     assert asyncio.run(_run()) == []
 
 
-def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> (
-    None
-):
+def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> None:
     """Bug 8a: concurrent write to slot `s` during `async_save` stays dirty."""
 
     async def _run() -> None:
@@ -523,9 +496,7 @@ def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> (
     asyncio.run(_run())
 
 
-def test_bug8b_coordinator_rollback_and_reset_release_processing_lock_during_executor() -> (
-    None
-):
+def test_bug8b_rollback_and_reset_release_processing_lock_in_executor() -> None:
     """Bug 8b: rollback and reset must not hold `_processing_lock` in executor."""
 
     class _GatedExecutorHassStub:
@@ -672,7 +643,7 @@ def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_processing_lock()
 
         async with coord._processing_lock:
             t_auto = asyncio.create_task(
-                coord.async_set_auto_calibrate(False, persist=True)
+                coord.async_set_auto_calibrate(enabled=False, persist=True)
             )
             await asyncio.sleep(0)
             await asyncio.sleep(0)
@@ -696,6 +667,93 @@ def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_processing_lock()
 # ============================================================================
 # Architectural Boundary & Purity AST Guard Tests
 # ============================================================================
+def _find_domain_purity_violations(
+    py_file: Path,
+    tree: ast.Module,
+    forbidden_modules: frozenset[str],
+) -> list[str]:
+    """Return any forbidden import violations across the full AST of `py_file`."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if set(alias.name.split(".")) & forbidden_modules:
+                    violations.append(
+                        f"{py_file.name}:{node.lineno} imports {alias.name!r}"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod_parts = set(node.module.split(".")) if node.module else set()
+            if mod_parts & forbidden_modules:
+                violations.append(
+                    f"{py_file.name}:{node.lineno} imports from {node.module!r}"
+                )
+            for alias in node.names:
+                if alias.name.split(".")[0] in forbidden_modules:
+                    violations.append(
+                        f"{py_file.name}:{node.lineno} imports "
+                        f"{alias.name!r} from {node.module!r}"
+                    )
+    return violations
+
+
+def _extract_intra_domain_deps(
+    tree: ast.Module,
+    module_names: set[str],
+    domain_pkg: str,
+) -> set[str]:
+    """Return top-level runtime intra-domain module dependencies."""
+    deps: set[str] = set()
+    domain_prefix = f"{domain_pkg}."
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level == 0 and stmt.module == domain_pkg:
+                deps.update(a.name for a in stmt.names if a.name in module_names)
+            elif (
+                stmt.level == 0
+                and stmt.module is not None
+                and stmt.module.startswith(domain_prefix)
+            ):
+                target = stmt.module[len(domain_prefix) :].split(".")[0]
+                if target in module_names:
+                    deps.add(target)
+            elif stmt.level == 1 and stmt.module is None:
+                deps.update(a.name for a in stmt.names if a.name in module_names)
+            elif stmt.level == 1 and stmt.module is not None:
+                target = stmt.module.split(".")[0]
+                if target in module_names:
+                    deps.add(target)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name.startswith(domain_prefix):
+                    target = alias.name[len(domain_prefix) :].split(".")[0]
+                    if target in module_names:
+                        deps.add(target)
+    return deps
+
+
+def _find_dependency_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
+    """Detect directed import cycles via 3-color DFS (0=new, 1=open, 2=done)."""
+    color: dict[str, int] = dict.fromkeys(graph, 0)
+    cycles: list[list[str]] = []
+
+    def _dfs(node_name: str, stack: list[str]) -> None:
+        color[node_name] = 1
+        stack.append(node_name)
+        for dep in sorted(graph[node_name]):
+            if color[dep] == 1:
+                idx = stack.index(dep)
+                cycles.append([*stack[idx:], dep])
+            elif color[dep] == 0:
+                _dfs(dep, stack)
+        stack.pop()
+        color[node_name] = 2
+
+    for name in sorted(graph):
+        if color[name] == 0:
+            _dfs(name, [])
+    return cycles
+
+
 def test_domain_layer_ast_purity_and_acyclic_dag() -> None:
     """Verifies `domain/` has zero forbidden imports and a strict import DAG."""
     domain_dir = (
@@ -707,120 +765,30 @@ def test_domain_layer_ast_purity_and_acyclic_dag() -> None:
     py_files = sorted(domain_dir.glob("*.py"))
     assert len(py_files) >= 13
 
-    forbidden_modules = {"homeassistant", "numpy", "scipy", "house_config"}
+    forbidden_modules = frozenset({"homeassistant", "numpy", "scipy", "house_config"})
     module_names = {p.stem for p in py_files}
     domain_pkg = "custom_components.betonbatterij.domain"
     graph: dict[str, set[str]] = {name: set() for name in module_names}
     purity_violations: list[str] = []
 
     for py_file in py_files:
-        mod_name = py_file.stem
-        tree = ast.parse(
-            py_file.read_text(encoding="utf-8"), filename=str(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        purity_violations.extend(
+            _find_domain_purity_violations(py_file, tree, forbidden_modules)
+        )
+        graph[py_file.stem].update(
+            _extract_intra_domain_deps(tree, module_names, domain_pkg)
         )
 
-        # 1. Purity check across the entire AST (including functions & typing).
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    parts = set(alias.name.split("."))
-                    bad = parts & forbidden_modules
-                    if bad:
-                        purity_violations.append(
-                            f"{py_file.name}:{node.lineno} imports "
-                            f"{alias.name!r}"
-                        )
-            elif isinstance(node, ast.ImportFrom):
-                mod_parts = (
-                    set(node.module.split(".")) if node.module else set()
-                )
-                bad_mod = mod_parts & forbidden_modules
-                if bad_mod:
-                    purity_violations.append(
-                        f"{py_file.name}:{node.lineno} imports from "
-                        f"{node.module!r}"
-                    )
-                for alias in node.names:
-                    if alias.name.split(".")[0] in forbidden_modules:
-                        purity_violations.append(
-                            f"{py_file.name}:{node.lineno} imports "
-                            f"{alias.name!r} from {node.module!r}"
-                        )
-
-        # 2. Top-level runtime intra-domain dependency extraction.
-        for stmt in tree.body:
-            if isinstance(stmt, ast.ImportFrom):
-                if stmt.level == 0 and stmt.module == domain_pkg:
-                    for alias in stmt.names:
-                        if alias.name in module_names:
-                            graph[mod_name].add(alias.name)
-                elif stmt.level == 0 and (
-                    stmt.module is not None
-                    and stmt.module.startswith(f"{domain_pkg}.")
-                ):
-                    target = stmt.module[len(domain_pkg) + 1 :].split(".")[0]
-                    if target in module_names:
-                        graph[mod_name].add(target)
-                elif stmt.level == 1:
-                    if stmt.module is None:
-                        for alias in stmt.names:
-                            if alias.name in module_names:
-                                graph[mod_name].add(alias.name)
-                    else:
-                        target = stmt.module.split(".")[0]
-                        if target in module_names:
-                            graph[mod_name].add(target)
-            elif isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    if alias.name.startswith(f"{domain_pkg}."):
-                        target = alias.name[len(domain_pkg) + 1 :].split(".")[0]
-                        if target in module_names:
-                            graph[mod_name].add(target)
-
-    assert purity_violations == [], (
-        f"Forbidden imports in domain/: {purity_violations}"
-    )
-
-    # 3. Verify strict DAG via 3-color DFS (0=unvisited, 1=visiting, 2=done).
-    color: dict[str, int] = {name: 0 for name in module_names}
-    cycles: list[list[str]] = []
-
-    def _dfs(node_name: str, stack: list[str]) -> None:
-        color[node_name] = 1
-        stack.append(node_name)
-        for dep in sorted(graph[node_name]):
-            if color[dep] == 1:
-                idx = stack.index(dep)
-                cycles.append(stack[idx:] + [dep])
-            elif color[dep] == 0:
-                _dfs(dep, stack)
-        stack.pop()
-        color[node_name] = 2
-
-    for name in sorted(module_names):
-        if color[name] == 0:
-            _dfs(name, [])
-
+    assert purity_violations == [], f"Forbidden imports in domain/: {purity_violations}"
+    cycles = _find_dependency_cycles(graph)
     assert cycles == [], f"Circular imports detected in domain/: {cycles}"
 
 
-def test_no_forbidden_cross_module_private_calls() -> None:
-    """AST-guards against forbidden cross-module private calls & accesses."""
-    pkg_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-    )
+def _check_coordinator_private_accesses(tree: ast.Module) -> list[str]:
+    """Flag forbidden private attribute accesses inside `ha_bridge/coordinator.py`."""
     violations: list[str] = []
-
-    def _parse(rel_path: str) -> ast.Module:
-        path = pkg_dir / rel_path
-        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-
-    # 1. ha_bridge/coordinator.py: no `_refresh_cached_snapshots`,
-    # `_k_hx_by_group_w_k`, or `accumulator.core`.
-    coord_tree = _parse("ha_bridge/coordinator.py")
-    for node in ast.walk(coord_tree):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             if node.attr in ("_refresh_cached_snapshots", "_k_hx_by_group_w_k"):
                 violations.append(
@@ -832,10 +800,7 @@ def test_no_forbidden_cross_module_private_calls() -> None:
                     isinstance(node.value, ast.Attribute)
                     and node.value.attr == "accumulator"
                 )
-                or (
-                    isinstance(node.value, ast.Name)
-                    and node.value.id == "accumulator"
-                )
+                or (isinstance(node.value, ast.Name) and node.value.id == "accumulator")
             ):
                 violations.append(
                     f"ha_bridge/coordinator.py:{node.lineno} accesses "
@@ -850,34 +815,35 @@ def test_no_forbidden_cross_module_private_calls() -> None:
                 f"ha_bridge/coordinator.py:{node.lineno} references forbidden "
                 f"private attribute string '_k_hx_by_group_w_k'"
             )
+    return violations
 
-    # 2. sensor.py: no private attribute access on external objects (non-self).
-    sensor_tree = _parse("sensor.py")
-    for node in ast.walk(sensor_tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr.startswith("_")
-            and not node.attr.startswith("__")
-            and not (isinstance(node.value, ast.Name) and node.value.id == "self")
-        ):
-            violations.append(
-                f"sensor.py:{node.lineno} accesses private attribute "
-                f"'{node.attr}' on non-self object"
-            )
 
-    # 3. domain/evaluation.py: no private zoh_kalman helpers.
-    forbidden_zoh_privates = {
-        "_discretize_ab_cached",
-        "_discretize_qd_basis_cached",
-        "_tobit_equivalent_innovation",
-        "_joseph_scalar_update",
-    }
-    eval_tree = _parse("domain/evaluation.py")
-    for node in ast.walk(eval_tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr in forbidden_zoh_privates
-        ):
+def _check_sensor_private_accesses(tree: ast.Module) -> list[str]:
+    """Flag private attribute accesses on external objects in `sensor.py`."""
+    return [
+        f"sensor.py:{node.lineno} accesses private attribute "
+        f"'{node.attr}' on non-self object"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr.startswith("_")
+        and not node.attr.startswith("__")
+        and not (isinstance(node.value, ast.Name) and node.value.id == "self")
+    ]
+
+
+def _check_evaluation_private_zoh_helpers(tree: ast.Module) -> list[str]:
+    """Flag private `zoh_kalman` helper calls or imports in `domain/evaluation.py`."""
+    forbidden_zoh_privates = frozenset(
+        {
+            "_discretize_ab_cached",
+            "_discretize_qd_basis_cached",
+            "_tobit_equivalent_innovation",
+            "_joseph_scalar_update",
+        }
+    )
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in forbidden_zoh_privates:
             violations.append(
                 f"domain/evaluation.py:{node.lineno} accesses forbidden "
                 f"private helper '{node.attr}'"
@@ -894,10 +860,13 @@ def test_no_forbidden_cross_module_private_calls() -> None:
                         f"domain/evaluation.py:{node.lineno} imports "
                         f"forbidden private helper '{alias.name}'"
                     )
+    return violations
 
-    # 4. domain/engine.py: no `_last_meas_temp_c`.
-    engine_tree = _parse("domain/engine.py")
-    for node in ast.walk(engine_tree):
+
+def _check_engine_private_attrs(tree: ast.Module) -> list[str]:
+    """Flag `_last_meas_temp_c` attribute or name references in `domain/engine.py`."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "_last_meas_temp_c":
             violations.append(
                 f"domain/engine.py:{node.lineno} accesses forbidden private "
@@ -908,10 +877,13 @@ def test_no_forbidden_cross_module_private_calls() -> None:
                 f"domain/engine.py:{node.lineno} references forbidden private "
                 f"attribute '_last_meas_temp_c'"
             )
+    return violations
 
-    # 5. house_config.py: zero imports from `domain/`.
-    house_cfg_tree = _parse("house_config.py")
-    for node in ast.walk(house_cfg_tree):
+
+def _check_house_config_domain_imports(tree: ast.Module) -> list[str]:
+    """Flag any import from `domain/` inside `house_config.py`."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if "domain" in alias.name.split("."):
@@ -928,8 +900,27 @@ def test_no_forbidden_cross_module_private_calls() -> None:
                     f"house_config.py:{node.lineno} imports from forbidden "
                     f"domain module {node.module!r}"
                 )
+    return violations
+
+
+def test_no_forbidden_cross_module_private_calls() -> None:
+    """AST-guards against forbidden cross-module private calls & accesses."""
+    pkg_dir = (
+        Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
+    )
+
+    def _parse(rel_path: str) -> ast.Module:
+        path = pkg_dir / rel_path
+        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+    violations = [
+        *_check_coordinator_private_accesses(_parse("ha_bridge/coordinator.py")),
+        *_check_sensor_private_accesses(_parse("sensor.py")),
+        *_check_evaluation_private_zoh_helpers(_parse("domain/evaluation.py")),
+        *_check_engine_private_attrs(_parse("domain/engine.py")),
+        *_check_house_config_domain_imports(_parse("house_config.py")),
+    ]
 
     assert violations == [], (
-        "Forbidden cross-module private accesses detected:\n"
-        + "\n".join(violations)
+        "Forbidden cross-module private accesses detected:\n" + "\n".join(violations)
     )

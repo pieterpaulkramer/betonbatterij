@@ -111,9 +111,7 @@ class LocalHomeAssistantClient:
             url, data=data, headers=req_headers, method=method
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=self.timeout_s
-            ) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 raw_bytes = response.read()
         except urllib.error.HTTPError as err:
             body_text = err.read().decode("utf-8", errors="replace")
@@ -152,9 +150,7 @@ class LocalHomeAssistantClient:
 
         if self._auth_cache_path.is_file():
             try:
-                cached = json.loads(
-                    self._auth_cache_path.read_text(encoding="utf-8")
-                )
+                cached = json.loads(self._auth_cache_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as err:
                 _LOGGER.warning(
                     "Ignoring corrupt auth cache %s: %s",
@@ -279,16 +275,13 @@ class LocalHomeAssistantClient:
                 if err.status_code != 401:
                     raise
                 _LOGGER.info(
-                    "Cached token rejected (HTTP 401); checking onboarding "
-                    "status."
+                    "Cached token rejected (HTTP 401); checking onboarding status."
                 )
                 self._access_token = None
                 self._refresh_token = None
 
         steps = self.get_onboarding_steps()
-        step_done = {
-            str(item.get("step")): bool(item.get("done")) for item in steps
-        }
+        step_done = {str(item.get("step")): bool(item.get("done")) for item in steps}
 
         if not steps or all(step_done.values()):
             raise HomeAssistantAPIError(
@@ -304,9 +297,7 @@ class LocalHomeAssistantClient:
             )
 
         if not step_done.get("user", False):
-            _LOGGER.info(
-                "Auto-onboarding fresh HA instance (user=%s)...", username
-            )
+            _LOGGER.info("Auto-onboarding fresh HA instance (user=%s)...", username)
             user_resp = self._raw_request(
                 "POST",
                 "/api/onboarding/users",
@@ -445,9 +436,7 @@ class LocalHomeAssistantClient:
             dict(service_data) if service_data is not None else {},
         )
 
-    def list_config_entries(
-        self, domain: str | None = None
-    ) -> list[dict[str, Any]]:
+    def list_config_entries(self, domain: str | None = None) -> list[dict[str, Any]]:
         """List config entries, optionally filtered by integration domain."""
         entries = list(self.api_get("/api/config/config_entries/entry"))
         if domain is None:
@@ -502,16 +491,12 @@ class LocalHomeAssistantClient:
     def reload_config_entry(self, entry_id: str) -> dict[str, Any]:
         """Reload a config entry in place."""
         return dict(
-            self.api_post(
-                f"/api/config/config_entries/entry/{entry_id}/reload", {}
-            )
+            self.api_post(f"/api/config/config_entries/entry/{entry_id}/reload", {})
         )
 
     def delete_config_entry(self, entry_id: str) -> dict[str, Any]:
         """Remove a config entry."""
-        return dict(
-            self.api_delete(f"/api/config/config_entries/entry/{entry_id}")
-        )
+        return dict(self.api_delete(f"/api/config/config_entries/entry/{entry_id}"))
 
     def get_diagnostics(self, entry_id: str) -> dict[str, Any]:
         """Fetch redacted integration diagnostics JSON for a config entry."""

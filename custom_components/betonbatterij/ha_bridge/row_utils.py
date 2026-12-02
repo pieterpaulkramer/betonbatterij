@@ -7,9 +7,9 @@ sanitization, and rotameter flow-rate clamping.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
-import math
 from typing import Any
 
 from ..const import (
@@ -73,9 +73,9 @@ def to_plain_dict(obj: Any) -> dict[str, Any]:
     if obj is None:
         return {}
     if is_dataclass(obj) and not isinstance(obj, type):
-        return sanitize_json_value(asdict(obj))  # type: ignore[no-any-return]
+        return sanitize_json_value(asdict(obj))
     if isinstance(obj, Mapping):
-        return sanitize_json_value(dict(obj))  # type: ignore[no-any-return]
+        return sanitize_json_value(dict(obj))
     return {}
 
 
@@ -128,12 +128,8 @@ def apply_engine_outputs_to_row(
     win_wk = bool(open_window_wk or outputs.get("open_window_wk", False))
     win_kt = bool(open_window_kt or outputs.get("open_window_kt", False))
     if engine is not None and hasattr(engine, "get_zone_snapshot"):
-        win_wk = win_wk or bool(
-            engine.get_zone_snapshot("wk").open_window_active
-        )
-        win_kt = win_kt or bool(
-            engine.get_zone_snapshot("kt").open_window_active
-        )
+        win_wk = win_wk or bool(engine.get_zone_snapshot("wk").open_window_active)
+        win_kt = win_kt or bool(engine.get_zone_snapshot("kt").open_window_active)
 
     flags = int(raw_row.get("flags", 0))
     if win_wk:
@@ -164,9 +160,7 @@ def extract_flow_rates_from_entry(entry: Any) -> dict[str, float]:
             val = float(raw)
             if not math.isfinite(val):
                 raise ValueError("Non-finite flow rate")
-            flows[group] = max(
-                FLOW_RATE_MIN_L_MIN, min(FLOW_RATE_MAX_L_MIN, val)
-            )
+            flows[group] = max(FLOW_RATE_MIN_L_MIN, min(FLOW_RATE_MAX_L_MIN, val))
         except (TypeError, ValueError):
             flows[group] = float(DEFAULT_FLOW_RATES_L_MIN[group])
     return flows

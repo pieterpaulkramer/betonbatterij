@@ -15,14 +15,13 @@ in L/min, time in s.
 from __future__ import annotations
 
 import collections
-from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, TypeGuard
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import priors
+from custom_components.betonbatterij.domain import contracts, priors
 
 GAMMA_CAL_MIN: float = 0.75
 GAMMA_CAL_MAX: float = 1.25
@@ -44,14 +43,10 @@ _LEAKING_1E_GROUPS: tuple[str, ...] = (
     "werkkamer_1e",
 )
 
-_ZERO_GROUP_POWERS: dict[str, float] = {
-    g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS
-}
+_ZERO_GROUP_POWERS: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
 
-def _build_proxy_specs() -> tuple[
-    tuple[str, float, float, float, float, str], ...
-]:
+def _build_proxy_specs() -> tuple[tuple[str, float, float, float, float, str], ...]:
     """Precomputes 300 s ZOH decay factors for the 8 unmodeled slab proxies."""
     specs: list[tuple[str, float, float, float, float, str]] = []
     for g, (
@@ -62,9 +57,7 @@ def _build_proxy_specs() -> tuple[
         tau_s = (c_floor_wh_k * 3600.0) / h_fh_w_k
         alpha_300 = math.exp(-300.0 / tau_s)
         upward_share = (
-            1.0 - priors.BETA_DOWN_1E_LEAK
-            if g in _LEAKING_1E_GROUPS
-            else 1.0
+            1.0 - priors.BETA_DOWN_1E_LEAK if g in _LEAKING_1E_GROUPS else 1.0
         )
         specs.append(
             (
@@ -357,11 +350,7 @@ class HydraulicModel:
             return None
         if group in mapping and _is_valid_num(mapping[group]):
             return float(mapping[group])
-        if (
-            group == "kantoor"
-            and "kt" in mapping
-            and _is_valid_num(mapping["kt"])
-        ):
+        if group == "kantoor" and "kt" in mapping and _is_valid_num(mapping["kt"]):
             return float(mapping["kt"])
         return None
 
@@ -369,9 +358,7 @@ class HydraulicModel:
         self,
         flow_rates_l_min: Mapping[str, float] | None = None,
         k_hx_by_group_w_k: Mapping[str, float] | None = None,
-        buffer_offsets: contracts.BufferSensorOffsets = (
-            priors.DAY1_BUFFER_OFFSETS
-        ),
+        buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
     ) -> None:
         """Initializes the hydraulic model from rotameter flows and `K_hx` priors.
 
@@ -385,8 +372,7 @@ class HydraulicModel:
             g: max(
                 0.05,
                 v
-                if (v := self._lookup_group_val(flow_rates_l_min, g))
-                is not None
+                if (v := self._lookup_group_val(flow_rates_l_min, g)) is not None
                 else const.DEFAULT_FLOW_RATES_L_MIN[g],
             )
             for g in const.ALL_HYDRAULIC_GROUPS
@@ -396,8 +382,7 @@ class HydraulicModel:
                 g: max(
                     1.0,
                     v
-                    if (v := self._lookup_group_val(k_hx_by_group_w_k, g))
-                    is not None
+                    if (v := self._lookup_group_val(k_hx_by_group_w_k, g)) is not None
                     else scale_k_hx_eps_ntu(
                         priors.DAY1_K_HX_BY_GROUP_W_K[g],
                         const.DEFAULT_FLOW_RATES_L_MIN[g],
@@ -426,9 +411,9 @@ class HydraulicModel:
         self._proxy_initialized: set[str] = set()
         self.gamma_cal: float = 1.0
         # Window entries: (e_prim_j, t_buf_mean_start_c, t_buf_mean_end_c, e_c2_j).
-        self._cal_window: collections.deque[
-            tuple[float, float, float, float]
-        ] = collections.deque(maxlen=TELESCOPE_STEPS)
+        self._cal_window: collections.deque[tuple[float, float, float, float]] = (
+            collections.deque(maxlen=TELESCOPE_STEPS)
+        )
 
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates rotameter flow rates [L/min] and scales `k_hx` via eps-NTU.
@@ -443,9 +428,7 @@ class HydraulicModel:
                 new_flow = max(0.05, val)
                 self.k_hx_by_group_w_k[g] = max(
                     1.0,
-                    scale_k_hx_eps_ntu(
-                        self.k_hx_by_group_w_k[g], old_flow, new_flow
-                    ),
+                    scale_k_hx_eps_ntu(self.k_hx_by_group_w_k[g], old_flow, new_flow),
                 )
                 self.flow_rates_l_min[g] = new_flow
         self._cal_window.clear()
@@ -476,6 +459,7 @@ class HydraulicModel:
 
     def compute_effective_supply_temp(
         self,
+        *,
         threeway_room: bool,
         v_prim_l_min: float,
         v_sec_total_l_min: float,
@@ -499,16 +483,10 @@ class HydraulicModel:
         Returns:
             Effective secondary supply water temperature [°C].
         """
-        t_top_cal_c = (
-            float(t_buf_top_c) + self.buffer_offsets.buf_top_offset_c
-        )
-        t_bot_cal_c = (
-            float(t_buf_bot_raw_c) + self.buffer_offsets.buf_bot_offset_c
-        )
+        t_top_cal_c = float(t_buf_top_c) + self.buffer_offsets.buf_top_offset_c
+        t_bot_cal_c = float(t_buf_bot_raw_c) + self.buffer_offsets.buf_bot_offset_c
         v_prim = (
-            0.0
-            if not _is_valid_num(v_prim_l_min)
-            else max(0.0, float(v_prim_l_min))
+            0.0 if not _is_valid_num(v_prim_l_min) else max(0.0, float(v_prim_l_min))
         )
         v_sec = (
             0.0
@@ -548,11 +526,161 @@ class HydraulicModel:
                 u_eff[g] = 0.0
         return u_eff
 
+    def _step_pump_off(
+        self,
+        step_s: float,
+        t_buf_top_start_c: float,
+        t_buf_top_end_c: float,
+        room_temps_c: Mapping[str, float | None],
+    ) -> HydraulicStepResult:
+        """Fast path when secondary circulation pump is off (`u_pump == 0.0`)."""
+        if self._cal_window:
+            self._cal_window.clear()
+        proxies = self.t_floor_proxy_c
+        inited = self._proxy_initialized
+        need_seed = len(inited) < _NUM_PROXY_GROUPS
+        is_300 = step_s == 300.0
+        for g, tau_s, a300, oma300, _, alt_key in self._proxy_specs:
+            r_air = room_temps_c.get(g)
+            if r_air is None:
+                r_air = room_temps_c.get(alt_key)
+            if r_air is not None and math.isfinite(r_air):
+                t_air_g = float(r_air)
+                if need_seed and g not in inited:
+                    proxies[g] = t_air_g
+                    inited.add(g)
+                elif is_300:
+                    proxies[g] = a300 * proxies[g] + oma300 * t_air_g
+                else:
+                    alpha = math.exp(-step_s / tau_s)
+                    proxies[g] = alpha * proxies[g] + (1.0 - alpha) * t_air_g
+
+        return HydraulicStepResult(
+            q_fh_by_group_w=_ZERO_GROUP_POWERS.copy(),
+            q_fh_wk_w=0.0,
+            q_fh_kt_w=0.0,
+            q_leak_1e_to_wk_w=0.0,
+            t_sup_sec_c=(
+                0.5 * (float(t_buf_top_start_c) + float(t_buf_top_end_c))
+                + self.buffer_offsets.buf_top_offset_c
+            ),
+            q_sec_calorimetric_w=0.0,
+            gamma_cal=self.gamma_cal,
+            f_flow_wk=0.0,
+            f_flow_kt=0.0,
+        )
+
+    def _seed_uninitialized_proxies(
+        self,
+        room_temps_c: Mapping[str, float | None],
+    ) -> None:
+        """Seeds unmodeled slab proxies from first valid room air measurement."""
+        proxies = self.t_floor_proxy_c
+        inited = self._proxy_initialized
+        if len(inited) >= _NUM_PROXY_GROUPS:
+            return
+        for g, _, _, _, _, alt_key in self._proxy_specs:
+            if g not in inited:
+                r_val = room_temps_c.get(g)
+                if r_val is None:
+                    r_val = room_temps_c.get(alt_key)
+                if _is_valid_num(r_val):
+                    proxies[g] = float(r_val)
+                    inited.add(g)
+
+    def _update_calorimetric_gamma(
+        self,
+        *,
+        steady_cv_step: bool,
+        step_s: float,
+        p_prim_into_buf_w: float,
+        t_buf_mean_start: float,
+        t_buf_mean_end: float,
+        sum_q_c2_w: float,
+    ) -> None:
+        """Updates telescoped 30-min calorimetric watcher during steady CV runs."""
+        if not steady_cv_step:
+            # Hold gamma_cal during buffer harvesting, DHW runs, or defrosts.
+            self._cal_window.clear()
+            return
+        self._cal_window.append(
+            (
+                p_prim_into_buf_w * step_s,
+                t_buf_mean_start,
+                t_buf_mean_end,
+                sum_q_c2_w * step_s,
+            )
+        )
+        if len(self._cal_window) == TELESCOPE_STEPS:
+            e_prim_j = sum(item[0] for item in self._cal_window)
+            d_e_buf_telescoped_j = priors.C_BUF_J_K * (
+                self._cal_window[-1][2] - self._cal_window[0][1]
+            )
+            e_sec_cal_j = e_prim_j - d_e_buf_telescoped_j
+            e_c2_j = sum(item[3] for item in self._cal_window)
+            if e_c2_j > 1.0e5:
+                raw_gamma = e_sec_cal_j / e_c2_j
+                self.gamma_cal = max(GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, raw_gamma))
+
+    def _apply_bg_clamp_override(
+        self,
+        q_fh_by_group_w: dict[str, float],
+        u_pump: float,
+        u_eff: Mapping[str, float],
+        t_bg_sup_c: float | None,
+        t_bg_ret_c: float | None,
+        bg_ret_offset_c: float,
+    ) -> None:
+        """Applies optional direct BG manifold clamp-on 1-Wire override."""
+        if not (
+            u_pump > 0.01 and _is_valid_num(t_bg_sup_c) and _is_valid_num(t_bg_ret_c)
+        ):
+            return
+        ret_off = 0.0 if not _is_valid_num(bg_ret_offset_c) else float(bg_ret_offset_c)
+        t_bg_ret_cal = float(t_bg_ret_c) + ret_off
+        v_wk = u_pump * u_eff["wk"] * self.flow_rates_l_min["wk"]
+        v_gang = u_pump * u_eff["gang"] * self.flow_rates_l_min["gang"]
+        v_bg = v_wk + v_gang
+        if v_bg > 1e-6:
+            q_bg_total_w = (
+                priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+                * v_bg
+                * (float(t_bg_sup_c) - t_bg_ret_cal)
+            )
+            q_fh_by_group_w["wk"] = q_bg_total_w * (v_wk / v_bg)
+            q_fh_by_group_w["gang"] = q_bg_total_w * (v_gang / v_bg)
+        else:
+            q_fh_by_group_w["wk"] = 0.0
+            q_fh_by_group_w["gang"] = 0.0
+
+    def _advance_floor_proxies(
+        self,
+        step_s: float,
+        room_temps_c: Mapping[str, float | None],
+        q_fh_by_group_w: Mapping[str, float],
+    ) -> None:
+        """Advances 1-node slab proxies for the 8 unmodeled groups via exact ZOH."""
+        proxies = self.t_floor_proxy_c
+        is_300 = step_s == 300.0
+        for g, tau_s, a300, oma300, share_over_h, alt_key in self._proxy_specs:
+            r_air = room_temps_c.get(g)
+            if r_air is None:
+                r_air = room_temps_c.get(alt_key)
+            t_cur = proxies[g]
+            t_air_g = float(r_air) if _is_valid_num(r_air) else t_cur
+            t_eq_g = t_air_g + share_over_h * q_fh_by_group_w[g]
+            if is_300:
+                proxies[g] = a300 * t_cur + oma300 * t_eq_g
+            else:
+                alpha = math.exp(-step_s / tau_s)
+                proxies[g] = alpha * t_cur + (1.0 - alpha) * t_eq_g
+
     def step(
         self,
         dt_s: float,
         u_pump_sec: float,
         u_valves: Mapping[str, float],
+        *,
         threeway_room: bool,
         wp_defrost: bool,
         v_prim_l_min: float,
@@ -605,62 +733,15 @@ class HydraulicModel:
 
         # Fast path when secondary circulation pump is off (`u_pump == 0.0`).
         if u_pump == 0.0:
-            if self._cal_window:
-                self._cal_window.clear()
-            proxies = self.t_floor_proxy_c
-            inited = self._proxy_initialized
-            need_seed = len(inited) < _NUM_PROXY_GROUPS
-            is_300 = step_s == 300.0
-            for g, tau_s, a300, oma300, _, alt_key in self._proxy_specs:
-                r_air = room_temps_c.get(g)
-                if r_air is None:
-                    r_air = room_temps_c.get(alt_key)
-                if r_air is not None and math.isfinite(r_air):
-                    t_air_g = float(r_air)
-                    if need_seed and g not in inited:
-                        proxies[g] = t_air_g
-                        inited.add(g)
-                    elif is_300:
-                        proxies[g] = a300 * proxies[g] + oma300 * t_air_g
-                    else:
-                        alpha = math.exp(-step_s / tau_s)
-                        proxies[g] = (
-                            alpha * proxies[g] + (1.0 - alpha) * t_air_g
-                        )
-
-            return HydraulicStepResult(
-                q_fh_by_group_w=_ZERO_GROUP_POWERS.copy(),
-                q_fh_wk_w=0.0,
-                q_fh_kt_w=0.0,
-                q_leak_1e_to_wk_w=0.0,
-                t_sup_sec_c=(
-                    0.5 * (float(t_buf_top_start_c) + float(t_buf_top_end_c))
-                    + self.buffer_offsets.buf_top_offset_c
-                ),
-                q_sec_calorimetric_w=0.0,
-                gamma_cal=self.gamma_cal,
-                f_flow_wk=0.0,
-                f_flow_kt=0.0,
+            return self._step_pump_off(
+                step_s, t_buf_top_start_c, t_buf_top_end_c, room_temps_c
             )
 
         u_eff = self._resolve_valve_openings(u_valves)
-
-        # Seed unmodeled slab proxies from first valid room air measurement.
-        proxies = self.t_floor_proxy_c
-        inited = self._proxy_initialized
-        if len(inited) < _NUM_PROXY_GROUPS:
-            for g, _, _, _, _, alt_key in self._proxy_specs:
-                if g not in inited:
-                    r_val = room_temps_c.get(g)
-                    if r_val is None:
-                        r_val = room_temps_c.get(alt_key)
-                    if _is_valid_num(r_val):
-                        proxies[g] = float(r_val)
-                        inited.add(g)
+        self._seed_uninitialized_proxies(room_temps_c)
 
         weighted_flows = {
-            g: u_eff[g] * self.flow_rates_l_min[g]
-            for g in const.ALL_HYDRAULIC_GROUPS
+            g: u_eff[g] * self.flow_rates_l_min[g] for g in const.ALL_HYDRAULIC_GROUPS
         }
         sum_weighted_flow = sum(weighted_flows.values())
         v_sec_total_l_min = u_pump * sum_weighted_flow
@@ -672,12 +753,8 @@ class HydraulicModel:
             f_flow_wk = 0.0
             f_flow_kt = 0.0
 
-        t_buf_top_mid_c = 0.5 * (
-            float(t_buf_top_start_c) + float(t_buf_top_end_c)
-        )
-        t_buf_bot_raw_mid_c = 0.5 * (
-            float(t_buf_bot_start_c) + float(t_buf_bot_end_c)
-        )
+        t_buf_top_mid_c = 0.5 * (float(t_buf_top_start_c) + float(t_buf_top_end_c))
+        t_buf_bot_raw_mid_c = 0.5 * (float(t_buf_bot_start_c) + float(t_buf_bot_end_c))
         t_sup_sec_c = self.compute_effective_supply_temp(
             threeway_room=threeway_room,
             v_prim_l_min=v_prim_l_min,
@@ -690,23 +767,15 @@ class HydraulicModel:
         top_off = self.buffer_offsets.buf_top_offset_c
         bot_off = self.buffer_offsets.buf_bot_offset_c
         t_buf_mean_start = 0.5 * (
-            (float(t_buf_top_start_c) + top_off)
-            + (float(t_buf_bot_start_c) + bot_off)
+            (float(t_buf_top_start_c) + top_off) + (float(t_buf_bot_start_c) + bot_off)
         )
         t_buf_mean_end = 0.5 * (
-            (float(t_buf_top_end_c) + top_off)
-            + (float(t_buf_bot_end_c) + bot_off)
+            (float(t_buf_top_end_c) + top_off) + (float(t_buf_bot_end_c) + bot_off)
         )
-        d_e_buf_w = (
-            priors.C_BUF_J_K * (t_buf_mean_end - t_buf_mean_start) / step_s
-        )
-        p_prim_clean = (
-            0.0 if not _is_valid_num(p_prim_th_w) else float(p_prim_th_w)
-        )
+        d_e_buf_w = priors.C_BUF_J_K * (t_buf_mean_end - t_buf_mean_start) / step_s
+        p_prim_clean = 0.0 if not _is_valid_num(p_prim_th_w) else float(p_prim_th_w)
         p_prim_into_buf_w = p_prim_clean if threeway_room else 0.0
-        q_sec_calorimetric_w = (
-            (p_prim_into_buf_w - d_e_buf_w) if u_pump > 0.01 else 0.0
-        )
+        q_sec_calorimetric_w = (p_prim_into_buf_w - d_e_buf_w) if u_pump > 0.01 else 0.0
 
         # Unscaled epsilon-NTU group heat transfers.
         q_c2_by_group: dict[str, float] = {}
@@ -718,10 +787,7 @@ class HydraulicModel:
             else:
                 t_fl = self.t_floor_proxy_c[g]
             q_c2_by_group[g] = (
-                u_pump
-                * u_eff[g]
-                * self.k_hx_by_group_w_k[g]
-                * (t_sup_sec_c - t_fl)
+                u_pump * u_eff[g] * self.k_hx_by_group_w_k[g] * (t_sup_sec_c - t_fl)
             )
 
         sum_q_c2_w = sum(q_c2_by_group.values())
@@ -735,62 +801,27 @@ class HydraulicModel:
             and u_pump >= 0.90
             and sum_q_c2_w >= 300.0
         )
-        if steady_cv_step:
-            self._cal_window.append(
-                (
-                    p_prim_into_buf_w * step_s,
-                    t_buf_mean_start,
-                    t_buf_mean_end,
-                    sum_q_c2_w * step_s,
-                )
-            )
-            if len(self._cal_window) == TELESCOPE_STEPS:
-                e_prim_j = sum(item[0] for item in self._cal_window)
-                d_e_buf_telescoped_j = priors.C_BUF_J_K * (
-                    self._cal_window[-1][2] - self._cal_window[0][1]
-                )
-                e_sec_cal_j = e_prim_j - d_e_buf_telescoped_j
-                e_c2_j = sum(item[3] for item in self._cal_window)
-                if e_c2_j > 1.0e5:
-                    raw_gamma = e_sec_cal_j / e_c2_j
-                    self.gamma_cal = max(
-                        GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, raw_gamma)
-                    )
-        else:
-            # Hold gamma_cal during buffer harvesting, DHW runs, or defrosts.
-            self._cal_window.clear()
+        self._update_calorimetric_gamma(
+            steady_cv_step=steady_cv_step,
+            step_s=step_s,
+            p_prim_into_buf_w=p_prim_into_buf_w,
+            t_buf_mean_start=t_buf_mean_start,
+            t_buf_mean_end=t_buf_mean_end,
+            sum_q_c2_w=sum_q_c2_w,
+        )
 
         q_fh_by_group_w: dict[str, float] = {
-            g: self.gamma_cal * q_c2_by_group[g]
-            for g in const.ALL_HYDRAULIC_GROUPS
+            g: self.gamma_cal * q_c2_by_group[g] for g in const.ALL_HYDRAULIC_GROUPS
         }
 
-        # Optional direct BG manifold clamp-on 1-Wire override (wk + gang).
-        if (
-            u_pump > 0.01
-            and _is_valid_num(t_bg_sup_c)
-            and _is_valid_num(t_bg_ret_c)
-        ):
-            ret_off = (
-                0.0
-                if not _is_valid_num(bg_ret_offset_c)
-                else float(bg_ret_offset_c)
-            )
-            t_bg_ret_cal = float(t_bg_ret_c) + ret_off
-            v_wk = u_pump * u_eff["wk"] * self.flow_rates_l_min["wk"]
-            v_gang = u_pump * u_eff["gang"] * self.flow_rates_l_min["gang"]
-            v_bg = v_wk + v_gang
-            if v_bg > 1e-6:
-                q_bg_total_w = (
-                    priors.WATER_POWER_FACTOR_W_PER_LMIN_K
-                    * v_bg
-                    * (float(t_bg_sup_c) - t_bg_ret_cal)
-                )
-                q_fh_by_group_w["wk"] = q_bg_total_w * (v_wk / v_bg)
-                q_fh_by_group_w["gang"] = q_bg_total_w * (v_gang / v_bg)
-            else:
-                q_fh_by_group_w["wk"] = 0.0
-                q_fh_by_group_w["gang"] = 0.0
+        self._apply_bg_clamp_override(
+            q_fh_by_group_w,
+            u_pump,
+            u_eff,
+            t_bg_sup_c,
+            t_bg_ret_c,
+            bg_ret_offset_c,
+        )
 
         # Downward thermal leak from active 1st-floor loops above living room.
         q_leak_1e_to_wk_w = priors.BETA_DOWN_1E_LEAK * (
@@ -799,20 +830,7 @@ class HydraulicModel:
             + q_fh_by_group_w["werkkamer_1e"]
         )
 
-        # Advance 1-node slab proxies for the 8 unmodeled groups via exact ZOH.
-        is_300 = step_s == 300.0
-        for g, tau_s, a300, oma300, share_over_h, alt_key in self._proxy_specs:
-            r_air = room_temps_c.get(g)
-            if r_air is None:
-                r_air = room_temps_c.get(alt_key)
-            t_cur = proxies[g]
-            t_air_g = float(r_air) if _is_valid_num(r_air) else t_cur
-            t_eq_g = t_air_g + share_over_h * q_fh_by_group_w[g]
-            if is_300:
-                proxies[g] = a300 * t_cur + oma300 * t_eq_g
-            else:
-                alpha = math.exp(-step_s / tau_s)
-                proxies[g] = alpha * t_cur + (1.0 - alpha) * t_eq_g
+        self._advance_floor_proxies(step_s, room_temps_c, q_fh_by_group_w)
 
         return HydraulicStepResult(
             q_fh_by_group_w=q_fh_by_group_w,
@@ -924,12 +942,8 @@ class HydraulicModel:
         """
         saved_flows = data.get("flow_rates_l_min")
         saved_khx = data.get("k_hx_by_group_w_k")
-        eff_flows = (
-            flow_rates_l_min if flow_rates_l_min is not None else saved_flows
-        )
-        eff_khx = (
-            k_hx_by_group_w_k if k_hx_by_group_w_k is not None else saved_khx
-        )
+        eff_flows = flow_rates_l_min if flow_rates_l_min is not None else saved_flows
+        eff_khx = k_hx_by_group_w_k if k_hx_by_group_w_k is not None else saved_khx
         eff_offsets = (
             buffer_offsets
             if buffer_offsets is not None
@@ -960,8 +974,6 @@ class HydraulicModel:
 
         gamma = data.get("gamma_cal")
         if _is_valid_num(gamma):
-            model.gamma_cal = max(
-                GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, float(gamma))
-            )
+            model.gamma_cal = max(GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, float(gamma)))
 
         return model

@@ -12,7 +12,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ..const import (
@@ -140,9 +140,7 @@ def replay_backfill_into_engine(
         Total number of 5-minute rows appended to `ringbuffer`.
     """
     lookups: dict[str, _LtsSeriesLookup] = {
-        eid: _LtsSeriesLookup(list(pts))
-        for eid, pts in lts_series.items()
-        if pts
+        eid: _LtsSeriesLookup(list(pts)) for eid, pts in lts_series.items() if pts
     }
 
     rows_added = 0
@@ -154,9 +152,7 @@ def replay_backfill_into_engine(
         (ts for ts in earliest_candidates if ts is not None), default=None
     )
     if earliest_lts is not None and earliest_lts < raw_start_ts:
-        grid_start = max(
-            lts_start_ts, ((earliest_lts // DT_STEP_S) + 1) * DT_STEP_S
-        )
+        grid_start = max(lts_start_ts, ((earliest_lts // DT_STEP_S) + 1) * DT_STEP_S)
         prev_buf_top: float | None = None
         prev_buf_bot: float | None = None
         prev_wk_temp: float | None = None
@@ -212,9 +208,7 @@ def replay_backfill_into_engine(
     if raw_events and raw_start_ts < end_ts:
         sorted_events = sorted(raw_events, key=lambda ev: ev.ts_utc)
         first_ev_ts = int(sorted_events[0].ts_utc)
-        hist_grid_start = max(
-            raw_start_ts, (first_ev_ts // DT_STEP_S) * DT_STEP_S
-        )
+        hist_grid_start = max(raw_start_ts, (first_ev_ts // DT_STEP_S) * DT_STEP_S)
         base_ts = float(hist_grid_start)
         acc = WindowAccumulatorCore(
             t_mono=0.0, entities=entities, room_sensors=room_sensors
@@ -329,14 +323,8 @@ def _build_lts_row_at(
     v_prim = max(0.0, v_prim_raw) if math.isfinite(v_prim_raw) else 0.0
     t_wp_out = _s(entities.wp_outlet_temp)
     t_wp_in = _s(entities.wp_inlet_temp)
-    if (
-        math.isfinite(v_prim_raw)
-        and math.isfinite(t_wp_out)
-        and math.isfinite(t_wp_in)
-    ):
-        p_prim_th_w = (
-            WATER_POWER_FACTOR_W_PER_LMIN_K * v_prim * (t_wp_out - t_wp_in)
-        )
+    if math.isfinite(v_prim_raw) and math.isfinite(t_wp_out) and math.isfinite(t_wp_in):
+        p_prim_th_w = WATER_POWER_FACTOR_W_PER_LMIN_K * v_prim * (t_wp_out - t_wp_in)
     else:
         p_prim_th_w = float("nan")
 
@@ -380,9 +368,7 @@ def _build_lts_row_at(
     ac_raw = _s(entities.ac_kantoor_power_w, 0.0)
     p_ac_w = max(
         0.0,
-        convert_power_to_w(
-            ac_raw, lts_units.get(entities.ac_kantoor_power_w), "W"
-        ),
+        convert_power_to_w(ac_raw, lts_units.get(entities.ac_kantoor_power_w), "W"),
     )
     grow_raw = _s(entities.growlights_kantoor_power_w, 0.0)
     p_grow_w = max(
@@ -406,13 +392,9 @@ def _build_lts_row_at(
     )
 
     buf_top_end = _s(entities.buf_top_temp)
-    buf_top_start = (
-        prev_buf_top if prev_buf_top is not None else buf_top_end
-    )
+    buf_top_start = prev_buf_top if prev_buf_top is not None else buf_top_end
     buf_bot_end = _s(entities.buf_bot_temp)
-    buf_bot_start = (
-        prev_buf_bot if prev_buf_bot is not None else buf_bot_end
-    )
+    buf_bot_start = prev_buf_bot if prev_buf_bot is not None else buf_bot_end
 
     heating_active = math.isfinite(p_prim_th_w) and p_prim_th_w > 250.0
     u_pump = 1.0 if heating_active else 0.0
@@ -508,9 +490,105 @@ def _extract_lts_point_ts(row: Mapping[str, Any]) -> int | None:
         return int(start_val)
     if isinstance(start_val, datetime):
         if start_val.tzinfo is None:
-            return int(start_val.replace(tzinfo=timezone.utc).timestamp())
+            return int(start_val.replace(tzinfo=UTC).timestamp())
         return int(start_val.timestamp())
     return None
+
+
+def _fetch_recorder_lts_points(
+    hass: HomeAssistant,
+    recorder_statistics: Any,
+    watched_ids: Sequence[str],
+    lts_start_dt: datetime,
+    raw_start_dt: datetime,
+) -> dict[str, list[tuple[int, float]]]:
+    """Query Recorder Long-Term Statistics (`hour` and `5minute`) on executor."""
+    lts_points: dict[str, list[tuple[int, float]]] = {}
+    watched_set = set(watched_ids)
+    for period in ("hour", "5minute"):
+        try:
+            stats_map = recorder_statistics.statistics_during_period(
+                hass,
+                lts_start_dt,
+                raw_start_dt,
+                watched_set,
+                period,
+                None,
+                {"mean", "state"},
+            )
+        except Exception as exc:
+            _LOGGER.debug("LTS query (%s) skipped during backfill: %s", period, exc)
+            continue
+
+        for eid, stat_rows in (stats_map or {}).items():
+            bucket = lts_points.setdefault(eid, [])
+            for srow in stat_rows:
+                ts_i = _extract_lts_point_ts(srow)
+                val = srow.get("mean")
+                if val is None:
+                    val = srow.get("state")
+                if ts_i is not None and isinstance(val, (int, float)):
+                    bucket.append((ts_i, float(val)))
+    return lts_points
+
+
+def _fetch_recorder_raw_events(
+    hass: HomeAssistant,
+    recorder_history: Any,
+    watched_ids: Sequence[str],
+    raw_start_dt: datetime,
+    end_dt: datetime,
+) -> list[HistoricalStateEvent]:
+    """Query Recorder raw significant states on executor and normalize events."""
+    raw_events: list[HistoricalStateEvent] = []
+    try:
+        states_map = recorder_history.get_significant_states(
+            hass,
+            raw_start_dt,
+            end_dt,
+            entity_ids=watched_ids,
+            include_start_time_state=True,
+            significant_changes_only=False,
+            minimal_response=False,
+        )
+    except Exception as exc:
+        _LOGGER.warning("Recorder raw history query failed during backfill: %s", exc)
+        return raw_events
+
+    for eid, state_list in (states_map or {}).items():
+        for st in state_list:
+            lc_dt = getattr(st, "last_changed", None) or getattr(
+                st, "last_updated", None
+            )
+            lr_dt = (
+                getattr(st, "last_reported", None)
+                or getattr(st, "last_updated", None)
+                or lc_dt
+            )
+            if lc_dt is None:
+                continue
+            lc_ts = (
+                lc_dt.replace(tzinfo=UTC).timestamp()
+                if lc_dt.tzinfo is None
+                else lc_dt.timestamp()
+            )
+            lr_ts = (
+                lr_dt.replace(tzinfo=UTC).timestamp()
+                if lr_dt is not None and lr_dt.tzinfo is None
+                else (lr_dt.timestamp() if lr_dt is not None else lc_ts)
+            )
+            attrs = dict(getattr(st, "attributes", None) or {})
+            raw_events.append(
+                HistoricalStateEvent(
+                    ts_utc=lr_ts,
+                    entity_id=eid,
+                    state_str=getattr(st, "state", None),
+                    attributes=attrs,
+                    last_changed_utc=lc_ts,
+                    last_reported_utc=lr_ts,
+                )
+            )
+    return raw_events
 
 
 async def async_run_cold_start_backfill(
@@ -536,7 +614,11 @@ async def async_run_cold_start_backfill(
     try:
         from homeassistant.components.recorder import (
             get_instance,
+        )
+        from homeassistant.components.recorder import (
             history as recorder_history,
+        )
+        from homeassistant.components.recorder import (
             statistics as recorder_statistics,
         )
     except ImportError as err:
@@ -550,9 +632,9 @@ async def async_run_cold_start_backfill(
     raw_start_ts = end_ts - RAW_HISTORY_DAYS * 86400
     lts_start_ts = end_ts - RINGBUFFER_DAYS * 86400
 
-    lts_start_dt = datetime.fromtimestamp(lts_start_ts, tz=timezone.utc)
-    raw_start_dt = datetime.fromtimestamp(raw_start_ts, tz=timezone.utc)
-    end_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+    lts_start_dt = datetime.fromtimestamp(lts_start_ts, tz=UTC)
+    raw_start_dt = datetime.fromtimestamp(raw_start_ts, tz=UTC)
+    end_dt = datetime.fromtimestamp(end_ts, tz=UTC)
 
     probe_acc = WindowAccumulatorCore(
         t_mono=0.0, entities=entities, room_sensors=room_sensors
@@ -570,94 +652,21 @@ async def async_run_cold_start_backfill(
         dict[str, list[tuple[int, float]]],
         list[HistoricalStateEvent],
     ]:
-        lts_points: dict[str, list[tuple[int, float]]] = {}
-
-        for period in ("hour", "5minute"):
-            try:
-                stats_map = recorder_statistics.statistics_during_period(
-                    hass,
-                    lts_start_dt,
-                    raw_start_dt,
-                    set(watched_ids),
-                    period,
-                    None,
-                    {"mean", "state"},
-                )
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug(
-                    "LTS query (%s) skipped during backfill: %s", period, exc
-                )
-                continue
-
-            for eid, stat_rows in (stats_map or {}).items():
-                bucket = lts_points.setdefault(eid, [])
-                for srow in stat_rows:
-                    ts_i = _extract_lts_point_ts(srow)
-                    val = srow.get("mean")
-                    if val is None:
-                        val = srow.get("state")
-                    if ts_i is not None and isinstance(val, (int, float)):
-                        bucket.append((ts_i, float(val)))
-
-        raw_events: list[HistoricalStateEvent] = []
-        try:
-            states_map = recorder_history.get_significant_states(
-                hass,
-                raw_start_dt,
-                end_dt,
-                entity_ids=watched_ids,
-                include_start_time_state=True,
-                significant_changes_only=False,
-                minimal_response=False,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning(
-                "Recorder raw history query failed during backfill: %s", exc
-            )
-            states_map = {}
-
-        for eid, state_list in (states_map or {}).items():
-            for st in state_list:
-                lc_dt = getattr(st, "last_changed", None) or getattr(
-                    st, "last_updated", None
-                )
-                lr_dt = (
-                    getattr(st, "last_reported", None)
-                    or getattr(st, "last_updated", None)
-                    or lc_dt
-                )
-                if lc_dt is None:
-                    continue
-                lc_ts = (
-                    lc_dt.replace(tzinfo=timezone.utc).timestamp()
-                    if lc_dt.tzinfo is None
-                    else lc_dt.timestamp()
-                )
-                lr_ts = (
-                    lr_dt.replace(tzinfo=timezone.utc).timestamp()
-                    if lr_dt is not None and lr_dt.tzinfo is None
-                    else (lr_dt.timestamp() if lr_dt is not None else lc_ts)
-                )
-                attrs = dict(getattr(st, "attributes", None) or {})
-                raw_events.append(
-                    HistoricalStateEvent(
-                        ts_utc=lr_ts,
-                        entity_id=eid,
-                        state_str=getattr(st, "state", None),
-                        attributes=attrs,
-                        last_changed_utc=lc_ts,
-                        last_reported_utc=lr_ts,
-                    )
-                )
-
-        return lts_points, raw_events
+        return (
+            _fetch_recorder_lts_points(
+                hass, recorder_statistics, watched_ids, lts_start_dt, raw_start_dt
+            ),
+            _fetch_recorder_raw_events(
+                hass, recorder_history, watched_ids, raw_start_dt, end_dt
+            ),
+        )
 
     try:
         rec_instance = get_instance(hass)
-        lts_points, raw_events = (
-            await rec_instance.async_add_executor_job(_query_recorder_db)
+        lts_points, raw_events = await rec_instance.async_add_executor_job(
+            _query_recorder_db
         )
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:
         _LOGGER.warning(
             "BetonBatterij cold-start recorder query failed gracefully: %s",
             err,
@@ -693,7 +702,7 @@ async def async_run_cold_start_backfill(
                 rows_added,
             )
         return rows_added
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:
         _LOGGER.warning(
             "BetonBatterij cold-start backfill replay failed gracefully: %s",
             err,

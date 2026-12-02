@@ -27,9 +27,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install test & lint tools
-        run: python -m pip install --upgrade pip pytest ruff
+        run: python -m pip install --upgrade pip pytest ruff mypy
+      - name: Format check (Ruff)
+        run: python -m ruff format --check custom_components tests local_ha_test/scripts
       - name: Lint (Ruff)
         run: python -m ruff check custom_components tests local_ha_test/scripts
+      - name: Type check (Mypy)
+        run: python -m mypy custom_components/betonbatterij
       - name: Run offline unit tests
         run: python -m pytest -v
 

@@ -19,16 +19,14 @@ resistances in K/kW, conductances in W/K, powers in W, time in s.
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping
 import dataclasses
 import functools
 import math
-from typing import Any, TypeAlias, TypeGuard
+from collections.abc import Mapping
+from typing import Any, TypeGuard
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
+from custom_components.betonbatterij.domain import contracts, preprocessing, priors
 
 # Physical continuous-time process noise spectral densities.
 Q_AIR_BASE_K2_S: float = 2.5e-7
@@ -52,12 +50,12 @@ COLD_START_CAP_DURATION_S: float = 21_600.0
 _SQRT2: float = math.sqrt(2.0)
 _INV_SQRT2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 
-Mat3: TypeAlias = tuple[
+type Mat3 = tuple[
     tuple[float, float, float],
     tuple[float, float, float],
     tuple[float, float, float],
 ]
-Mat3x7: TypeAlias = tuple[
+type Mat3x7 = tuple[
     tuple[float, ...],
     tuple[float, ...],
     tuple[float, ...],
@@ -66,11 +64,7 @@ Mat3x7: TypeAlias = tuple[
 
 def _is_finite(val: float | int | None) -> TypeGuard[float | int]:
     """Checks whether `val` is a finite non-boolean `float` or `int`."""
-    return (
-        val is not None
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
+    return val is not None and not isinstance(val, bool) and math.isfinite(val)
 
 
 def surface_temp_divider_gamma(
@@ -277,9 +271,7 @@ def discretize_ab_cached(
         abs(ta10) + abs(ta11),
         abs(ta22),
     )
-    s_steps = (
-        0 if norm_inf <= 0.30 else max(0, math.ceil(math.log2(norm_inf / 0.30)))
-    )
+    s_steps = 0 if norm_inf <= 0.30 else max(0, math.ceil(math.log2(norm_inf / 0.30)))
     h = dt_s / float(1 << s_steps)
 
     m_h = _scale3(a_tilde_c, h)
@@ -392,9 +384,7 @@ def discretize_qd_basis_cached(
     v_wind_excess_ms: float,
 ) -> tuple[Mat3, Mat3, Mat3]:
     """Computes cached unit-basis discrete covariance matrices `(G_0, G_1, G_2)`."""
-    _, _, a_tilde_c, s_steps, h = discretize_ab_cached(
-        params, dt_s, v_wind_excess_ms
-    )
+    _, _, a_tilde_c, s_steps, h = discretize_ab_cached(params, dt_s, v_wind_excess_ms)
     a_h_base: Mat3 | None = None
     if s_steps > 0:
         m_h = _scale3(a_tilde_c, h)
@@ -405,15 +395,9 @@ def discretize_qd_basis_cached(
             term = _scale3(_matmul3(m_h, term), 1.0 / k)
             a_h_base = _add3(a_h_base, term)
 
-    g0 = _lyapunov_van_loan_3x3(
-        a_tilde_c, s_steps, h, (1.0, 0.0, 0.0), a_h_base
-    )
-    g1 = _lyapunov_van_loan_3x3(
-        a_tilde_c, s_steps, h, (0.0, 1.0, 0.0), a_h_base
-    )
-    g2 = _lyapunov_van_loan_3x3(
-        a_tilde_c, s_steps, h, (0.0, 0.0, 1.0e-6), a_h_base
-    )
+    g0 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (1.0, 0.0, 0.0), a_h_base)
+    g1 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 1.0, 0.0), a_h_base)
+    g2 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 0.0, 1.0e-6), a_h_base)
     return g0, g1, g2
 
 
@@ -447,11 +431,7 @@ def discretize_zoh_3x3(
     u_pump: float = 0.0,
     q_fh_w: float = 0.0,
     q_air_vent: float = 0.0,
-) -> tuple[
-    tuple[tuple[float, float, float], ...],
-    tuple[tuple[float, ...], ...],
-    tuple[tuple[float, float, float], ...],
-]:
+) -> tuple[Mat3, Mat3x7, Mat3]:
     """Computes exact simultaneous ZOH matrices `(A_d, B_d, Q_d)` for `dt_s > 0`.
 
     Balances coordinates via `S = diag(1, 1, 1e-3)` and combines cached unit
@@ -532,9 +512,7 @@ def export_2r2c_solver_model(
 
     h_fh = 1000.0 / params.r_fh_k_kw
     h_down = params.h_down_w_k
-    series_down = (
-        (h_fh * h_down) / (h_fh + h_down) if (h_fh + h_down) > 1e-9 else 0.0
-    )
+    series_down = (h_fh * h_down) / (h_fh + h_down) if (h_fh + h_down) > 1e-9 else 0.0
     steady_loss = params.h_loss_w_k + params.h_up_w_k + series_down
 
     c_air_j = 3600.0 * params.c_air_wh_k
@@ -735,9 +713,7 @@ def joseph_scalar_update(
             + p_minus[2][1] * h_row[1]
             + p_minus[2][2] * h_row[2]
         )
-        s_val = max(
-            1e-12, h_row[0] * ph0 + h_row[1] * ph1 + h_row[2] * ph2 + r_v
-        )
+        s_val = max(1e-12, h_row[0] * ph0 + h_row[1] * ph1 + h_row[2] * ph2 + r_v)
         k0 = ph0 / s_val
         k1 = ph1 / s_val
         k2 = ph2 / s_val
@@ -792,11 +768,7 @@ def tobit_equivalent_innovation(
         phi_a = _norm_pdf(alpha)
         phi_b = _norm_pdf(beta)
         delta_mu = (phi_a - phi_b) / z_mass
-        gamma_var = (
-            1.0
-            + (alpha * phi_a - beta * phi_b) / z_mass
-            - delta_mu * delta_mu
-        )
+        gamma_var = 1.0 + (alpha * phi_a - beta * phi_b) / z_mass - delta_mu * delta_mu
         gamma_var = max(0.02, min(0.999, gamma_var))
         one_minus_g = 1.0 - gamma_var
         s_eff = var_y / one_minus_g
@@ -855,8 +827,8 @@ class ZoneKalmanEstimator:
         self._cold_start_cap_rem_s: float = 0.0
         self._time_since_temp_change_s: float = 0.0
         self._last_meas_temp_c: float | None = None
-        self._air_obs_history: collections.deque[tuple[int, float]] = (
-            collections.deque(maxlen=12)
+        self._air_obs_history: collections.deque[tuple[int, float]] = collections.deque(
+            maxlen=12
         )
 
     @property
@@ -869,7 +841,7 @@ class ZoneKalmanEstimator:
         """Most recently observed room air temperature [°C], or `None`."""
         return self._last_meas_temp_c
 
-    def _select_sigma_d_w(self, ts_utc: int, aanwezig: bool) -> float:
+    def _select_sigma_d_w(self, ts_utc: int, *, aanwezig: bool) -> float:
         """Selects context-adaptive disturbance scale `sigma_d(t)` [W]."""
         hr, mn = preprocessing.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
         mins = hr * 60 + mn
@@ -917,9 +889,7 @@ class ZoneKalmanEstimator:
         q_tot_net = (
             q_air_loss
             + h_down * (t_air - exog.t_down_c)
-            - (1.0 - self.params.alpha_sol)
-            * self.params.a_sol_m2
-            * exog.i_sol_wm2
+            - (1.0 - self.params.alpha_sol) * self.params.a_sol_m2 * exog.i_sol_wm2
         )
         c_air_dot_t_slow = -(self.params.c_air_wh_k / c_tot_wh_k) * q_tot_net
         t_floor_passive = t_air + (q_air_loss + c_air_dot_t_slow) / h_fh
@@ -930,9 +900,7 @@ class ZoneKalmanEstimator:
             self._cold_start_cap_rem_s = 0.0
         else:
             q_sol_floor = (
-                (1.0 - self.params.alpha_sol)
-                * self.params.a_sol_m2
-                * exog.i_sol_wm2
+                (1.0 - self.params.alpha_sol) * self.params.a_sol_m2 * exog.i_sol_wm2
             )
             if _is_finite(t_buf_top_c):
                 k_hx = self.params.k_hx_w_k * min(1.0, float(u_pump))
@@ -944,10 +912,7 @@ class ZoneKalmanEstimator:
                 ) / (k_hx + h_fh + h_down)
             else:
                 t_floor_pipe = (
-                    float(q_fh_w)
-                    + h_fh * t_air
-                    + h_down * exog.t_down_c
-                    + q_sol_floor
+                    float(q_fh_w) + h_fh * t_air + h_down * exog.t_down_c + q_sol_floor
                 ) / (h_fh + h_down)
             t_floor_0 = 0.5 * (t_floor_passive + t_floor_pipe)
             p11_0 = 1.00 * 1.00
@@ -1026,6 +991,7 @@ class ZoneKalmanEstimator:
         q_ac_w: float,
         u_pump: float,
         t_air_meas_c: float | None,
+        *,
         temp_changed: bool = True,
         hum_changed: bool = False,
         sensor_stale: bool = False,
@@ -1068,7 +1034,7 @@ class ZoneKalmanEstimator:
 
         if not self._air_obs_history and self._last_meas_temp_c is not None:
             self._air_obs_history.append(
-                (ts_utc - int(round(step_s)), self._last_meas_temp_c)
+                (ts_utc - round(step_s), self._last_meas_temp_c)
             )
 
         self.sensor_stale = bool(sensor_stale)
@@ -1088,7 +1054,7 @@ class ZoneKalmanEstimator:
             else self.params
         )
 
-        sigma_d = self._select_sigma_d_w(ts_utc, aanwezig)
+        sigma_d = self._select_sigma_d_w(ts_utc, aanwezig=aanwezig)
         q_air_vent = Q_AIR_OPEN_WINDOW_K2_S if self.open_window_active else 0.0
 
         a_d, b_d, q_d = discretize_zoh_3x3(
@@ -1211,9 +1177,7 @@ class ZoneKalmanEstimator:
                     )
                     if tobit is not None:
                         e_eff, r_eff = tobit
-                        gain = self._constrained_air_gain(
-                            p_minus, r_eff, e_eff
-                        )
+                        gain = self._constrained_air_gain(p_minus, r_eff, e_eff)
                         x_plus, p_plus = joseph_scalar_update(
                             x_minus,
                             p_minus,
@@ -1243,9 +1207,7 @@ class ZoneKalmanEstimator:
         # 3. Optional 2nd sequential Joseph update for PVC surface sensor.
         if _is_finite(t_surf_meas_c):
             y_surf = float(t_surf_meas_c)
-            gamma_surf = surface_temp_divider_gamma(
-                self.zone, self.params.r_fh_k_kw
-            )
+            gamma_surf = surface_temp_divider_gamma(self.zone, self.params.r_fh_k_kw)
             h_surf = (1.0 - gamma_surf, gamma_surf, 0.0)
             y_surf_hat = h_surf[0] * x_plus[0] + h_surf[1] * x_plus[1]
             e_surf = y_surf - y_surf_hat
@@ -1258,9 +1220,7 @@ class ZoneKalmanEstimator:
             )
 
         if self._cold_start_cap_rem_s > 0.0:
-            self._cold_start_cap_rem_s = max(
-                0.0, self._cold_start_cap_rem_s - step_s
-            )
+            self._cold_start_cap_rem_s = max(0.0, self._cold_start_cap_rem_s - step_s)
 
         self.state = contracts.ThermalState(
             t_air_c=x_plus[0], t_floor_c=x_plus[1], d_est_w=x_plus[2]
@@ -1308,9 +1268,7 @@ class ZoneKalmanEstimator:
 
         if not self.initialized or gap_s > const.MAX_RESTART_BRIDGE_GAP_S:
             t_init = (
-                float(t_air_meas_c)
-                if _is_finite(t_air_meas_c)
-                else self.state.t_air_c
+                float(t_air_meas_c) if _is_finite(t_air_meas_c) else self.state.t_air_c
             )
             self.cold_start(
                 t_air_c=t_init,
@@ -1326,8 +1284,7 @@ class ZoneKalmanEstimator:
             v_wind_ms=0.5 * (exog_saved.v_wind_ms + exog_now.v_wind_ms),
             i_sol_wm2=0.5 * (exog_saved.i_sol_wm2 + exog_now.i_sol_wm2),
             t_down_c=0.5 * (exog_saved.t_down_c + exog_now.t_down_c),
-            q_int_known_w=0.5
-            * (exog_saved.q_int_known_w + exog_now.q_int_known_w),
+            q_int_known_w=0.5 * (exog_saved.q_int_known_w + exog_now.q_int_known_w),
             t_up_c=0.5 * (exog_saved.t_up_c + exog_now.t_up_c),
         )
         q_fh_mid = 0.5 * (float(q_fh_saved_w) + float(q_fh_now_w))
@@ -1392,13 +1349,9 @@ class ZoneKalmanEstimator:
             list(p_minus_tup[2]),
         ]
 
-        self._open_window_hold_rem_s = max(
-            0.0, self._open_window_hold_rem_s - gap_s
-        )
+        self._open_window_hold_rem_s = max(0.0, self._open_window_hold_rem_s - gap_s)
         self.open_window_active = self._open_window_hold_rem_s > 0.0
-        self._cold_start_cap_rem_s = max(
-            0.0, self._cold_start_cap_rem_s - gap_s
-        )
+        self._cold_start_cap_rem_s = max(0.0, self._cold_start_cap_rem_s - gap_s)
         self._air_obs_history.clear()
 
         if _is_finite(t_air_meas_c):
@@ -1432,9 +1385,7 @@ class ZoneKalmanEstimator:
             "zone": self.zone,
             "params": self.params.to_dict(),
             "state": dataclasses.asdict(self.state),
-            "cov_p": [
-                [float(self.cov_p[i][j]) for j in range(3)] for i in range(3)
-            ],
+            "cov_p": [[float(self.cov_p[i][j]) for j in range(3)] for i in range(3)],
             "initialized": self.initialized,
             "open_window_active": self.open_window_active,
             "sensor_stale": self.sensor_stale,
@@ -1483,22 +1434,14 @@ class ZoneKalmanEstimator:
 
         cov_raw = data.get("cov_p")
         if isinstance(cov_raw, list) and len(cov_raw) == 3:
-            est.cov_p = [
-                [float(cov_raw[i][j]) for j in range(3)] for i in range(3)
-            ]
+            est.cov_p = [[float(cov_raw[i][j]) for j in range(3)] for i in range(3)]
 
         est.initialized = bool(data.get("initialized", False))
         est.open_window_active = bool(data.get("open_window_active", False))
         est.sensor_stale = bool(data.get("sensor_stale", False))
-        est._open_window_hold_rem_s = float(
-            data.get("open_window_hold_rem_s", 0.0)
-        )
-        est._cold_start_cap_rem_s = float(
-            data.get("cold_start_cap_rem_s", 0.0)
-        )
-        est._time_since_temp_change_s = float(
-            data.get("time_since_temp_change_s", 0.0)
-        )
+        est._open_window_hold_rem_s = float(data.get("open_window_hold_rem_s", 0.0))
+        est._cold_start_cap_rem_s = float(data.get("cold_start_cap_rem_s", 0.0))
+        est._time_since_temp_change_s = float(data.get("time_since_temp_change_s", 0.0))
 
         last_m = data.get("last_meas_temp_c")
         if _is_finite(last_m):

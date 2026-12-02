@@ -16,9 +16,9 @@ electrical powers in W, time in s.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import functools
 import math
+from collections.abc import Mapping
 from typing import Any, TypeGuard
 
 from custom_components.betonbatterij import const
@@ -51,11 +51,7 @@ _ALL_1E_ROOMS: tuple[str, ...] = (
 
 def _is_valid_number(value: float | int | None) -> TypeGuard[float | int]:
     """Checks whether `value` is a finite non-boolean `float` or `int`."""
-    return (
-        value is not None
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    return value is not None and not isinstance(value, bool) and math.isfinite(value)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -96,9 +92,7 @@ def solar_position(
     )
     true_lon_deg = l0_deg + c_deg
     omega_rad = math.radians(125.04 - 1934.136 * jc)
-    app_lon_rad = math.radians(
-        true_lon_deg - 0.00569 - 0.00478 * math.sin(omega_rad)
-    )
+    app_lon_rad = math.radians(true_lon_deg - 0.00569 - 0.00478 * math.sin(omega_rad))
 
     # Obliquity of the ecliptic [rad].
     eps0_arcsec = 21.448 - jc * (46.815 + jc * (0.00059 - jc * 0.001813))
@@ -132,9 +126,7 @@ def solar_position(
     cos_lat = math.cos(lat_rad)
     cos_ha = math.cos(ha_rad)
 
-    s_up = max(
-        -1.0, min(1.0, sin_lat * sin_delta + cos_lat * cos_delta * cos_ha)
-    )
+    s_up = max(-1.0, min(1.0, sin_lat * sin_delta + cos_lat * cos_delta * cos_ha))
     s_east = -cos_delta * math.sin(ha_rad)
     s_north = cos_lat * sin_delta - sin_lat * cos_delta * cos_ha
 
@@ -145,9 +137,7 @@ def solar_position(
         refrac_deg = 0.0
     elif elev_geom_deg > 5.0:
         tan_e = math.tan(math.radians(elev_geom_deg))
-        refrac_deg = (
-            58.1 / tan_e - 0.07 / (tan_e**3) + 0.000086 / (tan_e**5)
-        ) / 3600.0
+        refrac_deg = (58.1 / tan_e - 0.07 / (tan_e**3) + 0.000086 / (tan_e**5)) / 3600.0
     elif elev_geom_deg > -0.575:
         poly = -518.2 + elev_geom_deg * (
             103.4 + elev_geom_deg * (-12.79 + elev_geom_deg * 0.711)
@@ -220,6 +210,7 @@ def project_solar_irradiance(
     epex_eur_kwh: float = 0.20,
     screen_small_pos: float = 100.0,
     screen_large_pos: float = 100.0,
+    *,
     pv_stale: bool = False,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
@@ -261,8 +252,7 @@ def project_solar_irradiance(
         else max(0.0, min(100.0, float(screen_large_pos)))
     )
     open_frac = (
-        priors.SCREEN_SMALL_WEIGHT * pos_small
-        + priors.SCREEN_LARGE_WEIGHT * pos_large
+        priors.SCREEN_SMALL_WEIGHT * pos_small + priors.SCREEN_LARGE_WEIGHT * pos_large
     ) / 100.0
 
     # Closed screens transmit 10% of direct beam and 45% of diffuse daylight.
@@ -275,9 +265,7 @@ def project_solar_irradiance(
         if not _is_valid_number(p_pv_forecast_w)
         else max(0.0, float(p_pv_forecast_w))
     )
-    epex_clean = (
-        0.20 if not _is_valid_number(epex_eur_kwh) else float(epex_eur_kwh)
-    )
+    epex_clean = 0.20 if not _is_valid_number(epex_eur_kwh) else float(epex_eur_kwh)
 
     curtailment_detected = (
         not pv_missing
@@ -363,14 +351,11 @@ def project_solar_irradiance(
     i_wk_open = i_wk_dir_open + i_wk_diff_open
 
     i_sol_wk_wm2 = eta_scr_dir * i_wk_dir_open + eta_scr_diff * i_wk_diff_open
-    tau_screen_wk = (
-        (i_sol_wk_wm2 / i_wk_open) if i_wk_open > 1e-6 else eta_scr_dir
-    )
+    tau_screen_wk = (i_sol_wk_wm2 / i_wk_open) if i_wk_open > 1e-6 else eta_scr_dir
 
     svf_kt_ratio = (1.0 + math.cos(beta_kt_rad)) / (1.0 + math.cos(beta_pv_rad))
     i_sol_kt_wm2 = (
-        w_hor * (cos_kt_pos / denom_dak) * i_dir_dak
-        + svf_kt_ratio * i_diff_dak
+        w_hor * (cos_kt_pos / denom_dak) * i_dir_dak + svf_kt_ratio * i_diff_dak
     )
 
     return i_sol_wk_wm2, i_sol_kt_wm2, tau_screen_wk, pv_fallback_used
@@ -414,9 +399,7 @@ def select_outdoor_temp(
         else:
             clamp_ref = None
         if clamp_ref is not None and t_dak > clamp_ref:
-            elev_deg, az_deg = solar_position(
-                ts_utc, lat_deg=lat_deg, lon_deg=lon_deg
-            )
+            elev_deg, az_deg = solar_position(ts_utc, lat_deg=lat_deg, lon_deg=lon_deg)
             if 0.0 < elev_deg < 18.0 and az_deg < 130.0:
                 return clamp_ref
         return t_dak
@@ -466,19 +449,14 @@ def compute_interfloor_boundaries(
         elif last_valid_cache is not None and room in last_valid_cache:
             cached_temp, cached_ts = last_valid_cache[room]
             age_s = ts_utc - cached_ts
-            if (
-                0 <= age_s <= INTERFLOOR_HOLD_MAX_S
-                and _is_valid_number(cached_temp)
-            ):
+            if 0 <= age_s <= INTERFLOOR_HOLD_MAX_S and _is_valid_number(cached_temp):
                 resolved[room] = float(cached_temp)
 
     # Group fallback for any room still missing after the 12-hour hold.
     for room in _ALL_1E_ROOMS:
         if room in resolved:
             continue
-        own_group = (
-            _SOUTH_1E_GROUP if room in _SOUTH_1E_GROUP else _NORTH_1E_GROUP
-        )
+        own_group = _SOUTH_1E_GROUP if room in _SOUTH_1E_GROUP else _NORTH_1E_GROUP
         group_vals = [resolved[r] for r in own_group if r in resolved]
         if group_vals:
             resolved[room] = sum(group_vals) / len(group_vals)
@@ -499,6 +477,7 @@ def compute_interfloor_boundaries(
 def compute_ac_heating_power_w(
     p_el_ac_w: float,
     ac_mode_code: float,
+    *,
     ac_defrost: bool,
     t_out_c: float,
     eta_ac: float,
@@ -525,11 +504,7 @@ def compute_ac_heating_power_w(
         during defrost or cooling/dry modes).
     """
     p_ac = 0.0 if not _is_valid_number(p_el_ac_w) else max(0.0, float(p_el_ac_w))
-    mode = (
-        0
-        if not _is_valid_number(ac_mode_code)
-        else int(round(float(ac_mode_code)))
-    )
+    mode = 0 if not _is_valid_number(ac_mode_code) else round(float(ac_mode_code))
     t_out = 7.0 if not _is_valid_number(t_out_c) else float(t_out_c)
 
     if ac_defrost:
@@ -554,6 +529,7 @@ def compute_internal_and_ac_loads_kt(
     p_growlights_w: float,
     p_el_ac_w: float,
     ac_mode_code: float,
+    *,
     ac_defrost: bool,
     t_out_c: float,
     eta_ac: float,
@@ -587,9 +563,7 @@ def compute_internal_and_ac_loads_kt(
     step_s = max(0.0, float(dt_s))
 
     q_grow_w = (
-        0.0
-        if not _is_valid_number(p_growlights_w)
-        else max(0.0, float(p_growlights_w))
+        0.0 if not _is_valid_number(p_growlights_w) else max(0.0, float(p_growlights_w))
     )
 
     if _is_valid_number(p_desk_w) and float(p_desk_w) >= 0.0:
@@ -616,9 +590,7 @@ def compute_internal_and_ac_loads_kt(
 
         state["desk_active"] = active_now
         state["desk_hold_s"] = new_hold_s
-        q_workplace_w = p_desk + (
-            DESK_METABOLIC_GAIN_W if person_present else 0.0
-        )
+        q_workplace_w = p_desk + (DESK_METABOLIC_GAIN_W if person_present else 0.0)
     else:
         pir_val = 0.0 if not _is_valid_number(pir_occ) else float(pir_occ)
         if pir_val > PIR_OCC_THRESHOLD:

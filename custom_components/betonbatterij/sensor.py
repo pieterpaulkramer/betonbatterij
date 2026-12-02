@@ -8,11 +8,11 @@ layer.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 import math
 import time
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from . import BetonBatterijConfigEntry, build_device_info
 from .const import DOMAIN
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 PARALLEL_UPDATES = 0
 
 
-def _is_finite_number(val: Any) -> bool:
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
     """Return True if `val` is a finite non-bool numeric scalar."""
     return (
         isinstance(val, (int, float))
@@ -54,9 +54,7 @@ def _is_finite_number(val: Any) -> bool:
     )
 
 
-class SmartThrottledSensor(
-    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
-):
+class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity):
     """Base sensor with deadband and heartbeat Recorder throttling.
 
     Publishes to the Home Assistant state machine only when:
@@ -69,6 +67,7 @@ class SmartThrottledSensor(
     """
 
     _attr_has_entity_name = True
+    _attr_native_value: float | int | None = None
 
     def __init__(
         self,
@@ -119,16 +118,11 @@ class SmartThrottledSensor(
         if raw_value is None or not math.isfinite(raw_value):
             return None
         val = float(raw_value)
-        if (
-            self.zero_clamp_threshold > 0.0
-            and abs(val) < self.zero_clamp_threshold
-        ):
+        if self.zero_clamp_threshold > 0.0 and abs(val) < self.zero_clamp_threshold:
             return 0.0
         return val
 
-    def evaluate_update(
-        self, raw_value: float | None, t_mono: float
-    ) -> bool:
+    def evaluate_update(self, raw_value: float | None, t_mono: float) -> bool:
         """Apply deadband and heartbeat gate; update state if triggered.
 
         Args:
@@ -141,19 +135,18 @@ class SmartThrottledSensor(
         candidate = self.preprocess_value(raw_value)
 
         should_write = False
-        if not self._has_published:
-            should_write = True
-        elif (candidate is None) != (self._last_published_raw is None):
+        if not self._has_published or (candidate is None) != (
+            self._last_published_raw is None
+        ):
             should_write = True
         elif candidate is None or self._last_published_raw is None:
             should_write = False
         else:
             prev_raw = self._last_published_raw
-            if self.zero_transition_immediate and (
-                (candidate == 0.0) != (prev_raw == 0.0)
-            ):
-                should_write = True
-            elif abs(candidate - prev_raw) >= (self.deadband - 1e-9):
+            if (
+                self.zero_transition_immediate
+                and ((candidate == 0.0) != (prev_raw == 0.0))
+            ) or abs(candidate - prev_raw) >= (self.deadband - 1e-9):
                 should_write = True
             else:
                 effective_interval = (
@@ -165,9 +158,7 @@ class SmartThrottledSensor(
                     )
                     else self.max_interval_s
                 )
-                if (t_mono - self._last_publish_mono) >= (
-                    effective_interval - 1e-6
-                ):
+                if (t_mono - self._last_publish_mono) >= (effective_interval - 1e-6):
                     should_write = True
 
         if not should_write:
@@ -184,7 +175,7 @@ class SmartThrottledSensor(
         else:
             self._is_value_available = True
             if self.precision <= 0:
-                self._attr_native_value = int(round(candidate))
+                self._attr_native_value = round(candidate)
             else:
                 self._attr_native_value = round(candidate, self.precision)
         return True
@@ -226,8 +217,7 @@ class ZoneMetricSpec:
     zero_clamp_threshold: float = 0.0
     zero_transition_immediate: bool = False
     attr_builder: (
-        Callable[[ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
-        | None
+        Callable[[ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]] | None
     ) = None
 
 
@@ -255,8 +245,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         zero_clamp_threshold: float = 0.0,
         zero_transition_immediate: bool = False,
         attr_builder: (
-            Callable[[ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
-            | None
+            Callable[[ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]] | None
         ) = None,
     ) -> None:
         """Initialize the zone telemetry sensor."""
@@ -306,7 +295,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
 
     def _get_snapshot(self) -> ZoneSnapshot | None:
         if self.coordinator.data and self._zone in self.coordinator.data:
-            return self.coordinator.data[self._zone]  # type: ignore[no-any-return]
+            return self.coordinator.data[self._zone]
         return self.coordinator.engine.get_zone_snapshot(self._zone)
 
     def _read_raw_value(self) -> float | None:
@@ -317,9 +306,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         if self._attr_builder is None:
             return None
         snap = self._get_snapshot()
-        return (
-            None if snap is None else self._attr_builder(snap, self.coordinator)
-        )
+        return None if snap is None else self._attr_builder(snap, self.coordinator)
 
 
 class BetonBatterijZoneFitSensor(
@@ -328,6 +315,7 @@ class BetonBatterijZoneFitSensor(
     """Diagnostic 14-day 6h-hindcast RMSE sensor (`4x/day` + on button)."""
 
     _attr_has_entity_name = True
+    _attr_native_value: float | int | None = None
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -375,11 +363,7 @@ class BetonBatterijZoneFitSensor(
 
     def _refresh_from_engine(self, *, force: bool) -> None:
         gen = self.coordinator.fit_sensor_generation
-        if (
-            not force
-            and self._last_fit_gen is not None
-            and gen == self._last_fit_gen
-        ):
+        if not force and self._last_fit_gen is not None and gen == self._last_fit_gen:
             return
         self._last_fit_gen = gen
 
@@ -397,18 +381,12 @@ class BetonBatterijZoneFitSensor(
         )
         attrs: dict[str, Any] = {
             "parameters_active": dict(summary.get("parameters_active") or {}),
-            "parameters_day1_prior": dict(
-                summary.get("parameters_day1_prior") or {}
-            ),
+            "parameters_day1_prior": dict(summary.get("parameters_day1_prior") or {}),
             "fisher_1sigma_std": dict(
-                summary.get("fisher_1sigma_std")
-                or summary.get("posterior_std")
-                or {}
+                summary.get("fisher_1sigma_std") or summary.get("posterior_std") or {}
             ),
             "correlation_matrix": dict(summary.get("correlation_matrix") or {}),
-            "collinearity_warnings": list(
-                summary.get("collinearity_warnings") or []
-            ),
+            "collinearity_warnings": list(summary.get("collinearity_warnings") or []),
             "bound_warnings": list(summary.get("bound_warnings") or []),
             "regime_rmses": dict(summary.get("regime_rmses") or {}),
             "overall_6h": dict(summary.get("overall_6h") or {}),
@@ -417,9 +395,7 @@ class BetonBatterijZoneFitSensor(
         }
 
         self._attr_extra_state_attributes = attrs
-        self._attr_native_value = (
-            None if rmse_val is None else round(rmse_val, 2)
-        )
+        self._attr_native_value = None if rmse_val is None else round(rmse_val, 2)
         self.async_write_ha_state()
 
 
@@ -435,6 +411,7 @@ class BetonBatterijCopFitSensor(
     """
 
     _attr_has_entity_name = True
+    _attr_native_value: float | int | None = None
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = "COP"
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -555,9 +532,7 @@ class BetonBatterijCopFitSensor(
 
         cop_params = self._cached_cop_params
         eta_cv = round(
-            float(
-                cop_params.get("eta_carnot_cv", DAY1_COP_PARAMS.eta_carnot_cv)
-            ),
+            float(cop_params.get("eta_carnot_cv", DAY1_COP_PARAMS.eta_carnot_cv)),
             4,
         )
         beta_def = round(
@@ -565,16 +540,12 @@ class BetonBatterijCopFitSensor(
             4,
         )
         eta_dhw = round(
-            float(
-                cop_params.get("eta_carnot_dhw", DAY1_COP_PARAMS.eta_carnot_dhw)
-            ),
+            float(cop_params.get("eta_carnot_dhw", DAY1_COP_PARAMS.eta_carnot_dhw)),
             4,
         )
         p_bias = round(
             float(
-                cop_params.get(
-                    "delta_p_wp_bias_w", DAY1_COP_PARAMS.delta_p_wp_bias_w
-                )
+                cop_params.get("delta_p_wp_bias_w", DAY1_COP_PARAMS.delta_p_wp_bias_w)
             ),
             1,
         )
@@ -605,9 +576,7 @@ def _floor_temp_attrs(
             else None
         ),
         "t_floor_std_c": (
-            round(snap.t_floor_std_c, 3)
-            if math.isfinite(snap.t_floor_std_c)
-            else None
+            round(snap.t_floor_std_c, 3) if math.isfinite(snap.t_floor_std_c) else None
         ),
         "stored_slab_energy_wh": (
             round(snap.stored_slab_energy_wh, 0)
@@ -631,9 +600,7 @@ def _hindcast_attrs(
     del coord  # Unused.
     if snap.t_hindcast_6h_c is not None:
         return {"warmup_remaining_min": 0}
-    return {
-        "warmup_remaining_min": int(getattr(snap, "warmup_remaining_min", 0))
-    }
+    return {"warmup_remaining_min": int(getattr(snap, "warmup_remaining_min", 0))}
 
 
 ZONE_METRIC_SPECS: tuple[ZoneMetricSpec, ...] = (

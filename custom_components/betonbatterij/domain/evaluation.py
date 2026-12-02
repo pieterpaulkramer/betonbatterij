@@ -16,17 +16,19 @@ in %, time in s (or 5-minute steps).
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping, Sequence
 import dataclasses
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import kalman_tape
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    contracts,
+    kalman_tape,
+    preprocessing,
+    priors,
+    zoh_kalman,
+)
 
 # Evaluation horizon, spin-up, and stride constants.
 SPINUP_48H_STEPS: int = 576  # 48h * 12 steps/h
@@ -284,7 +286,7 @@ class LiveHindcastTracker:
             self.clear()
             return
 
-        gap_steps = max(1, int(round(dt_gap_s / float(const.DT_STEP_S))))
+        gap_steps = max(1, round(dt_gap_s / float(const.DT_STEP_S)))
         for entry in self._queue:
             st_prev = contracts.ThermalState(
                 t_air_c=float(entry[1]),
@@ -313,9 +315,7 @@ class LiveHindcastTracker:
 
         if self._queue and self._last_published_c is None:
             oldest_age = int(self._queue[0][0])
-            self._warmup_remaining_min = max(
-                5, (self._horizon_steps - oldest_age) * 5
-            )
+            self._warmup_remaining_min = max(5, (self._horizon_steps - oldest_age) * 5)
 
     def reseed_from_history(
         self,
@@ -344,9 +344,7 @@ class LiveHindcastTracker:
         if len(tail) == self._horizon_steps and isinstance(
             init_st, contracts.ThermalState
         ):
-            self._queue.append(
-                [0, init_st.t_air_c, init_st.t_floor_c, init_st.d_est_w]
-            )
+            self._queue.append([0, init_st.t_air_c, init_st.t_floor_c, init_st.d_est_w])
 
         last_pub: float | None = None
         for item in tail:
@@ -363,9 +361,7 @@ class LiveHindcastTracker:
                     t_out_c=float(item.get("t_out_c", 10.0)),
                     v_wind_ms=float(item.get("v_wind_ms", 3.0)),
                     i_sol_wm2=float(item.get("i_sol_wm2", 0.0)),
-                    t_down_c=float(
-                        item.get("t_down_c", priors.T_GROUND_MEAN_C)
-                    ),
+                    t_down_c=float(item.get("t_down_c", priors.T_GROUND_MEAN_C)),
                     q_int_known_w=float(
                         item.get("q_int_known_w", priors.BASELOAD_WK_W)
                     ),
@@ -401,9 +397,7 @@ class LiveHindcastTracker:
                     [int(row[0]), float(row[1]), float(row[2]), float(row[3])]
                 )
         last_pub = data.get("last_published_c")
-        tracker._last_published_c = (
-            float(last_pub) if last_pub is not None else None
-        )
+        tracker._last_published_c = float(last_pub) if last_pub is not None else None
         tracker._last_published_exact_c = tracker._last_published_c
         tracker._warmup_remaining_min = int(
             data.get(
@@ -450,7 +444,7 @@ def _compute_regime_metrics(
     sum_path_mse = 0.0
     sum_sq_prior_end = 0.0
 
-    for e_eval, e_prior in zip(eval_err_paths, prior_err_paths):
+    for e_eval, e_prior in zip(eval_err_paths, prior_err_paths, strict=True):
         lw = len(e_eval)
         end_err = e_eval[-1]
         prior_end_err = e_prior[-1]
@@ -491,9 +485,7 @@ def _is_valid_eval_start(
 ) -> bool:
     """Checks causal evaluation start-point validity at step `k0`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
-    open_win_flag = (
-        const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
-    )
+    open_win_flag = const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
     fl0 = hist.flags[k0]
     if not (fl0 & valid_flag) or hist.cooling_or_tail[k0]:
         return False
@@ -501,9 +493,7 @@ def _is_valid_eval_start(
         return False
     if k0 >= 3 and (t_meas_arr[k0] - t_meas_arr[k0 - 3]) / 0.25 < -0.8:
         return False
-    if abs(d_act[k0]) > 200.0:
-        return False
-    return True
+    return abs(d_act[k0]) <= 200.0
 
 
 def _truncate_on_unmodeled_event(
@@ -514,13 +504,12 @@ def _truncate_on_unmodeled_event(
     d_act: Sequence[float],
     tau_d_s: float,
     t_meas_arr: Sequence[float],
+    *,
     is_ac_window: bool = False,
 ) -> int:
     """Returns clean causal rollout length `L_w <= horizon_steps`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
-    open_win_flag = (
-        const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
-    )
+    open_win_flag = const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
     d0 = d_act[k0]
 
     for s in range(1, horizon_steps + 1):
@@ -552,6 +541,333 @@ def _truncate_on_unmodeled_event(
     return horizon_steps
 
 
+def _hist_matches_khx_and_offsets(
+    cand_h: preprocessing.PreprocessedHistory,
+    zone: contracts.ZoneId,
+    n_slice: int,
+    target_khx: float,
+    target_offsets: contracts.BufferSensorOffsets,
+) -> bool:
+    """Checks whether `cand_h` matches slice length, zone `K_hx`, and offsets."""
+    if cand_h.n_rows != n_slice:
+        return False
+    h_khx = cand_h.hyd_k_hx_wk if zone == "wk" else cand_h.hyd_k_hx_kt
+    top_h = float(getattr(cand_h, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C))
+    bot_h = float(getattr(cand_h, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C))
+    return (
+        abs(h_khx - target_khx) <= 1e-9
+        and abs(top_h - target_offsets.buf_top_offset_c) <= 1e-9
+        and abs(bot_h - target_offsets.buf_bot_offset_c) <= 1e-9
+    )
+
+
+def _resolve_eval_and_prior_histories(
+    columns: Mapping[str, Sequence[float | int]],
+    start_slice: int,
+    n_total: int,
+    zone: contracts.ZoneId,
+    params_eval: contracts.ZoneParameters,
+    params_prior: contracts.ZoneParameters,
+    flow_rates_l_min: Mapping[str, float] | None,
+    k_hx_by_group: Mapping[str, float] | None,
+    lat_deg: float,
+    lon_deg: float,
+    buffer_offsets: contracts.BufferSensorOffsets,
+    precomputed_hist_eval: preprocessing.PreprocessedHistory | None,
+    precomputed_hist_prior: preprocessing.PreprocessedHistory | None,
+) -> tuple[preprocessing.PreprocessedHistory, preprocessing.PreprocessedHistory]:
+    """Resolves parameter-consistent eval and Day-1 prior histories for a slice."""
+    n_slice = n_total - start_slice
+    sub_cols_cache: Mapping[str, Sequence[float | int]] | None = None
+
+    def _get_sub_cols() -> Mapping[str, Sequence[float | int]]:
+        nonlocal sub_cols_cache
+        if sub_cols_cache is None:
+            sub_cols_cache = (
+                columns
+                if start_slice == 0
+                else preprocessing.slice_columns(columns, start_slice, n_total)
+            )
+        return sub_cols_cache
+
+    k_hx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    if k_hx_by_group is not None:
+        for group_name, val in k_hx_by_group.items():
+            k_hx_eval_map[preprocessing.zone_to_hydraulic_group(group_name)] = float(
+                val
+            )
+    zone_khx_key = preprocessing.zone_to_hydraulic_group(zone)
+    k_hx_eval_map[zone_khx_key] = params_eval.k_hx_w_k
+
+    k_hx_prior_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    k_hx_prior_map[zone_khx_key] = params_prior.k_hx_w_k
+
+    target_eval_khx = k_hx_eval_map[zone_khx_key]
+    if precomputed_hist_eval is not None and _hist_matches_khx_and_offsets(
+        precomputed_hist_eval, zone, n_slice, target_eval_khx, buffer_offsets
+    ):
+        hist_eval = precomputed_hist_eval
+    elif precomputed_hist_prior is not None and _hist_matches_khx_and_offsets(
+        precomputed_hist_prior, zone, n_slice, target_eval_khx, buffer_offsets
+    ):
+        hist_eval = precomputed_hist_prior
+    elif precomputed_hist_eval is not None and precomputed_hist_eval.n_rows == n_slice:
+        hist_eval = preprocessing.recompute_history_for_khx(
+            precomputed_hist_eval,
+            _get_sub_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_eval_map,
+            buffer_offsets=buffer_offsets,
+        )
+    else:
+        hist_eval = preprocessing.preprocess_history_columns(
+            _get_sub_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_eval_map,
+            eta_ac_ref=params_eval.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=buffer_offsets,
+        )
+
+    day1_offsets = priors.DAY1_BUFFER_OFFSETS
+    target_prior_khx = k_hx_prior_map[zone_khx_key]
+    if precomputed_hist_prior is not None and _hist_matches_khx_and_offsets(
+        precomputed_hist_prior, zone, n_slice, target_prior_khx, day1_offsets
+    ):
+        hist_prior = precomputed_hist_prior
+    elif _hist_matches_khx_and_offsets(
+        hist_eval, zone, n_slice, target_prior_khx, day1_offsets
+    ):
+        hist_prior = hist_eval
+    else:
+        base_for_prior = (
+            precomputed_hist_prior
+            if (
+                precomputed_hist_prior is not None
+                and precomputed_hist_prior.n_rows == n_slice
+            )
+            else hist_eval
+        )
+        hist_prior = preprocessing.recompute_history_for_khx(
+            base_for_prior,
+            _get_sub_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_prior_map,
+            buffer_offsets=day1_offsets,
+        )
+
+    return hist_eval, hist_prior
+
+
+def _compute_khx_scaling(k_hx_w_k: float, hyd_k_hx: float) -> tuple[float, float]:
+    """Computes `(khx_ratio, khx_act)` relative to precomputed tape `hyd_k_hx`."""
+    if hyd_k_hx <= 1e-6:
+        return 1.0, 1.0
+    ratio = k_hx_w_k / hyd_k_hx
+    act = ratio if abs(k_hx_w_k - hyd_k_hx) > 1e-6 else 1.0
+    return ratio, act
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RolloutContext:
+    """Bundled precomputed tapes, states, and ZOH matrices for hindcast loops."""
+
+    hist_eval: preprocessing.PreprocessedHistory
+    zone: contracts.ZoneId
+    tape_eval: kalman_tape.PrecomputedZoneTape
+    tape_prior: kalman_tape.PrecomputedZoneTape
+    states_eval: Sequence[tuple[float, float, float]]
+    states_prior: Sequence[tuple[float, float, float]]
+    params_eval: contracts.ZoneParameters
+    params_prior: contracts.ZoneParameters
+    ad_eval: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    bd_eval: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]
+    ad_prior: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    bd_prior: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]
+    eval_khx_ratio: float
+    eval_khx_act: float
+    prior_khx_ratio: float
+    prior_khx_act: float
+    d_act: Sequence[float]
+    t_meas: Sequence[float]
+    i_sol_arr: Sequence[float]
+    tau_d_s: float
+
+
+def _collect_6h_regime_errors(
+    ctx: _RolloutContext,
+    spinup_steps: int,
+    n_slice: int,
+    reg_eval: dict[str, list[list[float]]],
+    reg_prior: dict[str, list[list[float]]],
+) -> tuple[list[list[float]], list[list[float]]]:
+    """Runs 6h open-loop rollouts and populates per-regime error lists."""
+    overall_eval: list[list[float]] = []
+    overall_prior: list[list[float]] = []
+    hist_eval = ctx.hist_eval
+    zone = ctx.zone
+    min_heat_wh = 3000.0 if zone == "wk" else 800.0
+    max_k0_6h = n_slice - 1 - HORIZON_6H_STEPS
+
+    for k0 in range(spinup_steps, max_k0_6h + 1, STRIDE_6H_STEPS):
+        if not _is_valid_eval_start(hist_eval, zone, k0, ctx.t_meas, ctx.d_act):
+            continue
+        lw = _truncate_on_unmodeled_event(
+            hist_eval,
+            zone,
+            k0,
+            HORIZON_6H_STEPS,
+            ctx.d_act,
+            ctx.tau_d_s,
+            ctx.t_meas,
+            is_ac_window=False,
+        )
+        if lw < MIN_CLEAN_6H_STEPS:
+            continue
+
+        e_eval, q_fh_ol = kalman_tape.rollout_open_loop_window_fast(
+            ctx.tape_eval,
+            k0,
+            lw,
+            ctx.states_eval[k0],
+            ctx.params_eval,
+            ctx.ad_eval,
+            ctx.bd_eval,
+            ctx.eval_khx_ratio,
+            ctx.eval_khx_act,
+        )
+        e_prior, _ = kalman_tape.rollout_open_loop_window_fast(
+            ctx.tape_prior,
+            k0,
+            lw,
+            ctx.states_prior[k0],
+            ctx.params_prior,
+            ctx.ad_prior,
+            ctx.bd_prior,
+            ctx.prior_khx_ratio,
+            ctx.prior_khx_act,
+        )
+        overall_eval.append(e_eval)
+        overall_prior.append(e_prior)
+
+        hr0, min0 = preprocessing.local_hour_minute(hist_eval.ts_utc[k0])
+        mins_of_day = hr0 * 60 + min0
+        e_fh_wh = sum(
+            q_fh_ol[s - 1] * (hist_eval.dt_s[k0 + s] / 3600.0) for s in range(1, lw + 1)
+        )
+        sol_slice = [ctx.i_sol_arr[k0 + s] for s in range(1, lw + 1)]
+        max_sol = max(sol_slice)
+        mean_sol = sum(sol_slice) / float(lw)
+        max_ac = max(hist_eval.p_el_ac_kt_w[k0 + s] for s in range(1, lw + 1))
+        max_desk = max(hist_eval.p_desk_kt_w[k0 + s] for s in range(1, lw + 1))
+
+        if (
+            30 <= mins_of_day <= 120
+            and e_fh_wh < 100.0
+            and max_sol < 10.0
+            and (zone != "kt" or (max_ac <= 25.0 and max_desk <= 30.0))
+        ):
+            reg_eval["night_cooling"].append(e_eval)
+            reg_prior["night_cooling"].append(e_prior)
+
+        if (
+            e_fh_wh >= min_heat_wh
+            and mean_sol < 150.0
+            and (zone != "kt" or max_ac <= 25.0)
+        ):
+            reg_eval["heating_and_coast"].append(e_eval)
+            reg_prior["heating_and_coast"].append(e_prior)
+
+        if 570 <= mins_of_day <= 810 and (mean_sol >= 120.0 or max_sol >= 250.0):
+            reg_eval["sunny_afternoon"].append(e_eval)
+            reg_prior["sunny_afternoon"].append(e_prior)
+
+    return overall_eval, overall_prior
+
+
+def _collect_kt_1h_ac_errors(
+    ctx: _RolloutContext,
+    spinup_steps: int,
+    n_slice: int,
+    reg_eval: dict[str, list[list[float]]],
+    reg_prior: dict[str, list[list[float]]],
+) -> None:
+    """Runs 1h split-AC heating rollouts for `kt` (`airco_heating_1h`)."""
+    hist_eval = ctx.hist_eval
+    max_k0_ac = n_slice - 1 - HORIZON_AC_1H_STEPS
+    cand_k0_set: set[int] = set(range(spinup_steps, max_k0_ac + 1, STRIDE_AC_1H_STEPS))
+    for k in range(spinup_steps, max_k0_ac + 1):
+        if hist_eval.p_el_ac_kt_w[k] <= 80.0 and hist_eval.p_el_ac_kt_w[k + 1] > 80.0:
+            cand_k0_set.add(k)
+
+    for k0 in sorted(cand_k0_set):
+        if not _is_valid_eval_start(hist_eval, ctx.zone, k0, ctx.t_meas, ctx.d_act):
+            continue
+        first_9_high = sum(
+            1
+            for s in range(1, 10)
+            if round(hist_eval.ac_mode_code[k0 + s]) == int(const.AC_MODE_HEAT)
+            and hist_eval.p_el_ac_kt_w[k0 + s] > 80.0
+        )
+        if first_9_high < 3:
+            continue
+        ac_wh_9 = sum(
+            hist_eval.p_el_ac_kt_w[k0 + s] * (hist_eval.dt_s[k0 + s] / 3600.0)
+            for s in range(1, 10)
+            if round(hist_eval.ac_mode_code[k0 + s]) == int(const.AC_MODE_HEAT)
+        )
+        if ac_wh_9 < 40.0:
+            continue
+        lw_ac = _truncate_on_unmodeled_event(
+            hist_eval,
+            ctx.zone,
+            k0,
+            HORIZON_AC_1H_STEPS,
+            ctx.d_act,
+            ctx.tau_d_s,
+            ctx.t_meas,
+            is_ac_window=True,
+        )
+        if lw_ac < HORIZON_AC_1H_STEPS:
+            continue
+
+        e_eval_ac, q_fh_ac = kalman_tape.rollout_open_loop_window_fast(
+            ctx.tape_eval,
+            k0,
+            HORIZON_AC_1H_STEPS,
+            ctx.states_eval[k0],
+            ctx.params_eval,
+            ctx.ad_eval,
+            ctx.bd_eval,
+            ctx.eval_khx_ratio,
+            ctx.eval_khx_act,
+        )
+        if max(q_fh_ac) >= 300.0:
+            continue
+        e_prior_ac, _ = kalman_tape.rollout_open_loop_window_fast(
+            ctx.tape_prior,
+            k0,
+            HORIZON_AC_1H_STEPS,
+            ctx.states_prior[k0],
+            ctx.params_prior,
+            ctx.ad_prior,
+            ctx.bd_prior,
+            ctx.prior_khx_ratio,
+            ctx.prior_khx_act,
+        )
+        reg_eval["airco_heating_1h"].append(e_eval_ac)
+        reg_prior["airco_heating_1h"].append(e_prior_ac)
+
+
 def evaluate_14d_hindcast(
     columns: Mapping[str, Sequence[float | int]],
     zone: contracts.ZoneId,
@@ -562,9 +878,7 @@ def evaluate_14d_hindcast(
     *,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
-    buffer_offsets: contracts.BufferSensorOffsets = (
-        priors.DAY1_BUFFER_OFFSETS
-    ),
+    buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
     _ref_d_act: Sequence[float] | None = None,
     precomputed_hist_eval: preprocessing.PreprocessedHistory | None = None,
     precomputed_hist_prior: preprocessing.PreprocessedHistory | None = None,
@@ -618,9 +932,7 @@ def evaluate_14d_hindcast(
         by_reg = {
             r: _empty_regime_metrics(
                 r,
-                HORIZON_AC_1H_STEPS
-                if r == "airco_heating_1h"
-                else HORIZON_6H_STEPS,
+                HORIZON_AC_1H_STEPS if r == "airco_heating_1h" else HORIZON_6H_STEPS,
             )
             for r in regime_names
         }
@@ -635,113 +947,27 @@ def evaluate_14d_hindcast(
     max_slice_steps = SPINUP_48H_STEPS + eff_eval_steps
     start_slice = max(0, n_total - max_slice_steps)
     n_slice = n_total - start_slice
-    sub_cols_cache: Mapping[str, Sequence[float | int]] | None = None
+    spinup_steps = (
+        SPINUP_48H_STEPS
+        if n_slice >= SPINUP_48H_STEPS + HORIZON_6H_STEPS
+        else max(288, n_slice - 2 * HORIZON_6H_STEPS)
+    )
 
-    def _get_sub_cols() -> Mapping[str, Sequence[float | int]]:
-        nonlocal sub_cols_cache
-        if sub_cols_cache is None:
-            sub_cols_cache = (
-                columns
-                if start_slice == 0
-                else preprocessing.slice_columns(columns, start_slice, n_total)
-            )
-        return sub_cols_cache
-
-    if n_slice >= SPINUP_48H_STEPS + HORIZON_6H_STEPS:
-        spinup_steps = SPINUP_48H_STEPS
-    else:
-        spinup_steps = max(288, n_slice - 2 * HORIZON_6H_STEPS)
-
-    k_hx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    if k_hx_by_group is not None:
-        for group_name, val in k_hx_by_group.items():
-            k_hx_eval_map[preprocessing.zone_to_hydraulic_group(group_name)] = (
-                float(val)
-            )
-    zone_khx_key = preprocessing.zone_to_hydraulic_group(zone)
-    k_hx_eval_map[zone_khx_key] = params_eval.k_hx_w_k
-
-    k_hx_prior_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    k_hx_prior_map[zone_khx_key] = params_prior.k_hx_w_k
-
-    def _hist_matches_khx_and_offsets(
-        cand_h: preprocessing.PreprocessedHistory | None,
-        target_khx: float,
-        target_offsets: contracts.BufferSensorOffsets,
-    ) -> bool:
-        if cand_h is None or cand_h.n_rows != n_slice:
-            return False
-        h_khx = cand_h.hyd_k_hx_wk if zone == "wk" else cand_h.hyd_k_hx_kt
-        top_h = float(
-            getattr(cand_h, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C)
-        )
-        bot_h = float(
-            getattr(cand_h, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C)
-        )
-        return (
-            abs(h_khx - target_khx) <= 1e-9
-            and abs(top_h - target_offsets.buf_top_offset_c) <= 1e-9
-            and abs(bot_h - target_offsets.buf_bot_offset_c) <= 1e-9
-        )
-
-    if _hist_matches_khx_and_offsets(
-        precomputed_hist_eval, k_hx_eval_map[zone_khx_key], buffer_offsets
-    ):
-        assert precomputed_hist_eval is not None
-        hist_eval = precomputed_hist_eval
-    elif _hist_matches_khx_and_offsets(
-        precomputed_hist_prior, k_hx_eval_map[zone_khx_key], buffer_offsets
-    ):
-        assert precomputed_hist_prior is not None
-        hist_eval = precomputed_hist_prior
-    elif (
-        precomputed_hist_eval is not None
-        and precomputed_hist_eval.n_rows == n_slice
-    ):
-        hist_eval = preprocessing.recompute_history_for_khx(
-            precomputed_hist_eval,
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_eval_map,
-            buffer_offsets=buffer_offsets,
-        )
-    else:
-        hist_eval = preprocessing.preprocess_history_columns(
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_eval_map,
-            eta_ac_ref=params_eval.eta_ac,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-            buffer_offsets=buffer_offsets,
-        )
-
-    day1_offsets = priors.DAY1_BUFFER_OFFSETS
-    if _hist_matches_khx_and_offsets(
-        precomputed_hist_prior, k_hx_prior_map[zone_khx_key], day1_offsets
-    ):
-        assert precomputed_hist_prior is not None
-        hist_prior = precomputed_hist_prior
-    elif _hist_matches_khx_and_offsets(
-        hist_eval, k_hx_prior_map[zone_khx_key], day1_offsets
-    ):
-        hist_prior = hist_eval
-    else:
-        base_for_prior = (
-            precomputed_hist_prior
-            if (
-                precomputed_hist_prior is not None
-                and precomputed_hist_prior.n_rows == n_slice
-            )
-            else hist_eval
-        )
-        hist_prior = preprocessing.recompute_history_for_khx(
-            base_for_prior,
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_prior_map,
-            buffer_offsets=day1_offsets,
-        )
+    hist_eval, hist_prior = _resolve_eval_and_prior_histories(
+        columns,
+        start_slice,
+        n_total,
+        zone,
+        params_eval,
+        params_prior,
+        flow_rates_l_min,
+        k_hx_by_group,
+        lat_deg,
+        lon_deg,
+        buffer_offsets,
+        precomputed_hist_eval,
+        precomputed_hist_prior,
+    )
 
     tape_eval = kalman_tape.get_zone_tape(hist_eval, zone)
     tape_prior = (
@@ -749,218 +975,54 @@ def evaluate_14d_hindcast(
         if hist_prior is hist_eval
         else kalman_tape.get_zone_tape(hist_prior, zone)
     )
-
     states_eval = kalman_tape.reconstruct_states_on_tape(tape_eval, params_eval)
-    states_prior = kalman_tape.reconstruct_states_on_tape(
-        tape_prior, params_prior
-    )
-
-    ad_eval, bd_eval, _, _, _ = zoh_kalman.discretize_ab_cached(
-        params_eval, 300.0, 0.0
-    )
+    states_prior = kalman_tape.reconstruct_states_on_tape(tape_prior, params_prior)
+    ad_eval, bd_eval, _, _, _ = zoh_kalman.discretize_ab_cached(params_eval, 300.0, 0.0)
     ad_prior, bd_prior, _, _, _ = zoh_kalman.discretize_ab_cached(
         params_prior, 300.0, 0.0
     )
-    eval_khx_ratio = (
-        (params_eval.k_hx_w_k / tape_eval.hyd_k_hx)
-        if tape_eval.hyd_k_hx > 1e-6
-        else 1.0
+    eval_khx_ratio, eval_khx_act = _compute_khx_scaling(
+        params_eval.k_hx_w_k, tape_eval.hyd_k_hx
     )
-    eval_khx_act = (
-        eval_khx_ratio
-        if (
-            tape_eval.hyd_k_hx > 1e-6
-            and abs(params_eval.k_hx_w_k - tape_eval.hyd_k_hx) > 1e-6
-        )
-        else 1.0
-    )
-    prior_khx_ratio = (
-        (params_prior.k_hx_w_k / tape_prior.hyd_k_hx)
-        if tape_prior.hyd_k_hx > 1e-6
-        else 1.0
-    )
-    prior_khx_act = (
-        prior_khx_ratio
-        if (
-            tape_prior.hyd_k_hx > 1e-6
-            and abs(params_prior.k_hx_w_k - tape_prior.hyd_k_hx) > 1e-6
-        )
-        else 1.0
+    prior_khx_ratio, prior_khx_act = _compute_khx_scaling(
+        params_prior.k_hx_w_k, tape_prior.hyd_k_hx
     )
 
-    if _ref_d_act is not None and len(_ref_d_act) == n_slice:
-        d_act = list(_ref_d_act)
-    else:
-        d_act = [st[2] for st in states_eval]
-
-    t_meas = hist_eval.t_air_wk_c if zone == "wk" else hist_eval.t_air_kt_c
-    i_sol_arr = (
-        hist_eval.i_sol_wk_wm2 if zone == "wk" else hist_eval.i_sol_kt_wm2
+    d_act = (
+        list(_ref_d_act)
+        if (_ref_d_act is not None and len(_ref_d_act) == n_slice)
+        else [st[2] for st in states_eval]
     )
-    tau_d_s = max(300.0, params_eval.tau_d_h * 3600.0)
+    ctx = _RolloutContext(
+        hist_eval=hist_eval,
+        zone=zone,
+        tape_eval=tape_eval,
+        tape_prior=tape_prior,
+        states_eval=states_eval,
+        states_prior=states_prior,
+        params_eval=params_eval,
+        params_prior=params_prior,
+        ad_eval=ad_eval,
+        bd_eval=bd_eval,
+        ad_prior=ad_prior,
+        bd_prior=bd_prior,
+        eval_khx_ratio=eval_khx_ratio,
+        eval_khx_act=eval_khx_act,
+        prior_khx_ratio=prior_khx_ratio,
+        prior_khx_act=prior_khx_act,
+        d_act=d_act,
+        t_meas=hist_eval.t_air_wk_c if zone == "wk" else hist_eval.t_air_kt_c,
+        i_sol_arr=hist_eval.i_sol_wk_wm2 if zone == "wk" else hist_eval.i_sol_kt_wm2,
+        tau_d_s=max(300.0, params_eval.tau_d_h * 3600.0),
+    )
 
-    overall_eval: list[list[float]] = []
-    overall_prior: list[list[float]] = []
     reg_eval: dict[str, list[list[float]]] = {r: [] for r in regime_names}
     reg_prior: dict[str, list[list[float]]] = {r: [] for r in regime_names}
-
-    max_k0_6h = n_slice - 1 - HORIZON_6H_STEPS
-    for k0 in range(spinup_steps, max_k0_6h + 1, STRIDE_6H_STEPS):
-        if not _is_valid_eval_start(hist_eval, zone, k0, t_meas, d_act):
-            continue
-
-        lw = _truncate_on_unmodeled_event(
-            hist_eval,
-            zone,
-            k0,
-            HORIZON_6H_STEPS,
-            d_act,
-            tau_d_s,
-            t_meas,
-            is_ac_window=False,
-        )
-        if lw < MIN_CLEAN_6H_STEPS:
-            continue
-
-        e_eval, q_fh_ol = kalman_tape.rollout_open_loop_window_fast(
-            tape_eval,
-            k0,
-            lw,
-            states_eval[k0],
-            params_eval,
-            ad_eval,
-            bd_eval,
-            eval_khx_ratio,
-            eval_khx_act,
-        )
-        e_prior, _ = kalman_tape.rollout_open_loop_window_fast(
-            tape_prior,
-            k0,
-            lw,
-            states_prior[k0],
-            params_prior,
-            ad_prior,
-            bd_prior,
-            prior_khx_ratio,
-            prior_khx_act,
-        )
-
-        overall_eval.append(e_eval)
-        overall_prior.append(e_prior)
-
-        hr0, min0 = preprocessing.local_hour_minute(hist_eval.ts_utc[k0])
-        mins_of_day = hr0 * 60 + min0
-
-        e_fh_wh = sum(
-            q_fh_ol[s - 1] * (hist_eval.dt_s[k0 + s] / 3600.0)
-            for s in range(1, lw + 1)
-        )
-        sol_slice = [i_sol_arr[k0 + s] for s in range(1, lw + 1)]
-        max_sol = max(sol_slice)
-        mean_sol = sum(sol_slice) / float(lw)
-        max_ac = max(hist_eval.p_el_ac_kt_w[k0 + s] for s in range(1, lw + 1))
-        max_desk = max(hist_eval.p_desk_kt_w[k0 + s] for s in range(1, lw + 1))
-
-        if (
-            30 <= mins_of_day <= 120
-            and e_fh_wh < 100.0
-            and max_sol < 10.0
-            and (zone != "kt" or (max_ac <= 25.0 and max_desk <= 30.0))
-        ):
-            reg_eval["night_cooling"].append(e_eval)
-            reg_prior["night_cooling"].append(e_prior)
-
-        min_heat_wh = 3000.0 if zone == "wk" else 800.0
-        if (
-            e_fh_wh >= min_heat_wh
-            and mean_sol < 150.0
-            and (zone != "kt" or max_ac <= 25.0)
-        ):
-            reg_eval["heating_and_coast"].append(e_eval)
-            reg_prior["heating_and_coast"].append(e_prior)
-
-        if 570 <= mins_of_day <= 810 and (
-            mean_sol >= 120.0 or max_sol >= 250.0
-        ):
-            reg_eval["sunny_afternoon"].append(e_eval)
-            reg_prior["sunny_afternoon"].append(e_prior)
-
+    overall_eval, overall_prior = _collect_6h_regime_errors(
+        ctx, spinup_steps, n_slice, reg_eval, reg_prior
+    )
     if zone == "kt":
-        max_k0_ac = n_slice - 1 - HORIZON_AC_1H_STEPS
-        cand_k0_set: set[int] = set(
-            range(spinup_steps, max_k0_ac + 1, STRIDE_AC_1H_STEPS)
-        )
-        for k in range(spinup_steps, max_k0_ac + 1):
-            if (
-                hist_eval.p_el_ac_kt_w[k] <= 80.0
-                and hist_eval.p_el_ac_kt_w[k + 1] > 80.0
-            ):
-                cand_k0_set.add(k)
-
-        for k0 in sorted(cand_k0_set):
-            if not _is_valid_eval_start(hist_eval, zone, k0, t_meas, d_act):
-                continue
-
-            first_9_high = sum(
-                1
-                for s in range(1, 10)
-                if round(hist_eval.ac_mode_code[k0 + s])
-                == int(const.AC_MODE_HEAT)
-                and hist_eval.p_el_ac_kt_w[k0 + s] > 80.0
-            )
-            if first_9_high < 3:
-                continue
-
-            ac_wh_9 = sum(
-                hist_eval.p_el_ac_kt_w[k0 + s]
-                * (hist_eval.dt_s[k0 + s] / 3600.0)
-                for s in range(1, 10)
-                if round(hist_eval.ac_mode_code[k0 + s])
-                == int(const.AC_MODE_HEAT)
-            )
-            if ac_wh_9 < 40.0:
-                continue
-
-            lw_ac = _truncate_on_unmodeled_event(
-                hist_eval,
-                zone,
-                k0,
-                HORIZON_AC_1H_STEPS,
-                d_act,
-                tau_d_s,
-                t_meas,
-                is_ac_window=True,
-            )
-            if lw_ac < HORIZON_AC_1H_STEPS:
-                continue
-
-            e_eval_ac, q_fh_ac = kalman_tape.rollout_open_loop_window_fast(
-                tape_eval,
-                k0,
-                HORIZON_AC_1H_STEPS,
-                states_eval[k0],
-                params_eval,
-                ad_eval,
-                bd_eval,
-                eval_khx_ratio,
-                eval_khx_act,
-            )
-            if max(q_fh_ac) >= 300.0:
-                continue
-
-            e_prior_ac, _ = kalman_tape.rollout_open_loop_window_fast(
-                tape_prior,
-                k0,
-                HORIZON_AC_1H_STEPS,
-                states_prior[k0],
-                params_prior,
-                ad_prior,
-                bd_prior,
-                prior_khx_ratio,
-                prior_khx_act,
-            )
-            reg_eval["airco_heating_1h"].append(e_eval_ac)
-            reg_prior["airco_heating_1h"].append(e_prior_ac)
+        _collect_kt_1h_ac_errors(ctx, spinup_steps, n_slice, reg_eval, reg_prior)
 
     overall_metrics = _compute_regime_metrics(
         "overall_6h", HORIZON_6H_STEPS, overall_eval, overall_prior
@@ -968,9 +1030,7 @@ def evaluate_14d_hindcast(
     by_regime_metrics = {
         r: _compute_regime_metrics(
             r,
-            HORIZON_AC_1H_STEPS
-            if r == "airco_heating_1h"
-            else HORIZON_6H_STEPS,
+            HORIZON_AC_1H_STEPS if r == "airco_heating_1h" else HORIZON_6H_STEPS,
             reg_eval[r],
             reg_prior[r],
         )
@@ -995,9 +1055,7 @@ def zone_eval_report_to_dict(
         "zone": report.zone,
         "ts_evaluated_utc": report.ts_evaluated_utc,
         "overall_6h": dataclasses.asdict(report.overall_6h),
-        "by_regime": {
-            k: dataclasses.asdict(v) for k, v in report.by_regime.items()
-        },
+        "by_regime": {k: dataclasses.asdict(v) for k, v in report.by_regime.items()},
     }
 
 

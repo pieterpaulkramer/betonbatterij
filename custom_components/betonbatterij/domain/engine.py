@@ -17,24 +17,26 @@ storage (`ha_bridge/`). Zero `homeassistant.*`, `numpy`, or `scipy` imports.
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping, Sequence
 import dataclasses
 import math
 import pathlib
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import calibration
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import cop_model
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import kalman_tape
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import reporting
-from custom_components.betonbatterij.domain import solar_weather
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    calibration,
+    contracts,
+    cop_model,
+    evaluation,
+    hydraulics,
+    kalman_tape,
+    preprocessing,
+    priors,
+    reporting,
+    solar_weather,
+    zoh_kalman,
+)
 
 SNAPSHOT_STACK_MAX_DEPTH: int = 8
 MAX_CALIBRATION_HISTORY: int = 32
@@ -83,11 +85,7 @@ def _scaled_day1_k_hx_by_group(
                 const.DEFAULT_FLOW_RATES_L_MIN[g],
                 max(
                     0.05,
-                    float(
-                        flow_rates_l_min.get(
-                            g, const.DEFAULT_FLOW_RATES_L_MIN[g]
-                        )
-                    ),
+                    float(flow_rates_l_min.get(g, const.DEFAULT_FLOW_RATES_L_MIN[g])),
                 ),
             ),
         )
@@ -102,12 +100,8 @@ def _hist_matches_buffer_offsets(
     """Returns True if `hist` matches `buffer_offsets` within `1e-9 °C`."""
     if hist is None:
         return False
-    top_h = float(
-        getattr(hist, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C)
-    )
-    bot_h = float(
-        getattr(hist, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C)
-    )
+    top_h = float(getattr(hist, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C))
+    bot_h = float(getattr(hist, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C))
     return (
         abs(top_h - buffer_offsets.buf_top_offset_c) <= 1e-9
         and abs(bot_h - buffer_offsets.buf_bot_offset_c) <= 1e-9
@@ -145,24 +139,17 @@ def _evaluate_both_zones_14d(
         if (
             precomputed_hist_eval is not None
             and precomputed_hist_eval.n_rows == n_eval
-            and _hist_matches_buffer_offsets(
-                precomputed_hist_eval, buffer_offsets
-            )
+            and _hist_matches_buffer_offsets(precomputed_hist_eval, buffer_offsets)
             and abs(precomputed_hist_eval.hyd_k_hx_wk - khx_eval["wk"]) <= 1e-9
-            and abs(precomputed_hist_eval.hyd_k_hx_kt - khx_eval["kantoor"])
-            <= 1e-9
+            and abs(precomputed_hist_eval.hyd_k_hx_kt - khx_eval["kantoor"]) <= 1e-9
         ):
             hist_eval_shared = precomputed_hist_eval
         elif (
             precomputed_hist_eval is not None
             and precomputed_hist_eval.n_rows == n_eval
-            and _hist_matches_buffer_offsets(
-                precomputed_hist_eval, buffer_offsets
-            )
+            and _hist_matches_buffer_offsets(precomputed_hist_eval, buffer_offsets)
         ):
-            sub_cols = preprocessing.slice_columns(
-                columns, start_slice, n_total
-            )
+            sub_cols = preprocessing.slice_columns(columns, start_slice, n_total)
             hist_eval_shared = preprocessing.recompute_history_for_khx(
                 precomputed_hist_eval,
                 sub_cols,
@@ -170,9 +157,7 @@ def _evaluate_both_zones_14d(
                 k_hx_by_group=khx_eval,
             )
         else:
-            sub_cols = preprocessing.slice_columns(
-                columns, start_slice, n_total
-            )
+            sub_cols = preprocessing.slice_columns(columns, start_slice, n_total)
             hist_eval_shared = preprocessing.preprocess_history_columns(
                 sub_cols,
                 flow_rates_l_min=flow_rates_l_min,
@@ -191,13 +176,9 @@ def _evaluate_both_zones_14d(
             )
         ):
             hist_prior_shared = precomputed_hist_prior
-        elif _hist_matches_buffer_offsets(
-            hist_eval_shared, priors.DAY1_BUFFER_OFFSETS
-        ):
+        elif _hist_matches_buffer_offsets(hist_eval_shared, priors.DAY1_BUFFER_OFFSETS):
             if sub_cols is None:
-                sub_cols = preprocessing.slice_columns(
-                    columns, start_slice, n_total
-                )
+                sub_cols = preprocessing.slice_columns(columns, start_slice, n_total)
             hist_prior_shared = preprocessing.recompute_history_for_khx(
                 hist_eval_shared,
                 sub_cols,
@@ -206,9 +187,7 @@ def _evaluate_both_zones_14d(
             )
         else:
             if sub_cols is None:
-                sub_cols = preprocessing.slice_columns(
-                    columns, start_slice, n_total
-                )
+                sub_cols = preprocessing.slice_columns(columns, start_slice, n_total)
             hist_prior_shared = preprocessing.preprocess_history_columns(
                 sub_cols,
                 flow_rates_l_min=flow_rates_l_min,
@@ -279,16 +258,14 @@ def _fit_cop_with_mode(
                 bnds["eta_carnot_cv"].upper,
                 max(
                     bnds["eta_carnot_cv"].lower,
-                    0.80 * current_cop.eta_carnot_cv
-                    + 0.20 * fitted_cop.eta_carnot_cv,
+                    0.80 * current_cop.eta_carnot_cv + 0.20 * fitted_cop.eta_carnot_cv,
                 ),
             ),
             beta_defrost=min(
                 bnds["beta_defrost"].upper,
                 max(
                     bnds["beta_defrost"].lower,
-                    0.80 * current_cop.beta_defrost
-                    + 0.20 * fitted_cop.beta_defrost,
+                    0.80 * current_cop.beta_defrost + 0.20 * fitted_cop.beta_defrost,
                 ),
             ),
             eta_carnot_dhw=min(
@@ -313,7 +290,7 @@ def _fit_cop_with_mode(
 
     diag["sample_20hz_corr_el_w"] = round(
         cop_model.corrected_wp_electrical_power_w(
-            final_cop, 600.0, 20.0, False
+            final_cop, 600.0, 20.0, internal_heater_on=False
         ),
         1,
     )
@@ -324,6 +301,195 @@ def _fit_cop_with_mode(
         cop_model.predict_cop_dhw(final_cop, 7.0, 42.0, 50.0, 80.0), 3
     )
     return final_cop, updated_mem, diag
+
+
+def _prepare_calibration_split_histories(
+    columns: Mapping[str, Sequence[float | int]],
+    train_slice: Mapping[str, Sequence[float | int]],
+    train_end: int,
+    n_total: int,
+    hist_train_init: preprocessing.PreprocessedHistory | None,
+    flow_rates: Mapping[str, float],
+    k_hx_by_group: Mapping[str, float],
+    cand_khx: Mapping[str, float],
+    buf_offsets_in: contracts.BufferSensorOffsets,
+    cand_buf_offsets: contracts.BufferSensorOffsets,
+    eta_ac_ref: float,
+    lat_deg: float,
+    lon_deg: float,
+) -> tuple[
+    preprocessing.PreprocessedHistory,
+    preprocessing.PreprocessedHistory,
+    preprocessing.PreprocessedHistory,
+    preprocessing.PreprocessedHistory,
+]:
+    """Precomputes shared train/holdout histories for `wk` and `kt` calibration."""
+    if hist_train_init is not None and cand_khx == k_hx_by_group:
+        hist_train_cand = hist_train_init
+    elif hist_train_init is not None:
+        hist_train_cand = preprocessing.recompute_history_for_khx(
+            hist_train_init,
+            train_slice,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=cand_khx,
+        )
+    else:
+        hist_train_cand = preprocessing.preprocess_history_columns(
+            train_slice,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=cand_khx,
+            eta_ac_ref=eta_ac_ref,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=cand_buf_offsets,
+        )
+
+    holdout_slice_start = max(0, train_end - evaluation.SPINUP_48H_STEPS)
+    holdout_cols = preprocessing.slice_columns(columns, holdout_slice_start, n_total)
+    hist_hold_cand = preprocessing.preprocess_history_columns(
+        holdout_cols,
+        flow_rates_l_min=flow_rates,
+        k_hx_by_group=cand_khx,
+        eta_ac_ref=eta_ac_ref,
+        lat_deg=lat_deg,
+        lon_deg=lon_deg,
+        buffer_offsets=cand_buf_offsets,
+    )
+    kalman_tape.get_zone_tape(hist_hold_cand, "wk")
+    kalman_tape.get_zone_tape(hist_hold_cand, "kt")
+
+    if cand_buf_offsets == buf_offsets_in:
+        if cand_khx == k_hx_by_group:
+            hist_hold_before = hist_hold_cand
+        else:
+            hist_hold_before = preprocessing.recompute_history_for_khx(
+                hist_hold_cand,
+                holdout_cols,
+                flow_rates_l_min=flow_rates,
+                k_hx_by_group=k_hx_by_group,
+            )
+            kalman_tape.get_zone_tape(hist_hold_before, "wk")
+            kalman_tape.get_zone_tape(hist_hold_before, "kt")
+    else:
+        hist_hold_before = preprocessing.preprocess_history_columns(
+            holdout_cols,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=k_hx_by_group,
+            eta_ac_ref=eta_ac_ref,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=buf_offsets_in,
+        )
+        kalman_tape.get_zone_tape(hist_hold_before, "wk")
+        kalman_tape.get_zone_tape(hist_hold_before, "kt")
+
+    if cand_buf_offsets == priors.DAY1_BUFFER_OFFSETS:
+        hist_hold_prior = preprocessing.recompute_history_for_khx(
+            hist_hold_cand,
+            holdout_cols,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
+        )
+    elif buf_offsets_in == priors.DAY1_BUFFER_OFFSETS:
+        hist_hold_prior = preprocessing.recompute_history_for_khx(
+            hist_hold_before,
+            holdout_cols,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
+        )
+    else:
+        hist_hold_prior = preprocessing.preprocess_history_columns(
+            holdout_cols,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
+            eta_ac_ref=priors.DAY1_PRIORS_KT.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
+        )
+
+    return hist_train_cand, hist_hold_cand, hist_hold_before, hist_hold_prior
+
+
+def _resolve_post_calibration_evals(
+    columns: Mapping[str, Sequence[float | int]],
+    n_total: int,
+    train_end: int,
+    out_wk: contracts.CalibrationZoneOutcome,
+    out_kt: contracts.CalibrationZoneOutcome,
+    next_params_wk: contracts.ZoneParameters,
+    next_params_kt: contracts.ZoneParameters,
+    flow_rates: Mapping[str, float],
+    cand_khx: Mapping[str, float],
+    next_khx: Mapping[str, float],
+    cand_buf_offsets: contracts.BufferSensorOffsets,
+    next_buf_offsets: contracts.BufferSensorOffsets,
+    lat_deg: float,
+    lon_deg: float,
+    hist_hold_cand: preprocessing.PreprocessedHistory | None,
+    hist_hold_prior: preprocessing.PreprocessedHistory | None,
+) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
+    """Reuses holdout evaluation reports when eligible or computes fresh 14d evals."""
+    can_reuse_14d = (
+        n_total >= evaluation.SPINUP_48H_STEPS
+        and (n_total - train_end) == evaluation.EVAL_14D_STEPS
+        and next_khx == cand_khx
+        and next_buf_offsets == cand_buf_offsets
+    )
+    reuse_wk = (
+        can_reuse_14d
+        and out_wk.accepted
+        and out_wk.params_applied == out_wk.params_map_raw
+    )
+    reuse_kt = (
+        can_reuse_14d
+        and out_kt.accepted
+        and out_kt.params_applied == out_kt.params_map_raw
+    )
+    if reuse_wk and reuse_kt:
+        return out_wk.holdout_after, out_kt.holdout_after
+    if reuse_wk:
+        eval_kt = evaluation.evaluate_14d_hindcast(
+            columns,
+            "kt",
+            next_params_kt,
+            priors.DAY1_PRIORS_KT,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=next_khx,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=next_buf_offsets,
+            precomputed_hist_eval=hist_hold_cand,
+            precomputed_hist_prior=hist_hold_prior,
+        )
+        return out_wk.holdout_after, eval_kt
+    if reuse_kt:
+        eval_wk = evaluation.evaluate_14d_hindcast(
+            columns,
+            "wk",
+            next_params_wk,
+            priors.DAY1_PRIORS_WK,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=next_khx,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=next_buf_offsets,
+            precomputed_hist_eval=hist_hold_cand,
+            precomputed_hist_prior=hist_hold_prior,
+        )
+        return eval_wk, out_kt.holdout_after
+    return _evaluate_both_zones_14d(
+        columns,
+        next_params_wk,
+        next_params_kt,
+        flow_rates,
+        next_khx,
+        lat_deg,
+        lon_deg,
+        buffer_offsets=next_buf_offsets,
+        precomputed_hist_eval=hist_hold_cand,
+        precomputed_hist_prior=hist_hold_prior,
+    )
 
 
 class DigitalTwinEngine:
@@ -386,9 +552,7 @@ class DigitalTwinEngine:
             and float(longitude_deg) != 0.0
             else priors.LONGITUDE_DEG
         )
-        self._flow_rates_l_min: dict[str, float] = dict(
-            const.DEFAULT_FLOW_RATES_L_MIN
-        )
+        self._flow_rates_l_min: dict[str, float] = dict(const.DEFAULT_FLOW_RATES_L_MIN)
         if flow_rates_l_min:
             for k, v in flow_rates_l_min.items():
                 self._flow_rates_l_min[
@@ -400,9 +564,9 @@ class DigitalTwinEngine:
         )
         if k_hx_by_group_w_k:
             for g, v in k_hx_by_group_w_k.items():
-                self._k_hx_by_group_w_k[
-                    preprocessing.zone_to_hydraulic_group(g)
-                ] = float(v)
+                self._k_hx_by_group_w_k[preprocessing.zone_to_hydraulic_group(g)] = (
+                    float(v)
+                )
 
         p_wk = (
             params_wk
@@ -426,9 +590,7 @@ class DigitalTwinEngine:
         self._params_wk: contracts.ZoneParameters = p_wk
         self._params_kt: contracts.ZoneParameters = p_kt
         self._buffer_offsets: contracts.BufferSensorOffsets = (
-            buffer_offsets
-            if buffer_offsets is not None
-            else priors.DAY1_BUFFER_OFFSETS
+            buffer_offsets if buffer_offsets is not None else priors.DAY1_BUFFER_OFFSETS
         )
         self._prev_buffer_offsets: contracts.BufferSensorOffsets | None = None
 
@@ -443,18 +605,12 @@ class DigitalTwinEngine:
             k_hx_by_group_w_k=self._k_hx_by_group_w_k,
             buffer_offsets=self._buffer_offsets,
         )
-        self.cop_params: contracts.CopParameters = (
-            cop_params or priors.DAY1_COP_PARAMS
-        )
+        self.cop_params: contracts.CopParameters = cop_params or priors.DAY1_COP_PARAMS
         self.hindcast_wk: evaluation.LiveHindcastTracker = (
-            evaluation.LiveHindcastTracker(
-                horizon_steps=evaluation.HORIZON_6H_STEPS
-            )
+            evaluation.LiveHindcastTracker(horizon_steps=evaluation.HORIZON_6H_STEPS)
         )
         self.hindcast_kt: evaluation.LiveHindcastTracker = (
-            evaluation.LiveHindcastTracker(
-                horizon_steps=evaluation.HORIZON_6H_STEPS
-            )
+            evaluation.LiveHindcastTracker(horizon_steps=evaluation.HORIZON_6H_STEPS)
         )
         self.episode_bank: calibration.SeasonalEpisodeBank = (
             calibration.SeasonalEpisodeBank()
@@ -468,8 +624,8 @@ class DigitalTwinEngine:
         self.eval_report_kt: contracts.ZoneEvaluationReport | None = None
         self.cop_diagnostics: dict[str, Any] = {}
         self.calibration_history: list[dict[str, Any]] = []
-        self.snapshot_stack: collections.deque[dict[str, Any]] = (
-            collections.deque(maxlen=SNAPSHOT_STACK_MAX_DEPTH)
+        self.snapshot_stack: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=SNAPSHOT_STACK_MAX_DEPTH
         )
 
         self._hm_ema_c: float | None = None
@@ -519,9 +675,7 @@ class DigitalTwinEngine:
         ev = self.eval_report_wk if zone == "wk" else self.eval_report_kt
         q_fh = self._last_q_fh_wk_w if zone == "wk" else self._last_q_fh_kt_w
         t_meas = (
-            self._last_t_air_meas_wk_c
-            if zone == "wk"
-            else self._last_t_air_meas_kt_c
+            self._last_t_air_meas_wk_c if zone == "wk" else self._last_t_air_meas_kt_c
         )
 
         st = est.state
@@ -564,6 +718,7 @@ class DigitalTwinEngine:
     def process_5m_window(
         self,
         raw_row: Mapping[str, float | int],
+        *,
         temp_changed_wk: bool = True,
         hum_changed_wk: bool = False,
         stale_wk: bool = False,
@@ -590,7 +745,7 @@ class DigitalTwinEngine:
         """
         parsed = preprocessing.parse_raw_step(
             raw_row,
-            default_ts_utc=self._last_ts_utc + int(round(dt_s)),
+            default_ts_utc=self._last_ts_utc + round(dt_s),
             default_t_wk=(
                 self.estimator_wk.state.t_air_c
                 if self.estimator_wk.initialized
@@ -604,12 +759,8 @@ class DigitalTwinEngine:
         )
         ts_utc = parsed.ts_utc
         fl = parsed.flags
-        eff_stale_wk = stale_wk or (
-            parsed.has_flags and not (fl & const.FLAG_VALID_WK)
-        )
-        eff_stale_kt = stale_kt or (
-            parsed.has_flags and not (fl & const.FLAG_VALID_KT)
-        )
+        eff_stale_wk = stale_wk or (parsed.has_flags and not (fl & const.FLAG_VALID_WK))
+        eff_stale_kt = stale_kt or (parsed.has_flags and not (fl & const.FLAG_VALID_KT))
         aanwezig = parsed.aanwezig
 
         if parsed.t_hm_c is not None:
@@ -841,15 +992,11 @@ class DigitalTwinEngine:
             "t_floor_wk_c": float(state_wk.t_floor_c),
             "d_est_wk_w": float(state_wk.d_est_w),
             "q_fh_wk_w": float(q_fh_wk),
-            "t_hind6h_wk_c": (
-                math.nan if t_hind_wk is None else float(t_hind_wk)
-            ),
+            "t_hind6h_wk_c": (math.nan if t_hind_wk is None else float(t_hind_wk)),
             "t_floor_kt_c": float(state_kt.t_floor_c),
             "d_est_kt_w": float(state_kt.d_est_w),
             "q_fh_kt_w": float(q_fh_kt),
-            "t_hind6h_kt_c": (
-                math.nan if t_hind_kt is None else float(t_hind_kt)
-            ),
+            "t_hind6h_kt_c": (math.nan if t_hind_kt is None else float(t_hind_kt)),
         }
 
     def replay_48h_from_columns(
@@ -899,23 +1046,17 @@ class DigitalTwinEngine:
         exog_wk = preprocessing.build_zone_exog_list(hist, "wk")
         exog_kt = preprocessing.build_zone_exog_list(hist, "kt")
 
-        states_wk, q_fh_wk_arr, _, est_wk = (
-            evaluation.reconstruct_kalman_states(
-                hist, "wk", self._params_wk, exog_wk
-            )
+        states_wk, q_fh_wk_arr, _, est_wk = evaluation.reconstruct_kalman_states(
+            hist, "wk", self._params_wk, exog_wk
         )
         states_kt, q_fh_kt_arr, q_ac_kt_arr, est_kt = (
-            evaluation.reconstruct_kalman_states(
-                hist, "kt", self._params_kt, exog_kt
-            )
+            evaluation.reconstruct_kalman_states(hist, "kt", self._params_kt, exog_kt)
         )
 
         self.estimator_wk = est_wk
         self.estimator_kt = est_kt
 
-        tail_start = max(
-            0, hist.n_rows - (evaluation.HORIZON_6H_STEPS + 1)
-        )
+        tail_start = max(0, hist.n_rows - (evaluation.HORIZON_6H_STEPS + 1))
         steps_wk = [
             {
                 "posterior_state": states_wk[k],
@@ -943,14 +1084,10 @@ class DigitalTwinEngine:
         self._last_q_fh_wk_w = q_fh_wk_arr[-1] if q_fh_wk_arr else 0.0
         self._last_q_fh_kt_w = q_fh_kt_arr[-1] if q_fh_kt_arr else 0.0
         self._last_t_air_meas_wk_c = (
-            hist.t_air_wk_c[-1]
-            if (hist.flags[-1] & const.FLAG_VALID_WK)
-            else None
+            hist.t_air_wk_c[-1] if (hist.flags[-1] & const.FLAG_VALID_WK) else None
         )
         self._last_t_air_meas_kt_c = (
-            hist.t_air_kt_c[-1]
-            if (hist.flags[-1] & const.FLAG_VALID_KT)
-            else None
+            hist.t_air_kt_c[-1] if (hist.flags[-1] & const.FLAG_VALID_KT) else None
         )
         self._refresh_cached_snapshots()
 
@@ -973,9 +1110,7 @@ class DigitalTwinEngine:
             "cop_params": self.cop_params.to_dict(),
             "memory_wk": calibration.posterior_memory_to_dict(self.memory_wk),
             "memory_kt": calibration.posterior_memory_to_dict(self.memory_kt),
-            "memory_cop": calibration.posterior_memory_to_dict(
-                self.memory_cop
-            ),
+            "memory_cop": calibration.posterior_memory_to_dict(self.memory_cop),
             "bound_warnings_wk": list(self._last_bound_warnings_wk),
             "bound_warnings_kt": list(self._last_bound_warnings_kt),
         }
@@ -996,9 +1131,7 @@ class DigitalTwinEngine:
         )
 
         khx_raw = snap.get("k_hx_by_group_w_k")
-        self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(
-            self._flow_rates_l_min
-        )
+        self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
         if isinstance(khx_raw, Mapping):
             self._k_hx_by_group_w_k.update(
                 {
@@ -1016,25 +1149,15 @@ class DigitalTwinEngine:
         self.cop_params = contracts.CopParameters.from_dict(
             snap.get("cop_params"), defaults=priors.DAY1_COP_PARAMS
         )
-        self.memory_wk = calibration.posterior_memory_from_dict(
-            snap.get("memory_wk")
-        )
-        self.memory_kt = calibration.posterior_memory_from_dict(
-            snap.get("memory_kt")
-        )
-        self.memory_cop = calibration.posterior_memory_from_dict(
-            snap.get("memory_cop")
-        )
+        self.memory_wk = calibration.posterior_memory_from_dict(snap.get("memory_wk"))
+        self.memory_kt = calibration.posterior_memory_from_dict(snap.get("memory_kt"))
+        self.memory_cop = calibration.posterior_memory_from_dict(snap.get("memory_cop"))
         if isinstance(snap.get("bound_warnings_wk"), Sequence):
-            self._last_bound_warnings_wk = [
-                str(x) for x in snap["bound_warnings_wk"]
-            ]
+            self._last_bound_warnings_wk = [str(x) for x in snap["bound_warnings_wk"]]
         else:
             self._last_bound_warnings_wk = []
         if isinstance(snap.get("bound_warnings_kt"), Sequence):
-            self._last_bound_warnings_kt = [
-                str(x) for x in snap["bound_warnings_kt"]
-            ]
+            self._last_bound_warnings_kt = [str(x) for x in snap["bound_warnings_kt"]]
         else:
             self._last_bound_warnings_kt = []
 
@@ -1258,8 +1381,7 @@ class DigitalTwinEngine:
         khx_damped_here = mode == "auto_weekly"
         if khx_damped_here:
             cand_khx = {
-                g: 0.80
-                * k_hx_by_group.get(g, priors.DAY1_K_HX_BY_GROUP_W_K[g])
+                g: 0.80 * k_hx_by_group.get(g, priors.DAY1_K_HX_BY_GROUP_W_K[g])
                 + 0.20 * raw_khx.get(g, priors.DAY1_K_HX_BY_GROUP_W_K[g])
                 for g in const.ALL_HYDRAULIC_GROUPS
             }
@@ -1272,92 +1394,26 @@ class DigitalTwinEngine:
         hist_hold_before: preprocessing.PreprocessedHistory | None = None
         hist_hold_prior: preprocessing.PreprocessedHistory | None = None
         if has_split:
-            if hist_train_init is not None and cand_khx == k_hx_by_group:
-                hist_train_cand = hist_train_init
-            elif hist_train_init is not None:
-                hist_train_cand = preprocessing.recompute_history_for_khx(
-                    hist_train_init,
-                    train_slice,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=cand_khx,
-                )
-            else:
-                hist_train_cand = preprocessing.preprocess_history_columns(
-                    train_slice,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=cand_khx,
-                    eta_ac_ref=params_kt.eta_ac,
-                    lat_deg=lat_deg,
-                    lon_deg=lon_deg,
-                    buffer_offsets=cand_buf_offsets,
-                )
-            holdout_slice_start = max(
-                0, train_end - evaluation.SPINUP_48H_STEPS
+            (
+                hist_train_cand,
+                hist_hold_cand,
+                hist_hold_before,
+                hist_hold_prior,
+            ) = _prepare_calibration_split_histories(
+                columns,
+                train_slice,
+                train_end,
+                n_total,
+                hist_train_init,
+                flow_rates,
+                k_hx_by_group,
+                cand_khx,
+                buf_offsets_in,
+                cand_buf_offsets,
+                params_kt.eta_ac,
+                lat_deg,
+                lon_deg,
             )
-            holdout_cols = preprocessing.slice_columns(
-                columns, holdout_slice_start, n_total
-            )
-            hist_hold_cand = preprocessing.preprocess_history_columns(
-                holdout_cols,
-                flow_rates_l_min=flow_rates,
-                k_hx_by_group=cand_khx,
-                eta_ac_ref=params_kt.eta_ac,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                buffer_offsets=cand_buf_offsets,
-            )
-            kalman_tape.get_zone_tape(hist_hold_cand, "wk")
-            kalman_tape.get_zone_tape(hist_hold_cand, "kt")
-
-            if cand_buf_offsets == buf_offsets_in:
-                if cand_khx == k_hx_by_group:
-                    hist_hold_before = hist_hold_cand
-                else:
-                    hist_hold_before = preprocessing.recompute_history_for_khx(
-                        hist_hold_cand,
-                        holdout_cols,
-                        flow_rates_l_min=flow_rates,
-                        k_hx_by_group=k_hx_by_group,
-                    )
-                    kalman_tape.get_zone_tape(hist_hold_before, "wk")
-                    kalman_tape.get_zone_tape(hist_hold_before, "kt")
-            else:
-                hist_hold_before = preprocessing.preprocess_history_columns(
-                    holdout_cols,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=k_hx_by_group,
-                    eta_ac_ref=params_kt.eta_ac,
-                    lat_deg=lat_deg,
-                    lon_deg=lon_deg,
-                    buffer_offsets=buf_offsets_in,
-                )
-                kalman_tape.get_zone_tape(hist_hold_before, "wk")
-                kalman_tape.get_zone_tape(hist_hold_before, "kt")
-
-            if cand_buf_offsets == priors.DAY1_BUFFER_OFFSETS:
-                hist_hold_prior = preprocessing.recompute_history_for_khx(
-                    hist_hold_cand,
-                    holdout_cols,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
-                )
-            elif buf_offsets_in == priors.DAY1_BUFFER_OFFSETS:
-                hist_hold_prior = preprocessing.recompute_history_for_khx(
-                    hist_hold_before,
-                    holdout_cols,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
-                )
-            else:
-                hist_hold_prior = preprocessing.preprocess_history_columns(
-                    holdout_cols,
-                    flow_rates_l_min=flow_rates,
-                    k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
-                    eta_ac_ref=priors.DAY1_PRIORS_KT.eta_ac,
-                    lat_deg=lat_deg,
-                    lon_deg=lon_deg,
-                    buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
-                )
 
         # 2. Calibrate `wk` and `kt` (Joint Trajectory MAP + Holdout Gate)
         out_wk, mem_wk = calibration.calibrate_zone_a2(
@@ -1405,14 +1461,10 @@ class DigitalTwinEngine:
 
         # 3. Calibrate heat pump COP model on `train_slice` once >=4d raw exist
         n_non_lts_train = sum(
-            1
-            for idx in range(min(train_end, len(is_lts_all)))
-            if not is_lts_all[idx]
+            1 for idx in range(min(train_end, len(is_lts_all))) if not is_lts_all[idx]
         )
         cop_cols = (
-            train_slice
-            if n_non_lts_train >= 4 * const.STEPS_PER_DAY
-            else columns
+            train_slice if n_non_lts_train >= 4 * const.STEPS_PER_DAY else columns
         )
         new_cop, mem_cop, cop_diag = _fit_cop_with_mode(
             cop_cols,
@@ -1426,10 +1478,7 @@ class DigitalTwinEngine:
         cop_changed = new_cop != cop_params
         buf_offsets_changed = cand_buf_offsets != buf_offsets_in
         accepted_any = (
-            out_wk.accepted
-            or out_kt.accepted
-            or cop_changed
-            or buf_offsets_changed
+            out_wk.accepted or out_kt.accepted or cop_changed or buf_offsets_changed
         )
 
         next_params_wk = out_wk.params_applied if out_wk.accepted else params_wk
@@ -1440,72 +1489,26 @@ class DigitalTwinEngine:
             next_khx["gang"] = cand_khx.get("gang", next_khx["gang"])
         if out_kt.accepted:
             next_khx["kantoor"] = next_params_kt.k_hx_w_k
-        next_buf_offsets = (
-            cand_buf_offsets if accepted_any else buf_offsets_in
-        )
+        next_buf_offsets = cand_buf_offsets if accepted_any else buf_offsets_in
 
-        can_reuse_14d = (
-            n_total >= evaluation.SPINUP_48H_STEPS
-            and (n_total - train_end) == evaluation.EVAL_14D_STEPS
-            and next_khx == cand_khx
-            and next_buf_offsets == cand_buf_offsets
+        eval_wk, eval_kt = _resolve_post_calibration_evals(
+            columns,
+            n_total,
+            train_end,
+            out_wk,
+            out_kt,
+            next_params_wk,
+            next_params_kt,
+            flow_rates,
+            cand_khx,
+            next_khx,
+            cand_buf_offsets,
+            next_buf_offsets,
+            lat_deg,
+            lon_deg,
+            hist_hold_cand,
+            hist_hold_prior,
         )
-        reuse_wk = (
-            can_reuse_14d
-            and out_wk.accepted
-            and out_wk.params_applied == out_wk.params_map_raw
-        )
-        reuse_kt = (
-            can_reuse_14d
-            and out_kt.accepted
-            and out_kt.params_applied == out_kt.params_map_raw
-        )
-        if reuse_wk and reuse_kt:
-            eval_wk = out_wk.holdout_after
-            eval_kt = out_kt.holdout_after
-        elif reuse_wk:
-            eval_wk = out_wk.holdout_after
-            eval_kt = evaluation.evaluate_14d_hindcast(
-                columns,
-                "kt",
-                next_params_kt,
-                priors.DAY1_PRIORS_KT,
-                flow_rates_l_min=flow_rates,
-                k_hx_by_group=next_khx,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                buffer_offsets=next_buf_offsets,
-                precomputed_hist_eval=hist_hold_cand,
-                precomputed_hist_prior=hist_hold_prior,
-            )
-        elif reuse_kt:
-            eval_wk = evaluation.evaluate_14d_hindcast(
-                columns,
-                "wk",
-                next_params_wk,
-                priors.DAY1_PRIORS_WK,
-                flow_rates_l_min=flow_rates,
-                k_hx_by_group=next_khx,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                buffer_offsets=next_buf_offsets,
-                precomputed_hist_eval=hist_hold_cand,
-                precomputed_hist_prior=hist_hold_prior,
-            )
-            eval_kt = out_kt.holdout_after
-        else:
-            eval_wk, eval_kt = _evaluate_both_zones_14d(
-                columns,
-                next_params_wk,
-                next_params_kt,
-                flow_rates,
-                next_khx,
-                lat_deg,
-                lon_deg,
-                buffer_offsets=next_buf_offsets,
-                precomputed_hist_eval=hist_hold_cand,
-                precomputed_hist_prior=hist_hold_prior,
-            )
 
         hist_entry = {
             "ts_utc": ts_now,
@@ -1574,8 +1577,7 @@ class DigitalTwinEngine:
                 "accepted_kt": False,
                 "aborted_stale_epoch": True,
                 "reason": (
-                    "Aborted: parameters changed concurrently during "
-                    "calibration."
+                    "Aborted: parameters changed concurrently during calibration."
                 ),
                 "snapshot_depth": len(self.snapshot_stack),
             }
@@ -1619,15 +1621,11 @@ class DigitalTwinEngine:
                 self._params_wk = out_wk.params_applied
                 self.memory_wk = _clone_memory(plan["memory_wk"])
                 self._k_hx_by_group_w_k["wk"] = out_wk.params_applied.k_hx_w_k
-                self._k_hx_by_group_w_k["gang"] = float(
-                    plan["next_k_hx"]["gang"]
-                )
+                self._k_hx_by_group_w_k["gang"] = float(plan["next_k_hx"]["gang"])
             if out_kt.accepted:
                 self._params_kt = out_kt.params_applied
                 self.memory_kt = _clone_memory(plan["memory_kt"])
-                self._k_hx_by_group_w_k["kantoor"] = (
-                    out_kt.params_applied.k_hx_w_k
-                )
+                self._k_hx_by_group_w_k["kantoor"] = out_kt.params_applied.k_hx_w_k
             if cop_changed:
                 self.cop_params = plan["new_cop"]
                 self.memory_cop = _clone_memory(plan["memory_cop"])
@@ -1748,9 +1746,7 @@ class DigitalTwinEngine:
         self.snapshot_stack.append(self._capture_snapshot(reason="pre_reset"))
         self._prev_buffer_offsets = self._buffer_offsets
 
-        self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(
-            self._flow_rates_l_min
-        )
+        self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
         self._params_wk = dataclasses.replace(
             priors.DAY1_PRIORS_WK,
             k_hx_w_k=self._k_hx_by_group_w_k["wk"],
@@ -2030,9 +2026,7 @@ class DigitalTwinEngine:
         """
         snap = self.get_zone_snapshot(zone)
         report = self.eval_report_wk if zone == "wk" else self.eval_report_kt
-        day1_priors = (
-            priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
-        )
+        day1_priors = priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
 
         rmse_val: float | None = None
         overall_dict: dict[str, Any] = {}
@@ -2056,9 +2050,7 @@ class DigitalTwinEngine:
         if rmse_val is None and preprocessing.is_finite_number(snap.rmse_6h_c):
             rmse_val = float(snap.rmse_6h_c)
 
-        fit_diag = reporting.sanitize_json_payload(
-            self.get_zone_fit_diagnostics(zone)
-        )
+        fit_diag = reporting.sanitize_json_payload(self.get_zone_fit_diagnostics(zone))
         fisher_std = dict(fit_diag.get("posterior_std") or {})
         corr_matrix = dict(fit_diag.get("correlation_matrix") or {})
         collinear_warns = list(fit_diag.get("collinearity_warnings") or [])
@@ -2095,9 +2087,7 @@ class DigitalTwinEngine:
                 if not corr_matrix:
                     corr_matrix = dict(d_item.get("correlation_matrix") or {})
                 if not collinear_warns:
-                    collinear_warns = list(
-                        d_item.get("collinearity_warnings") or []
-                    )
+                    collinear_warns = list(d_item.get("collinearity_warnings") or [])
                 if not bound_warns:
                     bound_warns = list(d_item.get("bound_warnings") or [])
                 last_cal_summary = {
@@ -2111,9 +2101,7 @@ class DigitalTwinEngine:
         return {
             "rmse_6h_c": rmse_val,
             "params": snap.params,
-            "parameters_active": reporting.sanitize_json_payload(
-                snap.params.to_dict()
-            ),
+            "parameters_active": reporting.sanitize_json_payload(snap.params.to_dict()),
             "parameters_day1_prior": reporting.sanitize_json_payload(
                 day1_priors.to_dict()
             ),
@@ -2168,9 +2156,7 @@ class DigitalTwinEngine:
         Returns:
             `SimulationStepResult` with propagated state and heat fluxes.
         """
-        st_in = (
-            state if state is not None else self.get_zone_snapshot(zone).state
-        )
+        st_in = state if state is not None else self.get_zone_snapshot(zone).state
         params = self._params_wk if zone == "wk" else self._params_kt
 
         q_fh = 0.0
@@ -2183,9 +2169,7 @@ class DigitalTwinEngine:
                     max(0.0, float(actuator.u_eff))
                     * params.k_hx_w_k
                     * self.hydraulics.gamma_cal
-                    * max(
-                        0.0, float(actuator.t_supply_sec_c) - st_in.t_floor_c
-                    )
+                    * max(0.0, float(actuator.t_supply_sec_c) - st_in.t_floor_c)
                 )
             if zone == "kt" and actuator.p_el_ac_w > 25.0:
                 q_ac = solar_weather.compute_ac_heating_power_w(
@@ -2230,9 +2214,7 @@ class DigitalTwinEngine:
         zone: contracts.ZoneId,
         exog_forecast: Sequence[contracts.ExogenousStepInput],
         actuators: (
-            Sequence[contracts.ActuatorStepInput]
-            | contracts.ActuatorStepInput
-            | None
+            Sequence[contracts.ActuatorStepInput] | contracts.ActuatorStepInput | None
         ) = None,
         initial_state: contracts.ThermalState | None = None,
         dt_s: float = 300.0,
@@ -2304,7 +2286,7 @@ class DigitalTwinEngine:
                 peak_t_air_overshoot_c=st0.t_air_c,
             )
 
-        step_min = max(1, int(round(dt_s / 60.0)))
+        step_min = max(1, round(dt_s / 60.0))
         already_below = st0.t_air_c < floor_temp_min_air_c
         peak_air = st0.t_air_c
         min_air = st0.t_air_c
@@ -2384,7 +2366,7 @@ class DigitalTwinEngine:
             )
 
         params = self._params_wk if zone == "wk" else self._params_kt
-        step_min = max(1, int(round(dt_s / 60.0)))
+        step_min = max(1, round(dt_s / 60.0))
         dt_h = dt_s / 3600.0
         energy_kwh = 0.0
 
@@ -2403,9 +2385,7 @@ class DigitalTwinEngine:
                 zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
             )
             st = res.state
-            energy_kwh += (
-                (res.q_fh_applied_w + res.q_ac_applied_w) * dt_h / 1000.0
-            )
+            energy_kwh += (res.q_fh_applied_w + res.q_ac_applied_w) * dt_h / 1000.0
 
             if st.t_air_c >= target_temp_c:
                 return contracts.PreheatEstimate(
@@ -2454,9 +2434,7 @@ class DigitalTwinEngine:
         rh_out_pct: float = 80.0,
     ) -> float:
         """Predicts calibrated space-heating COP for `(t_out_c, t_sup_c, rh)`."""
-        return cop_model.predict_cop_cv(
-            self.cop_params, t_out_c, t_sup_c, rh_out_pct
-        )
+        return cop_model.predict_cop_cv(self.cop_params, t_out_c, t_sup_c, rh_out_pct)
 
     def predict_cop_dhw(
         self,
@@ -2486,9 +2464,7 @@ class DigitalTwinEngine:
             active `gamma_cal`, and `k_hx_eff_w_k`.
         """
         params = self._params_wk if zone == "wk" else self._params_kt
-        base_model = zoh_kalman.export_2r2c_solver_model(
-            zone, params, dt_s=dt_s
-        )
+        base_model = zoh_kalman.export_2r2c_solver_model(zone, params, dt_s=dt_s)
         gamma_cal = float(self.hydraulics.gamma_cal)
         return dataclasses.replace(
             base_model,
@@ -2499,9 +2475,9 @@ class DigitalTwinEngine:
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates manifold rotameter flow rates [L/min] from HA OptionsFlow."""
         for k, v in flow_rates_l_min.items():
-            self._flow_rates_l_min[
-                preprocessing.zone_to_hydraulic_group(str(k))
-            ] = float(v)
+            self._flow_rates_l_min[preprocessing.zone_to_hydraulic_group(str(k))] = (
+                float(v)
+            )
         self.hydraulics.update_flow_rates(self._flow_rates_l_min)
         self._k_hx_by_group_w_k = dict(self.hydraulics.k_hx_by_group_w_k)
         self._params_wk = dataclasses.replace(
@@ -2524,8 +2500,7 @@ class DigitalTwinEngine:
             "last_ts_utc": self._last_ts_utc,
             "hm_ema_c": self._hm_ema_c,
             "interfloor_cache": {
-                k: [float(v[0]), int(v[1])]
-                for k, v in self._interfloor_cache.items()
+                k: [float(v[0]), int(v[1])] for k, v in self._interfloor_cache.items()
             },
             "desk_state_kt": dict(self._desk_state_kt),
             "flow_rates_l_min": dict(self._flow_rates_l_min),
@@ -2546,15 +2521,9 @@ class DigitalTwinEngine:
             "hindcast_kt": self.hindcast_kt.to_dict(),
             "memory_wk": calibration.posterior_memory_to_dict(self.memory_wk),
             "memory_kt": calibration.posterior_memory_to_dict(self.memory_kt),
-            "memory_cop": calibration.posterior_memory_to_dict(
-                self.memory_cop
-            ),
-            "eval_report_wk": evaluation.zone_eval_report_to_dict(
-                self.eval_report_wk
-            ),
-            "eval_report_kt": evaluation.zone_eval_report_to_dict(
-                self.eval_report_kt
-            ),
+            "memory_cop": calibration.posterior_memory_to_dict(self.memory_cop),
+            "eval_report_wk": evaluation.zone_eval_report_to_dict(self.eval_report_wk),
+            "eval_report_kt": evaluation.zone_eval_report_to_dict(self.eval_report_kt),
             "cop_diagnostics": dict(self.cop_diagnostics),
             "calibration_history": list(self.calibration_history),
             "snapshot_stack": list(self.snapshot_stack),
@@ -2575,53 +2544,61 @@ class DigitalTwinEngine:
         sanitized["episode_bank"] = self.episode_bank.to_dict()
         return sanitized
 
-    def load_state_dict(self, data: Mapping[str, Any]) -> None:
-        """Restores complete engine state from `betonbatterij.state` dict."""
-        if not data:
-            return
+    @staticmethod
+    def _parse_finite_float_map(raw: Any) -> dict[str, float] | None:
+        """Parses a mapping of string keys to finite float values."""
+        if not isinstance(raw, Mapping):
+            return None
+        return {
+            str(k): float(v)
+            for k, v in raw.items()
+            if preprocessing.is_finite_number(v)
+        }
+
+    @staticmethod
+    def _parse_corr_map(raw: Any) -> dict[str, dict[str, float]] | None:
+        """Parses a nested correlation matrix mapping."""
+        if not isinstance(raw, Mapping):
+            return None
+        return {
+            str(k): {
+                str(m): float(val)
+                for m, val in row.items()
+                if preprocessing.is_finite_number(val)
+            }
+            for k, row in raw.items()
+            if isinstance(row, Mapping)
+        }
+
+    def _load_runtime_caches(self, data: Mapping[str, Any]) -> None:
+        """Restores timestamps, sensor caches, flow rates, and buffer offsets."""
         ts_raw = data.get("last_ts_utc")
         if preprocessing.is_finite_number(ts_raw):
             self._last_ts_utc = int(ts_raw)
         if "hm_ema_c" in data:
             hm_raw = data["hm_ema_c"]
             self._hm_ema_c = (
-                float(hm_raw)
-                if preprocessing.is_finite_number(hm_raw)
-                else None
+                float(hm_raw) if preprocessing.is_finite_number(hm_raw) else None
             )
 
         if isinstance(data.get("interfloor_cache"), Mapping):
-            self._interfloor_cache = {}
-            for k, pair in data["interfloor_cache"].items():
-                if (
-                    isinstance(pair, Sequence)
-                    and len(pair) == 2
-                    and preprocessing.is_finite_number(pair[0])
-                    and preprocessing.is_finite_number(pair[1])
-                ):
-                    self._interfloor_cache[str(k)] = (
-                        float(pair[0]),
-                        int(pair[1]),
-                    )
+            self._interfloor_cache = {
+                str(k): (float(pair[0]), int(pair[1]))
+                for k, pair in data["interfloor_cache"].items()
+                if isinstance(pair, Sequence)
+                and len(pair) == 2
+                and preprocessing.is_finite_number(pair[0])
+                and preprocessing.is_finite_number(pair[1])
+            }
         if isinstance(data.get("desk_state_kt"), Mapping):
             self._desk_state_kt = dict(data["desk_state_kt"])
 
-        if isinstance(data.get("flow_rates_l_min"), Mapping):
-            self._flow_rates_l_min.update(
-                {
-                    str(k): float(v)
-                    for k, v in data["flow_rates_l_min"].items()
-                    if preprocessing.is_finite_number(v)
-                }
-            )
-        if isinstance(data.get("k_hx_by_group_w_k"), Mapping):
-            self._k_hx_by_group_w_k.update(
-                {
-                    str(k): float(v)
-                    for k, v in data["k_hx_by_group_w_k"].items()
-                    if preprocessing.is_finite_number(v)
-                }
-            )
+        flow_map = self._parse_finite_float_map(data.get("flow_rates_l_min"))
+        if flow_map is not None:
+            self._flow_rates_l_min.update(flow_map)
+        khx_map = self._parse_finite_float_map(data.get("k_hx_by_group_w_k"))
+        if khx_map is not None:
+            self._k_hx_by_group_w_k.update(khx_map)
 
         if "buffer_offsets" in data:
             self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
@@ -2645,6 +2622,8 @@ class DigitalTwinEngine:
         else:
             self._prev_buffer_offsets = None
 
+    def _load_models_and_trackers(self, data: Mapping[str, Any]) -> None:
+        """Restores zone parameters, estimators, hydraulics, COP, and trackers."""
         if isinstance(data.get("params_wk"), Mapping):
             self._params_wk = _sync_fixed_zone_params(
                 "wk",
@@ -2703,15 +2682,9 @@ class DigitalTwinEngine:
                 data["episode_bank"]
             )
 
-        self.memory_wk = calibration.posterior_memory_from_dict(
-            data.get("memory_wk")
-        )
-        self.memory_kt = calibration.posterior_memory_from_dict(
-            data.get("memory_kt")
-        )
-        self.memory_cop = calibration.posterior_memory_from_dict(
-            data.get("memory_cop")
-        )
+        self.memory_wk = calibration.posterior_memory_from_dict(data.get("memory_wk"))
+        self.memory_kt = calibration.posterior_memory_from_dict(data.get("memory_kt"))
+        self.memory_cop = calibration.posterior_memory_from_dict(data.get("memory_cop"))
 
         self.eval_report_wk = evaluation.zone_eval_report_from_dict(
             data.get("eval_report_wk")
@@ -2720,6 +2693,8 @@ class DigitalTwinEngine:
             data.get("eval_report_kt")
         )
 
+    def _load_diagnostics_and_history(self, data: Mapping[str, Any]) -> None:
+        """Restores diagnostics, calibration history, snapshots, and telemetry."""
         if isinstance(data.get("cop_diagnostics"), Mapping):
             self.cop_diagnostics = dict(data["cop_diagnostics"])
         if isinstance(data.get("calibration_history"), Sequence):
@@ -2733,12 +2708,8 @@ class DigitalTwinEngine:
                 if isinstance(snap, Mapping):
                     self.snapshot_stack.append(dict(snap))
 
-        self._last_q_fh_wk_w = preprocessing.safe_float(
-            data.get("last_q_fh_wk_w"), 0.0
-        )
-        self._last_q_fh_kt_w = preprocessing.safe_float(
-            data.get("last_q_fh_kt_w"), 0.0
-        )
+        self._last_q_fh_wk_w = preprocessing.safe_float(data.get("last_q_fh_wk_w"), 0.0)
+        self._last_q_fh_kt_w = preprocessing.safe_float(data.get("last_q_fh_kt_w"), 0.0)
         m_wk = data.get("last_t_air_meas_wk_c")
         m_kt = data.get("last_t_air_meas_kt_c")
         self._last_t_air_meas_wk_c = (
@@ -2748,54 +2719,33 @@ class DigitalTwinEngine:
             float(m_kt) if preprocessing.is_finite_number(m_kt) else None
         )
 
-        if isinstance(data.get("posterior_std_wk"), Mapping):
-            self._last_posterior_std_wk = {
-                str(k): float(v)
-                for k, v in data["posterior_std_wk"].items()
-                if preprocessing.is_finite_number(v)
-            }
-        if isinstance(data.get("posterior_std_kt"), Mapping):
-            self._last_posterior_std_kt = {
-                str(k): float(v)
-                for k, v in data["posterior_std_kt"].items()
-                if preprocessing.is_finite_number(v)
-            }
-        if isinstance(data.get("corr_wk"), Mapping):
-            self._last_corr_wk = {
-                str(k): {
-                    str(m): float(val)
-                    for m, val in row.items()
-                    if preprocessing.is_finite_number(val)
-                }
-                for k, row in data["corr_wk"].items()
-                if isinstance(row, Mapping)
-            }
-        if isinstance(data.get("corr_kt"), Mapping):
-            self._last_corr_kt = {
-                str(k): {
-                    str(m): float(val)
-                    for m, val in row.items()
-                    if preprocessing.is_finite_number(val)
-                }
-                for k, row in data["corr_kt"].items()
-                if isinstance(row, Mapping)
-            }
+        std_wk = self._parse_finite_float_map(data.get("posterior_std_wk"))
+        if std_wk is not None:
+            self._last_posterior_std_wk = std_wk
+        std_kt = self._parse_finite_float_map(data.get("posterior_std_kt"))
+        if std_kt is not None:
+            self._last_posterior_std_kt = std_kt
+        corr_wk = self._parse_corr_map(data.get("corr_wk"))
+        if corr_wk is not None:
+            self._last_corr_wk = corr_wk
+        corr_kt = self._parse_corr_map(data.get("corr_kt"))
+        if corr_kt is not None:
+            self._last_corr_kt = corr_kt
         if isinstance(data.get("collinear_wk"), Sequence):
-            self._last_collinear_wk = [
-                str(x) for x in data["collinear_wk"]
-            ]
+            self._last_collinear_wk = [str(x) for x in data["collinear_wk"]]
         if isinstance(data.get("collinear_kt"), Sequence):
-            self._last_collinear_kt = [
-                str(x) for x in data["collinear_kt"]
-            ]
+            self._last_collinear_kt = [str(x) for x in data["collinear_kt"]]
         if isinstance(data.get("bound_warnings_wk"), Sequence):
-            self._last_bound_warnings_wk = [
-                str(x) for x in data["bound_warnings_wk"]
-            ]
+            self._last_bound_warnings_wk = [str(x) for x in data["bound_warnings_wk"]]
         if isinstance(data.get("bound_warnings_kt"), Sequence):
-            self._last_bound_warnings_kt = [
-                str(x) for x in data["bound_warnings_kt"]
-            ]
+            self._last_bound_warnings_kt = [str(x) for x in data["bound_warnings_kt"]]
 
+    def load_state_dict(self, data: Mapping[str, Any]) -> None:
+        """Restores complete engine state from `betonbatterij.state` dict."""
+        if not data:
+            return
+        self._load_runtime_caches(data)
+        self._load_models_and_trackers(data)
+        self._load_diagnostics_and_history(data)
         self._param_epoch += 1
         self._refresh_cached_snapshots()

@@ -7,7 +7,7 @@ machines without Home Assistant installed.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from .const import DOMAIN, VERSION
 from .ha_bridge._ha_compat import callback
@@ -21,9 +21,9 @@ if TYPE_CHECKING:
     from .domain.engine import DigitalTwinEngine
     from .ha_bridge.coordinator import BetonBatterijCoordinator
 
-    BetonBatterijConfigEntry: TypeAlias = ConfigEntry[BetonBatterijCoordinator]
+    type BetonBatterijConfigEntry = ConfigEntry[BetonBatterijCoordinator]
 else:
-    BetonBatterijConfigEntry: TypeAlias = Any
+    type BetonBatterijConfigEntry = Any
 
 try:
     from homeassistant.const import Platform as _HAPlatform
@@ -34,7 +34,7 @@ try:
         _HAPlatform.BUTTON,
     ]
 except ModuleNotFoundError:
-    PLATFORMS = ["sensor", "switch", "button"]  # type: ignore[assignment]
+    PLATFORMS = ["sensor", "switch", "button"]
 
 
 def build_device_info(entry_id: str) -> DeviceInfo:
@@ -59,7 +59,7 @@ def build_device_info(entry_id: str) -> DeviceInfo:
             sw_version=VERSION,
         )
     except ModuleNotFoundError:
-        return {  # type: ignore[return-value]
+        return {
             "identifiers": {(DOMAIN, entry_id)},
             "name": "BetonBatterij",
             "manufacturer": "BetonBatterij",
@@ -111,9 +111,7 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: BetonBatterijConfigEntry
 ) -> bool:
     """Unload a BetonBatterij config entry and flush state to disk."""
-    unload_ok = await hass.config_entries.async_unload_platforms(
-        entry, PLATFORMS
-    )
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         coordinator: BetonBatterijCoordinator | None = getattr(
             entry, "runtime_data", None

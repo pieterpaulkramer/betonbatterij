@@ -22,6 +22,7 @@ if str(_LOCAL_HA_DIR) not in sys.path:
     sys.path.insert(0, str(_LOCAL_HA_DIR))
 
 from scripts import e2e_smoke_test, ha_client  # noqa: E402
+
 from tests.e2e import conftest  # noqa: E402
 
 
@@ -41,9 +42,7 @@ def test_options_flow_validation_and_update(
     betonbatterij_entry_id: str,
 ) -> None:
     """OptionsFlow rejects out-of-range flow rates and persists valid edits."""
-    e2e_smoke_test._verify_options_flow(
-        ha_client_session, betonbatterij_entry_id
-    )
+    e2e_smoke_test._verify_options_flow(ha_client_session, betonbatterij_entry_id)
 
 
 @pytest.mark.e2e
@@ -54,9 +53,7 @@ def test_auto_calibrate_switch_and_action_buttons(
 ) -> None:
     """Auto-calibration switch and CSV export/rollback/reset buttons work."""
     del betonbatterij_entry_id  # Ensures integration is loaded first.
-    e2e_smoke_test._verify_switch_and_buttons(
-        ha_client_session, ha_env.share_dir
-    )
+    e2e_smoke_test._verify_switch_and_buttons(ha_client_session, ha_env.share_dir)
 
 
 @pytest.mark.e2e
@@ -65,9 +62,7 @@ def test_diagnostics_payload_structure(
     betonbatterij_entry_id: str,
 ) -> None:
     """Diagnostics endpoint returns complete, redacted integration state."""
-    e2e_smoke_test._verify_diagnostics(
-        ha_client_session, betonbatterij_entry_id
-    )
+    e2e_smoke_test._verify_diagnostics(ha_client_session, betonbatterij_entry_id)
 
 
 @pytest.mark.e2e

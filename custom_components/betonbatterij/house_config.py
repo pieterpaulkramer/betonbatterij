@@ -14,18 +14,18 @@ config tests can run offline.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, replace
 import json
 import logging
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "HOUSE_ENTITIES",
-    "HouseEntityConfig",
     "LOCAL_CONFIG_FILENAME",
     "ROOM_SENSORS",
+    "HouseEntityConfig",
     "RoomSensorConfig",
     "load_house_config",
 ]
@@ -142,9 +142,7 @@ ROOM_SENSORS: dict[str, RoomSensorConfig] = {
     ),
     "kamer_1e_midden": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_kamer_1e_midden_temperatuur",
-        humidity_entity_id=(
-            "sensor.thermometer_kamer_1e_midden_luchtvochtigheid"
-        ),
+        humidity_entity_id=("sensor.thermometer_kamer_1e_midden_luchtvochtigheid"),
     ),
     "kamer_1e_zuid": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_kamer_1e_zuid_temperatuur",
@@ -156,9 +154,7 @@ ROOM_SENSORS: dict[str, RoomSensorConfig] = {
     ),
     "badkamer_boven": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_badkamer_boven_temperatuur",
-        humidity_entity_id=(
-            "sensor.thermometer_badkamer_boven_luchtvochtigheid"
-        ),
+        humidity_entity_id=("sensor.thermometer_badkamer_boven_luchtvochtigheid"),
     ),
     "logeerkamer": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_logeerkamer_temperatuur",
@@ -181,9 +177,7 @@ _VALID_ENTITY_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _validate_optional_entity_field(
-    raw_val: Any, context_label: str
-) -> str | None:
+def _validate_optional_entity_field(raw_val: Any, context_label: str) -> str | None:
     """Validate and normalize an optional string-or-null entity ID field."""
     if raw_val is None:
         return None
@@ -191,6 +185,130 @@ def _validate_optional_entity_field(
         cleaned = raw_val.strip()
         return cleaned if cleaned else None
     raise ValueError(f"Expected string or null for {context_label}")
+
+
+def _parse_entity_overrides(raw_entities: Any, cfg_path: Path) -> HouseEntityConfig:
+    """Validate and merge the optional `entities` section onto `HOUSE_ENTITIES`."""
+    if raw_entities is None:
+        return HOUSE_ENTITIES
+    if not isinstance(raw_entities, Mapping):
+        raise ValueError(f"'entities' in {cfg_path} must be a JSON object")
+
+    entity_overrides: dict[str, Any] = {}
+    for key, raw_val in raw_entities.items():
+        field_name = str(key)
+        if field_name.startswith("_"):
+            continue
+        if field_name not in _VALID_ENTITY_FIELDS:
+            _LOGGER.warning(
+                "Ignoring unknown entity key '%s' in %s",
+                field_name,
+                cfg_path,
+            )
+            continue
+        if field_name == "bg_manifold_return_offset_c":
+            entity_overrides[field_name] = 0.0 if raw_val is None else float(raw_val)
+        elif field_name in _OPTIONAL_ENTITY_FIELDS:
+            entity_overrides[field_name] = _validate_optional_entity_field(
+                raw_val, f"'{field_name}' in {cfg_path}"
+            )
+        else:
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(
+                    f"Expected non-empty entity_id string for '{field_name}'"
+                )
+            entity_overrides[field_name] = raw_val.strip()
+
+    return (
+        replace(HOUSE_ENTITIES, **entity_overrides)
+        if entity_overrides
+        else HOUSE_ENTITIES
+    )
+
+
+def _parse_room_sensor_mapping(
+    room_key: str,
+    room_val: Mapping[str, Any],
+    base_cfg: RoomSensorConfig | None,
+    cfg_path: Path,
+) -> RoomSensorConfig:
+    """Validate and construct a `RoomSensorConfig` from an override mapping."""
+    temp_raw = room_val.get(
+        "temp_entity_id",
+        base_cfg.temp_entity_id if base_cfg else None,
+    )
+    if not isinstance(temp_raw, str) or not temp_raw.strip():
+        raise ValueError(
+            f"Room '{room_key}' in {cfg_path} requires a non-empty 'temp_entity_id'"
+        )
+    hum_id = (
+        _validate_optional_entity_field(
+            room_val["humidity_entity_id"],
+            f"room_sensors.{room_key}.humidity_entity_id",
+        )
+        if "humidity_entity_id" in room_val
+        else (base_cfg.humidity_entity_id if base_cfg else None)
+    )
+    pre_id = (
+        _validate_optional_entity_field(
+            room_val["pre_swap_temp_entity_id"],
+            f"room_sensors.{room_key}.pre_swap_temp_entity_id",
+        )
+        if "pre_swap_temp_entity_id" in room_val
+        else (base_cfg.pre_swap_temp_entity_id if base_cfg else None)
+    )
+    if "swap_timestamp_utc" in room_val:
+        swap_raw = room_val["swap_timestamp_utc"]
+        if isinstance(swap_raw, bool):
+            raise ValueError(
+                f"Expected integer or null for "
+                f"room_sensors.{room_key}.swap_timestamp_utc"
+            )
+        swap_ts = int(swap_raw) if swap_raw is not None else None
+    else:
+        swap_ts = base_cfg.swap_timestamp_utc if base_cfg else None
+
+    return RoomSensorConfig(
+        temp_entity_id=temp_raw.strip(),
+        humidity_entity_id=hum_id,
+        pre_swap_temp_entity_id=pre_id,
+        swap_timestamp_utc=swap_ts,
+    )
+
+
+def _parse_room_sensors(raw_rooms: Any, cfg_path: Path) -> dict[str, RoomSensorConfig]:
+    """Validate and merge the optional `room_sensors` section onto `ROOM_SENSORS`."""
+    merged_rooms: dict[str, RoomSensorConfig] = dict(ROOM_SENSORS)
+    if raw_rooms is None:
+        return merged_rooms
+    if not isinstance(raw_rooms, Mapping):
+        raise ValueError(f"'room_sensors' in {cfg_path} must be a JSON object")
+
+    for key, room_val in raw_rooms.items():
+        room_key = str(key)
+        if room_key.startswith("_"):
+            continue
+        base_cfg = merged_rooms.get(room_key)
+        if isinstance(room_val, str) and room_val.strip():
+            merged_rooms[room_key] = RoomSensorConfig(
+                temp_entity_id=room_val.strip(),
+                humidity_entity_id=(base_cfg.humidity_entity_id if base_cfg else None),
+                pre_swap_temp_entity_id=(
+                    base_cfg.pre_swap_temp_entity_id if base_cfg else None
+                ),
+                swap_timestamp_utc=(base_cfg.swap_timestamp_utc if base_cfg else None),
+            )
+        elif isinstance(room_val, Mapping):
+            merged_rooms[room_key] = _parse_room_sensor_mapping(
+                room_key, room_val, base_cfg, cfg_path
+            )
+        else:
+            raise ValueError(
+                f"Invalid room_sensors entry for '{room_key}' in {cfg_path}"
+            )
+    return merged_rooms
 
 
 def load_house_config(
@@ -225,119 +343,6 @@ def load_house_config(
             f"Expected JSON object in {cfg_path}, got {type(payload).__name__}"
         )
 
-    entity_overrides: dict[str, Any] = {}
-    raw_entities = payload.get("entities")
-    if raw_entities is not None:
-        if not isinstance(raw_entities, Mapping):
-            raise ValueError(f"'entities' in {cfg_path} must be a JSON object")
-        for key, raw_val in raw_entities.items():
-            field_name = str(key)
-            if field_name.startswith("_"):
-                continue
-            if field_name not in _VALID_ENTITY_FIELDS:
-                _LOGGER.warning(
-                    "Ignoring unknown entity key '%s' in %s",
-                    field_name,
-                    cfg_path,
-                )
-                continue
-            if field_name == "bg_manifold_return_offset_c":
-                entity_overrides[field_name] = (
-                    0.0 if raw_val is None else float(raw_val)
-                )
-            elif field_name in _OPTIONAL_ENTITY_FIELDS:
-                entity_overrides[field_name] = _validate_optional_entity_field(
-                    raw_val, f"'{field_name}' in {cfg_path}"
-                )
-            else:
-                if raw_val is None:
-                    continue
-                if not isinstance(raw_val, str) or not raw_val.strip():
-                    raise ValueError(
-                        f"Expected non-empty entity_id string for '{field_name}'"
-                    )
-                entity_overrides[field_name] = raw_val.strip()
-
-    entities = (
-        replace(HOUSE_ENTITIES, **entity_overrides)
-        if entity_overrides
-        else HOUSE_ENTITIES
-    )
-
-    merged_rooms: dict[str, RoomSensorConfig] = dict(ROOM_SENSORS)
-    raw_rooms = payload.get("room_sensors")
-    if raw_rooms is not None:
-        if not isinstance(raw_rooms, Mapping):
-            raise ValueError(
-                f"'room_sensors' in {cfg_path} must be a JSON object"
-            )
-        for key, room_val in raw_rooms.items():
-            room_key = str(key)
-            if room_key.startswith("_"):
-                continue
-            base_cfg = merged_rooms.get(room_key)
-            if isinstance(room_val, str) and room_val.strip():
-                merged_rooms[room_key] = RoomSensorConfig(
-                    temp_entity_id=room_val.strip(),
-                    humidity_entity_id=(
-                        base_cfg.humidity_entity_id if base_cfg else None
-                    ),
-                    pre_swap_temp_entity_id=(
-                        base_cfg.pre_swap_temp_entity_id if base_cfg else None
-                    ),
-                    swap_timestamp_utc=(
-                        base_cfg.swap_timestamp_utc if base_cfg else None
-                    ),
-                )
-            elif isinstance(room_val, Mapping):
-                temp_raw = room_val.get(
-                    "temp_entity_id",
-                    base_cfg.temp_entity_id if base_cfg else None,
-                )
-                if not isinstance(temp_raw, str) or not temp_raw.strip():
-                    raise ValueError(
-                        f"Room '{room_key}' in {cfg_path} requires a non-empty "
-                        f"'temp_entity_id'"
-                    )
-                hum_id = (
-                    _validate_optional_entity_field(
-                        room_val["humidity_entity_id"],
-                        f"room_sensors.{room_key}.humidity_entity_id",
-                    )
-                    if "humidity_entity_id" in room_val
-                    else (base_cfg.humidity_entity_id if base_cfg else None)
-                )
-                pre_id = (
-                    _validate_optional_entity_field(
-                        room_val["pre_swap_temp_entity_id"],
-                        f"room_sensors.{room_key}.pre_swap_temp_entity_id",
-                    )
-                    if "pre_swap_temp_entity_id" in room_val
-                    else (
-                        base_cfg.pre_swap_temp_entity_id if base_cfg else None
-                    )
-                )
-
-                if "swap_timestamp_utc" in room_val:
-                    swap_raw = room_val["swap_timestamp_utc"]
-                    if isinstance(swap_raw, bool):
-                        raise ValueError(
-                            f"Expected integer or null for "
-                            f"room_sensors.{room_key}.swap_timestamp_utc"
-                        )
-                    swap_ts = int(swap_raw) if swap_raw is not None else None
-                else:
-                    swap_ts = base_cfg.swap_timestamp_utc if base_cfg else None
-
-                merged_rooms[room_key] = RoomSensorConfig(
-                    temp_entity_id=temp_raw.strip(),
-                    humidity_entity_id=hum_id,
-                    pre_swap_temp_entity_id=pre_id,
-                    swap_timestamp_utc=swap_ts,
-                )
-            else:
-                raise ValueError(
-                    f"Invalid room_sensors entry for '{room_key}' in {cfg_path}"
-                )
-
+    entities = _parse_entity_overrides(payload.get("entities"), cfg_path)
+    merged_rooms = _parse_room_sensors(payload.get("room_sensors"), cfg_path)
     return entities, merged_rooms

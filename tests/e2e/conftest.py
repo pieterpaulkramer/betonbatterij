@@ -64,9 +64,7 @@ def ha_client_session(ha_env: DockerHAEnv) -> ha_client.LocalHomeAssistantClient
     client = ha_client.LocalHomeAssistantClient(ha_env.base_url)
     client.wait_until_ready(timeout_s=120.0)
     client.ensure_authenticated(auto_onboard=True)
-    mock_house.apply_scenario(
-        client, "cv_heating", config_dir=ha_env.config_dir
-    )
+    mock_house.apply_scenario(client, "cv_heating", config_dir=ha_env.config_dir)
     return client
 
 

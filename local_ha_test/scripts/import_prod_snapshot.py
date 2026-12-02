@@ -36,9 +36,7 @@ def _verify_sqlite_db(db_path: pathlib.Path) -> tuple[int, int]:
                 f"{db_path} does not look like a Home Assistant Recorder DB "
                 "(missing 'states' table)."
             )
-        state_count = int(
-            cursor.execute("SELECT COUNT(*) FROM states").fetchone()[0]
-        )
+        state_count = int(cursor.execute("SELECT COUNT(*) FROM states").fetchone()[0])
         stats_count = 0
         if "statistics" in tables:
             stats_count = int(

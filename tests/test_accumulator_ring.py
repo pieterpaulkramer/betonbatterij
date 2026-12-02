@@ -7,17 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 import json
 import math
-from pathlib import Path
 import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from custom_components.betonbatterij import sensor as sensor_mod
 from custom_components.betonbatterij.const import (
     AC_MODE_COOL,
     AC_MODE_HEAT,
@@ -35,6 +36,11 @@ from custom_components.betonbatterij.const import (
     RINGBUFFER_NUM_CHUNKS,
     RINGBUFFER_ROWS,
 )
+from custom_components.betonbatterij.domain.engine import DigitalTwinEngine
+from custom_components.betonbatterij.domain.priors import (
+    LATITUDE_DEG,
+    LONGITUDE_DEG,
+)
 from custom_components.betonbatterij.ha_bridge.accumulator import (
     HydraulicPowerAccumulator,
     StepSignalAccumulator,
@@ -45,8 +51,8 @@ from custom_components.betonbatterij.ha_bridge.accumulator import (
 )
 from custom_components.betonbatterij.ha_bridge.backfill import (
     HistoricalStateEvent,
-    _LtsSeriesLookup,
     _build_lts_row_at,
+    _LtsSeriesLookup,
     replay_backfill_into_engine,
 )
 from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
@@ -63,12 +69,6 @@ from custom_components.betonbatterij.house_config import (
     RoomSensorConfig,
     load_house_config,
 )
-from custom_components.betonbatterij.domain.engine import DigitalTwinEngine
-from custom_components.betonbatterij.domain.priors import (
-    LATITUDE_DEG,
-    LONGITUDE_DEG,
-)
-from custom_components.betonbatterij import sensor as sensor_mod
 from custom_components.betonbatterij.sensor import (
     BetonBatterijCopFitSensor,
     BetonBatterijZoneFitSensor,
@@ -120,9 +120,7 @@ def test_benchmark_2_heishamon_late_spike_immunized() -> None:
     res = hyd.close_window(t_mono=300.0, window_dt=300.0)
 
     naive_snapshot_w = 69.73 * 15.2 * (30.25 - 27.00)
-    expected_true_w = (
-        295.0 * (69.73 * 15.2 * 3.00) + 5.0 * naive_snapshot_w
-    ) / 300.0
+    expected_true_w = (295.0 * (69.73 * 15.2 * 3.00) + 5.0 * naive_snapshot_w) / 300.0
 
     assert math.isclose(res.p_prim_th_w, expected_true_w, abs_tol=1e-9)
     assert math.isclose(res.p_prim_th_w, 3184.1, abs_tol=0.05)
@@ -167,7 +165,7 @@ def test_benchmark_3_wax_valve_close_and_mid_stroke_reversals() -> None:
         close_time_s=228.0,
         has_state=True,
     )
-    valve.set_switch(False, t_mono=60.0)
+    valve.set_switch(t_mono=60.0, is_on=False)
     u_eff = valve.close_window(t_mono=300.0, window_dt=300.0)
 
     assert math.isclose(u_eff, 0.580, rel_tol=0.0, abs_tol=1e-12)
@@ -180,10 +178,10 @@ def test_benchmark_3_wax_valve_close_and_mid_stroke_reversals() -> None:
         close_time_s=228.0,
         has_state=True,
     )
-    valve2.set_switch(True, t_mono=0.0)
-    valve2.set_switch(False, t_mono=114.0)
+    valve2.set_switch(t_mono=0.0, is_on=True)
+    valve2.set_switch(t_mono=114.0, is_on=False)
     assert math.isclose(valve2.position, 0.5, abs_tol=1e-12)
-    valve2.set_switch(True, t_mono=171.0)
+    valve2.set_switch(t_mono=171.0, is_on=True)
     assert math.isclose(valve2.position, 0.25, abs_tol=1e-12)
     u_eff_rev = valve2.close_window(t_mono=300.0, window_dt=300.0)
 
@@ -341,9 +339,7 @@ def test_window_accumulator_core_schema_p1_valves_and_zha_staleness() -> None:
         is_initial_seed=True,
     )
 
-    res = core.close_window(
-        ts_utc=int(t0_utc + 300), t_mono=300.0, window_dt=300.0
-    )
+    res = core.close_window(ts_utc=int(t0_utc + 300), t_mono=300.0, window_dt=300.0)
     row = res.raw_row
 
     assert set(row.keys()) == set(RINGBUFFER_ALL_COLS)
@@ -435,9 +431,7 @@ def test_ringbuffer_zlib_crc32_roundtrip_and_1byte_corruption_recovery() -> None
     for i in range(total_rows):
         rb_src.append_row(_sample_row(base_ts + i * DT_STEP_S, i))
 
-    encoded_chunks = [
-        rb_src.encode_chunk(slot) for slot in range(rb_src.num_chunks)
-    ]
+    encoded_chunks = [rb_src.encode_chunk(slot) for slot in range(rb_src.num_chunks)]
 
     rb_restored = ColumnarRingBuffer(chunk_rows=64, num_chunks=14)
     for slot, payload in enumerate(encoded_chunks):
@@ -446,10 +440,7 @@ def test_ringbuffer_zlib_crc32_roundtrip_and_1byte_corruption_recovery() -> None
     assert rb_restored.corrupt_chunks_recovered == 0
     assert rb_restored.row_count == rb_src.row_count
     assert rb_restored.latest_ts_utc == rb_src.latest_ts_utc
-    assert (
-        rb_restored.get_columns(500)["ts_utc"]
-        == rb_src.get_columns(500)["ts_utc"]
-    )
+    assert rb_restored.get_columns(500)["ts_utc"] == rb_src.get_columns(500)["ts_utc"]
 
     rb_corrupt = ColumnarRingBuffer(chunk_rows=64, num_chunks=14)
     for slot, payload in enumerate(encoded_chunks):
@@ -457,9 +448,7 @@ def test_ringbuffer_zlib_crc32_roundtrip_and_1byte_corruption_recovery() -> None
             raw_comp = bytearray(base64.b64decode(payload["data_b64"]))
             raw_comp[len(raw_comp) // 2] ^= 0xFF
             bad_payload = dict(payload)
-            bad_payload["data_b64"] = base64.b64encode(bytes(raw_comp)).decode(
-                "ascii"
-            )
+            bad_payload["data_b64"] = base64.b64encode(bytes(raw_comp)).decode("ascii")
             assert rb_corrupt.decode_chunk(slot, bad_payload) is False
         else:
             assert rb_corrupt.decode_chunk(slot, payload) is True
@@ -468,9 +457,7 @@ def test_ringbuffer_zlib_crc32_roundtrip_and_1byte_corruption_recovery() -> None
     assert rb_corrupt.row_count == (13 * 64)
     cols_after = rb_corrupt.get_columns(1000)["ts_utc"]
     assert len(cols_after) == 13 * 64
-    assert all(
-        cols_after[k] < cols_after[k + 1] for k in range(len(cols_after) - 1)
-    )
+    assert all(cols_after[k] < cols_after[k + 1] for k in range(len(cols_after) - 1))
 
 
 class _StubEngine:
@@ -697,9 +684,7 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
     )
 
     # Mapping `{zone: u_eff}` in `estimate_total_sink_capacity_w` respects weights
-    cap_bg_only = eng_occ.estimate_total_sink_capacity_w(
-        32.0, {"bg": 1.0, "kt": 0.0}
-    )
+    cap_bg_only = eng_occ.estimate_total_sink_capacity_w(32.0, {"bg": 1.0, "kt": 0.0})
     cap_bg_list = eng_occ.estimate_total_sink_capacity_w(32.0, ["bg"])
     cap_half_bg = eng_occ.estimate_total_sink_capacity_w(32.0, {"bg": 0.5})
     assert math.isclose(cap_bg_only, cap_bg_list, rel_tol=1e-9)
@@ -754,9 +739,7 @@ def test_load_house_config_defaults_example_and_override(
     assert ent_none == HOUSE_ENTITIES
     assert rooms_none == ROOM_SENSORS
 
-    ent_missing, rooms_missing = load_house_config(
-        tmp_path / "does_not_exist.json"
-    )
+    ent_missing, rooms_missing = load_house_config(tmp_path / "does_not_exist.json")
     assert ent_missing == HOUSE_ENTITIES
     assert rooms_missing == ROOM_SENSORS
 
@@ -802,19 +785,14 @@ def test_load_house_config_defaults_example_and_override(
         pre_swap_temp_entity_id="sensor.old_werkkamer_temp",
         swap_timestamp_utc=1_760_000_000,
     )
-    assert (
-        rooms_ov["kamer_1e_zuid"].temp_entity_id
-        == "sensor.shorthand_zuid_temp"
-    )
+    assert rooms_ov["kamer_1e_zuid"].temp_entity_id == "sensor.shorthand_zuid_temp"
     assert (
         rooms_ov["kamer_1e_zuid"].humidity_entity_id
         == ROOM_SENSORS["kamer_1e_zuid"].humidity_entity_id
     )
     assert rooms_ov["wk"] == ROOM_SENSORS["wk"]
 
-    core_ov = WindowAccumulatorCore(
-        t_mono=0.0, entities=ent_ov, room_sensors=rooms_ov
-    )
+    core_ov = WindowAccumulatorCore(t_mono=0.0, entities=ent_ov, room_sensors=rooms_ov)
     watched_ov = core_ov.watched_entity_ids()
     assert "sensor.custom_buffer_top" in watched_ov
     assert "switch.custom_valve_werkkamer" in watched_ov
@@ -880,9 +858,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.0,
         }
     )
-    assert math.isclose(
-        cop_cv, eng.predict_cop_cv(7.0, 29.0, 80.0), rel_tol=1e-9
-    )
+    assert math.isclose(cop_cv, eng.predict_cop_cv(7.0, 29.0, 80.0), rel_tol=1e-9)
 
     # 2. Active DHW/Tank-run: ignores 58.5 °C boiler water, uses 28.5 °C buffer.
     cop_dhw_buf, _ = _eval_cop(
@@ -896,9 +872,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
         }
     )
     cop_at_boiler_58_5 = eng.predict_cop_cv(7.0, 58.5, 80.0)
-    assert math.isclose(
-        cop_dhw_buf, eng.predict_cop_cv(7.0, 28.5, 80.0), rel_tol=1e-9
-    )
+    assert math.isclose(cop_dhw_buf, eng.predict_cop_cv(7.0, 28.5, 80.0), rel_tol=1e-9)
     assert cop_dhw_buf > cop_at_boiler_58_5 + 1.5
 
     # 3. Active DHW/Tank-run with NaN buffer sensors: falls back to 30.0 °C.
@@ -913,9 +887,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_start_c": float("nan"),
         }
     )
-    assert math.isclose(
-        cop_dhw_nan, eng.predict_cop_cv(7.0, 30.0, 80.0), rel_tol=1e-9
-    )
+    assert math.isclose(cop_dhw_nan, eng.predict_cop_cv(7.0, 30.0, 80.0), rel_tol=1e-9)
     assert not math.isclose(cop_dhw_nan, cop_at_boiler_58_5, abs_tol=0.5)
 
     # 4. Post-DHW stationary WP (f_comp_hz <= 0.5, hot t_wp_out_c > 40.0):
@@ -930,9 +902,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.0,
         }
     )
-    assert math.isclose(
-        cop_post_dhw, eng.predict_cop_cv(7.0, 28.0, 80.0), rel_tol=1e-9
-    )
+    assert math.isclose(cop_post_dhw, eng.predict_cop_cv(7.0, 28.0, 80.0), rel_tol=1e-9)
 
     # 5. Post-DHW stationary WP with NaN buffer sensors: falls back to 30.0 °C
     #    and never leaks hot 52.0 °C outlet temperature into CV COP.
@@ -1055,10 +1025,7 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
     sensor._refresh_from_engine(force=False)
     assert len(writes) == 2
     assert sensor.native_value == expected_drop_cop
-    assert (
-        sensor._attr_extra_state_attributes["live_expected_cop"]
-        == expected_drop_cop
-    )
+    assert sensor._attr_extra_state_attributes["live_expected_cop"] == expected_drop_cop
 
     # Unchanged COP before 3600 s -> still suppressed; at >= 3600 s -> heartbeat
     mono_now = 5199.0
@@ -1149,9 +1116,7 @@ def test_build_lts_row_at_flag_and_p_prim_th_nan_vs_finite() -> None:
 
     # Missing wp_inlet_temp -> p_prim_th_w must still be NaN
     partial_inlet_missing = dict(base_lookups)
-    partial_inlet_missing[HOUSE_ENTITIES.wp_pump_flow] = _LtsSeriesLookup(
-        [(ts, 15.0)]
-    )
+    partial_inlet_missing[HOUSE_ENTITIES.wp_pump_flow] = _LtsSeriesLookup([(ts, 15.0)])
     partial_inlet_missing[HOUSE_ENTITIES.wp_outlet_temp] = _LtsSeriesLookup(
         [(ts, 30.5)]
     )
@@ -1170,12 +1135,8 @@ def test_build_lts_row_at_flag_and_p_prim_th_nan_vs_finite() -> None:
 
     # Missing wp_pump_flow while temps present -> p_prim_th_w must be NaN
     partial_flow_missing = dict(base_lookups)
-    partial_flow_missing[HOUSE_ENTITIES.wp_outlet_temp] = _LtsSeriesLookup(
-        [(ts, 30.5)]
-    )
-    partial_flow_missing[HOUSE_ENTITIES.wp_inlet_temp] = _LtsSeriesLookup(
-        [(ts, 27.5)]
-    )
+    partial_flow_missing[HOUSE_ENTITIES.wp_outlet_temp] = _LtsSeriesLookup([(ts, 30.5)])
+    partial_flow_missing[HOUSE_ENTITIES.wp_inlet_temp] = _LtsSeriesLookup([(ts, 27.5)])
     row_missing_flow = _build_lts_row_at(
         ts=ts,
         lookups=partial_flow_missing,
@@ -1191,9 +1152,7 @@ def test_build_lts_row_at_flag_and_p_prim_th_nan_vs_finite() -> None:
 
     # All three primary sensors present -> finite p_prim_th_w & FLAG_LTS_BACKFILL
     complete_lookups = dict(partial_inlet_missing)
-    complete_lookups[HOUSE_ENTITIES.wp_inlet_temp] = _LtsSeriesLookup(
-        [(ts, 27.5)]
-    )
+    complete_lookups[HOUSE_ENTITIES.wp_inlet_temp] = _LtsSeriesLookup([(ts, 27.5)])
     row_complete = _build_lts_row_at(
         ts=ts,
         lookups=complete_lookups,
@@ -1207,9 +1166,7 @@ def test_build_lts_row_at_flag_and_p_prim_th_nan_vs_finite() -> None:
     assert bool(int(row_complete["flags"]) & FLAG_LTS_BACKFILL) is True
     expected_w = 69.73 * 15.0 * (30.5 - 27.5)
     assert math.isfinite(float(row_complete["p_prim_th_w"]))
-    assert math.isclose(
-        float(row_complete["p_prim_th_w"]), expected_w, rel_tol=1e-9
-    )
+    assert math.isclose(float(row_complete["p_prim_th_w"]), expected_w, rel_tol=1e-9)
 
     # End-to-end backfill replay preserves FLAG_LTS_BACKFILL only on LTS rows
     rb = ColumnarRingBuffer()
@@ -1341,9 +1298,7 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
             recent_columns: Mapping[str, Sequence[float | int]],
         ) -> dict[str, Any]:
             self.applied_plans.append(dict(plan))
-            self.applied_recent_ts = [
-                int(ts) for ts in recent_columns["ts_utc"]
-            ]
+            self.applied_recent_ts = [int(ts) for ts in recent_columns["ts_utc"]]
             return {
                 "accepted_any": True,
                 "accepted_wk": True,
@@ -1379,7 +1334,7 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
         coord.engine = fake_engine  # type: ignore[assignment]
 
         # Sunday 03:15 auto_weekly with empty ringbuffer exits cleanly
-        sunday_dt = datetime(2026, 11, 22, 3, 15, 0, tzinfo=timezone.utc)
+        sunday_dt = datetime(2026, 11, 22, 3, 15, 0, tzinfo=UTC)
         assert sunday_dt.weekday() == 6
         await coord._async_on_weekly_calibration_slot(sunday_dt)
         assert fake_engine.context_calls == 0
@@ -1458,9 +1413,7 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
             self.captured_ctx = ctx
             return ("rep_wk_stub", "rep_kt_stub")
 
-        def apply_14d_evaluation_reports(
-            self, rep_wk: Any, rep_kt: Any
-        ) -> None:
+        def apply_14d_evaluation_reports(self, rep_wk: Any, rep_kt: Any) -> None:
             self.eval_report_wk = rep_wk
             self.eval_report_kt = rep_kt
             self.refreshed_snapshots = True
@@ -1515,22 +1468,14 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     wk_out = SimpleNamespace(
         accepted=False,
         reason="Regime 'heating_and_coast' |bias_end| degraded",
-        holdout_before=SimpleNamespace(
-            overall_6h=SimpleNamespace(j_eval_c=0.51)
-        ),
-        holdout_after=SimpleNamespace(
-            overall_6h=SimpleNamespace(j_eval_c=0.35)
-        ),
+        holdout_before=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.51)),
+        holdout_after=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.35)),
     )
     kt_out = SimpleNamespace(
         accepted=True,
         reason="Accepted (manual)",
-        holdout_before=SimpleNamespace(
-            overall_6h=SimpleNamespace(j_eval_c=0.58)
-        ),
-        holdout_after=SimpleNamespace(
-            overall_6h=SimpleNamespace(j_eval_c=0.37)
-        ),
+        holdout_before=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.58)),
+        holdout_after=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.37)),
     )
     msg = _format_calibration_activity_message(
         "manual",
@@ -1559,6 +1504,7 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             domain: str,
             service: str,
             data: dict[str, Any],
+            *,
             blocking: bool = False,
         ) -> None:
             del blocking
@@ -1575,11 +1521,12 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             return target(*args)
 
     class _CalEngineStub:
-        cop_diagnostics = {
-            "n_cv_runs": 10,
-            "n_dhw_runs": 8,
-            "rmse_cop_14d": 0.49,
-        }
+        def __init__(self) -> None:
+            self.cop_diagnostics: dict[str, Any] = {
+                "n_cv_runs": 10,
+                "n_dhw_runs": 8,
+                "rmse_cop_14d": 0.49,
+            }
 
         def capture_calibration_context(self) -> dict[str, Any]:
             return {}
@@ -1590,9 +1537,7 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             del cols, ctx, mode
             return {"ok": True}
 
-        def apply_calibration_plan(
-            self, plan: Any, recent_cols: Any
-        ) -> dict[str, Any]:
+        def apply_calibration_plan(self, plan: Any, recent_cols: Any) -> dict[str, Any]:
             del plan, recent_cols
             return {
                 "accepted_any": True,
@@ -1618,5 +1563,6 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
 
     asyncio.run(_run())
     assert len(logged) == 1
-    assert logged[0][0] == "logbook" and logged[0][1] == "log"
+    assert logged[0][0] == "logbook"
+    assert logged[0][1] == "log"
     assert "kt: geaccepteerd (0.58 -> 0.37 °C)" in logged[0][2]["message"]

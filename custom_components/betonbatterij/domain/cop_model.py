@@ -16,16 +16,18 @@ W, compressor frequency in Hz, COP dimensionless (`>= 1.0`).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import math
 import statistics
-from typing import Any, TypeAlias, TypeGuard
+from collections.abc import Mapping, Sequence
+from typing import Any, TypeGuard
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
+from custom_components.betonbatterij.domain import (
+    contracts,
+    preprocessing,
+    priors,
+    solar_weather,
+)
 
 MIN_CV_RUN_STEPS: int = 12  # >= 60 min steady CV run (incl. 15 min startup).
 DHW_COMP_MAX_TEMP_C: float = 51.0
@@ -33,8 +35,8 @@ DHW_FIT_MAX_TEMP_C: float = 50.5
 BACKUP_HEATER_POWER_W: float = 3000.0
 MEMORY_DECAY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
 
-_CvRunSample: TypeAlias = tuple[int, float, float, float, float]
-_DhwRunSample: TypeAlias = tuple[int, float, float, float, float, float]
+type _CvRunSample = tuple[int, float, float, float, float]
+type _DhwRunSample = tuple[int, float, float, float, float, float]
 
 
 def _is_finite(val: float | int | None) -> TypeGuard[float | int]:
@@ -98,9 +100,7 @@ def predict_cop_cv(
     t_cond_k = (t_evap_c + 273.15) + lift_k
     frost = frost_penalty_factor(t_out, rh_out_pct)
     cop = (
-        params.eta_carnot_cv
-        * (t_cond_k / lift_k)
-        * (1.0 - params.beta_defrost * frost)
+        params.eta_carnot_cv * (t_cond_k / lift_k) * (1.0 - params.beta_defrost * frost)
     )
     return max(1.0, cop)
 
@@ -216,9 +216,7 @@ def predict_cop_dhw(
     t_start = float(t_dhw_start_c)
     t_target = float(t_dhw_target_c)
     t_evap_c = t_out - 4.0
-    frost_mult = 1.0 - params.beta_defrost * frost_penalty_factor(
-        t_out, rh_out_pct
-    )
+    frost_mult = 1.0 - params.beta_defrost * frost_penalty_factor(t_out, rh_out_pct)
 
     if t_target <= t_start:
         if t_target >= DHW_COMP_MAX_TEMP_C:
@@ -226,9 +224,7 @@ def predict_cop_dhw(
         t_cond_c = t_target + 8.5
         lift_k = max(14.0, t_cond_c - t_evap_c)
         t_cond_k = (t_evap_c + 273.15) + lift_k
-        return max(
-            1.0, params.eta_carnot_dhw * (t_cond_k / lift_k) * frost_mult
-        )
+        return max(1.0, params.eta_carnot_dhw * (t_cond_k / lift_k) * frost_mult)
 
     dt_total = t_target - t_start
     t_comp_end = min(t_target, DHW_COMP_MAX_TEMP_C)
@@ -239,9 +235,7 @@ def predict_cop_dhw(
         t_cond_mean_c = 0.5 * (t_start + t_comp_end) + 8.5
         lift_k = max(14.0, t_cond_mean_c - t_evap_c)
         t_cond_k = (t_evap_c + 273.15) + lift_k
-        cop_comp = max(
-            1.0, params.eta_carnot_dhw * (t_cond_k / lift_k) * frost_mult
-        )
+        cop_comp = max(1.0, params.eta_carnot_dhw * (t_cond_k / lift_k) * frost_mult)
     else:
         cop_comp = 1.0
 
@@ -255,6 +249,7 @@ def corrected_wp_electrical_power_w(
     params: contracts.CopParameters,
     p_wp_raw_el_w: float,
     f_comp_hz: float,
+    *,
     internal_heater_on: bool = False,
 ) -> float:
     """Corrects 200 W floor-quantized Panasonic electrical power during runs.
@@ -268,9 +263,7 @@ def corrected_wp_electrical_power_w(
     Returns:
         Bias- and heater-corrected heat-pump electrical power [W].
     """
-    p_raw = (
-        0.0 if not _is_finite(p_wp_raw_el_w) else max(0.0, float(p_wp_raw_el_w))
-    )
+    p_raw = 0.0 if not _is_finite(p_wp_raw_el_w) else max(0.0, float(p_wp_raw_el_w))
     f_hz = 0.0 if not _is_finite(f_comp_hz) else float(f_comp_hz)
     p_heater = BACKUP_HEATER_POWER_W if internal_heater_on else 0.0
 
@@ -279,6 +272,165 @@ def corrected_wp_electrical_power_w(
     if internal_heater_on:
         return p_raw + p_heater
     return p_raw
+
+
+def _classify_nocturnal_p1_steps(
+    columns: Mapping[str, Sequence[float | int]],
+    f_comp: Sequence[float | int],
+    p_raw: Sequence[float | int],
+    p_p1: Sequence[float | int],
+    ts_col: Sequence[float | int] | None,
+    n: int,
+    tz_name: str,
+) -> tuple[list[bool], list[bool], list[float]]:
+    """Classifies clean nocturnal OFF/ON steps and computes `(P1 - AC) - P_raw`."""
+    flags_col = columns.get("flags")
+    p_ac_col = columns.get("p_el_ac_kt_w")
+    is_lts_row, _ = preprocessing.detect_lts_and_missing_prim_rows(columns)
+
+    is_off: list[bool] = [False] * n
+    is_on: list[bool] = [False] * n
+    p_house_minus_raw: list[float] = [math.nan] * n
+
+    for i in range(n):
+        if i < len(is_lts_row) and is_lts_row[i]:
+            continue
+        if ts_col is not None:
+            hr, mn = preprocessing.local_hour_minute(int(ts_col[i]), tz_name)
+            mins = hr * 60 + mn
+            night_ok = 30 <= mins < 360  # 00:30..06:00 local time.
+        else:
+            night_ok = True
+
+        fl = int(flags_col[i]) if flags_col is not None and i < len(flags_col) else 0
+        if (fl & const.FLAG_GAP_BRIDGED) != 0:
+            continue
+        if (fl & (const.FLAG_INTERNAL_HEATER | const.FLAG_DEFROST_WP)) != 0:
+            continue
+
+        f_i = float(f_comp[i])
+        pr_i = float(p_raw[i])
+        p1_i = float(p_p1[i])
+        ac_i = (
+            float(p_ac_col[i])
+            if p_ac_col is not None and i < len(p_ac_col) and _is_finite(p_ac_col[i])
+            else 0.0
+        )
+
+        if not (night_ok and _is_finite(f_i) and _is_finite(pr_i) and _is_finite(p1_i)):
+            continue
+
+        p_house_minus_raw[i] = (p1_i - ac_i) - pr_i
+        if f_i <= 0.5 and pr_i <= 20.0:
+            is_off[i] = True
+        elif f_i >= 12.0:
+            is_on[i] = True
+
+    return is_off, is_on, p_house_minus_raw
+
+
+def _estimate_start_flank_bias(
+    i: int,
+    n: int,
+    is_off: Sequence[bool],
+    is_on: Sequence[bool],
+    p_house_minus_raw: Sequence[float],
+) -> float | None:
+    """Estimates bias from a clean nocturnal OFF -> steady ON transition at `i`."""
+    if not (
+        is_off[i - 1] and is_off[i - 2] and (is_on[i] or (i + 1 < n and is_on[i + 1]))
+    ):
+        return None
+
+    off_idxs = [j for j in range(max(0, i - 4), i) if is_off[j]]
+    on_start = i if is_on[i] else i + 1
+    steady_start = (
+        on_start + 1
+        if (
+            on_start + 2 < n
+            and is_on[on_start]
+            and is_on[on_start + 1]
+            and is_on[on_start + 2]
+        )
+        else on_start
+    )
+    on_idxs: list[int] = []
+    for j in range(steady_start, min(n, steady_start + 4)):
+        if is_on[j]:
+            on_idxs.append(j)
+        else:
+            break
+
+    if len(off_idxs) < 2 or len(on_idxs) < 2:
+        return None
+
+    off_vals = [p_house_minus_raw[j] for j in off_idxs]
+    on_vals = [p_house_minus_raw[j] for j in on_idxs]
+    if (max(off_vals) - min(off_vals)) >= 30.0 or (
+        max(on_vals) - min(on_vals)
+    ) >= 120.0:
+        return None
+
+    run_end = steady_start
+    while run_end < min(n, steady_start + 36) and not is_off[run_end]:
+        run_end += 1
+    if run_end + 1 < n and is_off[run_end] and is_off[run_end + 1]:
+        post_vals = [p_house_minus_raw[run_end], p_house_minus_raw[run_end + 1]]
+        if (max(post_vals) - min(post_vals)) < 30.0:
+            drift = abs(statistics.median(post_vals) - statistics.median(off_vals))
+            if drift >= 30.0:
+                return None
+
+    est = statistics.median(on_vals) - statistics.median(off_vals)
+    return est if 20.0 <= est <= 350.0 else None
+
+
+def _estimate_stop_flank_bias(
+    i: int,
+    n: int,
+    is_off: Sequence[bool],
+    is_on: Sequence[bool],
+    p_house_minus_raw: Sequence[float],
+) -> float | None:
+    """Estimates bias from a steady nocturnal ON -> clean OFF transition at `i`."""
+    if not (
+        is_on[i - 1] and is_on[i - 2] and (is_off[i] or (i + 1 < n and is_off[i + 1]))
+    ):
+        return None
+
+    off_start = i if is_off[i] else i + 1
+    clean_off_start = (
+        off_start + 1
+        if (
+            off_start + 2 < n
+            and is_off[off_start]
+            and is_off[off_start + 1]
+            and is_off[off_start + 2]
+        )
+        else off_start
+    )
+    off_idxs: list[int] = []
+    for j in range(clean_off_start, min(n, clean_off_start + 4)):
+        if is_off[j]:
+            off_idxs.append(j)
+        else:
+            break
+
+    on_end = i - 1 if i >= 3 and is_on[i - 3] else i
+    on_idxs = [j for j in range(max(0, on_end - 4), on_end) if is_on[j]]
+
+    if len(off_idxs) < 2 or len(on_idxs) < 2:
+        return None
+
+    off_vals = [p_house_minus_raw[j] for j in off_idxs]
+    on_vals = [p_house_minus_raw[j] for j in on_idxs]
+    if (max(off_vals) - min(off_vals)) >= 30.0 or (
+        max(on_vals) - min(on_vals)
+    ) >= 120.0:
+        return None
+
+    est = statistics.median(on_vals) - statistics.median(off_vals)
+    return est if 20.0 <= est <= 350.0 else None
 
 
 def calibrate_p1_power_bias(
@@ -313,169 +465,24 @@ def calibrate_p1_power_bias(
     if n < 4:
         return None
 
-    flags_col = columns.get("flags")
-    p_ac_col = columns.get("p_el_ac_kt_w")
-    is_lts_row, _ = preprocessing.detect_lts_and_missing_prim_rows(columns)
-
-    is_off: list[bool] = [False] * n
-    is_on: list[bool] = [False] * n
-    p_house_minus_raw: list[float] = [math.nan] * n
-
-    for i in range(n):
-        if i < len(is_lts_row) and is_lts_row[i]:
-            continue
-        if ts_col is not None:
-            hr, mn = preprocessing.local_hour_minute(int(ts_col[i]), tz_name)
-            mins = hr * 60 + mn
-            night_ok = 30 <= mins < 360  # 00:30..06:00 local time.
-        else:
-            night_ok = True
-
-        fl = (
-            int(flags_col[i])
-            if flags_col is not None and i < len(flags_col)
-            else 0
-        )
-        if (fl & const.FLAG_GAP_BRIDGED) != 0:
-            continue
-        heater_on = (fl & const.FLAG_INTERNAL_HEATER) != 0
-        defrost_on = (fl & const.FLAG_DEFROST_WP) != 0
-
-        f_i = float(f_comp[i])
-        pr_i = float(p_raw[i])
-        p1_i = float(p_p1[i])
-        ac_i = (
-            float(p_ac_col[i])
-            if p_ac_col is not None
-            and i < len(p_ac_col)
-            and _is_finite(p_ac_col[i])
-            else 0.0
-        )
-
-        if not (
-            night_ok
-            and _is_finite(f_i)
-            and _is_finite(pr_i)
-            and _is_finite(p1_i)
-        ):
-            continue
-        if heater_on or defrost_on:
-            continue
-
-        p_house_minus_raw[i] = (p1_i - ac_i) - pr_i
-        if f_i <= 0.5 and pr_i <= 20.0:
-            is_off[i] = True
-        elif f_i >= 12.0:
-            is_on[i] = True
+    is_off, is_on, p_house_minus_raw = _classify_nocturnal_p1_steps(
+        columns, f_comp, p_raw, p_p1, ts_col, n, tz_name
+    )
 
     flank_estimates: list[float] = []
-
     for i in range(2, n - 1):
-        # 1. Start flank: clean OFF window -> steady ON window.
-        if (
-            is_off[i - 1]
-            and is_off[i - 2]
-            and (is_on[i] or (i + 1 < n and is_on[i + 1]))
-        ):
-            off_idxs = [j for j in range(max(0, i - 4), i) if is_off[j]]
-            on_start = i if is_on[i] else i + 1
-            if (
-                on_start + 2 < n
-                and is_on[on_start]
-                and is_on[on_start + 1]
-                and is_on[on_start + 2]
-            ):
-                steady_start = on_start + 1
-            else:
-                steady_start = on_start
-            on_idxs: list[int] = []
-            for j in range(steady_start, min(n, steady_start + 4)):
-                if is_on[j]:
-                    on_idxs.append(j)
-                else:
-                    break
-
-            if len(off_idxs) >= 2 and len(on_idxs) >= 2:
-                off_vals = [p_house_minus_raw[j] for j in off_idxs]
-                on_vals = [p_house_minus_raw[j] for j in on_idxs]
-                off_flat = (max(off_vals) - min(off_vals)) < 30.0
-                on_flat = (max(on_vals) - min(on_vals)) < 120.0
-
-                post_check_ok = True
-                run_end = steady_start
-                while (
-                    run_end < min(n, steady_start + 36) and not is_off[run_end]
-                ):
-                    run_end += 1
-                if (
-                    run_end + 1 < n
-                    and is_off[run_end]
-                    and is_off[run_end + 1]
-                ):
-                    post_vals = [
-                        p_house_minus_raw[run_end],
-                        p_house_minus_raw[run_end + 1],
-                    ]
-                    if (max(post_vals) - min(post_vals)) < 30.0:
-                        drift = abs(
-                            statistics.median(post_vals)
-                            - statistics.median(off_vals)
-                        )
-                        if drift >= 30.0:
-                            post_check_ok = False
-
-                if off_flat and on_flat and post_check_ok:
-                    est = statistics.median(on_vals) - statistics.median(
-                        off_vals
-                    )
-                    if 20.0 <= est <= 350.0:
-                        flank_estimates.append(est)
-
-        # 2. Stop flank: steady ON window -> clean OFF window.
-        if (
-            is_on[i - 1]
-            and is_on[i - 2]
-            and (is_off[i] or (i + 1 < n and is_off[i + 1]))
-        ):
-            off_start = i if is_off[i] else i + 1
-            if (
-                off_start + 2 < n
-                and is_off[off_start]
-                and is_off[off_start + 1]
-                and is_off[off_start + 2]
-            ):
-                clean_off_start = off_start + 1
-            else:
-                clean_off_start = off_start
-            off_idxs = []
-            for j in range(clean_off_start, min(n, clean_off_start + 4)):
-                if is_off[j]:
-                    off_idxs.append(j)
-                else:
-                    break
-
-            on_end = i - 1 if i >= 3 and is_on[i - 3] else i
-            on_idxs = [j for j in range(max(0, on_end - 4), on_end) if is_on[j]]
-
-            if len(off_idxs) >= 2 and len(on_idxs) >= 2:
-                off_vals = [p_house_minus_raw[j] for j in off_idxs]
-                on_vals = [p_house_minus_raw[j] for j in on_idxs]
-                off_ok = (max(off_vals) - min(off_vals)) < 30.0
-                on_ok = (max(on_vals) - min(on_vals)) < 120.0
-                if off_ok and on_ok:
-                    est = statistics.median(on_vals) - statistics.median(
-                        off_vals
-                    )
-                    if 20.0 <= est <= 350.0:
-                        flank_estimates.append(est)
+        start_est = _estimate_start_flank_bias(i, n, is_off, is_on, p_house_minus_raw)
+        if start_est is not None:
+            flank_estimates.append(start_est)
+        stop_est = _estimate_stop_flank_bias(i, n, is_off, is_on, p_house_minus_raw)
+        if stop_est is not None:
+            flank_estimates.append(stop_est)
 
     if not flank_estimates:
         return None
 
     bnd = priors.COP_PARAM_BOUNDS["delta_p_wp_bias_w"]
-    return max(
-        bnd.lower, min(bnd.upper, float(statistics.median(flank_estimates)))
-    )
+    return max(bnd.lower, min(bnd.upper, float(statistics.median(flank_estimates))))
 
 
 def _optional_float_at(
@@ -524,12 +531,230 @@ def _step_primary_th_w(
     t_out_val = _optional_float_at(columns, "t_wp_out_c", idx)
     t_in_val = _optional_float_at(columns, "t_wp_in_c", idx)
     if v_val is not None and t_out_val is not None and t_in_val is not None:
-        return (
-            priors.WATER_POWER_FACTOR_W_PER_LMIN_K
-            * v_val
-            * (t_out_val - t_in_val)
-        )
+        return priors.WATER_POWER_FACTOR_W_PER_LMIN_K * v_val * (t_out_val - t_in_val)
     return 0.0
+
+
+def _step_flag(flags_col: Sequence[float | int] | None, idx: int) -> int:
+    """Returns integer flag bitmask at `idx` or `0` when absent."""
+    return int(flags_col[idx]) if flags_col is not None and idx < len(flags_col) else 0
+
+
+def _is_cop_step_excluded(
+    idx: int,
+    fl: int,
+    is_lts_row: Sequence[bool],
+    missing_prim_th: Sequence[bool],
+) -> bool:
+    """Returns True when step `idx` cannot participate in COP run extraction."""
+    return (
+        (idx < len(is_lts_row) and is_lts_row[idx])
+        or (idx < len(missing_prim_th) and missing_prim_th[idx])
+        or (fl & const.FLAG_GAP_BRIDGED) != 0
+    )
+
+
+def _scan_cv_run_end(
+    start_i: int,
+    n: int,
+    f_comp: Sequence[float | int],
+    flags_col: Sequence[float | int] | None,
+    is_lts_row: Sequence[bool],
+    missing_prim_th: Sequence[bool],
+) -> int:
+    """Finds exclusive end index of a continuous space-heating run from `start_i`."""
+    end_i = start_i + 1
+    while end_i < n:
+        fl_e = _step_flag(flags_col, end_i)
+        if _is_cop_step_excluded(end_i, fl_e, is_lts_row, missing_prim_th):
+            break
+        if (fl_e & (const.FLAG_DHW_TANK | const.FLAG_FLOOR_COOL)) != 0:
+            break
+        f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
+        if f_e > 5.0 or (fl_e & const.FLAG_DEFROST_WP) != 0:
+            end_i += 1
+        else:
+            break
+    return end_i
+
+
+def _summarize_cv_run(
+    columns: Mapping[str, Sequence[float | int]],
+    start_i: int,
+    end_i: int,
+    f_comp: Sequence[float | int],
+    p_raw: Sequence[float | int],
+    ts_col: Sequence[float | int] | None,
+    flags_col: Sequence[float | int] | None,
+    t_sup_key: str,
+    bias_ref_params: contracts.CopParameters,
+    dt_h: float,
+    lat_deg: float,
+    lon_deg: float,
+) -> _CvRunSample | None:
+    """Aggregates a steady CV run `[start_i, end_i)` into a `_CvRunSample`."""
+    if end_i - start_i < MIN_CV_RUN_STEPS:
+        return None
+    e_th_wh = 0.0
+    e_el_wh = 0.0
+    t_outs: list[float] = []
+    t_sups: list[float] = []
+    rhs: list[float] = []
+    for k in range(start_i + 3, end_i):
+        ts_k = int(ts_col[k]) if ts_col is not None else k * const.DT_STEP_S
+        fl_k = _step_flag(flags_col, k)
+        p_th = _step_primary_th_w(columns, k)
+        p_el = corrected_wp_electrical_power_w(
+            bias_ref_params,
+            float(p_raw[k]),
+            float(f_comp[k]),
+            internal_heater_on=(fl_k & const.FLAG_INTERNAL_HEATER) != 0,
+        )
+        e_th_wh += p_th * dt_h
+        e_el_wh += p_el * dt_h
+        t_outs.append(
+            _step_outdoor_temp(columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg)
+        )
+        if (fl_k & const.FLAG_DEFROST_WP) == 0:
+            sup_k = _optional_float_at(columns, t_sup_key, k)
+            if sup_k is not None:
+                t_sups.append(sup_k)
+        rh_k = _optional_float_at(columns, "rh_out_pct", k)
+        rhs.append(rh_k if rh_k is not None else 80.0)
+
+    if not (e_el_wh > 80.0 and e_th_wh > 80.0 and t_outs):
+        return None
+    cop_obs = e_th_wh / e_el_wh
+    if not (1.0 <= cop_obs <= 9.0):
+        return None
+    ts_end = (
+        int(ts_col[end_i - 1]) if ts_col is not None else (end_i - 1) * const.DT_STEP_S
+    )
+    t_sup_mean = (sum(t_sups) / len(t_sups)) if t_sups else 28.0
+    return (
+        ts_end,
+        sum(t_outs) / len(t_outs),
+        t_sup_mean,
+        sum(rhs) / len(rhs),
+        cop_obs,
+    )
+
+
+def _scan_dhw_run_end(
+    start_i: int,
+    n: int,
+    f_comp: Sequence[float | int],
+    flags_col: Sequence[float | int] | None,
+    is_lts_row: Sequence[bool],
+    missing_prim_th: Sequence[bool],
+) -> int:
+    """Finds exclusive end index of a continuous DHW run from `start_i`."""
+    end_i = start_i + 1
+    while end_i < n:
+        fl_e = _step_flag(flags_col, end_i)
+        if _is_cop_step_excluded(end_i, fl_e, is_lts_row, missing_prim_th):
+            break
+        if (fl_e & const.FLAG_DHW_TANK) == 0:
+            break
+        f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
+        if (
+            f_e > 5.0
+            or (fl_e & (const.FLAG_DEFROST_WP | const.FLAG_INTERNAL_HEATER)) != 0
+        ):
+            end_i += 1
+        else:
+            break
+    return end_i
+
+
+def _summarize_dhw_run(
+    columns: Mapping[str, Sequence[float | int]],
+    start_i: int,
+    end_i: int,
+    f_comp: Sequence[float | int],
+    p_raw: Sequence[float | int],
+    ts_col: Sequence[float | int] | None,
+    flags_col: Sequence[float | int] | None,
+    t_sup_key: str,
+    bias_ref_params: contracts.CopParameters,
+    dt_h: float,
+    lat_deg: float,
+    lon_deg: float,
+) -> _DhwRunSample | None:
+    """Aggregates compressor-only DHW steps (`<= 50.5 °C`) into `_DhwRunSample`."""
+    comp_steps: list[int] = []
+    dhw_temps: list[float] = []
+    for k in range(start_i, end_i):
+        fl_k = _step_flag(flags_col, k)
+        if (fl_k & const.FLAG_INTERNAL_HEATER) != 0:
+            continue
+        f_k = float(f_comp[k]) if _is_finite(f_comp[k]) else 0.0
+        if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
+            continue
+
+        t_top = _optional_float_at(columns, "t_dhw_top_c", k)
+        t_bot = _optional_float_at(columns, "t_dhw_bot_c", k)
+        sup_k = _optional_float_at(columns, t_sup_key, k)
+        if t_top is not None:
+            t_tank = 0.5 * (t_top + t_bot) if t_bot is not None else t_top
+        elif sup_k is not None:
+            t_tank = sup_k - 8.5
+        else:
+            t_tank = 45.0
+
+        if t_tank <= DHW_FIT_MAX_TEMP_C:
+            comp_steps.append(k)
+            dhw_temps.append(t_tank)
+
+    if len(comp_steps) >= 4:
+        comp_steps = comp_steps[1:]
+        dhw_temps = dhw_temps[1:]
+
+    if len(comp_steps) < 2:
+        return None
+
+    e_th_wh = 0.0
+    e_el_wh = 0.0
+    t_outs_d: list[float] = []
+    rhs_d: list[float] = []
+    for k in comp_steps:
+        ts_k = int(ts_col[k]) if ts_col is not None else k * const.DT_STEP_S
+        e_th_wh += _step_primary_th_w(columns, k) * dt_h
+        e_el_wh += (
+            corrected_wp_electrical_power_w(
+                bias_ref_params,
+                float(p_raw[k]),
+                float(f_comp[k]),
+                internal_heater_on=False,
+            )
+            * dt_h
+        )
+        t_outs_d.append(
+            _step_outdoor_temp(columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg)
+        )
+        rh_k = _optional_float_at(columns, "rh_out_pct", k)
+        rhs_d.append(rh_k if rh_k is not None else 80.0)
+
+    if not (e_el_wh > 50.0 and e_th_wh > 50.0):
+        return None
+    cop_obs = e_th_wh / e_el_wh
+    if not (1.0 <= cop_obs <= 6.5):
+        return None
+    ts_end = (
+        int(ts_col[comp_steps[-1]])
+        if ts_col is not None
+        else comp_steps[-1] * const.DT_STEP_S
+    )
+    t_s = dhw_temps[0]
+    t_e = max(t_s + 1.0, min(DHW_FIT_MAX_TEMP_C, dhw_temps[-1]))
+    return (
+        ts_end,
+        sum(t_outs_d) / len(t_outs_d),
+        t_s,
+        t_e,
+        sum(rhs_d) / len(rhs_d),
+        cop_obs,
+    )
 
 
 def _extract_cop_runs(
@@ -547,9 +772,7 @@ def _extract_cop_runs(
         n = min(n, len(ts_col))
     flags_col = columns.get("flags")
     t_sup_key = (
-        "t_wp_out_c"
-        if columns.get("t_wp_out_c") is not None
-        else "t_buf_top_end_c"
+        "t_wp_out_c" if columns.get("t_wp_out_c") is not None else "t_buf_top_end_c"
     )
     is_lts_row, missing_prim_th = preprocessing.detect_lts_and_missing_prim_rows(
         columns
@@ -557,20 +780,11 @@ def _extract_cop_runs(
 
     cv_runs: list[_CvRunSample] = []
     dhw_runs: list[_DhwRunSample] = []
-
     dt_h = const.DT_STEP_S / 3600.0
     idx = 0
     while idx < n:
-        fl = (
-            int(flags_col[idx])
-            if flags_col is not None and idx < len(flags_col)
-            else 0
-        )
-        if (
-            (idx < len(is_lts_row) and is_lts_row[idx])
-            or (idx < len(missing_prim_th) and missing_prim_th[idx])
-            or (fl & const.FLAG_GAP_BRIDGED) != 0
-        ):
+        fl = _step_flag(flags_col, idx)
+        if _is_cop_step_excluded(idx, fl, is_lts_row, missing_prim_th):
             idx += 1
             continue
         is_dhw = (fl & const.FLAG_DHW_TANK) != 0
@@ -579,204 +793,48 @@ def _extract_cop_runs(
         f_val = float(f_comp[idx]) if _is_finite(f_comp[idx]) else 0.0
 
         if not is_dhw and not is_cool and f_val > 5.0:
-            start_i = idx
-            end_i = idx + 1
-            while end_i < n:
-                fl_e = (
-                    int(flags_col[end_i])
-                    if flags_col is not None and end_i < len(flags_col)
-                    else 0
-                )
-                if (
-                    (end_i < len(is_lts_row) and is_lts_row[end_i])
-                    or (end_i < len(missing_prim_th) and missing_prim_th[end_i])
-                    or (fl_e & const.FLAG_GAP_BRIDGED) != 0
-                ):
-                    break
-                if (fl_e & const.FLAG_DHW_TANK) != 0 or (
-                    fl_e & const.FLAG_FLOOR_COOL
-                ) != 0:
-                    break
-                f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
-                if f_e > 5.0 or (fl_e & const.FLAG_DEFROST_WP) != 0:
-                    end_i += 1
-                else:
-                    break
-
-            if end_i - start_i >= MIN_CV_RUN_STEPS:
-                e_th_wh = 0.0
-                e_el_wh = 0.0
-                t_outs: list[float] = []
-                t_sups: list[float] = []
-                rhs: list[float] = []
-                for k in range(start_i + 3, end_i):
-                    ts_k = (
-                        int(ts_col[k])
-                        if ts_col is not None
-                        else k * const.DT_STEP_S
-                    )
-                    fl_k = (
-                        int(flags_col[k])
-                        if flags_col is not None and k < len(flags_col)
-                        else 0
-                    )
-                    p_th = _step_primary_th_w(columns, k)
-                    p_el = corrected_wp_electrical_power_w(
-                        bias_ref_params,
-                        float(p_raw[k]),
-                        float(f_comp[k]),
-                        internal_heater_on=(fl_k & const.FLAG_INTERNAL_HEATER)
-                        != 0,
-                    )
-                    e_th_wh += p_th * dt_h
-                    e_el_wh += p_el * dt_h
-                    t_outs.append(
-                        _step_outdoor_temp(
-                            columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg
-                        )
-                    )
-                    if (fl_k & const.FLAG_DEFROST_WP) == 0:
-                        sup_k = _optional_float_at(columns, t_sup_key, k)
-                        if sup_k is not None:
-                            t_sups.append(sup_k)
-                    rh_k = _optional_float_at(columns, "rh_out_pct", k)
-                    rhs.append(rh_k if rh_k is not None else 80.0)
-
-                if e_el_wh > 80.0 and e_th_wh > 80.0 and t_outs:
-                    cop_obs = e_th_wh / e_el_wh
-                    if 1.0 <= cop_obs <= 9.0:
-                        ts_end = (
-                            int(ts_col[end_i - 1])
-                            if ts_col is not None
-                            else (end_i - 1) * const.DT_STEP_S
-                        )
-                        t_sup_mean = (
-                            (sum(t_sups) / len(t_sups)) if t_sups else 28.0
-                        )
-                        cv_runs.append(
-                            (
-                                ts_end,
-                                sum(t_outs) / len(t_outs),
-                                t_sup_mean,
-                                sum(rhs) / len(rhs),
-                                cop_obs,
-                            )
-                        )
+            end_i = _scan_cv_run_end(
+                idx, n, f_comp, flags_col, is_lts_row, missing_prim_th
+            )
+            cv_sample = _summarize_cv_run(
+                columns,
+                idx,
+                end_i,
+                f_comp,
+                p_raw,
+                ts_col,
+                flags_col,
+                t_sup_key,
+                bias_ref_params,
+                dt_h,
+                lat_deg,
+                lon_deg,
+            )
+            if cv_sample is not None:
+                cv_runs.append(cv_sample)
             idx = end_i
             continue
 
         if is_dhw and (f_val > 5.0 or is_defrost):
-            start_i = idx
-            end_i = idx + 1
-            while end_i < n:
-                fl_e = (
-                    int(flags_col[end_i])
-                    if flags_col is not None and end_i < len(flags_col)
-                    else 0
-                )
-                if (
-                    (end_i < len(is_lts_row) and is_lts_row[end_i])
-                    or (end_i < len(missing_prim_th) and missing_prim_th[end_i])
-                    or (fl_e & const.FLAG_GAP_BRIDGED) != 0
-                ):
-                    break
-                if (fl_e & const.FLAG_DHW_TANK) == 0:
-                    break
-                f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
-                if (
-                    f_e > 5.0
-                    or (fl_e & const.FLAG_DEFROST_WP) != 0
-                    or (fl_e & const.FLAG_INTERNAL_HEATER) != 0
-                ):
-                    end_i += 1
-                else:
-                    break
-
-            comp_steps: list[int] = []
-            dhw_temps: list[float] = []
-            for k in range(start_i, end_i):
-                fl_k = (
-                    int(flags_col[k])
-                    if flags_col is not None and k < len(flags_col)
-                    else 0
-                )
-                if (fl_k & const.FLAG_INTERNAL_HEATER) != 0:
-                    continue
-                f_k = float(f_comp[k]) if _is_finite(f_comp[k]) else 0.0
-                if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
-                    continue
-
-                t_top = _optional_float_at(columns, "t_dhw_top_c", k)
-                t_bot = _optional_float_at(columns, "t_dhw_bot_c", k)
-                sup_k = _optional_float_at(columns, t_sup_key, k)
-                if t_top is not None:
-                    t_tank = (
-                        0.5 * (t_top + t_bot) if t_bot is not None else t_top
-                    )
-                elif sup_k is not None:
-                    t_tank = sup_k - 8.5
-                else:
-                    t_tank = 45.0
-
-                if t_tank <= DHW_FIT_MAX_TEMP_C:
-                    comp_steps.append(k)
-                    dhw_temps.append(t_tank)
-
-            if len(comp_steps) >= 4:
-                comp_steps = comp_steps[1:]
-                dhw_temps = dhw_temps[1:]
-
-            if len(comp_steps) >= 2:
-                e_th_wh = 0.0
-                e_el_wh = 0.0
-                t_outs_d: list[float] = []
-                rhs_d: list[float] = []
-                for k in comp_steps:
-                    ts_k = (
-                        int(ts_col[k])
-                        if ts_col is not None
-                        else k * const.DT_STEP_S
-                    )
-                    e_th_wh += _step_primary_th_w(columns, k) * dt_h
-                    e_el_wh += (
-                        corrected_wp_electrical_power_w(
-                            bias_ref_params,
-                            float(p_raw[k]),
-                            float(f_comp[k]),
-                            False,
-                        )
-                        * dt_h
-                    )
-                    t_outs_d.append(
-                        _step_outdoor_temp(
-                            columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg
-                        )
-                    )
-                    rh_k = _optional_float_at(columns, "rh_out_pct", k)
-                    rhs_d.append(rh_k if rh_k is not None else 80.0)
-
-                if e_el_wh > 50.0 and e_th_wh > 50.0:
-                    cop_obs = e_th_wh / e_el_wh
-                    if 1.0 <= cop_obs <= 6.5:
-                        ts_end = (
-                            int(ts_col[comp_steps[-1]])
-                            if ts_col is not None
-                            else comp_steps[-1] * const.DT_STEP_S
-                        )
-                        t_s = dhw_temps[0]
-                        t_e = max(
-                            t_s + 1.0, min(DHW_FIT_MAX_TEMP_C, dhw_temps[-1])
-                        )
-                        dhw_runs.append(
-                            (
-                                ts_end,
-                                sum(t_outs_d) / len(t_outs_d),
-                                t_s,
-                                t_e,
-                                sum(rhs_d) / len(rhs_d),
-                                cop_obs,
-                            )
-                        )
+            end_i = _scan_dhw_run_end(
+                idx, n, f_comp, flags_col, is_lts_row, missing_prim_th
+            )
+            dhw_sample = _summarize_dhw_run(
+                columns,
+                idx,
+                end_i,
+                f_comp,
+                p_raw,
+                ts_col,
+                flags_col,
+                t_sup_key,
+                bias_ref_params,
+                dt_h,
+                lat_deg,
+                lon_deg,
+            )
+            if dhw_sample is not None:
+                dhw_runs.append(dhw_sample)
             idx = end_i
             continue
 
@@ -876,9 +934,7 @@ def _fit_dhw_carnot_huber(
         f_d = 0.0
         for _, t_out_r, t_s_r, t_e_r, rh_r, y_obs in dhw_runs:
             t_evap_c = t_out_r - 4.0
-            t_cond_mean_c = (
-                0.5 * (t_s_r + min(t_e_r, DHW_COMP_MAX_TEMP_C)) + 8.5
-            )
+            t_cond_mean_c = 0.5 * (t_s_r + min(t_e_r, DHW_COMP_MAX_TEMP_C)) + 8.5
             lift_k = max(14.0, t_cond_mean_c - t_evap_c)
             c_carnot = ((t_evap_c + 273.15) + lift_k) / lift_k
             frost_m = 1.0 - beta_def * frost_penalty_factor(t_out_r, rh_r)
@@ -894,9 +950,7 @@ def _fit_dhw_carnot_huber(
         fisher_dhw = f_d
         if h_d <= 1e-15:
             break
-        eta_next = max(
-            bnd_dhw.lower, min(bnd_dhw.upper, eta_dhw - g_d / h_d)
-        )
+        eta_next = max(bnd_dhw.lower, min(bnd_dhw.upper, eta_dhw - g_d / h_d))
         if abs(eta_next - eta_dhw) < 1e-7:
             eta_dhw = eta_next
             break
@@ -1096,24 +1150,15 @@ def fit_cop_parameters(
     for ts_e, t_out_r, t_s_r, t_e_r, rh_r, y_obs in eval_dhw_runs:
         if ts_e >= cutoff_14d:
             sq_err_fit.append(
-                (
-                    predict_cop_dhw(fitted, t_out_r, t_s_r, t_e_r, rh_r)
-                    - y_obs
-                )
-                ** 2
+                (predict_cop_dhw(fitted, t_out_r, t_s_r, t_e_r, rh_r) - y_obs) ** 2
             )
             sq_err_prior.append(
-                (predict_cop_dhw(day1, t_out_r, t_s_r, t_e_r, rh_r) - y_obs)
-                ** 2
+                (predict_cop_dhw(day1, t_out_r, t_s_r, t_e_r, rh_r) - y_obs) ** 2
             )
 
-    rmse_cop_14d = (
-        math.sqrt(sum(sq_err_fit) / len(sq_err_fit)) if sq_err_fit else None
-    )
+    rmse_cop_14d = math.sqrt(sum(sq_err_fit) / len(sq_err_fit)) if sq_err_fit else None
     prior_rmse_cop_14d = (
-        math.sqrt(sum(sq_err_prior) / len(sq_err_prior))
-        if sq_err_prior
-        else None
+        math.sqrt(sum(sq_err_prior) / len(sq_err_prior)) if sq_err_prior else None
     )
 
     diagnostics: dict[str, Any] = {
@@ -1123,8 +1168,7 @@ def fit_cop_parameters(
         "n_dhw_runs": len(dhw_runs),
         "p1_bias_calibrated_w": p1_bias_meas,
         "posterior_std": {
-            k: 1.0 / math.sqrt(max(1e-12, v))
-            for k, v in new_memory.precision.items()
+            k: 1.0 / math.sqrt(max(1e-12, v)) for k, v in new_memory.precision.items()
         },
     }
     return fitted, new_memory, diagnostics

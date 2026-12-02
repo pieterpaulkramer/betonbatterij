@@ -23,19 +23,21 @@ conductances in W/K, apertures in m², powers in W, time in s.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import math
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import kalman_tape
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
+from custom_components.betonbatterij.domain import (
+    contracts,
+    evaluation,
+    hydraulics,
+    kalman_tape,
+    preprocessing,
+    priors,
+    solar_weather,
+)
 
 # Seasonal memory & calibration constants
 MEMORY_WEEKLY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
@@ -56,12 +58,8 @@ def _hist_matches_buffer_offsets(
     """Returns True if `hist` matches `buffer_offsets` within `1e-9 °C`."""
     if hist is None:
         return False
-    top_h = float(
-        getattr(hist, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C)
-    )
-    bot_h = float(
-        getattr(hist, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C)
-    )
+    top_h = float(getattr(hist, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C))
+    bot_h = float(getattr(hist, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C))
     return (
         abs(top_h - buffer_offsets.buf_top_offset_c) <= 1e-9
         and abs(bot_h - buffer_offsets.buf_bot_offset_c) <= 1e-9
@@ -110,10 +108,7 @@ def _solve_linear_system(
     n = len(rhs)
     if n == 0:
         return []
-    aug = [
-        [float(mat[i][j]) for j in range(n)] + [float(rhs[i])]
-        for i in range(n)
-    ]
+    aug = [[float(mat[i][j]) for j in range(n)] + [float(rhs[i])] for i in range(n)]
 
     for col in range(n):
         pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
@@ -148,9 +143,7 @@ def _invert_spd_matrix(mat: Sequence[Sequence[float]]) -> list[list[float]]:
     for j in range(n):
         e_j = [1.0 if i == j else 0.0 for i in range(n)]
         cols.append(_solve_linear_system(mat, e_j))
-    return [
-        [0.5 * (cols[j][i] + cols[i][j]) for j in range(n)] for i in range(n)
-    ]
+    return [[0.5 * (cols[j][i] + cols[i][j]) for j in range(n)] for i in range(n)]
 
 
 def _solve_box_kkt_step(
@@ -164,9 +157,9 @@ def _solve_box_kkt_step(
     p = len(theta)
     fixed: dict[int, float] = {}
     for j in range(p):
-        if theta[j] <= lower[j] + 1e-11 and grad[j] > 0.0:
-            fixed[j] = 0.0
-        elif theta[j] >= upper[j] - 1e-11 and grad[j] < 0.0:
+        if (theta[j] <= lower[j] + 1e-11 and grad[j] > 0.0) or (
+            theta[j] >= upper[j] - 1e-11 and grad[j] < 0.0
+        ):
             fixed[j] = 0.0
 
     delta = [0.0] * p
@@ -175,12 +168,9 @@ def _solve_box_kkt_step(
         if not free:
             break
         m = len(free)
-        sub_h = [
-            [h_damped[free[a]][free[b]] for b in range(m)] for a in range(m)
-        ]
+        sub_h = [[h_damped[free[a]][free[b]] for b in range(m)] for a in range(m)]
         sub_rhs = [
-            -grad[free[a]]
-            - sum(h_damped[free[a]][c] * dc for c, dc in fixed.items())
+            -grad[free[a]] - sum(h_damped[free[a]][c] * dc for c, dc in fixed.items())
             for a in range(m)
         ]
         sub_sol = _solve_linear_system(sub_h, sub_rhs)
@@ -211,16 +201,13 @@ def _solve_box_kkt_step(
 
         fixed[worst_j] = clamped_val
         for a, j in enumerate(free):
-            delta[j] = (
-                min(upper[j], max(lower[j], theta[j] + sub_sol[a])) - theta[j]
-            )
+            delta[j] = min(upper[j], max(lower[j], theta[j] + sub_sol[a])) - theta[j]
 
     for c, dc in fixed.items():
         delta[c] = dc
 
     return [
-        min(upper[j], max(lower[j], theta[j] + delta[j])) - theta[j]
-        for j in range(p)
+        min(upper[j], max(lower[j], theta[j] + delta[j])) - theta[j] for j in range(p)
     ]
 
 
@@ -243,6 +230,105 @@ def _huber_map_cost(
         diff = th_j - float(prior_mean[j])
         total += 0.5 * float(prior_prec_diag[j]) * diff * diff
     return total
+
+
+def _compute_fd_jacobian_and_normal(
+    residual_fn: Callable[[Sequence[float]], Sequence[float]],
+    theta: Sequence[float],
+    r: Sequence[float],
+    weights: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    spans: Sequence[float],
+    prior_mean: Sequence[float],
+    prior_prec_diag: Sequence[float],
+) -> tuple[list[list[float]], list[float], int]:
+    """Computes forward-FD Jacobian normal matrix `J^T W J` and MAP gradient."""
+    p = len(theta)
+    m = len(r)
+    jac_cols: list[list[float]] = []
+    n_fev_delta = 0
+    for j in range(p):
+        hj = max(1e-6, 1e-4 * spans[j])
+        ub_j = float(upper[j])
+        lb_j = float(lower[j])
+        tj = theta[j] + hj if theta[j] + hj <= ub_j else max(lb_j, theta[j] - hj)
+        denom = tj - theta[j]
+        if abs(denom) <= 1e-12:
+            jac_cols.append([0.0] * m)
+            continue
+        th_p = list(theta)
+        th_p[j] = tj
+        rp = residual_fn(th_p)
+        n_fev_delta += 1
+        inv_denom = 1.0 / denom
+        jac_cols.append([(float(rp[i]) - r[i]) * inv_denom for i in range(m)])
+
+    jt_w_j = [[0.0] * p for _ in range(p)]
+    grad = [0.0] * p
+    for j in range(p):
+        cj = jac_cols[j]
+        g_data = 0.0
+        for i in range(m):
+            g_data += weights[i] * cj[i] * r[i]
+        grad[j] = g_data + float(prior_prec_diag[j]) * (theta[j] - float(prior_mean[j]))
+        for k in range(j, p):
+            ck = jac_cols[k]
+            s_jk = 0.0
+            for i in range(m):
+                s_jk += weights[i] * cj[i] * ck[i]
+            jt_w_j[j][k] = s_jk
+            jt_w_j[k][j] = s_jk
+    return jt_w_j, grad, n_fev_delta
+
+
+def _compute_solver_posterior_diagnostics(
+    r: Sequence[float],
+    jt_w_j: Sequence[Sequence[float]],
+    prior_prec_diag: Sequence[float],
+) -> tuple[
+    list[float],
+    list[float],
+    list[list[float]],
+    list[list[float]],
+    list[tuple[int, int, float]],
+]:
+    """Computes Fisher diagonal, posterior std/cov, correlations, and collinearity."""
+    p = len(prior_prec_diag)
+    m = len(r)
+    if m > p:
+        abs_r = sorted(abs(rv) for rv in r)
+        mid = m // 2
+        med_abs = abs_r[mid] if (m % 2 == 1) else 0.5 * (abs_r[mid - 1] + abs_r[mid])
+        sigma_mad = min(4.0, max(0.5, 1.4826 * med_abs))
+    else:
+        sigma_mad = 1.0
+    inv_var = 1.0 / (sigma_mad * sigma_mad)
+
+    fisher_diag = [jt_w_j[j][j] * inv_var for j in range(p)]
+    post_prec = [
+        [
+            jt_w_j[j][k] * inv_var
+            + (max(1e-12, float(prior_prec_diag[j])) if j == k else 0.0)
+            for k in range(p)
+        ]
+        for j in range(p)
+    ]
+    post_cov = _invert_spd_matrix(post_prec)
+    post_std = [math.sqrt(max(1e-16, post_cov[j][j])) for j in range(p)]
+
+    corr_mat = [[0.0] * p for _ in range(p)]
+    collinear: list[tuple[int, int, float]] = []
+    for j in range(p):
+        corr_mat[j][j] = 1.0
+        for k in range(j + 1, p):
+            rho = post_cov[j][k] / (post_std[j] * post_std[k])
+            rho = min(1.0, max(-1.0, rho))
+            corr_mat[j][k] = rho
+            corr_mat[k][j] = rho
+            if abs(rho) > 0.90:
+                collinear.append((j, k, rho))
+    return fisher_diag, post_std, post_cov, corr_mat, collinear
 
 
 def solve_b2_box_huber_lm(
@@ -276,14 +362,12 @@ def solve_b2_box_huber_lm(
     """
     p = len(theta0)
     theta = [
-        min(float(upper[j]), max(float(lower[j]), float(theta0[j])))
-        for j in range(p)
+        min(float(upper[j]), max(float(lower[j]), float(theta0[j]))) for j in range(p)
     ]
     spans = [max(1e-6, float(upper[j]) - float(lower[j])) for j in range(p)]
 
     r = [float(v) for v in residual_fn(theta)]
     n_fev = 1
-    m = len(r)
     cost = _huber_map_cost(theta, r, prior_mean, prior_prec_diag, huber_delta)
 
     lam = 1e-2
@@ -295,52 +379,21 @@ def solve_b2_box_huber_lm(
     for it in range(1, max_iter + 1):
         n_iter = it
         weights = [
-            1.0 if abs(rv) <= huber_delta else (huber_delta / abs(rv))
-            for rv in r
+            1.0 if abs(rv) <= huber_delta else (huber_delta / abs(rv)) for rv in r
         ]
 
-        # Forward finite-difference Jacobian J (m x p) with backward fallback
-        jac_cols: list[list[float]] = []
-        for j in range(p):
-            hj = max(1e-6, 1e-4 * spans[j])
-            ub_j = float(upper[j])
-            lb_j = float(lower[j])
-            if theta[j] + hj <= ub_j:
-                tj = theta[j] + hj
-            else:
-                tj = max(lb_j, theta[j] - hj)
-            denom = tj - theta[j]
-            if abs(denom) <= 1e-12:
-                jac_cols.append([0.0] * m)
-                continue
-            th_p = list(theta)
-            th_p[j] = tj
-            rp = residual_fn(th_p)
-            n_fev += 1
-            inv_denom = 1.0 / denom
-            jac_cols.append(
-                [(float(rp[i]) - r[i]) * inv_denom for i in range(m)]
-            )
-
-        # Normal matrix J^T W J and MAP gradient
-        jt_w_j = [[0.0] * p for _ in range(p)]
-        grad = [0.0] * p
-        for j in range(p):
-            cj = jac_cols[j]
-            g_data = 0.0
-            for i in range(m):
-                wi_cj = weights[i] * cj[i]
-                g_data += wi_cj * r[i]
-            grad[j] = g_data + float(prior_prec_diag[j]) * (
-                theta[j] - float(prior_mean[j])
-            )
-            for k in range(j, p):
-                ck = jac_cols[k]
-                s_jk = 0.0
-                for i in range(m):
-                    s_jk += weights[i] * cj[i] * ck[i]
-                jt_w_j[j][k] = s_jk
-                jt_w_j[k][j] = s_jk
+        jt_w_j, grad, n_fev_delta = _compute_fd_jacobian_and_normal(
+            residual_fn,
+            theta,
+            r,
+            weights,
+            lower,
+            upper,
+            spans,
+            prior_mean,
+            prior_prec_diag,
+        )
+        n_fev += n_fev_delta
 
         # Check projected KKT gradient norm
         proj_grad = 0.0
@@ -423,43 +476,9 @@ def solve_b2_box_huber_lm(
                 msg = "Stalled on damping increase"
             break
 
-    # Posterior Fisher covariance & correlation matrix at final theta
-    if m > p:
-        abs_r = sorted(abs(rv) for rv in r)
-        mid = m // 2
-        med_abs = (
-            abs_r[mid]
-            if (m % 2 == 1)
-            else 0.5 * (abs_r[mid - 1] + abs_r[mid])
-        )
-        sigma_mad = min(4.0, max(0.5, 1.4826 * med_abs))
-    else:
-        sigma_mad = 1.0
-    inv_var = 1.0 / (sigma_mad * sigma_mad)
-
-    fisher_diag = [jt_w_j[j][j] * inv_var for j in range(p)]
-    post_prec = [
-        [
-            jt_w_j[j][k] * inv_var
-            + (max(1e-12, float(prior_prec_diag[j])) if j == k else 0.0)
-            for k in range(p)
-        ]
-        for j in range(p)
-    ]
-    post_cov = _invert_spd_matrix(post_prec)
-    post_std = [math.sqrt(max(1e-16, post_cov[j][j])) for j in range(p)]
-
-    corr_mat = [[0.0] * p for _ in range(p)]
-    collinear: list[tuple[int, int, float]] = []
-    for j in range(p):
-        corr_mat[j][j] = 1.0
-        for k in range(j + 1, p):
-            rho = post_cov[j][k] / (post_std[j] * post_std[k])
-            rho = min(1.0, max(-1.0, rho))
-            corr_mat[j][k] = rho
-            corr_mat[k][j] = rho
-            if abs(rho) > 0.90:
-                collinear.append((j, k, rho))
+    fisher_diag, post_std, post_cov, corr_mat, collinear = (
+        _compute_solver_posterior_diagnostics(r, jt_w_j, prior_prec_diag)
+    )
 
     return SolverResult(
         theta=theta,
@@ -525,9 +544,7 @@ def update_posterior_memory(
     Returns:
         Tuple `(new_mean, new_precision, updated_memory)`.
     """
-    aged_mean, aged_prec = compute_aged_prior(
-        old_memory, bounds, MEMORY_WEEKLY_GAMMA
-    )
+    aged_mean, aged_prec = compute_aged_prior(old_memory, bounds, MEMORY_WEEKLY_GAMMA)
     new_mean: dict[str, float] = {}
     new_prec: dict[str, float] = {}
 
@@ -549,9 +566,7 @@ def update_posterior_memory(
             val = float(fitted_mean.get(name, aged_mean[name]))
             new_mean[name] = min(b.upper, max(b.lower, val))
             # Envelope precision so repeated manual fits never explode
-            new_prec[name] = min(
-                100.0 * tau_0, max(aged_prec[name], tau_0 + info_j)
-            )
+            new_prec[name] = min(100.0 * tau_0, max(aged_prec[name], tau_0 + info_j))
 
     mem = contracts.ParameterPosteriorMemory(
         mean=dict(new_mean), precision=dict(new_prec)
@@ -612,9 +627,7 @@ def _build_step_hard_mask(
     """Returns per-step exclusion mask (`True` = dropout/cooling/defrost)."""
     n = hist.n_rows
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
-    open_win_flag = (
-        const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
-    )
+    open_win_flag = const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
     t_meas = hist.t_air_wk_c if zone == "wk" else hist.t_air_kt_c
     i_sol = hist.i_sol_wk_wm2 if zone == "wk" else hist.i_sol_kt_wm2
 
@@ -657,65 +670,18 @@ def _build_step_hard_mask(
     return masked
 
 
-def extract_clean_regime_windows(
-    hist: preprocessing.PreprocessedHistory,
-    zone: contracts.ZoneId,
-    d_init: Sequence[float],
-    min_k0: int = 144,
-    max_per_regime: int = 24,
-) -> list[TrainingWindow]:
-    """Extracts clean high-excitation windows for `night`, `heat`, `solar`, `ac`.
-
-    Args:
-        hist: Preprocessed telemetry slice.
-        zone: Zone identifier (`"wk"` or `"kt"`).
-        d_init: Reconstructed disturbance sequence `d_est_w` [W] used to guard
-            against starting rollouts during active unmodeled disturbances.
-        min_k0: Minimum Kalman spin-up index before the first candidate `k0`.
-        max_per_regime: Maximum non-overlapping windows retained per regime.
-
-    Returns:
-        List of non-overlapping `TrainingWindow` instances across all regimes.
-    """
-    n = hist.n_rows
-    if n <= min_k0 + 24:
-        return []
-
-    masked = _build_step_hard_mask(hist, zone)
-    t_meas = hist.t_air_wk_c if zone == "wk" else hist.t_air_kt_c
-    i_sol = hist.i_sol_wk_wm2 if zone == "wk" else hist.i_sol_kt_wm2
-    q_fh = hist.q_fh_wk_hyd_w if zone == "wk" else hist.q_fh_kt_hyd_w
-
-    is_lts = (
-        hist.is_lts_row if len(hist.is_lts_row) == n else [False] * n
-    )
-    missing_prim = (
-        hist.missing_prim_th if len(hist.missing_prim_th) == n else [False] * n
-    )
-    lts_or_missing = [is_lts[m] or missing_prim[m] for m in range(n)]
-    has_p_wp_raw = len(hist.p_wp_raw_el_w) == n
-    active_off_ok = [
-        hist.f_comp_hz[m] <= 0.5
-        and (hist.p_wp_raw_el_w[m] <= 50.0 if has_p_wp_raw else True)
-        and hist.p_prim_th_w[m] <= 50.0
-        and hist.p_el_ac_kt_w[m] <= 40.0
-        for m in range(n)
-    ]
-
-    candidates_by_reg: dict[str, list[TrainingWindow]] = {
-        "night": [],
-        "heat": [],
-        "solar": [],
-        "ac": [],
-    }
-
+def _compute_local_time_and_cook_flags(
+    ts_arr: Sequence[int],
+    fl_arr: Sequence[int],
+    *,
+    is_wk: bool,
+) -> tuple[list[int], list[int], list[bool]]:
+    """Precomputes local hour, minutes-of-day, and `wk` cooking slot flags."""
+    n = len(ts_arr)
     hrs_arr: list[int] = [0] * n
     mins_arr: list[int] = [0] * n
     cook_slot_wk: list[bool] = [False] * n
-    is_wk = zone == "wk"
     aanwezig_mask = const.FLAG_AANWEZIG
-    ts_arr = hist.ts_utc
-    fl_arr = hist.flags
     last_hr_key = -1
     cached_hr_base = 0
     for m in range(n):
@@ -731,46 +697,34 @@ def extract_clean_regime_windows(
         mins_arr[m] = mins_m
         if is_wk and (fl_arr[m] & aanwezig_mask) and (1050 <= mins_m <= 1230):
             cook_slot_wk[m] = True
+    return hrs_arr, mins_arr, cook_slot_wk
 
-    baseline_cache: dict[int, float] = {}
 
-    def _local_d_baseline(center_idx: int) -> float:
-        bucket = center_idx // 6
-        cached = baseline_cache.get(bucket)
-        if cached is not None:
-            return cached
-        center_aligned = bucket * 6
-        lo_b = max(min_k0, center_aligned - 144)
-        hi_b = min(n, center_aligned + 144)
-        vals = sorted(
-            float(d_init[m])
-            for m in range(lo_b, hi_b, 6)
-            if not masked[m]
-        )
-        res = (
-            0.0
-            if not vals
-            else min(220.0, max(-220.0, vals[len(vals) // 2]))
-        )
-        baseline_cache[bucket] = res
-        return res
-
-    def _is_calm_pre_excitation(pre_idx: int) -> bool:
-        d_val = float(d_init[pre_idx])
-        if abs(d_val) > 360.0:
-            return False
-        return abs(d_val - _local_d_baseline(pre_idx)) <= 140.0
-
-    # 1. Passive cold night windows (`00:30–06:30`, Q_fh == 0, I_sol == 0)
+def _extract_night_windows(
+    hist: preprocessing.PreprocessedHistory,
+    *,
+    is_wk: bool,
+    min_k0: int,
+    masked: Sequence[bool],
+    t_meas: Sequence[float],
+    i_sol: Sequence[float],
+    q_fh: Sequence[float],
+    hrs_arr: Sequence[int],
+    mins_arr: Sequence[int],
+    lts_or_missing: Sequence[bool],
+    active_off_ok: Sequence[bool],
+    is_calm_fn: Callable[[int], bool],
+) -> list[TrainingWindow]:
+    """Extracts passive cold night windows (`00:30-06:30`, Q_fh == 0, I_sol == 0)."""
+    n = hist.n_rows
+    out: list[TrainingWindow] = []
     for k0 in range(min_k0, n - 30, 6):
         if masked[k0] or not (30 <= mins_arr[k0] <= 240):
             continue
-        if not _is_calm_pre_excitation(k0):
+        if not is_calm_fn(k0):
             continue
 
-        pre_off_ok = all(
-            active_off_ok[m] for m in range(max(0, k0 - 24), k0 + 1)
-        )
+        pre_off_ok = all(active_off_ok[m] for m in range(max(0, k0 - 24), k0 + 1))
         touches_lts = lts_or_missing[k0]
         if touches_lts and not pre_off_ok:
             continue
@@ -804,11 +758,24 @@ def extract_clean_regime_windows(
             ) / float(lw)
             if mean_dt >= 5.0:
                 score = mean_dt * math.sqrt(float(lw) / 72.0)
-                candidates_by_reg["night"].append(
-                    TrainingWindow("night", k0, lw, score)
-                )
+                out.append(TrainingWindow("night", k0, lw, score))
+    return out
 
-    # 2. Active floor heating + coast windows (up to 6.0h)
+
+def _extract_heat_windows(
+    hist: preprocessing.PreprocessedHistory,
+    *,
+    is_wk: bool,
+    min_k0: int,
+    masked: Sequence[bool],
+    q_fh: Sequence[float],
+    is_lts: Sequence[bool],
+    missing_prim: Sequence[bool],
+    cook_slot_wk: Sequence[bool],
+    is_calm_fn: Callable[[int], bool],
+) -> list[TrainingWindow]:
+    """Extracts active floor heating + coast windows (up to 6.0h)."""
+    n = hist.n_rows
     heat_strict: list[TrainingWindow] = []
     heat_relaxed: list[TrainingWindow] = []
     strict_wh = 3800.0 if is_wk else 950.0
@@ -820,19 +787,14 @@ def extract_clean_regime_windows(
         k_pre_h = k0
         while k_pre_h > max(min_k0, k0 - 12) and q_fh[k_pre_h] > 50.0:
             k_pre_h -= 1
-        if not _is_calm_pre_excitation(k_pre_h):
+        if not is_calm_fn(k_pre_h):
             continue
 
         lw = 0
         max_lw = min(evaluation.HORIZON_6H_STEPS, n - 1 - k0)
         for s in range(1, max_lw + 1):
             idx = k0 + s
-            if (
-                masked[idx]
-                or is_lts[idx]
-                or missing_prim[idx]
-                or cook_slot_wk[idx]
-            ):
+            if masked[idx] or is_lts[idx] or missing_prim[idx] or cook_slot_wk[idx]:
                 break
             if not is_wk and hist.p_el_ac_kt_w[idx] > 25.0:
                 break
@@ -842,32 +804,44 @@ def extract_clean_regime_windows(
             continue
         active_steps = sum(1 for s in range(1, lw + 1) if q_fh[k0 + s] > 50.0)
         e_wh = sum(
-            q_fh[k0 + s] * (hist.dt_s[k0 + s] / 3600.0)
-            for s in range(1, lw + 1)
+            q_fh[k0 + s] * (hist.dt_s[k0 + s] / 3600.0) for s in range(1, lw + 1)
         )
         if active_steps >= 24 and e_wh >= strict_wh:
             heat_strict.append(TrainingWindow("heat", k0, lw, e_wh))
         elif active_steps >= 16 and e_wh >= relaxed_wh:
             heat_relaxed.append(TrainingWindow("heat", k0, lw, e_wh))
 
-    candidates_by_reg["heat"] = (
-        heat_strict if len(heat_strict) >= 2 else (heat_strict + heat_relaxed)
-    )
+    return heat_strict if len(heat_strict) >= 2 else (heat_strict + heat_relaxed)
 
-    # 3. Sunny daytime windows (`08:00–12:00` start, zero pv_fallback)
+
+def _extract_solar_windows(
+    hist: preprocessing.PreprocessedHistory,
+    *,
+    is_wk: bool,
+    min_k0: int,
+    masked: Sequence[bool],
+    i_sol: Sequence[float],
+    mins_arr: Sequence[int],
+    cook_slot_wk: Sequence[bool],
+    lts_or_missing: Sequence[bool],
+    active_off_ok: Sequence[bool],
+    is_calm_fn: Callable[[int], bool],
+) -> list[TrainingWindow]:
+    """Extracts sunny daytime windows (`08:00-12:00` start, zero pv_fallback)."""
+    n = hist.n_rows
+    fl_arr = hist.flags
     min_sol_wh = 550.0 if is_wk else 350.0
+    out: list[TrainingWindow] = []
     for k0 in range(min_k0, n - 36, 6):
         if masked[k0] or not (480 <= mins_arr[k0] <= 720):
             continue
         k_pre_s = k0
         while k_pre_s > max(min_k0, k0 - 48) and i_sol[k_pre_s] > 25.0:
             k_pre_s -= 1
-        if not _is_calm_pre_excitation(k_pre_s):
+        if not is_calm_fn(k_pre_s):
             continue
 
-        pre_off_s = all(
-            active_off_ok[m] for m in range(max(0, k0 - 24), k0 + 1)
-        )
+        pre_off_s = all(active_off_ok[m] for m in range(max(0, k0 - 24), k0 + 1))
         touches_lts_s = lts_or_missing[k0]
         if touches_lts_s and not pre_off_s:
             continue
@@ -895,63 +869,188 @@ def extract_clean_regime_windows(
         if lw < 36:
             continue
         sol_wh_m2 = sum(
-            i_sol[k0 + s] * (hist.dt_s[k0 + s] / 3600.0)
-            for s in range(1, lw + 1)
+            i_sol[k0 + s] * (hist.dt_s[k0 + s] / 3600.0) for s in range(1, lw + 1)
         )
         if sol_wh_m2 >= min_sol_wh:
-            candidates_by_reg["solar"].append(
-                TrainingWindow("solar", k0, lw, sol_wh_m2)
-            )
+            out.append(TrainingWindow("solar", k0, lw, sol_wh_m2))
+    return out
 
-    # 4. Split-AC heating windows on `kt` (1.5h..2.0h = 18..24 steps)
-    if zone == "kt":
-        for k0 in range(min_k0, n - 18, 2):
-            if masked[k0] or is_lts[k0]:
-                continue
-            k_pre_ac = k0
-            while (
-                k_pre_ac > max(min_k0, k0 - 12)
-                and hist.p_el_ac_kt_w[k_pre_ac] > 25.0
+
+def _extract_ac_windows(
+    hist: preprocessing.PreprocessedHistory,
+    *,
+    min_k0: int,
+    masked: Sequence[bool],
+    q_fh: Sequence[float],
+    is_lts: Sequence[bool],
+    is_calm_fn: Callable[[int], bool],
+) -> list[TrainingWindow]:
+    """Extracts split-AC heating windows on `kt` (1.5h..2.0h = 18..24 steps)."""
+    n = hist.n_rows
+    out: list[TrainingWindow] = []
+    for k0 in range(min_k0, n - 18, 2):
+        if masked[k0] or is_lts[k0]:
+            continue
+        k_pre_ac = k0
+        while k_pre_ac > max(min_k0, k0 - 12) and hist.p_el_ac_kt_w[k_pre_ac] > 25.0:
+            k_pre_ac -= 1
+        if not is_calm_fn(k_pre_ac):
+            continue
+        lw = 0
+        max_lw = min(24, n - 1 - k0)
+        for s in range(1, max_lw + 1):
+            idx = k0 + s
+            if masked[idx] or is_lts[idx] or q_fh[idx] > 250.0:
+                break
+            if hist.p_el_ac_kt_w[idx] > 25.0 and round(hist.ac_mode_code[idx]) != int(
+                const.AC_MODE_HEAT
             ):
-                k_pre_ac -= 1
-            if not _is_calm_pre_excitation(k_pre_ac):
-                continue
-            lw = 0
-            max_lw = min(24, n - 1 - k0)
-            for s in range(1, max_lw + 1):
-                idx = k0 + s
-                if masked[idx] or is_lts[idx] or q_fh[idx] > 250.0:
-                    break
-                if hist.p_el_ac_kt_w[idx] > 25.0 and round(
-                    hist.ac_mode_code[idx]
-                ) != int(const.AC_MODE_HEAT):
-                    break
-                lw = s
-            if lw < 18:
-                continue
-            high_steps = sum(
-                1
+                break
+            lw = s
+        if lw < 18:
+            continue
+        high_steps = sum(
+            1
+            for s in range(1, lw + 1)
+            if round(hist.ac_mode_code[k0 + s]) == int(const.AC_MODE_HEAT)
+            and hist.p_el_ac_kt_w[k0 + s] > 120.0
+        )
+        if high_steps >= 3:
+            ac_wh = sum(
+                hist.p_el_ac_kt_w[k0 + s] * (hist.dt_s[k0 + s] / 3600.0)
                 for s in range(1, lw + 1)
-                if round(hist.ac_mode_code[k0 + s]) == int(const.AC_MODE_HEAT)
-                and hist.p_el_ac_kt_w[k0 + s] > 120.0
             )
-            if high_steps >= 3:
-                ac_wh = sum(
-                    hist.p_el_ac_kt_w[k0 + s] * (hist.dt_s[k0 + s] / 3600.0)
-                    for s in range(1, lw + 1)
-                )
-                candidates_by_reg["ac"].append(
-                    TrainingWindow("ac", k0, lw, ac_wh)
-                )
+            out.append(TrainingWindow("ac", k0, lw, ac_wh))
+    return out
+
+
+def extract_clean_regime_windows(
+    hist: preprocessing.PreprocessedHistory,
+    zone: contracts.ZoneId,
+    d_init: Sequence[float],
+    min_k0: int = 144,
+    max_per_regime: int = 24,
+) -> list[TrainingWindow]:
+    """Extracts clean high-excitation windows for `night`, `heat`, `solar`, `ac`.
+
+    Args:
+        hist: Preprocessed telemetry slice.
+        zone: Zone identifier (`"wk"` or `"kt"`).
+        d_init: Reconstructed disturbance sequence `d_est_w` [W] used to guard
+            against starting rollouts during active unmodeled disturbances.
+        min_k0: Minimum Kalman spin-up index before the first candidate `k0`.
+        max_per_regime: Maximum non-overlapping windows retained per regime.
+
+    Returns:
+        List of non-overlapping `TrainingWindow` instances across all regimes.
+    """
+    n = hist.n_rows
+    if n <= min_k0 + 24:
+        return []
+
+    masked = _build_step_hard_mask(hist, zone)
+    is_wk = zone == "wk"
+    t_meas = hist.t_air_wk_c if is_wk else hist.t_air_kt_c
+    i_sol = hist.i_sol_wk_wm2 if is_wk else hist.i_sol_kt_wm2
+    q_fh = hist.q_fh_wk_hyd_w if is_wk else hist.q_fh_kt_hyd_w
+
+    is_lts = hist.is_lts_row if len(hist.is_lts_row) == n else [False] * n
+    missing_prim = (
+        hist.missing_prim_th if len(hist.missing_prim_th) == n else [False] * n
+    )
+    lts_or_missing = [is_lts[m] or missing_prim[m] for m in range(n)]
+    has_p_wp_raw = len(hist.p_wp_raw_el_w) == n
+    active_off_ok = [
+        hist.f_comp_hz[m] <= 0.5
+        and (hist.p_wp_raw_el_w[m] <= 50.0 if has_p_wp_raw else True)
+        and hist.p_prim_th_w[m] <= 50.0
+        and hist.p_el_ac_kt_w[m] <= 40.0
+        for m in range(n)
+    ]
+
+    hrs_arr, mins_arr, cook_slot_wk = _compute_local_time_and_cook_flags(
+        hist.ts_utc, hist.flags, is_wk=is_wk
+    )
+
+    baseline_cache: dict[int, float] = {}
+
+    def _local_d_baseline(center_idx: int) -> float:
+        bucket = center_idx // 6
+        cached = baseline_cache.get(bucket)
+        if cached is not None:
+            return cached
+        center_aligned = bucket * 6
+        lo_b = max(min_k0, center_aligned - 144)
+        hi_b = min(n, center_aligned + 144)
+        vals = sorted(float(d_init[m]) for m in range(lo_b, hi_b, 6) if not masked[m])
+        res = 0.0 if not vals else min(220.0, max(-220.0, vals[len(vals) // 2]))
+        baseline_cache[bucket] = res
+        return res
+
+    def _is_calm_pre_excitation(pre_idx: int) -> bool:
+        d_val = float(d_init[pre_idx])
+        if abs(d_val) > 360.0:
+            return False
+        return abs(d_val - _local_d_baseline(pre_idx)) <= 140.0
+
+    candidates_by_reg: dict[str, list[TrainingWindow]] = {
+        "night": _extract_night_windows(
+            hist,
+            is_wk=is_wk,
+            min_k0=min_k0,
+            masked=masked,
+            t_meas=t_meas,
+            i_sol=i_sol,
+            q_fh=q_fh,
+            hrs_arr=hrs_arr,
+            mins_arr=mins_arr,
+            lts_or_missing=lts_or_missing,
+            active_off_ok=active_off_ok,
+            is_calm_fn=_is_calm_pre_excitation,
+        ),
+        "heat": _extract_heat_windows(
+            hist,
+            is_wk=is_wk,
+            min_k0=min_k0,
+            masked=masked,
+            q_fh=q_fh,
+            is_lts=is_lts,
+            missing_prim=missing_prim,
+            cook_slot_wk=cook_slot_wk,
+            is_calm_fn=_is_calm_pre_excitation,
+        ),
+        "solar": _extract_solar_windows(
+            hist,
+            is_wk=is_wk,
+            min_k0=min_k0,
+            masked=masked,
+            i_sol=i_sol,
+            mins_arr=mins_arr,
+            cook_slot_wk=cook_slot_wk,
+            lts_or_missing=lts_or_missing,
+            active_off_ok=active_off_ok,
+            is_calm_fn=_is_calm_pre_excitation,
+        ),
+        "ac": (
+            _extract_ac_windows(
+                hist,
+                min_k0=min_k0,
+                masked=masked,
+                q_fh=q_fh,
+                is_lts=is_lts,
+                is_calm_fn=_is_calm_pre_excitation,
+            )
+            if zone == "kt"
+            else []
+        ),
+    }
 
     # Greedy non-overlapping top-K selection per regime
     selected: list[TrainingWindow] = []
     for reg_name, cands in candidates_by_reg.items():
         if not cands:
             continue
-        cands_sorted = sorted(
-            cands, key=lambda w: w.quality_score, reverse=True
-        )
+        cands_sorted = sorted(cands, key=lambda w: w.quality_score, reverse=True)
         picked: list[TrainingWindow] = []
         min_sep = 12 if reg_name == "ac" else 36
         for w in cands_sorted:
@@ -991,8 +1090,7 @@ class SeasonalEpisodeBank:
         for zone in ("wk", "kt"):
             z_id: contracts.ZoneId = "wk" if zone == "wk" else "kt"
             copy_bank._buckets[z_id] = {
-                reg: list(ep_list)
-                for reg, ep_list in self._buckets[z_id].items()
+                reg: list(ep_list) for reg, ep_list in self._buckets[z_id].items()
             }
         return copy_bank
 
@@ -1034,9 +1132,7 @@ class SeasonalEpisodeBank:
             ]
         out: list[StoredEpisode] = []
         for ep_list in z_map.values():
-            out.extend(
-                ep for ep in ep_list if self._is_episode_clean_for_regime(ep)
-            )
+            out.extend(ep for ep in ep_list if self._is_episode_clean_for_regime(ep))
         return out
 
     def update_from_columns(
@@ -1048,9 +1144,7 @@ class SeasonalEpisodeBank:
         lon_deg: float = priors.LONGITUDE_DEG,
         *,
         precomputed_hist: preprocessing.PreprocessedHistory | None = None,
-        buffer_offsets: contracts.BufferSensorOffsets = (
-            priors.DAY1_BUFFER_OFFSETS
-        ),
+        buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
     ) -> int:
         """Scans `columns` and retains top-K cleanest episodes over 365 days.
 
@@ -1090,19 +1184,13 @@ class SeasonalEpisodeBank:
                 buffer_offsets=buffer_offsets,
             )
         min_spinup = (
-            EPISODE_SPINUP_STEPS
-            if n >= EPISODE_SPINUP_STEPS + 72
-            else max(96, n - 96)
+            EPISODE_SPINUP_STEPS if n >= EPISODE_SPINUP_STEPS + 72 else max(96, n - 96)
         )
 
         added_or_kept = 0
         for zone in ("wk", "kt"):
             z_id: contracts.ZoneId = "wk" if zone == "wk" else "kt"
-            day1 = (
-                priors.DAY1_PRIORS_WK
-                if z_id == "wk"
-                else priors.DAY1_PRIORS_KT
-            )
+            day1 = priors.DAY1_PRIORS_WK if z_id == "wk" else priors.DAY1_PRIORS_KT
             states_0 = kalman_tape.reconstruct_states_tuples(hist, z_id, day1)
             d_init = [st[2] for st in states_0]
 
@@ -1152,12 +1240,19 @@ class SeasonalEpisodeBank:
                     else w.length_steps
                 )
                 e_idx = min(n, w.k0 + w_len + 1)
-                if w.regime in ("heat", "ac") and has_hist_lts and has_hist_miss:
-                    if any(hist.is_lts_row[s_idx:e_idx]) or (
-                        w.regime == "heat"
-                        and any(hist.missing_prim_th[s_idx:e_idx])
-                    ):
-                        continue
+                if (
+                    w.regime in ("heat", "ac")
+                    and has_hist_lts
+                    and has_hist_miss
+                    and (
+                        any(hist.is_lts_row[s_idx:e_idx])
+                        or (
+                            w.regime == "heat"
+                            and any(hist.missing_prim_th[s_idx:e_idx])
+                        )
+                    )
+                ):
+                    continue
                 ep_cols = preprocessing.slice_columns(columns, s_idx, e_idx)
                 ep = StoredEpisode(
                     zone=z_id,
@@ -1174,7 +1269,7 @@ class SeasonalEpisodeBank:
                     self._is_episode_clean_for_regime(ep)
                 ):
                     continue
-                merged = list(by_reg[w.regime]) + [ep]
+                merged = [*by_reg[w.regime], ep]
                 merged.sort(key=lambda item: item.quality_score, reverse=True)
 
                 deduped: list[StoredEpisode] = []
@@ -1206,12 +1301,7 @@ class SeasonalEpisodeBank:
             else:
                 out[col_name] = [
                     None
-                    if (
-                        v is None
-                        or v != v
-                        or v == pos_inf
-                        or v == neg_inf
-                    )
+                    if (v is None or v != v or v in (pos_inf, neg_inf))
                     else float(v)
                     for v in seq
                 ]
@@ -1234,12 +1324,7 @@ class SeasonalEpisodeBank:
             else:
                 out[col_name] = [
                     nan_val
-                    if (
-                        v is None
-                        or v != v
-                        or v == pos_inf
-                        or v == neg_inf
-                    )
+                    if (v is None or v != v or v in (pos_inf, neg_inf))
                     else float(v)
                     for v in seq
                 ]
@@ -1265,9 +1350,7 @@ class SeasonalEpisodeBank:
                                     if math.isfinite(ep.quality_score)
                                     else 0.0
                                 ),
-                                "columns": self._serialize_episode_columns(
-                                    ep.columns
-                                ),
+                                "columns": self._serialize_episode_columns(ep.columns),
                             }
                             for ep in ep_list
                         ]
@@ -1282,9 +1365,7 @@ class SeasonalEpisodeBank:
     def from_dict(cls, data: Mapping[str, Any]) -> SeasonalEpisodeBank:
         """Restores `SeasonalEpisodeBank` from persisted dictionary."""
         bank = cls(
-            max_per_regime=int(
-                data.get("max_per_regime", EPISODE_MAX_PER_REGIME)
-            )
+            max_per_regime=int(data.get("max_per_regime", EPISODE_MAX_PER_REGIME))
         )
         raw_buckets = data.get("buckets", {})
         for zone in ("wk", "kt"):
@@ -1300,9 +1381,8 @@ class SeasonalEpisodeBank:
                     continue
                 restored: list[StoredEpisode] = []
                 for item in ep_list:
-                    if (
-                        not isinstance(item, Mapping)
-                        or not isinstance(item.get("columns"), Mapping)
+                    if not isinstance(item, Mapping) or not isinstance(
+                        item.get("columns"), Mapping
                     ):
                         continue
                     raw_qs = item.get("quality_score", 0.0)
@@ -1319,9 +1399,7 @@ class SeasonalEpisodeBank:
                         spinup_steps=int(item["spinup_steps"]),
                         window_steps=int(item["window_steps"]),
                         quality_score=qs_val,
-                        columns=cls._deserialize_episode_columns(
-                            item["columns"]
-                        ),
+                        columns=cls._deserialize_episode_columns(item["columns"]),
                     )
                     if cls._is_episode_clean_for_regime(cand_ep):
                         restored.append(cand_ep)
@@ -1342,7 +1420,10 @@ def _weighted_median_and_trimmed_mean(
 ) -> float:
     """Returns `0.5 * weighted_median + 0.5 * trimmed_mean_[15%, 85%]`."""
     pairs = sorted(
-        ((float(v), max(1e-9, float(w))) for v, w in zip(values, weights)),
+        (
+            (float(v), max(1e-9, float(w)))
+            for v, w in zip(values, weights, strict=False)
+        ),
         key=lambda x: x[0],
     )
     tot_w = sum(w for _, w in pairs)
@@ -1419,9 +1500,7 @@ def _extract_group_valves(
         ),
         "kamer_1e_zuid": min(
             1.0,
-            max(
-                0.0, _finite_col_val(columns, "u_eff_kamer_1e_zuid", idx, 0.0)
-            ),
+            max(0.0, _finite_col_val(columns, "u_eff_kamer_1e_zuid", idx, 0.0)),
         ),
         "kantoor": hist.u_eff_kt[idx],
         "badkamer_boven": min(
@@ -1452,6 +1531,188 @@ def _estimate_group_floor_temp(
     col_name = f"t_air_{group_name}_c"
     t_room = _finite_col_val(columns, col_name, idx, 18.0)
     return t_room + 0.5
+
+
+def _collect_steady_khx_steps(
+    hist: preprocessing.PreprocessedHistory,
+    columns: Mapping[str, Sequence[float | int]],
+    buffer_offsets: contracts.BufferSensorOffsets,
+) -> tuple[list[int], dict[int, float]]:
+    """Collects steady `18..25 Hz` CV steps (`>= 40 min`) and calorimetric Q_sec."""
+    n = hist.n_rows
+    steady_indices: list[int] = []
+    q_sec_cal_map: dict[int, float] = {}
+    run_len = 0
+    is_lts = hist.is_lts_row if len(hist.is_lts_row) == n else [False] * n
+    missing_prim = (
+        hist.missing_prim_th if len(hist.missing_prim_th) == n else [False] * n
+    )
+    top_off = float(buffer_offsets.buf_top_offset_c)
+    bot_off = float(buffer_offsets.buf_bot_offset_c)
+
+    for k in range(n):
+        if is_lts[k] or missing_prim[k]:
+            run_len = 0
+            continue
+        fl = hist.flags[k]
+        room_active = (
+            (fl & const.FLAG_DHW_TANK) == 0
+            and (fl & const.FLAG_Z1_OFF_HARVEST) == 0
+            and (fl & const.FLAG_DEFROST_WP) == 0
+            and not hist.cooling_or_tail[k]
+            and hist.f_comp_hz[k] >= 10.0
+        )
+        if not room_active:
+            run_len = 0
+            continue
+        run_len += 1
+
+        if (
+            run_len < 8
+            or not (18.0 <= hist.f_comp_hz[k] <= 25.0)
+            or hist.u_pump_sec[k] < 0.99
+        ):
+            continue
+
+        top_s_raw = _opt_col_temp(columns, "t_buf_top_start_c", k)
+        top_e_raw = _opt_col_temp(columns, "t_buf_top_end_c", k)
+        top_s = top_s_raw + top_off if top_s_raw is not None else hist.t_buf_top_c[k]
+        top_e = top_e_raw + top_off if top_e_raw is not None else hist.t_buf_top_c[k]
+        if abs(top_e - top_s) > 0.25:
+            continue
+
+        bot_s_raw = _opt_col_temp(columns, "t_buf_bot_start_c", k)
+        bot_e_raw = _opt_col_temp(columns, "t_buf_bot_end_c", k)
+        bot_s = (
+            bot_s_raw + bot_off if bot_s_raw is not None else hist.t_buf_bot_cal_c[k]
+        )
+        bot_e = (
+            bot_e_raw + bot_off if bot_e_raw is not None else hist.t_buf_bot_cal_c[k]
+        )
+        t_mean_s = 0.5 * (top_s + bot_s)
+        t_mean_e = 0.5 * (top_e + bot_e)
+        q_cal = hist.p_prim_th_w[k] - priors.C_BUF_J_K * (t_mean_e - t_mean_s) / max(
+            60.0, hist.dt_s[k]
+        )
+        if not math.isfinite(q_cal) or q_cal <= 400.0:
+            continue
+
+        steady_indices.append(k)
+        q_sec_cal_map[k] = q_cal
+    return steady_indices, q_sec_cal_map
+
+
+def _collect_wk_khx_candidates(
+    steady_indices: Sequence[int],
+    q_sec_cal_map: Mapping[int, float],
+    hist: preprocessing.PreprocessedHistory,
+    columns: Mapping[str, Sequence[float | int]],
+    tf_wk: Sequence[float],
+    tf_kt: Sequence[float],
+    out_khx: Mapping[str, float],
+    gang_to_wk_ratio: float,
+    scaled_day1_wk: float,
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Collects BG-solo and mixed-flow `wk` `K_hx` candidates and weights."""
+    wk_solo_vals: list[float] = []
+    wk_solo_wts: list[float] = []
+    wk_mix_vals: list[float] = []
+    wk_mix_wts: list[float] = []
+
+    for k in steady_indices:
+        if hist.u_eff_wk[k] < 0.98:
+            continue
+        dt_wk = hist.t_sup_sec_c[k] - tf_wk[k]
+        if dt_wk < 2.0:
+            continue
+        uv = _extract_group_valves(hist, columns, k)
+        other_u = sum(
+            uv[g] for g in const.ALL_HYDRAULIC_GROUPS if g not in ("wk", "gang")
+        )
+        t_fl_gang = _estimate_group_floor_temp("gang", k, tf_wk, tf_kt, columns)
+        dt_gang = max(0.5, hist.t_sup_sec_c[k] - t_fl_gang)
+        q_cal = q_sec_cal_map[k]
+
+        if other_u < 0.05:
+            denom = (
+                hist.u_pump_sec[k]
+                * hist.u_eff_wk[k]
+                * (dt_wk + gang_to_wk_ratio * dt_gang)
+            )
+            cand = q_cal / max(0.1, denom)
+            if 0.35 * scaled_day1_wk <= cand <= 2.3 * scaled_day1_wk:
+                wk_solo_vals.append(cand)
+                wk_solo_wts.append(dt_wk * dt_wk)
+        elif other_u <= 1.5:
+            q_mod_tot = sum(
+                hist.u_pump_sec[k]
+                * uv[g]
+                * out_khx[g]
+                * max(
+                    0.0,
+                    hist.t_sup_sec_c[k]
+                    - _estimate_group_floor_temp(g, k, tf_wk, tf_kt, columns),
+                )
+                for g in const.ALL_HYDRAULIC_GROUPS
+            )
+            if q_mod_tot > 200.0:
+                cand = out_khx["wk"] * (q_cal / q_mod_tot)
+                if 0.35 * scaled_day1_wk <= cand <= 2.3 * scaled_day1_wk:
+                    wk_mix_vals.append(cand)
+                    wk_mix_wts.append(dt_wk * dt_wk)
+
+    return wk_solo_vals, wk_solo_wts, wk_mix_vals, wk_mix_wts
+
+
+def _collect_kt_khx_candidates(
+    steady_indices: Sequence[int],
+    q_sec_cal_map: Mapping[int, float],
+    hist: preprocessing.PreprocessedHistory,
+    columns: Mapping[str, Sequence[float | int]],
+    tf_wk: Sequence[float],
+    tf_kt: Sequence[float],
+    out_khx: Mapping[str, float],
+    scaled_day1_kt: float,
+) -> tuple[list[float], list[float]]:
+    """Collects `kantoor` (`kt`) `K_hx` candidates and weights."""
+    kt_vals: list[float] = []
+    kt_wts: list[float] = []
+
+    for k in steady_indices:
+        if hist.u_eff_kt[k] < 0.98:
+            continue
+        dt_kt = hist.t_sup_sec_c[k] - tf_kt[k]
+        if dt_kt < 2.0:
+            continue
+        uv = _extract_group_valves(hist, columns, k)
+        q_cal = q_sec_cal_map[k]
+        q_others = sum(
+            hist.u_pump_sec[k]
+            * uv[g]
+            * out_khx[g]
+            * max(
+                0.0,
+                hist.t_sup_sec_c[k]
+                - _estimate_group_floor_temp(g, k, tf_wk, tf_kt, columns),
+            )
+            for g in const.ALL_HYDRAULIC_GROUPS
+            if g != "kantoor"
+        )
+        q_rem = q_cal - q_others
+        denom_kt = hist.u_pump_sec[k] * hist.u_eff_kt[k] * dt_kt
+        cand_sub = q_rem / max(0.1, denom_kt)
+
+        if 0.35 * scaled_day1_kt <= cand_sub <= 2.3 * scaled_day1_kt:
+            kt_vals.append(cand_sub)
+            kt_wts.append(dt_kt * dt_kt)
+        else:
+            q_mod_tot = q_others + denom_kt * out_khx["kantoor"]
+            if q_mod_tot > 200.0:
+                cand_rat = out_khx["kantoor"] * (q_cal / q_mod_tot)
+                if 0.35 * scaled_day1_kt <= cand_rat <= 2.3 * scaled_day1_kt:
+                    kt_vals.append(cand_rat)
+                    kt_wts.append(dt_kt * dt_kt)
+    return kt_vals, kt_wts
 
 
 def calibrate_k_hx_robust(
@@ -1518,94 +1779,20 @@ def calibrate_k_hx_robust(
     st_wk = kalman_tape.reconstruct_states_tuples(
         hist,
         "wk",
-        dataclasses.replace(
-            priors.DAY1_PRIORS_WK, k_hx_w_k=out_khx["wk"]
-        ),
+        dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=out_khx["wk"]),
     )
     tf_wk = [s[1] for s in st_wk]
 
     st_kt = kalman_tape.reconstruct_states_tuples(
         hist,
         "kt",
-        dataclasses.replace(
-            priors.DAY1_PRIORS_KT, k_hx_w_k=out_khx["kantoor"]
-        ),
+        dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=out_khx["kantoor"]),
     )
     tf_kt = [s[1] for s in st_kt]
 
-    steady_indices: list[int] = []
-    q_sec_cal_map: dict[int, float] = {}
-    run_len = 0
-    is_lts = hist.is_lts_row if len(hist.is_lts_row) == n else [False] * n
-    missing_prim = (
-        hist.missing_prim_th if len(hist.missing_prim_th) == n else [False] * n
+    steady_indices, q_sec_cal_map = _collect_steady_khx_steps(
+        hist, columns, buffer_offsets
     )
-    top_off = float(buffer_offsets.buf_top_offset_c)
-    bot_off = float(buffer_offsets.buf_bot_offset_c)
-
-    for k in range(n):
-        if is_lts[k] or missing_prim[k]:
-            run_len = 0
-            continue
-        fl = hist.flags[k]
-        room_active = (
-            (fl & const.FLAG_DHW_TANK) == 0
-            and (fl & const.FLAG_Z1_OFF_HARVEST) == 0
-            and (fl & const.FLAG_DEFROST_WP) == 0
-            and not hist.cooling_or_tail[k]
-            and hist.f_comp_hz[k] >= 10.0
-        )
-        if room_active:
-            run_len += 1
-        else:
-            run_len = 0
-            continue
-
-        if run_len < 8:
-            continue
-        if not (18.0 <= hist.f_comp_hz[k] <= 25.0):
-            continue
-        if hist.u_pump_sec[k] < 0.99:
-            continue
-
-        top_s_raw = _opt_col_temp(columns, "t_buf_top_start_c", k)
-        top_e_raw = _opt_col_temp(columns, "t_buf_top_end_c", k)
-        top_s = (
-            top_s_raw + top_off
-            if top_s_raw is not None
-            else hist.t_buf_top_c[k]
-        )
-        top_e = (
-            top_e_raw + top_off
-            if top_e_raw is not None
-            else hist.t_buf_top_c[k]
-        )
-        if abs(top_e - top_s) > 0.25:
-            continue
-
-        bot_s_raw = _opt_col_temp(columns, "t_buf_bot_start_c", k)
-        bot_e_raw = _opt_col_temp(columns, "t_buf_bot_end_c", k)
-        bot_s = (
-            bot_s_raw + bot_off
-            if bot_s_raw is not None
-            else hist.t_buf_bot_cal_c[k]
-        )
-        bot_e = (
-            bot_e_raw + bot_off
-            if bot_e_raw is not None
-            else hist.t_buf_bot_cal_c[k]
-        )
-        t_mean_s = 0.5 * (top_s + bot_s)
-        t_mean_e = 0.5 * (top_e + bot_e)
-        q_cal = hist.p_prim_th_w[k] - priors.C_BUF_J_K * (
-            t_mean_e - t_mean_s
-        ) / max(60.0, hist.dt_s[k])
-        if not math.isfinite(q_cal) or q_cal <= 400.0:
-            continue
-
-        steady_indices.append(k)
-        q_sec_cal_map[k] = q_cal
-
     if len(steady_indices) < 6:
         return out_khx
 
@@ -1616,61 +1803,6 @@ def calibrate_k_hx_robust(
             flows[group_name],
         )
 
-    gang_to_wk_ratio = flows["gang"] / max(0.2, flows["wk"])
-    scaled_day1_wk = _scaled_day1_khx("wk")
-
-    # Pass 1: Calibrate `wk` (+ `gang`) preferring BG-solo steady 20 Hz steps
-    wk_solo_vals: list[float] = []
-    wk_solo_wts: list[float] = []
-    wk_mix_vals: list[float] = []
-    wk_mix_wts: list[float] = []
-
-    for k in steady_indices:
-        if hist.u_eff_wk[k] < 0.98:
-            continue
-        dt_wk = hist.t_sup_sec_c[k] - tf_wk[k]
-        if dt_wk < 2.0:
-            continue
-        uv = _extract_group_valves(hist, columns, k)
-        other_u = sum(
-            uv[g]
-            for g in const.ALL_HYDRAULIC_GROUPS
-            if g not in ("wk", "gang")
-        )
-        t_fl_gang = _estimate_group_floor_temp(
-            "gang", k, tf_wk, tf_kt, columns
-        )
-        dt_gang = max(0.5, hist.t_sup_sec_c[k] - t_fl_gang)
-        q_cal = q_sec_cal_map[k]
-
-        if other_u < 0.05:
-            denom = (
-                hist.u_pump_sec[k]
-                * hist.u_eff_wk[k]
-                * (dt_wk + gang_to_wk_ratio * dt_gang)
-            )
-            cand = q_cal / max(0.1, denom)
-            if 0.35 * scaled_day1_wk <= cand <= 2.3 * scaled_day1_wk:
-                wk_solo_vals.append(cand)
-                wk_solo_wts.append(dt_wk * dt_wk)
-        elif other_u <= 1.5:
-            q_mod_tot = sum(
-                hist.u_pump_sec[k]
-                * uv[g]
-                * out_khx[g]
-                * max(
-                    0.0,
-                    hist.t_sup_sec_c[k]
-                    - _estimate_group_floor_temp(g, k, tf_wk, tf_kt, columns),
-                )
-                for g in const.ALL_HYDRAULIC_GROUPS
-            )
-            if q_mod_tot > 200.0:
-                cand = out_khx["wk"] * (q_cal / q_mod_tot)
-                if 0.35 * scaled_day1_wk <= cand <= 2.3 * scaled_day1_wk:
-                    wk_mix_vals.append(cand)
-                    wk_mix_wts.append(dt_wk * dt_wk)
-
     def _clamp_khx(group_name: str, raw_val: float) -> float:
         scaled_day1_g = _scaled_day1_khx(group_name)
         cap_g = min(
@@ -1678,6 +1810,19 @@ def calibrate_k_hx_robust(
             0.75 * flows[group_name] * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
         )
         return max(1.0, min(cap_g, max(0.4 * scaled_day1_g, raw_val)))
+
+    gang_to_wk_ratio = flows["gang"] / max(0.2, flows["wk"])
+    wk_solo_vals, wk_solo_wts, wk_mix_vals, wk_mix_wts = _collect_wk_khx_candidates(
+        steady_indices,
+        q_sec_cal_map,
+        hist,
+        columns,
+        tf_wk,
+        tf_kt,
+        out_khx,
+        gang_to_wk_ratio,
+        _scaled_day1_khx("wk"),
+    )
 
     if len(wk_solo_vals) >= 6:
         est_wk = _weighted_median_and_trimmed_mean(wk_solo_vals, wk_solo_wts)
@@ -1690,46 +1835,16 @@ def calibrate_k_hx_robust(
         out_khx["wk"] = _clamp_khx("wk", est_wk)
         out_khx["gang"] = _clamp_khx("gang", out_khx["wk"] * gang_to_wk_ratio)
 
-    # Pass 2: Calibrate `kantoor` (`kt`) using updated BG `K_hx`
-    kt_vals: list[float] = []
-    kt_wts: list[float] = []
-    scaled_day1_kt = _scaled_day1_khx("kantoor")
-
-    for k in steady_indices:
-        if hist.u_eff_kt[k] < 0.98:
-            continue
-        dt_kt = hist.t_sup_sec_c[k] - tf_kt[k]
-        if dt_kt < 2.0:
-            continue
-        uv = _extract_group_valves(hist, columns, k)
-        q_cal = q_sec_cal_map[k]
-        q_others = sum(
-            hist.u_pump_sec[k]
-            * uv[g]
-            * out_khx[g]
-            * max(
-                0.0,
-                hist.t_sup_sec_c[k]
-                - _estimate_group_floor_temp(g, k, tf_wk, tf_kt, columns),
-            )
-            for g in const.ALL_HYDRAULIC_GROUPS
-            if g != "kantoor"
-        )
-        q_rem = q_cal - q_others
-        denom_kt = hist.u_pump_sec[k] * hist.u_eff_kt[k] * dt_kt
-        cand_sub = q_rem / max(0.1, denom_kt)
-
-        if 0.35 * scaled_day1_kt <= cand_sub <= 2.3 * scaled_day1_kt:
-            kt_vals.append(cand_sub)
-            kt_wts.append(dt_kt * dt_kt)
-        else:
-            q_mod_tot = q_others + denom_kt * out_khx["kantoor"]
-            if q_mod_tot > 200.0:
-                cand_rat = out_khx["kantoor"] * (q_cal / q_mod_tot)
-                if 0.35 * scaled_day1_kt <= cand_rat <= 2.3 * scaled_day1_kt:
-                    kt_vals.append(cand_rat)
-                    kt_wts.append(dt_kt * dt_kt)
-
+    kt_vals, kt_wts = _collect_kt_khx_candidates(
+        steady_indices,
+        q_sec_cal_map,
+        hist,
+        columns,
+        tf_wk,
+        tf_kt,
+        out_khx,
+        _scaled_day1_khx("kantoor"),
+    )
     if len(kt_vals) >= 6:
         est_kt = _weighted_median_and_trimmed_mean(kt_vals, kt_wts)
         out_khx["kantoor"] = _clamp_khx("kantoor", est_kt)
@@ -1776,14 +1891,8 @@ def check_seasonal_calibration_gate(
     # 1. Check last 48h (`576` steps) for any floor or split-AC cooling
     start_48h = max(0, n - evaluation.SPINUP_48H_STEPS)
     for k in range(start_48h, n):
-        fl = (
-            int(flags_seq[k])
-            if flags_seq is not None and k < len(flags_seq)
-            else 0
-        )
-        if fl & (
-            const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT | const.FLAG_SUMMER
-        ):
+        fl = int(flags_seq[k]) if flags_seq is not None and k < len(flags_seq) else 0
+        if fl & (const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT | const.FLAG_SUMMER):
             return (
                 False,
                 "Cooling or summer mode active within the last 48 hours",
@@ -1816,9 +1925,7 @@ def check_seasonal_calibration_gate(
         if t_dak is None and t_wea is None and t_hm is None:
             t_dak = _opt_col_temp(columns, "t_out_c", k)
         if t_hm is not None:
-            hm_ema = (
-                t_hm if hm_ema is None else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema
-            )
+            hm_ema = t_hm if hm_ema is None else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
             t_dak_c=t_dak,
@@ -1840,8 +1947,7 @@ def check_seasonal_calibration_gate(
 
     return (
         True,
-        f"Seasonal gate open (mean_t_out_7d={mean_t_out_7d:.2f} °C, "
-        f"no cooling in 48h)",
+        f"Seasonal gate open (mean_t_out_7d={mean_t_out_7d:.2f} °C, no cooling in 48h)",
     )
 
 
@@ -1852,11 +1958,7 @@ def _active_bounds_for_zone(
     zone: contracts.ZoneId,
 ) -> dict[str, contracts.ParameterBounds]:
     """Returns active parameter box bounds and priors for `zone`."""
-    raw = (
-        priors.PARAM_BOUNDS_WK
-        if zone == "wk"
-        else priors.PARAM_BOUNDS_KT
-    )
+    raw = priors.PARAM_BOUNDS_WK if zone == "wk" else priors.PARAM_BOUNDS_KT
     if priors.FIT_INTERFLOOR_CONDUCTANCE:
         return dict(raw)
     skip = "h_up_w_k" if zone == "wk" else "h_down_w_k"
@@ -1871,7 +1973,7 @@ def _apply_theta_to_params(
 ) -> contracts.ZoneParameters:
     """Applies optimization vector `theta_vals` and `k_hx_val` onto `base`."""
     updates: dict[str, float] = {
-        name: float(val) for name, val in zip(param_names, theta_vals)
+        name: float(val) for name, val in zip(param_names, theta_vals, strict=False)
     }
     updates["k_hx_w_k"] = float(k_hx_val)
     return dataclasses.replace(base, **updates)
@@ -1896,9 +1998,7 @@ def _blend_zone_parameters(
     a = min(1.0, max(0.0, alpha_new))
     b = 1.0 - a
     k_hx_blended = (
-        new_p.k_hx_w_k
-        if keep_new_khx
-        else (b * old_p.k_hx_w_k + a * new_p.k_hx_w_k)
+        new_p.k_hx_w_k if keep_new_khx else (b * old_p.k_hx_w_k + a * new_p.k_hx_w_k)
     )
     return contracts.ZoneParameters(
         c_air_wh_k=old_p.c_air_wh_k,
@@ -1925,6 +2025,439 @@ def _sample_rollout_steps(regime: str, length_steps: int) -> list[int]:
     return pts
 
 
+def _make_rejected_zone_outcome(
+    *,
+    zone: contracts.ZoneId,
+    reason: str,
+    mode: Literal["manual", "auto_weekly"],
+    ts_utc: int,
+    current_params: contracts.ZoneParameters,
+    active_bounds: Mapping[str, contracts.ParameterBounds],
+    param_names: Sequence[str],
+    report: contracts.ZoneEvaluationReport,
+) -> contracts.CalibrationZoneOutcome:
+    """Constructs a no-op rejected `CalibrationZoneOutcome` for early exits."""
+    return contracts.CalibrationZoneOutcome(
+        zone=zone,
+        accepted=False,
+        reason=reason,
+        mode=mode,
+        ts_utc=ts_utc,
+        params_old=current_params,
+        params_map_raw=current_params,
+        params_candidate=current_params,
+        params_applied=current_params,
+        posterior_std={k: active_bounds[k].prior_std for k in param_names},
+        correlation_matrix={
+            k: {m: (1.0 if k == m else 0.0) for m in param_names} for k in param_names
+        },
+        collinearity_warnings=[],
+        holdout_before=report,
+        holdout_after=report,
+    )
+
+
+def _collect_external_episode_tapes(
+    episode_bank: SeasonalEpisodeBank | None,
+    zone: contracts.ZoneId,
+    train_start_ts: int,
+    holdout_start_ts: int,
+    current_params: contracts.ZoneParameters,
+    flow_rates_l_min: Mapping[str, float] | None,
+    k_hx_by_group: Mapping[str, float] | None,
+    lat_deg: float,
+    lon_deg: float,
+    buffer_offsets: contracts.BufferSensorOffsets,
+) -> list[tuple[StoredEpisode, kalman_tape.PrecomputedZoneTape]]:
+    """Preprocesses non-overlapping seasonal bank episodes with zero holdout leak."""
+    if episode_bank is None:
+        return []
+    ext_episodes: list[tuple[StoredEpisode, kalman_tape.PrecomputedZoneTape]] = []
+    for ep in episode_bank.get_episodes(zone):
+        if ep.end_ts_utc >= holdout_start_ts:
+            continue
+        if ep.end_ts_utc >= train_start_ts and ep.start_ts_utc < holdout_start_ts:
+            continue
+        ep_hist = preprocessing.preprocess_history_columns(
+            ep.columns,
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_by_group,
+            eta_ac_ref=current_params.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=buffer_offsets,
+        )
+        if ep_hist.n_rows > ep.spinup_steps + 12:
+            ext_episodes.append((ep, kalman_tape.get_zone_tape(ep_hist, zone)))
+    return ext_episodes
+
+
+def _resolve_zone_holdout_histories(
+    zone: contracts.ZoneId,
+    n_hold: int,
+    get_holdout_cols: Callable[[], Mapping[str, Sequence[float | int]]],
+    current_params: contracts.ZoneParameters,
+    day1_prior: contracts.ZoneParameters,
+    flow_rates_l_min: Mapping[str, float] | None,
+    k_hx_by_group: Mapping[str, float] | None,
+    eff_old_khx: Mapping[str, float] | None,
+    buffer_offsets: contracts.BufferSensorOffsets,
+    eff_old_buf_offsets: contracts.BufferSensorOffsets,
+    lat_deg: float,
+    lon_deg: float,
+    precomputed_holdout_hist: preprocessing.PreprocessedHistory | None,
+    precomputed_holdout_before_hist: preprocessing.PreprocessedHistory | None,
+    precomputed_holdout_prior_hist: preprocessing.PreprocessedHistory | None,
+) -> tuple[
+    preprocessing.PreprocessedHistory,
+    preprocessing.PreprocessedHistory,
+    preprocessing.PreprocessedHistory,
+]:
+    """Resolves candidate, before, and Day-1 prior holdout histories."""
+    if (
+        precomputed_holdout_hist is not None
+        and precomputed_holdout_hist.n_rows == n_hold
+        and _hist_matches_buffer_offsets(precomputed_holdout_hist, buffer_offsets)
+    ):
+        hist_hold = precomputed_holdout_hist
+    else:
+        hist_hold = preprocessing.preprocess_history_columns(
+            get_holdout_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_by_group,
+            eta_ac_ref=current_params.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=buffer_offsets,
+        )
+
+    zone_hyd_group = preprocessing.zone_to_hydraulic_group(zone)
+    old_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    if eff_old_khx is not None:
+        for g_name, val in eff_old_khx.items():
+            old_khx_eval_map[preprocessing.zone_to_hydraulic_group(g_name)] = float(val)
+    old_khx_eval_map[zone_hyd_group] = current_params.k_hx_w_k
+
+    cand_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    if k_hx_by_group is not None:
+        for g_name, val in k_hx_by_group.items():
+            cand_khx_eval_map[preprocessing.zone_to_hydraulic_group(g_name)] = float(
+                val
+            )
+
+    if (
+        precomputed_holdout_before_hist is not None
+        and precomputed_holdout_before_hist.n_rows == n_hold
+        and _hist_matches_buffer_offsets(
+            precomputed_holdout_before_hist, eff_old_buf_offsets
+        )
+    ):
+        hist_hold_before = precomputed_holdout_before_hist
+    elif _hist_matches_buffer_offsets(hist_hold, eff_old_buf_offsets):
+        if old_khx_eval_map == cand_khx_eval_map:
+            hist_hold_before = hist_hold
+        else:
+            hist_hold_before = preprocessing.recompute_history_for_khx(
+                hist_hold,
+                get_holdout_cols(),
+                flow_rates_l_min=flow_rates_l_min,
+                k_hx_by_group=old_khx_eval_map,
+            )
+    else:
+        hist_hold_before = preprocessing.preprocess_history_columns(
+            get_holdout_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=old_khx_eval_map,
+            eta_ac_ref=current_params.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=eff_old_buf_offsets,
+        )
+
+    k_hx_prior_hold = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    k_hx_prior_hold[zone_hyd_group] = day1_prior.k_hx_w_k
+    if (
+        precomputed_holdout_prior_hist is not None
+        and precomputed_holdout_prior_hist.n_rows == n_hold
+        and _hist_matches_buffer_offsets(
+            precomputed_holdout_prior_hist, priors.DAY1_BUFFER_OFFSETS
+        )
+    ):
+        hist_hold_prior = precomputed_holdout_prior_hist
+    elif _hist_matches_buffer_offsets(hist_hold, priors.DAY1_BUFFER_OFFSETS):
+        hist_hold_prior = preprocessing.recompute_history_for_khx(
+            hist_hold,
+            get_holdout_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_prior_hold,
+        )
+    elif _hist_matches_buffer_offsets(hist_hold_before, priors.DAY1_BUFFER_OFFSETS):
+        hist_hold_prior = preprocessing.recompute_history_for_khx(
+            hist_hold_before,
+            get_holdout_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_prior_hold,
+        )
+    else:
+        hist_hold_prior = preprocessing.preprocess_history_columns(
+            get_holdout_cols(),
+            flow_rates_l_min=flow_rates_l_min,
+            k_hx_by_group=k_hx_prior_hold,
+            eta_ac_ref=day1_prior.eta_ac,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
+        )
+
+    return hist_hold, hist_hold_before, hist_hold_prior
+
+
+def _check_heating_and_coast_veto(
+    m_before: contracts.RegimeHindcastMetrics,
+    m_after: contracts.RegimeHindcastMetrics,
+    j_before: float | None,
+    j_after: float | None,
+) -> str | None:
+    """Checks strict regime veto rules for `'heating_and_coast'`."""
+    if (
+        m_before.j_eval_c is not None
+        and m_after.j_eval_c is not None
+        and m_after.j_eval_c > m_before.j_eval_c + 0.010
+    ):
+        diff_j = m_after.j_eval_c - m_before.j_eval_c
+        return (
+            f"Regime 'heating_and_coast' J_eval degraded by "
+            f"+{diff_j:.4f} °C (> +0.010 °C)"
+        )
+    if (
+        m_before.rmse_end_c is not None
+        and m_after.rmse_end_c is not None
+        and m_after.rmse_end_c > m_before.rmse_end_c + 0.015
+    ):
+        diff_r = m_after.rmse_end_c - m_before.rmse_end_c
+        return (
+            f"Regime 'heating_and_coast' RMSE_end degraded by "
+            f"+{diff_r:.4f} °C (> +0.015 °C)"
+        )
+    if (
+        m_before.bias_end_c is not None
+        and m_after.bias_end_c is not None
+        and abs(m_after.bias_end_c) > abs(m_before.bias_end_c) + 0.03
+    ):
+        abs_b_before = abs(m_before.bias_end_c)
+        abs_b_after = abs(m_after.bias_end_c)
+        hc_j_gain = (
+            (m_before.j_eval_c - m_after.j_eval_c)
+            if (m_before.j_eval_c is not None and m_after.j_eval_c is not None)
+            else 0.0
+        )
+        ov_j_gain = (
+            (j_before - j_after)
+            if (j_before is not None and j_after is not None)
+            else 0.0
+        )
+        if abs_b_after > 0.35 or (
+            abs_b_after > 0.15 and hc_j_gain < 0.05 and ov_j_gain < 0.05
+        ):
+            return (
+                f"Regime 'heating_and_coast' |bias_end| degraded "
+                f"({abs_b_before:.4f} -> {abs_b_after:.4f} °C)"
+            )
+    return None
+
+
+def _evaluate_holdout_veto_gate(
+    holdout_before: contracts.ZoneEvaluationReport,
+    holdout_after: contracts.ZoneEvaluationReport,
+) -> tuple[bool, list[str]]:
+    """Evaluates overall and per-regime out-of-sample holdout acceptance gates."""
+    accepted = True
+    reject_reasons: list[str] = []
+
+    j_before = holdout_before.overall_6h.j_eval_c
+    j_after = holdout_after.overall_6h.j_eval_c
+    if j_before is not None and j_after is not None and j_after > j_before + 1e-6:
+        accepted = False
+        reject_reasons.append(
+            f"Holdout J_eval degraded ({j_after:.4f} °C > {j_before:.4f} °C)"
+        )
+
+    for reg_key, m_before in holdout_before.by_regime.items():
+        m_after = holdout_after.by_regime.get(reg_key)
+        if (
+            m_after is None
+            or m_before.n_windows < MIN_REGIME_VETO_WINDOWS
+            or m_after.n_windows < MIN_REGIME_VETO_WINDOWS
+        ):
+            continue
+        if reg_key == "heating_and_coast":
+            hc_reason = _check_heating_and_coast_veto(
+                m_before, m_after, j_before, j_after
+            )
+            if hc_reason is not None:
+                accepted = False
+                reject_reasons.append(hc_reason)
+            continue
+        if (
+            m_before.rmse_end_c is not None
+            and m_after.rmse_end_c is not None
+            and (m_after.rmse_end_c - m_before.rmse_end_c) > 0.03
+        ):
+            diff_r = m_after.rmse_end_c - m_before.rmse_end_c
+            accepted = False
+            reject_reasons.append(
+                f"Regime '{reg_key}' RMSE_end degraded by +{diff_r:.4f} °C (> +0.03 °C)"
+            )
+        elif (
+            m_before.j_eval_c is not None
+            and m_after.j_eval_c is not None
+            and (m_after.j_eval_c - m_before.j_eval_c) > 0.03
+        ):
+            diff_j = m_after.j_eval_c - m_before.j_eval_c
+            accepted = False
+            reject_reasons.append(
+                f"Regime '{reg_key}' J_eval degraded by +{diff_j:.4f} °C (> +0.03 °C)"
+            )
+    return accepted, reject_reasons
+
+
+def _build_zone_posterior_diagnostics(
+    param_names: Sequence[str],
+    fit_param_names: Sequence[str],
+    active_bounds: Mapping[str, contracts.ParameterBounds],
+    prior_prec_init: Mapping[str, float],
+    sol: SolverResult,
+    params_applied: contracts.ZoneParameters,
+) -> tuple[dict[str, float], dict[str, dict[str, float]], list[str], list[str]]:
+    """Builds posterior stds, correlation matrix, collinearity, and bound warnings."""
+    fit_idx_map = {name: i for i, name in enumerate(fit_param_names)}
+    post_std_dict: dict[str, float] = {
+        name: (
+            round(sol.posterior_std[fit_idx_map[name]], 6)
+            if name in fit_idx_map
+            else round(1.0 / math.sqrt(max(1e-12, prior_prec_init[name])), 6)
+        )
+        for name in param_names
+    }
+
+    corr_dict: dict[str, dict[str, float]] = {}
+    for name_i in param_names:
+        row_corr: dict[str, float] = {}
+        for name_j in param_names:
+            if name_i == name_j:
+                row_corr[name_j] = 1.0
+            elif name_i in fit_idx_map and name_j in fit_idx_map:
+                row_corr[name_j] = round(
+                    sol.correlation_matrix[fit_idx_map[name_i]][fit_idx_map[name_j]],
+                    4,
+                )
+            else:
+                row_corr[name_j] = 0.0
+        corr_dict[name_i] = row_corr
+
+    collin_warns = [
+        f"High collinearity between {fit_param_names[i]} and "
+        f"{fit_param_names[j]}: rho={rho:.3f}"
+        for i, j, rho in sol.collinearity_pairs
+    ]
+
+    bound_warns: list[str] = []
+    for name in param_names:
+        b = active_bounds[name]
+        val_applied = float(getattr(params_applied, name))
+        tol_b = 1e-3 * (b.upper - b.lower)
+        if val_applied <= b.lower + tol_b:
+            bound_warns.append(
+                f"{name} at lower bound ({val_applied:.4g} <= {b.lower:.4g})"
+            )
+        elif val_applied >= b.upper - tol_b:
+            bound_warns.append(
+                f"{name} at upper bound ({val_applied:.4g} >= {b.upper:.4g})"
+            )
+    return post_std_dict, corr_dict, collin_warns, bound_warns
+
+
+def _build_lm_training_specs(
+    hist_train: preprocessing.PreprocessedHistory,
+    zone: contracts.ZoneId,
+    train_windows: Sequence[TrainingWindow],
+    ext_episodes: Sequence[tuple[StoredEpisode, kalman_tape.PrecomputedZoneTape]],
+    param_names: Sequence[str],
+    prior_mean_init: Mapping[str, float],
+) -> tuple[
+    dict[str, float],
+    list[str],
+    kalman_tape.PrecomputedZoneTape | None,
+    list[tuple[int, int, Sequence[int], float]],
+    list[
+        tuple[
+            kalman_tape.PrecomputedZoneTape,
+            list[tuple[int, int, Sequence[int], float]],
+        ]
+    ],
+]:
+    """Balances regime weights, freezes weakly excited params, and builds LM specs."""
+    reg_counts: dict[str, int] = {"night": 0, "heat": 0, "solar": 0, "ac": 0}
+    for w in train_windows:
+        reg_counts[w.regime] = reg_counts.get(w.regime, 0) + 1
+    for ep, _ in ext_episodes:
+        reg_counts[ep.regime] = reg_counts.get(ep.regime, 0) + 1
+
+    frozen_params: dict[str, float] = {}
+    fit_param_names: list[str] = []
+    for name in param_names:
+        if (name == "eta_ac" and reg_counts.get("ac", 0) < 4) or (
+            name == "a_sol_m2" and reg_counts.get("solar", 0) < 2
+        ):
+            frozen_params[name] = prior_mean_init[name]
+        else:
+            fit_param_names.append(name)
+
+    reg_scale: dict[str, float] = {
+        reg: (1.0 / math.sqrt(max(1.0, cnt / 6.0))) if cnt > 0 else 1.0
+        for reg, cnt in reg_counts.items()
+    }
+
+    train_tape = kalman_tape.get_zone_tape(hist_train, zone) if train_windows else None
+    train_specs: list[tuple[int, int, Sequence[int], float]] = [
+        (
+            w.k0,
+            w.length_steps,
+            _sample_rollout_steps(w.regime, w.length_steps),
+            reg_scale[w.regime] / RESIDUAL_SIGMA_C,
+        )
+        for w in train_windows
+    ]
+    ext_specs: list[
+        tuple[
+            kalman_tape.PrecomputedZoneTape,
+            list[tuple[int, int, Sequence[int], float]],
+        ]
+    ] = []
+    for ep, ep_tape in ext_episodes:
+        k0_ep = ep.spinup_steps
+        max_s = min(ep.window_steps, ep_tape.n_rows - 1 - k0_ep)
+        s_pts = [
+            pt
+            for pt in _sample_rollout_steps(ep.regime, ep.window_steps)
+            if pt <= max_s
+        ]
+        ext_specs.append(
+            (
+                ep_tape,
+                [
+                    (
+                        k0_ep,
+                        max_s,
+                        s_pts,
+                        reg_scale[ep.regime] / RESIDUAL_SIGMA_C,
+                    )
+                ],
+            )
+        )
+    return frozen_params, fit_param_names, train_tape, train_specs, ext_specs
+
+
 def calibrate_zone_a2(
     columns: Mapping[str, Sequence[float | int]],
     zone: contracts.ZoneId,
@@ -1942,12 +2475,8 @@ def calibrate_zone_a2(
     old_buffer_offsets: contracts.BufferSensorOffsets | None = None,
     precomputed_train_hist: preprocessing.PreprocessedHistory | None = None,
     precomputed_holdout_hist: preprocessing.PreprocessedHistory | None = None,
-    precomputed_holdout_before_hist: (
-        preprocessing.PreprocessedHistory | None
-    ) = None,
-    precomputed_holdout_prior_hist: (
-        preprocessing.PreprocessedHistory | None
-    ) = None,
+    precomputed_holdout_before_hist: (preprocessing.PreprocessedHistory | None) = None,
+    precomputed_holdout_prior_hist: (preprocessing.PreprocessedHistory | None) = None,
     is_lts_row: Sequence[bool] | None = None,
     khx_already_damped: bool = False,
 ) -> tuple[contracts.CalibrationZoneOutcome, contracts.ParameterPosteriorMemory]:
@@ -1985,18 +2514,10 @@ def calibrate_zone_a2(
     ts_all = columns.get("ts_utc", ())
     n_total = len(ts_all)
     ts_now = int(ts_all[-1]) if n_total > 0 else 0
-    day1_prior = (
-        priors.DAY1_PRIORS_WK
-        if zone == "wk"
-        else priors.DAY1_PRIORS_KT
-    )
-    eff_old_khx = (
-        old_k_hx_by_group if old_k_hx_by_group is not None else k_hx_by_group
-    )
+    day1_prior = priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
+    eff_old_khx = old_k_hx_by_group if old_k_hx_by_group is not None else k_hx_by_group
     eff_old_buf_offsets = (
-        old_buffer_offsets
-        if old_buffer_offsets is not None
-        else buffer_offsets
+        old_buffer_offsets if old_buffer_offsets is not None else buffer_offsets
     )
     active_bounds = _active_bounds_for_zone(zone)
     param_names = list(active_bounds.keys())
@@ -2030,31 +2551,18 @@ def calibrate_zone_a2(
         )
 
     if n_total < 4 * const.STEPS_PER_DAY:
-        rep = _eval_fallback()
         return (
-            contracts.CalibrationZoneOutcome(
+            _make_rejected_zone_outcome(
                 zone=zone,
-                accepted=False,
                 reason=(
-                    "Insufficient telemetry history (< 4 days) for "
-                    "train/holdout split"
+                    "Insufficient telemetry history (< 4 days) for train/holdout split"
                 ),
                 mode=mode,
                 ts_utc=ts_now,
-                params_old=current_params,
-                params_map_raw=current_params,
-                params_candidate=current_params,
-                params_applied=current_params,
-                posterior_std={
-                    k: active_bounds[k].prior_std for k in param_names
-                },
-                correlation_matrix={
-                    k: {m: (1.0 if k == m else 0.0) for m in param_names}
-                    for k in param_names
-                },
-                collinearity_warnings=[],
-                holdout_before=rep,
-                holdout_after=rep,
+                current_params=current_params,
+                active_bounds=active_bounds,
+                param_names=param_names,
+                report=_eval_fallback(),
             ),
             fallback_mem,
         )
@@ -2065,28 +2573,16 @@ def calibrate_zone_a2(
             columns, lat_deg=lat_deg, lon_deg=lon_deg
         )
         if not gate_ok:
-            rep = _eval_fallback()
             return (
-                contracts.CalibrationZoneOutcome(
+                _make_rejected_zone_outcome(
                     zone=zone,
-                    accepted=False,
                     reason=f"Seasonal gate blocked: {gate_reason}",
                     mode=mode,
                     ts_utc=ts_now,
-                    params_old=current_params,
-                    params_map_raw=current_params,
-                    params_candidate=current_params,
-                    params_applied=current_params,
-                    posterior_std={
-                        k: active_bounds[k].prior_std for k in param_names
-                    },
-                    correlation_matrix={
-                        k: {m: (1.0 if k == m else 0.0) for m in param_names}
-                        for k in param_names
-                    },
-                    collinearity_warnings=[],
-                    holdout_before=rep,
-                    holdout_after=rep,
+                    current_params=current_params,
+                    active_bounds=active_bounds,
+                    param_names=param_names,
+                    report=_eval_fallback(),
                 ),
                 fallback_mem,
             )
@@ -2148,36 +2644,18 @@ def calibrate_zone_a2(
         hist_train, zone, d_init, min_k0=min_spin_train, max_per_regime=20
     )
 
-    # External seasonal episodes from EpisodeBank (zero holdout leak)
-    ext_episodes: list[
-        tuple[
-            StoredEpisode,
-            kalman_tape.PrecomputedZoneTape,
-        ]
-    ] = []
-    if episode_bank is not None:
-        for ep in episode_bank.get_episodes(zone):
-            if ep.end_ts_utc >= holdout_start_ts:
-                continue
-            overlaps_train = (
-                ep.end_ts_utc >= train_start_ts
-                and ep.start_ts_utc < holdout_start_ts
-            )
-            if overlaps_train:
-                continue
-            ep_hist = preprocessing.preprocess_history_columns(
-                ep.columns,
-                flow_rates_l_min=flow_rates_l_min,
-                k_hx_by_group=k_hx_by_group,
-                eta_ac_ref=current_params.eta_ac,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                buffer_offsets=buffer_offsets,
-            )
-            if ep_hist.n_rows > ep.spinup_steps + 12:
-                ext_episodes.append(
-                    (ep, kalman_tape.get_zone_tape(ep_hist, zone))
-                )
+    ext_episodes = _collect_external_episode_tapes(
+        episode_bank,
+        zone,
+        train_start_ts,
+        holdout_start_ts,
+        current_params,
+        flow_rates_l_min,
+        k_hx_by_group,
+        lat_deg,
+        lon_deg,
+        buffer_offsets,
+    )
 
     if not train_windows and not ext_episodes:
         rep = _eval_fallback(
@@ -2190,93 +2668,28 @@ def calibrate_zone_a2(
             pre_prior=precomputed_holdout_prior_hist,
         )
         return (
-            contracts.CalibrationZoneOutcome(
+            _make_rejected_zone_outcome(
                 zone=zone,
-                accepted=False,
                 reason="No clean excitation windows found in training history",
                 mode=mode,
                 ts_utc=ts_now,
-                params_old=current_params,
-                params_map_raw=current_params,
-                params_candidate=current_params,
-                params_applied=current_params,
-                posterior_std={
-                    k: active_bounds[k].prior_std for k in param_names
-                },
-                correlation_matrix={
-                    k: {m: (1.0 if k == m else 0.0) for m in param_names}
-                    for k in param_names
-                },
-                collinearity_warnings=[],
-                holdout_before=rep,
-                holdout_after=rep,
+                current_params=current_params,
+                active_bounds=active_bounds,
+                param_names=param_names,
+                report=rep,
             ),
             fallback_mem,
         )
 
-    # Balance regime weights so abundant regimes do not drown sparse regimes
-    reg_counts: dict[str, int] = {"night": 0, "heat": 0, "solar": 0, "ac": 0}
-    for w in train_windows:
-        reg_counts[w.regime] = reg_counts.get(w.regime, 0) + 1
-    for ep, _ in ext_episodes:
-        reg_counts[ep.regime] = reg_counts.get(ep.regime, 0) + 1
-
-    # F4.1: Freeze weakly excited seasonal/actuator parameters at aged prior
-    frozen_params: dict[str, float] = {}
-    fit_param_names: list[str] = []
-    for name in param_names:
-        if name == "eta_ac" and reg_counts.get("ac", 0) < 4:
-            frozen_params[name] = prior_mean_init[name]
-        elif name == "a_sol_m2" and reg_counts.get("solar", 0) < 2:
-            frozen_params[name] = prior_mean_init[name]
-        else:
-            fit_param_names.append(name)
-
-    reg_scale: dict[str, float] = {
-        reg: (1.0 / math.sqrt(max(1.0, cnt / 6.0))) if cnt > 0 else 1.0
-        for reg, cnt in reg_counts.items()
-    }
-
-    # Precompute 1D parameter-independent tapes & window specs once before LM
-    train_tape = (
-        kalman_tape.get_zone_tape(hist_train, zone) if train_windows else None
+    (
+        frozen_params,
+        fit_param_names,
+        train_tape,
+        train_specs,
+        ext_specs,
+    ) = _build_lm_training_specs(
+        hist_train, zone, train_windows, ext_episodes, param_names, prior_mean_init
     )
-    train_specs: list[tuple[int, int, Sequence[int], float]] = [
-        (
-            w.k0,
-            w.length_steps,
-            _sample_rollout_steps(w.regime, w.length_steps),
-            reg_scale[w.regime] / RESIDUAL_SIGMA_C,
-        )
-        for w in train_windows
-    ]
-    ext_specs: list[
-        tuple[
-            kalman_tape.PrecomputedZoneTape,
-            list[tuple[int, int, Sequence[int], float]],
-        ]
-    ] = []
-    for ep, ep_tape in ext_episodes:
-        k0_ep = ep.spinup_steps
-        max_s = min(ep.window_steps, ep_tape.n_rows - 1 - k0_ep)
-        s_pts = [
-            pt
-            for pt in _sample_rollout_steps(ep.regime, ep.window_steps)
-            if pt <= max_s
-        ]
-        ext_specs.append(
-            (
-                ep_tape,
-                [
-                    (
-                        k0_ep,
-                        max_s,
-                        s_pts,
-                        reg_scale[ep.regime] / RESIDUAL_SIGMA_C,
-                    )
-                ],
-            )
-        )
 
     base_for_lm = (
         dataclasses.replace(current_params, **frozen_params)
@@ -2291,9 +2704,7 @@ def calibrate_zone_a2(
         residuals: list[float] = []
         if train_tape is not None and train_specs:
             residuals.extend(
-                kalman_tape.evaluate_windows_on_tape(
-                    train_tape, cand_p, train_specs
-                )
+                kalman_tape.evaluate_windows_on_tape(train_tape, cand_p, train_specs)
             )
         for ep_tape, ep_spec in ext_specs:
             residuals.extend(
@@ -2301,19 +2712,13 @@ def calibrate_zone_a2(
             )
         return residuals
 
-    theta0 = [float(getattr(current_params, k)) for k in fit_param_names]
-    lower = [active_bounds[k].lower for k in fit_param_names]
-    upper = [active_bounds[k].upper for k in fit_param_names]
-    p_mean = [prior_mean_init[k] for k in fit_param_names]
-    p_prec = [prior_prec_init[k] for k in fit_param_names]
-
     sol = solve_b2_box_huber_lm(
         residual_fn=_residual_fn,
-        theta0=theta0,
-        lower=lower,
-        upper=upper,
-        prior_mean=p_mean,
-        prior_prec_diag=p_prec,
+        theta0=[float(getattr(current_params, k)) for k in fit_param_names],
+        lower=[active_bounds[k].lower for k in fit_param_names],
+        upper=[active_bounds[k].upper for k in fit_param_names],
+        prior_mean=[prior_mean_init[k] for k in fit_param_names],
+        prior_prec_diag=[prior_prec_init[k] for k in fit_param_names],
         huber_delta=2.5,
         max_iter=18,
         tol=1e-4,
@@ -2345,114 +2750,29 @@ def calibrate_zone_a2(
         )
 
     # Out-of-sample evaluation on unseen holdout slice with shared ref d_act
-    if (
-        precomputed_holdout_hist is not None
-        and precomputed_holdout_hist.n_rows == n_hold
-        and _hist_matches_buffer_offsets(
-            precomputed_holdout_hist, buffer_offsets
-        )
-    ):
-        hist_hold = precomputed_holdout_hist
-    else:
-        hist_hold = preprocessing.preprocess_history_columns(
-            _get_holdout_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_by_group,
-            eta_ac_ref=current_params.eta_ac,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-            buffer_offsets=buffer_offsets,
-        )
+    hist_hold, hist_hold_before, hist_hold_prior = _resolve_zone_holdout_histories(
+        zone,
+        n_hold,
+        _get_holdout_cols,
+        current_params,
+        day1_prior,
+        flow_rates_l_min,
+        k_hx_by_group,
+        eff_old_khx,
+        buffer_offsets,
+        eff_old_buf_offsets,
+        lat_deg,
+        lon_deg,
+        precomputed_holdout_hist,
+        precomputed_holdout_before_hist,
+        precomputed_holdout_prior_hist,
+    )
     states_hold_ref = kalman_tape.reconstruct_states_tuples(
         hist_hold, zone, params_map_raw
     )
     ref_d_hold = [s[2] for s in states_hold_ref]
 
-    zone_hyd_group = preprocessing.zone_to_hydraulic_group(zone)
-    old_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    if eff_old_khx is not None:
-        for g_name, val in eff_old_khx.items():
-            old_khx_eval_map[preprocessing.zone_to_hydraulic_group(g_name)] = (
-                float(val)
-            )
-    old_khx_eval_map[zone_hyd_group] = current_params.k_hx_w_k
-
-    cand_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    if k_hx_by_group is not None:
-        for g_name, val in k_hx_by_group.items():
-            cand_khx_eval_map[
-                preprocessing.zone_to_hydraulic_group(g_name)
-            ] = float(val)
-
-    if (
-        precomputed_holdout_before_hist is not None
-        and precomputed_holdout_before_hist.n_rows == n_hold
-        and _hist_matches_buffer_offsets(
-            precomputed_holdout_before_hist, eff_old_buf_offsets
-        )
-    ):
-        hist_hold_before = precomputed_holdout_before_hist
-    elif _hist_matches_buffer_offsets(hist_hold, eff_old_buf_offsets):
-        if old_khx_eval_map == cand_khx_eval_map:
-            hist_hold_before = hist_hold
-        else:
-            hist_hold_before = preprocessing.recompute_history_for_khx(
-                hist_hold,
-                _get_holdout_cols(),
-                flow_rates_l_min=flow_rates_l_min,
-                k_hx_by_group=old_khx_eval_map,
-            )
-    else:
-        hist_hold_before = preprocessing.preprocess_history_columns(
-            _get_holdout_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=old_khx_eval_map,
-            eta_ac_ref=current_params.eta_ac,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-            buffer_offsets=eff_old_buf_offsets,
-        )
-
-    k_hx_prior_hold = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    k_hx_prior_hold[zone_hyd_group] = day1_prior.k_hx_w_k
-    if (
-        precomputed_holdout_prior_hist is not None
-        and precomputed_holdout_prior_hist.n_rows == n_hold
-        and _hist_matches_buffer_offsets(
-            precomputed_holdout_prior_hist, priors.DAY1_BUFFER_OFFSETS
-        )
-    ):
-        hist_hold_prior = precomputed_holdout_prior_hist
-    elif _hist_matches_buffer_offsets(hist_hold, priors.DAY1_BUFFER_OFFSETS):
-        hist_hold_prior = preprocessing.recompute_history_for_khx(
-            hist_hold,
-            _get_holdout_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_prior_hold,
-        )
-    elif _hist_matches_buffer_offsets(
-        hist_hold_before, priors.DAY1_BUFFER_OFFSETS
-    ):
-        hist_hold_prior = preprocessing.recompute_history_for_khx(
-            hist_hold_before,
-            _get_holdout_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_prior_hold,
-        )
-    else:
-        hist_hold_prior = preprocessing.preprocess_history_columns(
-            _get_holdout_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_prior_hold,
-            eta_ac_ref=day1_prior.eta_ac,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-            buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
-        )
-
-    eval_cols_arg = (
-        holdout_cols_cache if holdout_cols_cache is not None else columns
-    )
+    eval_cols_arg = holdout_cols_cache if holdout_cols_cache is not None else columns
     holdout_before = evaluation.evaluate_14d_hindcast(
         eval_cols_arg,
         zone,
@@ -2484,111 +2804,17 @@ def calibrate_zone_a2(
         eval_steps=holdout_steps,
     )
 
-    accepted = True
-    reject_reasons: list[str] = []
-
+    accepted, reject_reasons = _evaluate_holdout_veto_gate(
+        holdout_before, holdout_after
+    )
     j_before = holdout_before.overall_6h.j_eval_c
     j_after = holdout_after.overall_6h.j_eval_c
-    if j_before is not None and j_after is not None:
-        if j_after > j_before + 1e-6:
-            accepted = False
-            reject_reasons.append(
-                f"Holdout J_eval degraded ({j_after:.4f} °C > "
-                f"{j_before:.4f} °C)"
-            )
-
-    for reg_key, m_before in holdout_before.by_regime.items():
-        m_after = holdout_after.by_regime.get(reg_key)
-        if (
-            m_after is None
-            or m_before.n_windows < MIN_REGIME_VETO_WINDOWS
-            or m_after.n_windows < MIN_REGIME_VETO_WINDOWS
-        ):
-            continue
-        if reg_key == "heating_and_coast":
-            if (
-                m_before.j_eval_c is not None
-                and m_after.j_eval_c is not None
-                and m_after.j_eval_c > m_before.j_eval_c + 0.010
-            ):
-                diff_j = m_after.j_eval_c - m_before.j_eval_c
-                accepted = False
-                reject_reasons.append(
-                    f"Regime 'heating_and_coast' J_eval degraded by "
-                    f"+{diff_j:.4f} °C (> +0.010 °C)"
-                )
-            elif (
-                m_before.rmse_end_c is not None
-                and m_after.rmse_end_c is not None
-                and m_after.rmse_end_c > m_before.rmse_end_c + 0.015
-            ):
-                diff_r = m_after.rmse_end_c - m_before.rmse_end_c
-                accepted = False
-                reject_reasons.append(
-                    f"Regime 'heating_and_coast' RMSE_end degraded by "
-                    f"+{diff_r:.4f} °C (> +0.015 °C)"
-                )
-            elif (
-                m_before.bias_end_c is not None
-                and m_after.bias_end_c is not None
-                and abs(m_after.bias_end_c) > abs(m_before.bias_end_c) + 0.03
-            ):
-                abs_b_before = abs(m_before.bias_end_c)
-                abs_b_after = abs(m_after.bias_end_c)
-                hc_j_gain = (
-                    (m_before.j_eval_c - m_after.j_eval_c)
-                    if (
-                        m_before.j_eval_c is not None
-                        and m_after.j_eval_c is not None
-                    )
-                    else 0.0
-                )
-                ov_j_gain = (
-                    (j_before - j_after)
-                    if (j_before is not None and j_after is not None)
-                    else 0.0
-                )
-                if abs_b_after > 0.35 or (
-                    abs_b_after > 0.15
-                    and hc_j_gain < 0.05
-                    and ov_j_gain < 0.05
-                ):
-                    accepted = False
-                    reject_reasons.append(
-                        f"Regime 'heating_and_coast' |bias_end| degraded "
-                        f"({abs_b_before:.4f} -> {abs_b_after:.4f} °C)"
-                    )
-            continue
-        if (
-            m_before.rmse_end_c is not None
-            and m_after.rmse_end_c is not None
-            and (m_after.rmse_end_c - m_before.rmse_end_c) > 0.03
-        ):
-            diff_r = m_after.rmse_end_c - m_before.rmse_end_c
-            accepted = False
-            reject_reasons.append(
-                f"Regime '{reg_key}' RMSE_end degraded by +{diff_r:.4f} °C "
-                f"(> +0.03 °C)"
-            )
-        elif (
-            m_before.j_eval_c is not None
-            and m_after.j_eval_c is not None
-            and (m_after.j_eval_c - m_before.j_eval_c) > 0.03
-        ):
-            diff_j = m_after.j_eval_c - m_before.j_eval_c
-            accepted = False
-            reject_reasons.append(
-                f"Regime '{reg_key}' J_eval degraded by +{diff_j:.4f} °C "
-                f"(> +0.03 °C)"
-            )
-
     if accepted:
         params_applied = params_candidate
         final_mem = cand_memory
         if j_before is not None and j_after is not None:
             reason = (
-                f"Accepted ({mode}): holdout J_eval "
-                f"{j_before:.3f} -> {j_after:.3f} °C"
+                f"Accepted ({mode}): holdout J_eval {j_before:.3f} -> {j_after:.3f} °C"
             )
         else:
             reason = f"Accepted ({mode}): MAP converged in {sol.n_iter} steps"
@@ -2597,54 +2823,16 @@ def calibrate_zone_a2(
         final_mem = fallback_mem
         reason = "; ".join(reject_reasons)
 
-    fit_idx_map = {name: i for i, name in enumerate(fit_param_names)}
-    post_std_dict: dict[str, float] = {}
-    for name in param_names:
-        if name in fit_idx_map:
-            post_std_dict[name] = round(
-                sol.posterior_std[fit_idx_map[name]], 6
-            )
-        else:
-            post_std_dict[name] = round(
-                1.0 / math.sqrt(max(1e-12, prior_prec_init[name])), 6
-            )
-
-    corr_dict: dict[str, dict[str, float]] = {}
-    for name_i in param_names:
-        row_corr: dict[str, float] = {}
-        for name_j in param_names:
-            if name_i == name_j:
-                row_corr[name_j] = 1.0
-            elif name_i in fit_idx_map and name_j in fit_idx_map:
-                row_corr[name_j] = round(
-                    sol.correlation_matrix[fit_idx_map[name_i]][
-                        fit_idx_map[name_j]
-                    ],
-                    4,
-                )
-            else:
-                row_corr[name_j] = 0.0
-        corr_dict[name_i] = row_corr
-
-    collin_warns = [
-        f"High collinearity between {fit_param_names[i]} and "
-        f"{fit_param_names[j]}: rho={rho:.3f}"
-        for i, j, rho in sol.collinearity_pairs
-    ]
-
-    bound_warns: list[str] = []
-    for name in param_names:
-        b = active_bounds[name]
-        val_applied = float(getattr(params_applied, name))
-        tol_b = 1e-3 * (b.upper - b.lower)
-        if val_applied <= b.lower + tol_b:
-            bound_warns.append(
-                f"{name} at lower bound ({val_applied:.4g} <= {b.lower:.4g})"
-            )
-        elif val_applied >= b.upper - tol_b:
-            bound_warns.append(
-                f"{name} at upper bound ({val_applied:.4g} >= {b.upper:.4g})"
-            )
+    post_std_dict, corr_dict, collin_warns, bound_warns = (
+        _build_zone_posterior_diagnostics(
+            param_names,
+            fit_param_names,
+            active_bounds,
+            prior_prec_init,
+            sol,
+            params_applied,
+        )
+    )
 
     outcome = contracts.CalibrationZoneOutcome(
         zone=zone,
@@ -2690,9 +2878,9 @@ def posterior_memory_from_dict(
     for k, mean_val in raw_mean.items():
         key = str(k)
         prec_val = raw_prec.get(key)
-        if preprocessing.is_finite_number(
-            mean_val
-        ) and preprocessing.is_finite_number(prec_val):
+        if preprocessing.is_finite_number(mean_val) and preprocessing.is_finite_number(
+            prec_val
+        ):
             mean[key] = float(mean_val)
             precision[key] = float(prec_val)
     return contracts.ParameterPosteriorMemory(

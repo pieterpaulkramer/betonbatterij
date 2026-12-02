@@ -15,9 +15,8 @@ import decimal
 
 import pytest
 
-from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain import contracts, zoh_kalman
 from custom_components.betonbatterij.domain import priors as domain_priors
-from custom_components.betonbatterij.domain import zoh_kalman
 
 
 def _utc_ts(
@@ -30,7 +29,7 @@ def _utc_ts(
     """Creates a UTC Unix timestamp in seconds."""
     return int(
         datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.timezone.utc
+            year, month, day, hour, minute, tzinfo=datetime.UTC
         ).timestamp()
     )
 
@@ -46,8 +45,7 @@ def _matmul6_dec(
 ) -> list[list[decimal.Decimal]]:
     """Multiplies two `6x6` `Decimal` matrices."""
     return [
-        [sum(x[i][k] * y[k][j] for k in range(6)) for j in range(6)]
-        for i in range(6)
+        [sum(x[i][k] * y[k][j] for k in range(6)) for j in range(6)] for i in range(6)
     ]
 
 
@@ -113,9 +111,7 @@ def _decimal_reference_zoh(
             * _to_dec(zoh_kalman.TAU_HYDR_S)
             / (c_floor * c_floor)
         )
-        qc22 = (
-            decimal.Decimal(2) * _to_dec(sigma_d_w) * _to_dec(sigma_d_w)
-        ) / tau_d
+        qc22 = (decimal.Decimal(2) * _to_dec(sigma_d_w) * _to_dec(sigma_d_w)) / tau_d
         qc = [
             [qc00, zero, zero],
             [zero, qc11, zero],
@@ -136,9 +132,7 @@ def _decimal_reference_zoh(
             term6 = _matmul6_dec(term6, m6)
             inv_k = one / decimal.Decimal(k)
             term6 = [[term6[i][j] * inv_k for j in range(6)] for i in range(6)]
-            exp6 = [
-                [exp6[i][j] + term6[i][j] for j in range(6)] for i in range(6)
-            ]
+            exp6 = [[exp6[i][j] + term6[i][j] for j in range(6)] for i in range(6)]
 
         ad_dec = [[exp6[j + 3][i + 3] for j in range(3)] for i in range(3)]
         ur_dec = [[exp6[i][j + 3] for j in range(3)] for i in range(3)]
@@ -161,8 +155,7 @@ def _decimal_reference_zoh(
             ]
             w_psi = dt / decimal.Decimal(k + 1)
             psi_dec = [
-                [psi_dec[i][j] + w_psi * t3[i][j] for j in range(3)]
-                for i in range(3)
+                [psi_dec[i][j] + w_psi * t3[i][j] for j in range(3)] for i in range(3)
             ]
 
         bd_dec = [
@@ -224,9 +217,7 @@ class TestZohDiscretizationAndPhysics:
             q_int_known_w=75.0,
             t_up_c=17.5,
         )
-        x0 = contracts.ThermalState(
-            t_air_c=19.2, t_floor_c=21.8, d_est_w=140.0
-        )
+        x0 = contracts.ThermalState(t_air_c=19.2, t_floor_c=21.8, d_est_w=140.0)
 
         x_roll = x0
         for _ in range(36):
@@ -273,9 +264,7 @@ class TestZohDiscretizationAndPhysics:
             h_up_w_k=0.0,
             h_down_w_k=0.0,
         )
-        state = contracts.ThermalState(
-            t_air_c=19.0, t_floor_c=19.0, d_est_w=0.0
-        )
+        state = contracts.ThermalState(t_air_c=19.0, t_floor_c=19.0, d_est_w=0.0)
         e0_wh = (
             adiabatic.c_air_wh_k * state.t_air_c
             + adiabatic.c_floor_wh_k * state.t_floor_c
@@ -296,9 +285,9 @@ class TestZohDiscretizationAndPhysics:
             state = zoh_kalman.propagate_open_loop_step(
                 state, adiabatic, exog, q_fh_w=q_fh, dt_s=300.0
             )
-            injected_wh += (
-                q_fh + q_int + adiabatic.a_sol_m2 * i_sol
-            ) * (300.0 / 3600.0)
+            injected_wh += (q_fh + q_int + adiabatic.a_sol_m2 * i_sol) * (
+                300.0 / 3600.0
+            )
 
         e1_wh = (
             adiabatic.c_air_wh_k * state.t_air_c
@@ -371,9 +360,7 @@ class TestResolutionTobitAndKalmanGuards:
                 sensor_stale=True,
             )
 
-        assert abs(est_tobit.state.t_air_c - 20.0) < abs(
-            est_stale.state.t_air_c - 20.0
-        )
+        assert abs(est_tobit.state.t_air_c - 20.0) < abs(est_stale.state.t_air_c - 20.0)
         assert est_tobit.cov_p[0][0] < est_stale.cov_p[0][0]
 
         est_fine = zoh_kalman.ZoneKalmanEstimator("wk", priors)
@@ -414,9 +401,7 @@ class TestResolutionTobitAndKalmanGuards:
             t_out_c=4.0, t_up_c=18.0, t_down_c=10.5, q_int_known_w=50.0
         )
         est = zoh_kalman.ZoneKalmanEstimator("wk", priors)
-        truth = contracts.ThermalState(
-            t_air_c=19.5, t_floor_c=21.6, d_est_w=0.0
-        )
+        truth = contracts.ThermalState(t_air_c=19.5, t_floor_c=21.6, d_est_w=0.0)
         est.cold_start(truth.t_air_c, exog)
 
         ts0 = _utc_ts(2026, 1, 14, 23, 0)
@@ -479,20 +464,14 @@ class TestResolutionTobitAndKalmanGuards:
             truth = zoh_kalman.propagate_open_loop_step(
                 truth, priors, exog, q_fh_w=0.0, dt_s=300.0
             )
-            est.step(
-                ts0 + k * 300, 300.0, exog, 0.0, 0.0, 0.0, round(truth.t_air_c, 2)
-            )
+            est.step(ts0 + k * 300, 300.0, exog, 0.0, 0.0, 0.0, round(truth.t_air_c, 2))
 
         est_tick = zoh_kalman.ZoneKalmanEstimator.from_dict(est.to_dict())
-        est_tick.step(
-            ts0 + 5 * 300, 300.0, exog, 0.0, 0.0, 0.0, truth.t_air_c - 0.10
-        )
+        est_tick.step(ts0 + 5 * 300, 300.0, exog, 0.0, 0.0, 0.0, truth.t_air_c - 0.10)
         assert est_tick.open_window_active is False
 
         est_hold = zoh_kalman.ZoneKalmanEstimator.from_dict(est.to_dict())
-        est_hold.step(
-            ts0 + 5 * 300, 300.0, exog, 0.0, 0.0, 0.0, truth.t_air_c - 0.60
-        )
+        est_hold.step(ts0 + 5 * 300, 300.0, exog, 0.0, 0.0, 0.0, truth.t_air_c - 0.60)
         assert est_hold.open_window_active is True
         for s_idx in range(1, 8):
             est_hold.step(
@@ -519,9 +498,7 @@ class TestResolutionTobitAndKalmanGuards:
                 est.state, priors, exog, q_fh_w=0.0, dt_s=300.0
             )
             y_open = truth.t_air_c + d_air
-            post = est.step(
-                ts_w + idx * 300, 300.0, exog, 0.0, 0.0, 0.0, y_open
-            )
+            post = est.step(ts_w + idx * 300, 300.0, exog, 0.0, 0.0, 0.0, y_open)
             assert est.open_window_active is True
             assert abs(post.t_floor_c - prior.t_floor_c) == pytest.approx(
                 0.0, abs=1e-14
@@ -529,9 +506,7 @@ class TestResolutionTobitAndKalmanGuards:
             for r in range(3):
                 assert est.cov_p[r][r] > 0.0
                 for c in range(3):
-                    assert est.cov_p[r][c] == pytest.approx(
-                        est.cov_p[c][r], abs=1e-15
-                    )
+                    assert est.cov_p[r][c] == pytest.approx(est.cov_p[c][r], abs=1e-15)
 
         ts_close = ts_w + 4 * 300
         rebound_offsets = [-0.45, -0.15] + ([0.0] * 12)
@@ -551,15 +526,11 @@ class TestResolutionTobitAndKalmanGuards:
         exog = contracts.ExogenousStepInput(
             t_out_c=2.0, t_up_c=17.5, t_down_c=10.5, q_int_known_w=50.0
         )
-        truth = contracts.ThermalState(
-            t_air_c=19.5, t_floor_c=21.7, d_est_w=0.0
-        )
+        truth = contracts.ThermalState(t_air_c=19.5, t_floor_c=21.7, d_est_w=0.0)
 
         est_night = zoh_kalman.ZoneKalmanEstimator("wk", priors)
         est_night.cold_start(truth.t_air_c, exog)
-        est_night.state = dataclasses.replace(
-            truth, t_floor_c=truth.t_floor_c + 0.40
-        )
+        est_night.state = dataclasses.replace(truth, t_floor_c=truth.t_floor_c + 0.40)
         ts_night = _utc_ts(2026, 1, 15, 23, 30)
         t_cur = truth
         for k in range(1, 67):
@@ -590,13 +561,9 @@ class TestResolutionTobitAndKalmanGuards:
         )
         assert est_night.cov_p[1][1] < p11_no_surf
 
-        new_params = dataclasses.replace(
-            priors, r_fh_k_kw=2.15, h_loss_w_k=54.0
-        )
+        new_params = dataclasses.replace(priors, r_fh_k_kw=2.15, h_loss_w_k=54.0)
         history: list[tuple[int, float]] = []
-        t_sim = contracts.ThermalState(
-            t_air_c=19.8, t_floor_c=21.4, d_est_w=0.0
-        )
+        t_sim = contracts.ThermalState(t_air_c=19.8, t_floor_c=21.4, d_est_w=0.0)
         ts_rep0 = _utc_ts(2026, 1, 10, 0, 0)
         for k in range(1, 577):
             q_in = 1400.0 if (k % 144) < 36 else 0.0
@@ -656,9 +623,7 @@ class TestResolutionTobitAndKalmanGuards:
             (900.0, 5.2, 75.0, 1.0, 1825.0, 0.0),
         ]:
             v_exc = max(0.0, v_wind - 3.0) if params.c_wind != 0.0 else 0.0
-            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(
-                params, dt_s, v_exc
-            )
+            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(params, dt_s, v_exc)
             for gm in (g0, g1, g2):
                 for i in range(3):
                     for j in range(3):
@@ -669,11 +634,7 @@ class TestResolutionTobitAndKalmanGuards:
             qc00 = zoh_kalman.Q_AIR_BASE_K2_S + q_vent
             qc11 = (
                 zoh_kalman.Q_FLOOR_IDLE_K2_S
-                + u_pump
-                * (
-                    zoh_kalman.Q_FLOOR_PUMP_K2_S
-                    - zoh_kalman.Q_FLOOR_IDLE_K2_S
-                )
+                + u_pump * (zoh_kalman.Q_FLOOR_PUMP_K2_S - zoh_kalman.Q_FLOOR_IDLE_K2_S)
                 + ((0.08 * abs(q_fh)) ** 2)
                 * zoh_kalman.TAU_HYDR_S
                 / (c_floor * c_floor)
@@ -691,9 +652,7 @@ class TestResolutionTobitAndKalmanGuards:
             )
             for i in range(3):
                 for j in range(3):
-                    qd_lin = (
-                        qc00 * g0[i][j] + qc11 * g1[i][j] + qc22 * g2[i][j]
-                    )
+                    qd_lin = qc00 * g0[i][j] + qc11 * g1[i][j] + qc22 * g2[i][j]
                     assert abs(qd_lin - qd_fn[i][j]) < 1e-12
 
             if v_wind <= 3.0 and q_vent == 0.0:

@@ -15,9 +15,7 @@ from homeassistant.core import HomeAssistant
 from . import BetonBatterijConfigEntry
 from .ha_bridge.row_utils import sanitize_json_value
 
-TO_REDACT: frozenset[str] = frozenset(
-    {"latitude", "longitude", "unique_id"}
-)
+TO_REDACT: frozenset[str] = frozenset({"latitude", "longitude", "unique_id"})
 
 
 async def async_get_config_entry_diagnostics(
@@ -55,9 +53,7 @@ async def async_get_config_entry_diagnostics(
             "wk": sanitize_json_value(engine.get_zone_fit_diagnostics("wk")),
             "kt": sanitize_json_value(engine.get_zone_fit_diagnostics("kt")),
         },
-        "buffer_offsets": sanitize_json_value(
-            getattr(engine, "buffer_offsets", None)
-        ),
+        "buffer_offsets": sanitize_json_value(getattr(engine, "buffer_offsets", None)),
         "cop_params": sanitize_json_value(engine.cop_params),
         "cop_diagnostics": sanitize_json_value(engine.cop_diagnostics),
         "evaluation_14d": {
@@ -66,4 +62,4 @@ async def async_get_config_entry_diagnostics(
         },
         "calibration_history_count": len(engine.calibration_history),
     }
-    return async_redact_data(payload, TO_REDACT)  # type: ignore[no-any-return]
+    return async_redact_data(payload, TO_REDACT)

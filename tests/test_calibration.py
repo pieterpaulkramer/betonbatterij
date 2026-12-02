@@ -20,27 +20,30 @@ Covers:
    `reset_parameters`, and automatic 48-hour (`576`-step) Kalman + hindcast
    replay.
 """
+
 from __future__ import annotations
 
-from collections.abc import Sequence
 import dataclasses
 import datetime
 import json
 import math
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import calibration
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import engine
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import kalman_tape
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    calibration,
+    contracts,
+    engine,
+    evaluation,
+    hydraulics,
+    kalman_tape,
+    preprocessing,
+    priors,
+    solar_weather,
+    zoh_kalman,
+)
 
 
 def _generate_calibration_dataset(
@@ -55,9 +58,7 @@ def _generate_calibration_dataset(
     """Generates multi-regime synthetic winter telemetry with ground truth."""
     if start_ts_utc is None:
         start_ts_utc = int(
-            datetime.datetime(
-                2026, 1, 10, 0, 0, 0, tzinfo=datetime.timezone.utc
-            ).timestamp()
+            datetime.datetime(2026, 1, 10, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
         )
 
     n_steps = n_days * const.STEPS_PER_DAY
@@ -73,9 +74,7 @@ def _generate_calibration_dataset(
     k_hx_map["gang"] = params_wk.k_hx_w_k * (flows["gang"] / flows["wk"])
     k_hx_map["kantoor"] = params_kt.k_hx_w_k
 
-    hyd = hydraulics.HydraulicModel(
-        flow_rates_l_min=flows, k_hx_by_group_w_k=k_hx_map
-    )
+    hyd = hydraulics.HydraulicModel(flow_rates_l_min=flows, k_hx_by_group_w_k=k_hx_map)
     st_wk = contracts.ThermalState(t_air_c=19.8, t_floor_c=21.0, d_est_w=0.0)
     st_kt = contracts.ThermalState(t_air_c=18.8, t_floor_c=19.3, d_est_w=0.0)
     hm_ema: float | None = None
@@ -171,20 +170,12 @@ def _generate_calibration_dataset(
             "logeerkamer": 17.5,
         }
 
-        q_exp_wk = (
-            u_pump * u_bg * k_hx_map["wk"] * max(0.0, t_top - st_wk.t_floor_c)
-        )
+        q_exp_wk = u_pump * u_bg * k_hx_map["wk"] * max(0.0, t_top - st_wk.t_floor_c)
         q_exp_gang = (
-            u_pump
-            * u_bg
-            * k_hx_map["gang"]
-            * max(0.0, t_top - (st_wk.t_floor_c - 0.5))
+            u_pump * u_bg * k_hx_map["gang"] * max(0.0, t_top - (st_wk.t_floor_c - 0.5))
         )
         q_exp_kt = (
-            u_pump
-            * u_kt
-            * k_hx_map["kantoor"]
-            * max(0.0, t_top - st_kt.t_floor_c)
+            u_pump * u_kt * k_hx_map["kantoor"] * max(0.0, t_top - st_kt.t_floor_c)
         )
         p_prim = (q_exp_wk + q_exp_gang + q_exp_kt) if f_hz > 0.0 else 0.0
         t_bot_raw = t_bot_cal - priors.BUF_BOT_SENSOR_OFFSET_C
@@ -210,9 +201,7 @@ def _generate_calibration_dataset(
         q_kt = hyd_res.q_fh_kt_w
 
         hm_ema = (
-            t_out_raw
-            if hm_ema is None
-            else (t_out_raw / 6.0) + (5.0 / 6.0) * hm_ema
+            t_out_raw if hm_ema is None else (t_out_raw / 6.0) + (5.0 / 6.0) * hm_ema
         )
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
@@ -235,9 +224,7 @@ def _generate_calibration_dataset(
             ts_utc=ts_k,
         )
         t_dn_wk = priors.T_GROUND_MEAN_C
-        q_int_wk = priors.BASELOAD_WK_W + max(
-            0.0, hyd_res.q_leak_1e_to_wk_w
-        )
+        q_int_wk = priors.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
         q_int_kt, q_ac_base = solar_weather.compute_internal_and_ac_loads_kt(
             p_desk_w=None,
             pir_occ=0.0,
@@ -349,7 +336,7 @@ def _exponential_curve_residuals(
     """Computes standardized nonlinear curve residuals for B2 solver test."""
     return [
         ((theta[0] / 1000.0) * (1.0 - math.exp(-x / theta[1])) - ym) / 0.05
-        for x, ym in zip(x_grid, y_noisy)
+        for x, ym in zip(x_grid, y_noisy, strict=True)
     ]
 
 
@@ -358,16 +345,13 @@ def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() ->
     true_theta = [4800.0, 2.15]
     x_grid = [i * 0.25 for i in range(1, 35)]
     y_clean = [
-        (true_theta[0] / 1000.0) * (1.0 - math.exp(-x / true_theta[1]))
-        for x in x_grid
+        (true_theta[0] / 1000.0) * (1.0 - math.exp(-x / true_theta[1])) for x in x_grid
     ]
     y_noisy = list(y_clean)
     y_noisy[10] += 25.0  # Gross +30 sigma outlier damped by Huber IRLS
 
     sol = calibration.solve_b2_box_huber_lm(
-        residual_fn=lambda th: _exponential_curve_residuals(
-            th, x_grid, y_noisy
-        ),
+        residual_fn=lambda th: _exponential_curve_residuals(th, x_grid, y_noisy),
         theta0=[5600.0, 2.80],
         lower=[3500.0, 1.50],
         upper=[8000.0, 4.00],
@@ -398,9 +382,7 @@ def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() ->
 
     # Collinearity detection (`|rho_01| > 0.90`)
     sol_col = calibration.solve_b2_box_huber_lm(
-        residual_fn=lambda th: [
-            ((th[0] + th[1]) - 10.0) * 50.0 for _ in range(20)
-        ],
+        residual_fn=lambda th: [((th[0] + th[1]) - 10.0) * 50.0 for _ in range(20)],
         theta0=[4.5, 4.5],
         lower=[1.0, 1.0],
         upper=[9.0, 9.0],
@@ -529,9 +511,7 @@ def test_cooling_exclusion_with_2h_tail_and_seasonal_gate() -> None:
     assert "Seasonal gate" in out_blocked.reason
 
     cool_recent = {k: list(v) for k, v in cols.items()}
-    cool_recent["flags"][-100] = (
-        int(cool_recent["flags"][-100]) | const.FLAG_FLOOR_COOL
-    )
+    cool_recent["flags"][-100] = int(cool_recent["flags"][-100]) | const.FLAG_FLOOR_COOL
     ok_cool, _ = calibration.check_seasonal_calibration_gate(cool_recent)
     assert ok_cool is False
 
@@ -567,9 +547,7 @@ def test_cooling_exclusion_with_2h_tail_and_seasonal_gate() -> None:
 
 def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
     """Verifies Choice D2 Fisher gate & Choice D3 EpisodeBank across seasons."""
-    bounds = {
-        k: v for k, v in priors.PARAM_BOUNDS_WK.items() if k != "h_up_w_k"
-    }
+    bounds = {k: v for k, v in priors.PARAM_BOUNDS_WK.items() if k != "h_up_w_k"}
 
     _, _, mem_autumn = calibration.update_posterior_memory(
         old_memory=None,
@@ -617,13 +595,9 @@ def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
         calibration.MEMORY_WEEKLY_GAMMA**15
     )
 
-    true_wk = dataclasses.replace(
-        priors.DAY1_PRIORS_WK, h_loss_w_k=52.0, a_sol_m2=4.50
-    )
+    true_wk = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=52.0, a_sol_m2=4.50)
     autumn_ts = int(
-        datetime.datetime(
-            2025, 10, 20, 0, 0, 0, tzinfo=datetime.timezone.utc
-        ).timestamp()
+        datetime.datetime(2025, 10, 20, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
     )
     autumn_cols = _generate_calibration_dataset(
         n_days=6,
@@ -639,17 +613,13 @@ def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
     assert len(bank.get_episodes("wk", "solar")) >= 1
 
     bank_json = json.dumps(bank.to_dict(), allow_nan=False)
-    bank_restored = calibration.SeasonalEpisodeBank.from_dict(
-        json.loads(bank_json)
-    )
+    bank_restored = calibration.SeasonalEpisodeBank.from_dict(json.loads(bank_json))
     assert len(bank_restored.get_episodes("wk", "solar")) == len(
         bank.get_episodes("wk", "solar")
     )
 
     winter_ts = int(
-        datetime.datetime(
-            2026, 1, 15, 0, 0, 0, tzinfo=datetime.timezone.utc
-        ).timestamp()
+        datetime.datetime(2026, 1, 15, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
     )
     dark_winter_cols = _generate_calibration_dataset(
         n_days=8,
@@ -695,9 +665,9 @@ def test_holdout_rejection_gate_when_candidate_degrades() -> None:
         hr, mn = preprocessing.local_hour_minute(int(corrupted["ts_utc"][k]))
         mins = hr * 60 + mn
         if 30 <= mins <= 390:
-            corrupted["t_air_wk_c"][k] = float(
-                corrupted["t_air_wk_c"][k]
-            ) - 0.8 * ((mins - 30.0) / 360.0)
+            corrupted["t_air_wk_c"][k] = float(corrupted["t_air_wk_c"][k]) - 0.8 * (
+                (mins - 30.0) / 360.0
+            )
 
     outcome, mem_out = calibration.calibrate_zone_a2(
         corrupted, "wk", true_wk, mode="manual"
@@ -792,11 +762,9 @@ def _reference_window_residuals(
     params: contracts.ZoneParameters,
     window_specs: Sequence[tuple[int, int, Sequence[int], float]],
 ) -> list[float]:
-    """Reference evaluator via `reconstruct_kalman_states` + `propagate_open_loop_step`."""
+    """Reference evaluator via Kalman reconstruction + open-loop rollout."""
     exogs = preprocessing.build_zone_exog_list(hist, zone)
-    states, _, _, _ = evaluation.reconstruct_kalman_states(
-        hist, zone, params, exogs
-    )
+    states, _, _, _ = evaluation.reconstruct_kalman_states(hist, zone, params, exogs)
     t_meas = hist.t_air_wk_c if zone == "wk" else hist.t_air_kt_c
     out: list[float] = []
     for k0_w, len_w, sample_pts, w_factor in window_specs:
@@ -849,9 +817,7 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
         c_wind=0.05,
     )
 
-    cols = _generate_calibration_dataset(
-        n_days=6, params_wk=cand_wk, params_kt=cand_kt
-    )
+    cols = _generate_calibration_dataset(n_days=6, params_wk=cand_wk, params_kt=cand_kt)
     n_rows = len(cols["ts_utc"])
     # Exercise variable wind (>3 m/s), Tobit coarse plateau, heartbeat,
     # harvest flag, and open-window cooling drop.
@@ -861,9 +827,7 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
         if 180 <= k < 205:
             cols["t_air_wk_c"][k] = round(float(cols["t_air_wk_c"][180]), 1)
         if 420 <= k < 430:
-            cols["t_air_kt_c" if "t_air_kt_c" in cols else "t_air_kantoor_c"][
-                k
-            ] = 19.13
+            cols["t_air_kt_c" if "t_air_kt_c" in cols else "t_air_kantoor_c"][k] = 19.13
         if 520 <= k < 528:
             cols["flags"][k] = int(cols["flags"][k]) | const.FLAG_Z1_OFF_HARVEST
             cols["u_pump_sec"][k] = 1.0
@@ -893,7 +857,7 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
         assert len(res_fast) == len(res_ref) > 25
         max_diff_c = max(
             abs(rf - rr) * calibration.RESIDUAL_SIGMA_C
-            for rf, rr in zip(res_fast, res_ref)
+            for rf, rr in zip(res_fast, res_ref, strict=True)
         )
         assert max_diff_c < 1e-11
 
@@ -903,17 +867,13 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
     true_wk = dataclasses.replace(
         priors.DAY1_PRIORS_WK, k_hx_w_k=222.0, h_loss_w_k=52.0
     )
-    true_kt = dataclasses.replace(
-        priors.DAY1_PRIORS_KT, k_hx_w_k=58.0, eta_ac=4.20
-    )
+    true_kt = dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=58.0, eta_ac=4.20)
     raw_cols = _generate_calibration_dataset(
         n_days=10, params_wk=true_wk, params_kt=true_kt
     )
 
     # 1. Synthetic RC + cosine dataset must have ZERO false-positive LTS flags.
-    is_lts_clean, miss_clean = preprocessing.detect_lts_and_missing_prim_rows(
-        raw_cols
-    )
+    is_lts_clean, miss_clean = preprocessing.detect_lts_and_missing_prim_rows(raw_cols)
     assert not any(is_lts_clean)
     assert not any(miss_clean)
 
@@ -969,30 +929,22 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
                 v_end = v_start
             else:
                 v_start = (
-                    float(mixed_cols[ch][k0])
-                    if h_idx > 0
-                    else (base_v + 0.1 * h_idx)
+                    float(mixed_cols[ch][k0]) if h_idx > 0 else (base_v + 0.1 * h_idx)
                 )
                 v_end = base_v + amp_v * math.sin(0.37 * (h_idx + 1))
             for j in range(13):
-                mixed_cols[ch][k0 + j] = v_start + (v_end - v_start) * (
-                    j / 12.0
-                )
+                mixed_cols[ch][k0 + j] = v_start + (v_end - v_start) * (j / 12.0)
 
     # Day 5 (`1440..1728`) flagged explicitly with `FLAG_LTS_BACKFILL`
     for m in range(1440, 1728):
-        mixed_cols["flags"][m] = (
-            int(mixed_cols["flags"][m]) | const.FLAG_LTS_BACKFILL
-        )
+        mixed_cols["flags"][m] = int(mixed_cols["flags"][m]) | const.FLAG_LTS_BACKFILL
 
     # Poison heating steps inside `0..1728` with absurd `p_prim_th_w = 9500 W`
-    for m in range(0, 1728):
+    for m in range(1728):
         if float(mixed_cols["f_comp_hz"][m]) > 5.0:
             mixed_cols["p_prim_th_w"][m] = 9500.0
 
-    is_lts_mix, miss_mix = preprocessing.detect_lts_and_missing_prim_rows(
-        mixed_cols
-    )
+    is_lts_mix, miss_mix = preprocessing.detect_lts_and_missing_prim_rows(mixed_cols)
     assert all(is_lts_mix[:1728])
     assert all(miss_mix[:1728])
     assert not any(is_lts_mix[1729:])
@@ -1031,9 +983,7 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
     wins_cn = calibration.extract_clean_regime_windows(
         hist_cn, "wk", [s[2] for s in st_cn], min_k0=144
     )
-    assert not [
-        w for w in wins_cn if w.regime == "night" and w.k0 == lts_night[0].k0
-    ]
+    assert not [w for w in wins_cn if w.regime == "night" and w.k0 == lts_night[0].k0]
 
     # `SeasonalEpisodeBank` filters persisted `"heat"` / `"airco_heat"` LTS episodes
     bank = calibration.SeasonalEpisodeBank()
@@ -1057,7 +1007,7 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
     # Cold-start COP fallback: 7d LTS + 3d raw (< 7d non-LTS in `train_slice`)
     # must train COP on `columns` and fit the raw >=60m CV runs!
     cold_cop_cols = {k: list(v) for k, v in raw_cols.items()}
-    for m in range(0, 7 * const.STEPS_PER_DAY):
+    for m in range(7 * const.STEPS_PER_DAY):
         cold_cop_cols["flags"][m] = (
             int(cold_cop_cols["flags"][m]) | const.FLAG_LTS_BACKFILL
         )
@@ -1071,9 +1021,8 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
         if float(cold_cop_cols["f_comp_hz"][m]) > 5.0:
             t_o = float(cold_cop_cols["t_out_dak_c"][m])
             t_s = float(cold_cop_cols["t_wp_out_c"][m])
-            cop_v = (
-                true_cop.eta_carnot_cv
-                * ((t_s + 276.15) / max(14.0, (t_s + 3.0) - (t_o - 4.0)))
+            cop_v = true_cop.eta_carnot_cv * (
+                (t_s + 276.15) / max(14.0, (t_s + 3.0) - (t_o - 4.0))
             )
             cold_cop_cols["p_prim_th_w"][m] = cop_v * (600.0 + 145.0)
 
@@ -1126,9 +1075,7 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch() 
     recent_cols = {k: list(v) for k, v in cols.items()}
     for extra_idx in (1, 2):
         new_ts = int(cols["ts_utc"][-1]) + extra_idx * const.DT_STEP_S
-        raw_tick: dict[str, float | int] = {
-            k: cols[k][-1] for k in cols
-        }
+        raw_tick: dict[str, float | int] = {k: cols[k][-1] for k in cols}
         raw_tick["ts_utc"] = new_ts
         raw_tick["t_air_wk_c"] = float(cols["t_air_wk_c"][-1]) - 0.01 * extra_idx
         traj = eng.process_5m_window(raw_tick)
@@ -1237,9 +1184,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     )
     # Strip AC heating runs so kt has 0 (< 4) AC windows and 0 (< 2) solar windows
     cols_no_ac["p_el_ac_kt_w"] = [0.0] * len(cols_no_ac["ts_utc"])
-    cols_no_ac["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(
-        cols_no_ac["ts_utc"]
-    )
+    cols_no_ac["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(cols_no_ac["ts_utc"])
     # Re-generate clean kt temperatures without AC so calibration converges cleanly
     cols_clean = _generate_calibration_dataset(
         n_days=8,
@@ -1248,9 +1193,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
         solar_enabled=False,
     )
     cols_clean["p_el_ac_kt_w"] = [0.0] * len(cols_clean["ts_utc"])
-    cols_clean["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(
-        cols_clean["ts_utc"]
-    )
+    cols_clean["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(cols_clean["ts_utc"])
 
     out_frozen, _ = calibration.calibrate_zone_a2(
         cols_clean,
@@ -1299,9 +1242,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     # 3. K_hx physical epsilon ceiling (<= 0.75 * flow * 69.73) & other_u <= 1.5
     cols_high_khx = _generate_calibration_dataset(
         n_days=8,
-        params_wk=dataclasses.replace(
-            priors.DAY1_PRIORS_WK, k_hx_w_k=245.0
-        ),
+        params_wk=dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=245.0),
         params_kt=priors.DAY1_PRIORS_KT,
     )
     # Artificially inflate primary thermal power 1.6x -> must clamp at eps<=0.75
@@ -1347,9 +1288,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     # Start from biased prior (`h_loss=95`, producing large negative bias):
     # improving toward truth must NOT be blocked by relative bias guard.
     bad_start = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=95.0)
-    out_imp, _ = calibration.calibrate_zone_a2(
-        cols_hc, "wk", bad_start, mode="manual"
-    )
+    out_imp, _ = calibration.calibrate_zone_a2(cols_hc, "wk", bad_start, mode="manual")
     assert out_imp.accepted is True
 
     # Corrupt training heating runs only -> worsens holdout heating_and_coast
@@ -1357,9 +1296,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     cols_bad_heat = {k: list(v) for k, v in cols_hc.items()}
     for k in range(train_end_hc):
         if float(cols_bad_heat["u_pump_sec"][k]) > 0.5:
-            cols_bad_heat["t_air_wk_c"][k] = (
-                float(cols_bad_heat["t_air_wk_c"][k]) + 1.4
-            )
+            cols_bad_heat["t_air_wk_c"][k] = float(cols_bad_heat["t_air_wk_c"][k]) + 1.4
     out_rej_hc, _ = calibration.calibrate_zone_a2(
         cols_bad_heat, "wk", true_wk, mode="manual"
     )
@@ -1426,8 +1363,7 @@ def test_calibrate_k_hx_robust_10_lmin_flow_cap_and_buffer_offsets() -> None:
     )
     cols_shifted = {k: list(v) for k, v in cols.items()}
     cols_shifted["t_buf_top_start_c"] = [
-        float(v) - custom_off.buf_top_offset_c
-        for v in cols["t_buf_top_start_c"]
+        float(v) - custom_off.buf_top_offset_c for v in cols["t_buf_top_start_c"]
     ]
     cols_shifted["t_buf_top_end_c"] = [
         float(v) - custom_off.buf_top_offset_c for v in cols["t_buf_top_end_c"]
@@ -1465,9 +1401,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
         n_days=8, params_wk=true_wk, params_kt=priors.DAY1_PRIORS_KT
     )
 
-    def _metrics(
-        reg: str, n_win: int, j_val: float
-    ) -> contracts.RegimeHindcastMetrics:
+    def _metrics(reg: str, n_win: int, j_val: float) -> contracts.RegimeHindcastMetrics:
         return contracts.RegimeHindcastMetrics(
             regime=reg,
             horizon_steps=72,
@@ -1511,9 +1445,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
                     "heating_and_coast", 8, 0.45 if is_before else 0.28
                 ),
                 "night_cooling": _metrics("night_cooling", 2, j_sun),
-                "sunny_afternoon": _metrics(
-                    "sunny_afternoon", sunny_n_windows, j_sun
-                ),
+                "sunny_afternoon": _metrics("sunny_afternoon", sunny_n_windows, j_sun),
             },
         )
 
@@ -1577,9 +1509,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
 
     # 1. `auto_weekly` blends 80% old + 20% raw on buffer offsets
     eng.run_calibration(cols, mode="auto_weekly")
-    assert math.isclose(
-        eng.buffer_offsets.buf_top_offset_c, 0.20 * 0.80, abs_tol=1e-6
-    )
+    assert math.isclose(eng.buffer_offsets.buf_top_offset_c, 0.20 * 0.80, abs_tol=1e-6)
     assert math.isclose(
         eng.buffer_offsets.buf_bot_offset_c,
         0.80 * priors.BUF_BOT_SENSOR_OFFSET_C + 0.20 * (-0.60),
@@ -1590,12 +1520,8 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
 
     # 2. `manual` applies 100% raw offsets (+0.80, -0.60) & persists in state
     eng.run_calibration(cols, mode="manual")
-    assert math.isclose(
-        eng.buffer_offsets.buf_top_offset_c, 0.80, abs_tol=1e-6
-    )
-    assert math.isclose(
-        eng.buffer_offsets.buf_bot_offset_c, -0.60, abs_tol=1e-6
-    )
+    assert math.isclose(eng.buffer_offsets.buf_top_offset_c, 0.80, abs_tol=1e-6)
+    assert math.isclose(eng.buffer_offsets.buf_bot_offset_c, -0.60, abs_tol=1e-6)
 
     # Engine `predict_live_expected_cop` forwards `self.buffer_offsets` at 0 Hz
     live_cop = eng.predict_live_expected_cop(
@@ -1607,9 +1533,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
             "t_buf_top_end_c": 26.2,  # 26.2 + 0.80 = 27.0 C
         }
     )
-    assert math.isclose(
-        live_cop, eng.predict_cop_cv(5.0, 27.0, 80.0), rel_tol=1e-9
-    )
+    assert math.isclose(live_cop, eng.predict_cop_cv(5.0, 27.0, 80.0), rel_tol=1e-9)
 
     saved = json.loads(json.dumps(eng.to_state_dict(), allow_nan=False))
     eng_reloaded = engine.DigitalTwinEngine()
@@ -1682,9 +1606,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
             ts_evaluated_utc=1_760_000_000,
             overall_6h=_metrics("overall_6h", 40, j_ov, b_hc),
             by_regime={
-                "heating_and_coast": _metrics(
-                    "heating_and_coast", 20, j_hc, b_hc
-                ),
+                "heating_and_coast": _metrics("heating_and_coast", 20, j_hc, b_hc),
             },
         )
 

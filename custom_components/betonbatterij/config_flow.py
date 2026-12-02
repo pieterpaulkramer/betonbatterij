@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -48,9 +47,7 @@ def build_rotameter_options_schema(
     schema_dict: dict[Any, Any] = {}
     for group in ALL_HYDRAULIC_GROUPS:
         opt_key = FLOW_OPTION_KEYS[group]
-        default_val = float(
-            opts.get(opt_key, DEFAULT_FLOW_RATES_L_MIN[group])
-        )
+        default_val = float(opts.get(opt_key, DEFAULT_FLOW_RATES_L_MIN[group]))
         schema_dict[vol.Required(opt_key, default=default_val)] = vol.All(
             vol.Coerce(float),
             vol.Range(min=FLOW_RATE_MIN_L_MIN, max=FLOW_RATE_MAX_L_MIN),
@@ -58,7 +55,7 @@ def build_rotameter_options_schema(
     return vol.Schema(schema_dict)
 
 
-class BetonBatterijConfigFlow(ConfigFlow, domain=DOMAIN):
+class BetonBatterijConfigFlow(ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
     """Single-instance 1-click ConfigFlow for BetonBatterij."""
 
     VERSION = 1
@@ -122,9 +119,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         current_opts = dict(entry.options) if entry is not None else {}
         base_schema = build_rotameter_options_schema(current_opts)
         if hasattr(self, "add_suggested_values_to_schema"):
-            base_schema = self.add_suggested_values_to_schema(
-                base_schema, current_opts
-            )
+            base_schema = self.add_suggested_values_to_schema(base_schema, current_opts)
         return self.async_show_form(
             step_id="init",
             data_schema=base_schema,

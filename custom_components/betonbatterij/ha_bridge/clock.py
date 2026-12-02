@@ -39,9 +39,7 @@ class ClockJumpGuard:
     ) -> None:
         """Initialize the wall-clock jump guard."""
         self.last_accepted_utc: int = max(0, int(saved_wall_utc))
-        self.min_valid_utc: int = max(
-            int(min_epoch_utc), self.last_accepted_utc
-        )
+        self.min_valid_utc: int = max(int(min_epoch_utc), self.last_accepted_utc)
         self.last_mono: float | None = (
             float(t_mono_start) if t_mono_start is not None else None
         )
@@ -54,14 +52,9 @@ class ClockJumpGuard:
 
     def record_bridged_utc(self, bridged_utc: int, t_mono: float) -> None:
         """Advance accepted UTC floor after restart-gap bridging or backfill."""
-        if (
-            bridged_utc > self.last_accepted_utc
-            and bridged_utc >= self.min_valid_utc
-        ):
+        if bridged_utc > self.last_accepted_utc and bridged_utc >= self.min_valid_utc:
             self.last_accepted_utc = int(bridged_utc)
-            self.min_valid_utc = max(
-                self.min_valid_utc, self.last_accepted_utc
-            )
+            self.min_valid_utc = max(self.min_valid_utc, self.last_accepted_utc)
             self.ntp_synced = True
         self.last_mono = float(t_mono)
 
@@ -83,7 +76,7 @@ class ClockJumpGuard:
             dt_mono = max(0.0, float(t_mono) - self.last_mono)
         self.last_mono = float(t_mono)
 
-        ts_int = int(round(float(wall_utc)))
+        ts_int = round(float(wall_utc))
         if ts_int < self.min_valid_utc or ts_int <= self.last_accepted_utc:
             self.rejected_ticks += 1
             return False, ts_int, dt_mono

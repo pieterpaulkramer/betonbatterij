@@ -11,7 +11,6 @@ estimation (`zoh_kalman.py`), or Home Assistant storage adapters.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import csv
 import dataclasses
 import datetime
@@ -19,13 +18,16 @@ import json
 import math
 import os
 import pathlib
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    contracts,
+    preprocessing,
+    priors,
+    zoh_kalman,
+)
 
 CSV_EXPORT_COLUMNS: tuple[str, ...] = (
     "ts_utc",
@@ -115,9 +117,7 @@ def export_csv_and_report(
     json_tmp = out_dir / "fit_report.json.tmp"
 
     flows = fit_report.get("flow_weights_l_min")
-    flow_map = (
-        flows if isinstance(flows, Mapping) else const.DEFAULT_FLOW_RATES_L_MIN
-    )
+    flow_map = flows if isinstance(flows, Mapping) else const.DEFAULT_FLOW_RATES_L_MIN
 
     zones_info = fit_report.get("zones", {})
     wk_raw = (
@@ -142,16 +142,14 @@ def export_csv_and_report(
     if isinstance(raw_khx, Mapping):
         for group_name, val in raw_khx.items():
             if preprocessing.is_finite_number(val):
-                k_hx_map[
-                    preprocessing.zone_to_hydraulic_group(str(group_name))
-                ] = float(val)
+                k_hx_map[preprocessing.zone_to_hydraulic_group(str(group_name))] = (
+                    float(val)
+                )
     k_hx_map.setdefault("wk", params_wk.k_hx_w_k)
     k_hx_map.setdefault("kantoor", params_kt.k_hx_w_k)
 
     raw_buf = (
-        fit_report.get("buffer_offsets")
-        if isinstance(fit_report, Mapping)
-        else None
+        fit_report.get("buffer_offsets") if isinstance(fit_report, Mapping) else None
     )
     buf_offsets = contracts.BufferSensorOffsets.from_dict(
         raw_buf, priors.DAY1_BUFFER_OFFSETS
@@ -180,9 +178,9 @@ def export_csv_and_report(
         writer.writerow(CSV_EXPORT_COLUMNS)
         for k in range(n):
             ts_k = hist.ts_utc[k]
-            iso_k = datetime.datetime.fromtimestamp(
-                ts_k, tz=datetime.timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            iso_k = datetime.datetime.fromtimestamp(ts_k, tz=datetime.UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
             tf_wk = (
                 float(t_floor_wk_seq[k])
                 if k < len(t_floor_wk_seq)
@@ -194,20 +192,10 @@ def export_csv_and_report(
                 else hist.t_air_kt_c[k]
             )
             q_wk = (
-                float(q_fh_wk_seq[k])
-                if k < len(q_fh_wk_seq)
-                else hist.q_fh_wk_hyd_w[k]
+                float(q_fh_wk_seq[k]) if k < len(q_fh_wk_seq) else hist.q_fh_wk_hyd_w[k]
             )
-            t_hind_wk = (
-                float(t_hind_wk_seq[k])
-                if k < len(t_hind_wk_seq)
-                else math.nan
-            )
-            t_hind_kt = (
-                float(t_hind_kt_seq[k])
-                if k < len(t_hind_kt_seq)
-                else math.nan
-            )
+            t_hind_wk = float(t_hind_wk_seq[k]) if k < len(t_hind_wk_seq) else math.nan
+            t_hind_kt = float(t_hind_kt_seq[k]) if k < len(t_hind_kt_seq) else math.nan
             p_wp_raw = (
                 preprocessing.safe_float(p_wp_raw_seq[k], 0.0)
                 if k < len(p_wp_raw_seq)

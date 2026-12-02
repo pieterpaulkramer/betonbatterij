@@ -2,7 +2,7 @@
 
 `ColumnarRingBuffer` uses CPython `array('I')` and `array('f')` buffers with
 zero top-level `homeassistant.*` imports (`~6.46 MiB` (`6.77 MB`) flat RAM for
-`28,224 × 60 × 4 bytes`, zero PyObject overhead, and `zlib` + `crc32` +
+`28,224 x 60 x 4 bytes`, zero PyObject overhead, and `zlib` + `crc32` +
 `base64` chunk serialization).
 """
 
@@ -84,8 +84,7 @@ class ColumnarRingBuffer:
             col: array("I", [0]) * self.capacity for col in RINGBUFFER_INT_COLS
         }
         self._float_cols: dict[str, array] = {
-            col: array("f", [0.0]) * self.capacity
-            for col in RINGBUFFER_FLOAT_COLS
+            col: array("f", [0.0]) * self.capacity for col in RINGBUFFER_FLOAT_COLS
         }
         if (
             self._int_cols["ts_utc"].itemsize != 4
@@ -218,12 +217,12 @@ class ColumnarRingBuffer:
         result: dict[str, list[float | int]] = {}
         if len(ranges) <= 2:
             for col, arr in self._int_cols.items():
-                out_i: list[int] = []
+                out_i: list[float | int] = []
                 for r_start, r_end in ranges:
                     out_i.extend(arr[r_start:r_end].tolist())
                 result[col] = out_i
             for col, arr in self._float_cols.items():
-                out_f: list[float] = []
+                out_f: list[float | int] = []
                 for r_start, r_end in ranges:
                     out_f.extend(arr[r_start:r_end].tolist())
                 result[col] = out_f
@@ -306,9 +305,7 @@ class ColumnarRingBuffer:
             b64_str = payload["data_b64"]
             if not isinstance(b64_str, str):
                 raise ValueError("data_b64 must be an ASCII string")
-            compressed = base64.b64decode(
-                b64_str.encode("ascii"), validate=True
-            )
+            compressed = base64.b64decode(b64_str.encode("ascii"), validate=True)
 
             expected_crc = int(payload["crc32"]) & 0xFFFFFFFF
             actual_crc = zlib.crc32(compressed) & 0xFFFFFFFF
@@ -334,20 +331,20 @@ class ColumnarRingBuffer:
             offset = 0
             decoded_ints: dict[str, array] = {}
             for col in RINGBUFFER_INT_COLS:
-                arr = array("I")
-                arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
+                int_arr = array("I")
+                int_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
                 if sys.byteorder != "little":
-                    arr.byteswap()
-                decoded_ints[col] = arr
+                    int_arr.byteswap()
+                decoded_ints[col] = int_arr
                 offset += bytes_per_col
 
             decoded_floats: dict[str, array] = {}
             for col in RINGBUFFER_FLOAT_COLS:
-                arr = array("f")
-                arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
+                float_arr = array("f")
+                float_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
                 if sys.byteorder != "little":
-                    arr.byteswap()
-                decoded_floats[col] = arr
+                    float_arr.byteswap()
+                decoded_floats[col] = float_arr
                 offset += bytes_per_col
 
         except (
@@ -402,9 +399,7 @@ class ColumnarRingBuffer:
 
         self._row_count = count
         self._last_written_idx = max_idx
-        self._write_idx = (
-            0 if max_idx is None else (max_idx + 1) % self.capacity
-        )
+        self._write_idx = 0 if max_idx is None else (max_idx + 1) % self.capacity
 
 
 def _coalesce_contiguous_ranges(indices: list[int]) -> list[tuple[int, int]]:
@@ -427,9 +422,7 @@ def _coalesce_contiguous_ranges(indices: list[int]) -> list[tuple[int, int]]:
 class HARingBufferStore:
     """Home Assistant `Store` persistence wrapper for the 14 weekly chunks."""
 
-    def __init__(
-        self, hass: HomeAssistant, ringbuffer: ColumnarRingBuffer
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, ringbuffer: ColumnarRingBuffer) -> None:
         """Initialize the 14 rotating weekly `Store` instances."""
         from homeassistant.helpers.storage import Store
 
@@ -451,7 +444,7 @@ class HARingBufferStore:
         for slot, store in enumerate(self._stores):
             try:
                 payload = await store.async_load()
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 _LOGGER.warning(
                     "Failed loading ringbuffer store slot %02d: %s", slot, err
                 )
@@ -459,9 +452,7 @@ class HARingBufferStore:
                 self.ringbuffer.dirty_slots.add(slot)
                 continue
 
-            if payload is not None and self.ringbuffer.decode_chunk(
-                slot, payload
-            ):
+            if payload is not None and self.ringbuffer.decode_chunk(slot, payload):
                 self.ringbuffer.dirty_slots.discard(slot)
         return self.ringbuffer.row_count
 

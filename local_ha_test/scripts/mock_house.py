@@ -453,9 +453,7 @@ def apply_scenario(
     states = build_scenario_states(scenario, entities, room_sensors)
     for entity_id, (state_val, attrs) in states.items():
         client.set_state(entity_id, state_val, attrs)
-    _LOGGER.info(
-        "Applied scenario '%s' (%d entities updated).", scenario, len(states)
-    )
+    _LOGGER.info("Applied scenario '%s' (%d entities updated).", scenario, len(states))
     return len(states)
 
 
@@ -493,9 +491,7 @@ def run_live_simulation(
         client.set_state(
             entities.buf_top_temp, t_buf_top, _temp_attrs("Buffervat Boven")
         )
-        client.set_state(
-            entities.wp_outlet_temp, t_wp_out, _temp_attrs("WP Aanvoer")
-        )
+        client.set_state(entities.wp_outlet_temp, t_wp_out, _temp_attrs("WP Aanvoer"))
         step += 1
         _LOGGER.info(
             "Sim step %d (t=%.0fs): wk=%.2f C, kt=%.2f C, buf_top=%.2f C",

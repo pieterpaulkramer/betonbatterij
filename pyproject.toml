@@ -1,6 +1,6 @@
 [project]
 name = "betonbatterij"
-version = "0.1.1"
+version = "0.1.4"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling (Laag 1 Digital Twin)"
 requires-python = ">=3.12"
 
@@ -15,6 +15,46 @@ addopts = "-m 'not e2e and not e2e_full'"
 
 [tool.ruff]
 target-version = "py312"
+line-length = 88
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "PLE",
+    "PLW",
+    "ASYNC",
+    "RUF",
+    "G",
+    "FBT",
+    "S101",
+    "C901",
+    "SIM",
+    "PIE",
+    "PT",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = [
+    "homeassistant",
+    "homeassistant.*",
+    "voluptuous",
+    "voluptuous.*",
+]
+ignore_missing_imports = true

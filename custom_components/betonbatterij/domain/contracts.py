@@ -8,12 +8,12 @@ dataclasses, and `ThermalTwinProtocol` defines the read-only Layer-2 boundary.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
-import math
-from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-ZoneId: TypeAlias = Literal["wk", "kt"]
+type ZoneId = Literal["wk", "kt"]
 
 
 def _parse_finite_float(raw: Any) -> float | None:
@@ -119,8 +119,7 @@ class ZoneParameters:
             if defaults is not None:
                 return defaults
             raise ValueError(
-                "Cannot deserialize ZoneParameters from non-mapping without "
-                "defaults"
+                "Cannot deserialize ZoneParameters from non-mapping without defaults"
             )
         kwargs: dict[str, float] = {}
         for f in fields(cls):
@@ -419,9 +418,7 @@ class ThermalTwinProtocol(Protocol):
         self,
         zone: ZoneId,
         exog_forecast: Sequence[ExogenousStepInput],
-        actuators: (
-            Sequence[ActuatorStepInput] | ActuatorStepInput | None
-        ) = None,
+        actuators: (Sequence[ActuatorStepInput] | ActuatorStepInput | None) = None,
         initial_state: ThermalState | None = None,
         dt_s: float = 300.0,
     ) -> list[SimulationStepResult]:

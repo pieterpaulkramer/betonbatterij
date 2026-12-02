@@ -7,8 +7,7 @@ Exports the curated public Layer-1 / Layer-2 domain API (`DigitalTwinEngine`,
 
 from __future__ import annotations
 
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import engine
+from custom_components.betonbatterij.domain import contracts, engine
 
 ActuatorStepInput = contracts.ActuatorStepInput
 BufferSensorOffsets = contracts.BufferSensorOffsets

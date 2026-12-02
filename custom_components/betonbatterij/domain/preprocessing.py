@@ -21,19 +21,21 @@ in W, wind speeds in m/s, irradiance in W/m².
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
 import functools
 import math
-from typing import TYPE_CHECKING, Any, TypeGuard
 import zoneinfo
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
+from custom_components.betonbatterij.domain import (
+    contracts,
+    hydraulics,
+    priors,
+    solar_weather,
+)
 
 if TYPE_CHECKING:
     from custom_components.betonbatterij.domain import kalman_tape
@@ -84,7 +86,7 @@ def _get_zoneinfo(tz_name: str) -> zoneinfo.ZoneInfo | None:
 @functools.lru_cache(maxsize=16)
 def _eu_dst_bounds_utc(year: int) -> tuple[int, int]:
     """Computes EU CEST start and end Unix UTC timestamps for `year`."""
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     mar31_wd = datetime.datetime(year, 3, 31, tzinfo=utc).weekday()
     last_sun_mar = 31 - ((mar31_wd + 1) % 7)
     dst_start = int(
@@ -120,7 +122,7 @@ def local_hour_minute(
         dt_local = datetime.datetime.fromtimestamp(ts_utc, tz=tz_obj)
         return dt_local.hour, dt_local.minute
 
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     dt_utc = datetime.datetime.fromtimestamp(ts_utc, tz=utc)
     dst_start, dst_end = _eu_dst_bounds_utc(dt_utc.year)
     offset_s = 7200 if dst_start <= ts_utc < dst_end else 3600
@@ -338,9 +340,7 @@ def parse_raw_step(
     """
     ts_utc = int(raw_row.get("ts_utc", default_ts_utc))
     has_flags = "flags" in raw_row
-    default_fl = (
-        const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-    )
+    default_fl = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     fl = int(raw_row["flags"]) if has_flags else default_fl
     aanwezig = (
         bool(fl & const.FLAG_AANWEZIG)
@@ -390,19 +390,13 @@ def parse_raw_step(
     }
 
     u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0, "u_eff_wk")))
-    u_kt = min(
-        1.0, max(0.0, row_float(raw_row, "u_eff_kantoor", 0.0, "u_eff_kt"))
-    )
+    u_kt = min(1.0, max(0.0, row_float(raw_row, "u_eff_kantoor", 0.0, "u_eff_kt")))
     u_pump = min(1.0, max(0.0, row_float(raw_row, "u_pump_sec", 0.0)))
     u_valves: dict[str, float] = {
         "wk": u_bg,
         "gang": u_bg,
-        "slaapkamer": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_slaapkamer", 0.0))
-        ),
-        "badkamer": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_badkamer", 0.0))
-        ),
+        "slaapkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_slaapkamer", 0.0))),
+        "badkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_badkamer", 0.0))),
         "werkkamer_1e": min(
             1.0, max(0.0, row_float(raw_row, "u_eff_werkkamer_1e", 0.0))
         ),
@@ -416,9 +410,7 @@ def parse_raw_step(
         "badkamer_boven": min(
             1.0, max(0.0, row_float(raw_row, "u_eff_badkamer_boven", 0.0))
         ),
-        "logeerkamer": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_logeerkamer", 0.0))
-        ),
+        "logeerkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_logeerkamer", 0.0))),
     }
 
     threeway_room = (
@@ -426,15 +418,11 @@ def parse_raw_step(
         if "threeway_room" in raw_row
         else ((fl & const.FLAG_DHW_TANK) == 0)
     )
-    wp_defrost = bool(
-        raw_row.get("wp_defrost", bool(fl & const.FLAG_DEFROST_WP))
-    )
+    wp_defrost = bool(raw_row.get("wp_defrost", bool(fl & const.FLAG_DEFROST_WP)))
 
     t_top_e = row_float(raw_row, "t_buf_top_end_c", 22.0, "t_buf_top_c")
     t_top_s = row_float(raw_row, "t_buf_top_start_c", t_top_e)
-    t_bot_e = row_float(
-        raw_row, "t_buf_bot_end_c", t_top_e - 1.0, "t_buf_bot_c"
-    )
+    t_bot_e = row_float(raw_row, "t_buf_bot_end_c", t_top_e - 1.0, "t_buf_bot_c")
     t_bot_s = row_float(raw_row, "t_buf_bot_start_c", t_bot_e)
 
     return RawStepParsed(
@@ -474,9 +462,7 @@ def parse_raw_step(
         ac_mode_code=row_float(raw_row, "ac_mode_code", 0.0),
         p_desk_kt_w=opt_nonneg_float(raw_row.get("p_desk_kt_w")),
         pir_occ_kt=row_float(raw_row, "pir_occ_kt", 0.0),
-        p_growlights_kt_w=max(
-            0.0, row_float(raw_row, "p_growlights_kt_w", 0.0)
-        ),
+        p_growlights_kt_w=max(0.0, row_float(raw_row, "p_growlights_kt_w", 0.0)),
         ac_defrost=bool(fl & const.FLAG_DEFROST_AC),
         t_surf_meas_wk_c=opt_temp_c(raw_row.get("t_floor_surf_meas_wk_c")),
         q_fh_wk_override_w=row_float(raw_row, "q_fh_wk_w", 0.0),
@@ -597,9 +583,180 @@ class PreprocessedHistory:
     buf_top_offset_c: float = 0.0
     buf_bot_offset_c: float = priors.BUF_BOT_SENSOR_OFFSET_C
     final_gamma_cal: float = 1.0
-    final_t_floor_proxy_c: dict[str, float] = dataclasses.field(
-        default_factory=dict
-    )
+    final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
+
+
+def _is_legacy_lts_hour_abc_ok(
+    k0: int,
+    flags_seq: Sequence[float | int] | None,
+    wea_seq: Sequence[float | int] | None,
+    valve_seqs: Sequence[Sequence[float | int]],
+) -> bool:
+    """Checks legacy LTS structural criteria (A/B/C) across `[k0, k0 + 12]`."""
+    if flags_seq is not None:
+        for m in range(k0, k0 + 13):
+            if (
+                m < len(flags_seq)
+                and flags_seq[m] is not None
+                and (int(flags_seq[m]) & _LEGACY_LTS_ACCUM_FLAGS) != 0
+            ):
+                return False
+    if wea_seq is not None:
+        for m in range(k0, k0 + 13):
+            if (
+                m < len(wea_seq)
+                and wea_seq[m] is not None
+                and math.isfinite(float(wea_seq[m]))
+            ):
+                return False
+    for vseq in valve_seqs:
+        for m in range(k0, k0 + 13):
+            if m >= len(vseq) or vseq[m] is None:
+                return False
+            vf = float(vseq[m])
+            if not math.isfinite(vf) or abs(vf) > 1e-9:
+                return False
+    return True
+
+
+def _is_series_linear_on_hour(
+    yseq: Sequence[float | int],
+    k0: int,
+) -> bool:
+    """Returns True if `yseq[k0 : k0 + 13]` is finite and linearly interpolated."""
+    vals_13 = [0.0] * 13
+    for j in range(13):
+        vj_raw = yseq[k0 + j]
+        if vj_raw is None:
+            return False
+        vj = float(vj_raw)
+        if not math.isfinite(vj):
+            return False
+        vals_13[j] = vj
+    tol = max(1e-5, 4e-6 * max(1.0, abs(vals_13[0]), abs(vals_13[12])))
+    for j in range(1, 12):
+        sec_diff = abs(vals_13[j + 1] - 2.0 * vals_13[j] + vals_13[j - 1])
+        if sec_diff >= tol:
+            return False
+    return True
+
+
+def _check_legacy_lts_hour_linearity(
+    k0: int,
+    indep_seqs: Sequence[Sequence[float | int]],
+) -> tuple[int, bool]:
+    """Counts changing channels and checks linearity across `[k0, k0 + 12]`."""
+    n_changing = 0
+    for yseq in indep_seqs:
+        if k0 + 12 >= len(yseq):
+            continue
+        y0_raw = yseq[k0]
+        y12_raw = yseq[k0 + 12]
+        if y0_raw is None or y12_raw is None:
+            continue
+        y0 = float(y0_raw)
+        y12 = float(y12_raw)
+        if not (math.isfinite(y0) and math.isfinite(y12)):
+            continue
+        if abs(y12 - y0) > 1e-3:
+            n_changing += 1
+            if not _is_series_linear_on_hour(yseq, k0):
+                return n_changing, False
+    return n_changing, True
+
+
+def _mark_legacy_lts_hours(
+    columns: Mapping[str, Sequence[float | int]],
+    ts_seq: Sequence[float | int],
+    flags_seq: Sequence[float | int] | None,
+    is_lts_row: list[bool],
+) -> None:
+    """Marks legacy `v0.1.0` hourly-interpolated LTS rows in `is_lts_row`."""
+    n = len(is_lts_row)
+    wea_seq = columns.get("t_out_weather_c")
+    valve_seqs = [columns[c] for c in _LEGACY_LTS_UPSTAIRS_VALVE_COLS if c in columns]
+    indep_seqs: list[Sequence[float | int]] = []
+    for ch_name in _LEGACY_LTS_INDEP_CHANNELS:
+        if ch_name in columns:
+            indep_seqs.append(columns[ch_name])
+        elif ch_name == "t_air_kantoor_c" and "t_air_kt_c" in columns:
+            indep_seqs.append(columns["t_air_kt_c"])
+
+    detected_k0: set[int] = set()
+    flat_candidate_k0: set[int] = set()
+
+    for k0 in range(n - 12):
+        ts0 = int(ts_seq[k0])
+        if ts0 % 3600 != 0:
+            continue
+        if any(
+            int(ts_seq[k0 + j]) - int(ts_seq[k0 + j - 1]) != 300 for j in range(1, 13)
+        ):
+            continue
+        if not _is_legacy_lts_hour_abc_ok(k0, flags_seq, wea_seq, valve_seqs):
+            continue
+
+        n_changing, all_changing_linear = _check_legacy_lts_hour_linearity(
+            k0, indep_seqs
+        )
+        if n_changing >= 2 and all_changing_linear:
+            detected_k0.add(k0)
+        elif all_changing_linear:
+            flat_candidate_k0.add(k0)
+
+    bridged_k0: set[int] = set()
+    visited_flat: set[int] = set()
+    for k0 in sorted(flat_candidate_k0):
+        if k0 in visited_flat:
+            continue
+        run: list[int] = []
+        cur = k0
+        while cur in flat_candidate_k0:
+            visited_flat.add(cur)
+            run.append(cur)
+            cur += 12
+        if (k0 - 12) in detected_k0 and cur in detected_k0:
+            bridged_k0.update(run)
+
+    for k0 in detected_k0 | bridged_k0:
+        for m in range(k0, k0 + 13):
+            is_lts_row[m] = True
+
+
+def _detect_missing_prim_rows(
+    columns: Mapping[str, Sequence[float | int]],
+    is_lts_row: Sequence[bool],
+) -> list[bool]:
+    """Detects rows missing primary thermal power or valid WP flow/return temps."""
+    n = len(is_lts_row)
+    p_prim_seq = columns.get("p_prim_th_w")
+    has_both_wp_temps = ("t_wp_out_c" in columns) and ("t_wp_in_c" in columns)
+    wp_out_seq = columns.get("t_wp_out_c") if has_both_wp_temps else None
+    wp_in_seq = columns.get("t_wp_in_c") if has_both_wp_temps else None
+
+    missing_prim_th: list[bool] = [False] * n
+    for k in range(n):
+        if is_lts_row[k] or p_prim_seq is None or k >= len(p_prim_seq):
+            missing_prim_th[k] = True
+            continue
+        pv = p_prim_seq[k]
+        if pv is None or not math.isfinite(float(pv)):
+            missing_prim_th[k] = True
+            continue
+        if wp_out_seq is not None and wp_in_seq is not None:
+            if k >= len(wp_out_seq) or k >= len(wp_in_seq):
+                missing_prim_th[k] = True
+                continue
+            vo = wp_out_seq[k]
+            vi = wp_in_seq[k]
+            if (
+                vo is None
+                or vi is None
+                or not math.isfinite(float(vo))
+                or not math.isfinite(float(vi))
+            ):
+                missing_prim_th[k] = True
+    return missing_prim_th
 
 
 def detect_lts_and_missing_prim_rows(
@@ -633,160 +790,9 @@ def detect_lts_and_missing_prim_rows(
 
     ts_seq = columns.get("ts_utc")
     if ts_seq is not None and n >= 13:
-        wea_seq = columns.get("t_out_weather_c")
-        valve_seqs = [
-            columns[c]
-            for c in _LEGACY_LTS_UPSTAIRS_VALVE_COLS
-            if c in columns
-        ]
-        indep_seqs: list[Sequence[float | int]] = []
-        for ch_name in _LEGACY_LTS_INDEP_CHANNELS:
-            if ch_name in columns:
-                indep_seqs.append(columns[ch_name])
-            elif ch_name == "t_air_kantoor_c" and "t_air_kt_c" in columns:
-                indep_seqs.append(columns["t_air_kt_c"])
+        _mark_legacy_lts_hours(columns, ts_seq, flags_seq, is_lts_row)
 
-        detected_k0: set[int] = set()
-        flat_candidate_k0: set[int] = set()
-
-        for k0 in range(0, n - 12):
-            ts0 = int(ts_seq[k0])
-            if ts0 % 3600 != 0:
-                continue
-            grid_ok = True
-            for j in range(1, 13):
-                if int(ts_seq[k0 + j]) - int(ts_seq[k0 + j - 1]) != 300:
-                    grid_ok = False
-                    break
-            if not grid_ok:
-                continue
-
-            abc_ok = True
-            if flags_seq is not None:
-                for m in range(k0, k0 + 13):
-                    if m < len(flags_seq) and flags_seq[m] is not None:
-                        if (int(flags_seq[m]) & _LEGACY_LTS_ACCUM_FLAGS) != 0:
-                            abc_ok = False
-                            break
-            if abc_ok and wea_seq is not None:
-                for m in range(k0, k0 + 13):
-                    if m < len(wea_seq) and wea_seq[m] is not None:
-                        if math.isfinite(float(wea_seq[m])):
-                            abc_ok = False
-                            break
-            if abc_ok:
-                for vseq in valve_seqs:
-                    for m in range(k0, k0 + 13):
-                        if m >= len(vseq) or vseq[m] is None:
-                            abc_ok = False
-                            break
-                        vf = float(vseq[m])
-                        if not math.isfinite(vf) or abs(vf) > 1e-9:
-                            abc_ok = False
-                            break
-                    if not abc_ok:
-                        break
-            if not abc_ok:
-                continue
-
-            n_changing = 0
-            all_changing_linear = True
-            for yseq in indep_seqs:
-                if k0 + 12 >= len(yseq):
-                    continue
-                y0_raw = yseq[k0]
-                y12_raw = yseq[k0 + 12]
-                if y0_raw is None or y12_raw is None:
-                    continue
-                y0 = float(y0_raw)
-                y12 = float(y12_raw)
-                if not (math.isfinite(y0) and math.isfinite(y12)):
-                    continue
-                if abs(y12 - y0) > 1e-3:
-                    n_changing += 1
-                    vals_13 = [0.0] * 13
-                    valid_13 = True
-                    for j in range(13):
-                        vj_raw = yseq[k0 + j]
-                        if vj_raw is None:
-                            valid_13 = False
-                            break
-                        vj = float(vj_raw)
-                        if not math.isfinite(vj):
-                            valid_13 = False
-                            break
-                        vals_13[j] = vj
-                    if not valid_13:
-                        all_changing_linear = False
-                        break
-                    tol = max(
-                        1e-5,
-                        4e-6 * max(1.0, abs(vals_13[0]), abs(vals_13[12])),
-                    )
-                    for j in range(1, 12):
-                        sec_diff = abs(
-                            vals_13[j + 1] - 2.0 * vals_13[j] + vals_13[j - 1]
-                        )
-                        if sec_diff >= tol:
-                            all_changing_linear = False
-                            break
-                    if not all_changing_linear:
-                        break
-
-            if n_changing >= 2 and all_changing_linear:
-                detected_k0.add(k0)
-            elif all_changing_linear:
-                flat_candidate_k0.add(k0)
-
-        bridged_k0: set[int] = set()
-        visited_flat: set[int] = set()
-        for k0 in sorted(flat_candidate_k0):
-            if k0 in visited_flat:
-                continue
-            run: list[int] = []
-            cur = k0
-            while cur in flat_candidate_k0:
-                visited_flat.add(cur)
-                run.append(cur)
-                cur += 12
-            if (k0 - 12) in detected_k0 and cur in detected_k0:
-                bridged_k0.update(run)
-
-        for k0 in detected_k0 | bridged_k0:
-            for m in range(k0, k0 + 13):
-                is_lts_row[m] = True
-
-    p_prim_seq = columns.get("p_prim_th_w")
-    has_both_wp_temps = ("t_wp_out_c" in columns) and ("t_wp_in_c" in columns)
-    wp_out_seq = columns.get("t_wp_out_c") if has_both_wp_temps else None
-    wp_in_seq = columns.get("t_wp_in_c") if has_both_wp_temps else None
-
-    missing_prim_th: list[bool] = [False] * n
-    for k in range(n):
-        if is_lts_row[k]:
-            missing_prim_th[k] = True
-            continue
-        if p_prim_seq is None or k >= len(p_prim_seq):
-            missing_prim_th[k] = True
-            continue
-        pv = p_prim_seq[k]
-        if pv is None or not math.isfinite(float(pv)):
-            missing_prim_th[k] = True
-            continue
-        if wp_out_seq is not None and wp_in_seq is not None:
-            if k >= len(wp_out_seq) or k >= len(wp_in_seq):
-                missing_prim_th[k] = True
-                continue
-            vo = wp_out_seq[k]
-            vi = wp_in_seq[k]
-            if (
-                vo is None
-                or vi is None
-                or not math.isfinite(float(vo))
-                or not math.isfinite(float(vi))
-            ):
-                missing_prim_th[k] = True
-
+    missing_prim_th = _detect_missing_prim_rows(columns, is_lts_row)
     return is_lts_row, missing_prim_th
 
 
@@ -834,7 +840,7 @@ def compute_train_holdout_split(
 
     # Case B: 4..28 days of raw data -> 65/35 split on the non-LTS tail.
     if n_raw >= 4 * const.STEPS_PER_DAY:
-        holdout_raw = max(2 * const.STEPS_PER_DAY, int(round(0.35 * n_raw)))
+        holdout_raw = max(2 * const.STEPS_PER_DAY, round(0.35 * n_raw))
         holdout_cap = min(
             EVAL_14D_STEPS,
             max(const.STEPS_PER_DAY, n_raw - 2 * const.STEPS_PER_DAY),
@@ -873,7 +879,7 @@ def slice_columns(
 
 def sanitize_stuck_pir_occupancy(
     pir_occ: Sequence[float],
-    ts_utc: Sequence[int],
+    ts_utc: Sequence[float | int],
     max_consec_s: float = solar_weather.PIR_STUCK_MAX_S,
 ) -> list[float]:
     """Zeros out contiguous `pir_occ` runs stuck active for `>= max_consec_s`.
@@ -959,9 +965,7 @@ def _prep_float_col_fallback(
     if seq is None and alt_key is not None:
         seq = columns.get(alt_key)
     if seq is None:
-        return (
-            list(fb_arr) if offset == 0.0 else [v + offset for v in fb_arr]
-        )
+        return list(fb_arr) if offset == 0.0 else [v + offset for v in fb_arr]
     m_len = len(seq)
     pos_inf = math.inf
     neg_inf = -math.inf
@@ -1021,9 +1025,7 @@ def preprocess_history_columns(
         k_hx_by_group_w_k=k_hx_map,
         buffer_offsets=buffer_offsets,
     )
-    eta_ref = (
-        priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
-    )
+    eta_ref = priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
 
     ts_utc: list[int] = [0] * n
     flags: list[int] = [0] * n
@@ -1077,9 +1079,7 @@ def preprocess_history_columns(
     t_out_direct_seq = columns.get("t_out_c")
     pv_seq = columns.get("p_pv_w")
     has_preproj_sol = (
-        "i_sol_wk_wm2" in columns
-        and "i_sol_kt_wm2" in columns
-        and pv_seq is None
+        "i_sol_wk_wm2" in columns and "i_sol_kt_wm2" in columns and pv_seq is None
     )
 
     v_wind_raw = _prep_float_col(columns, n, "v_wind_ms", 3.0)
@@ -1088,25 +1088,17 @@ def preprocess_history_columns(
     scr_s_raw = _prep_float_col(columns, n, "screen_small_pos", 100.0)
     scr_l_raw = _prep_float_col(columns, n, "screen_large_pos", 100.0)
     i_wk_in = (
-        _prep_float_col(columns, n, "i_sol_wk_wm2", 0.0)
-        if has_preproj_sol
-        else []
+        _prep_float_col(columns, n, "i_sol_wk_wm2", 0.0) if has_preproj_sol else []
     )
     i_kt_in = (
-        _prep_float_col(columns, n, "i_sol_kt_wm2", 0.0)
-        if has_preproj_sol
-        else []
+        _prep_float_col(columns, n, "i_sol_kt_wm2", 0.0) if has_preproj_sol else []
     )
     tau_scr_in = (
-        _prep_float_col(columns, n, "tau_screen_wk", 1.0)
-        if has_preproj_sol
-        else []
+        _prep_float_col(columns, n, "tau_screen_wk", 1.0) if has_preproj_sol else []
     )
 
     t_air_wk_c = _prep_float_col(columns, n, "t_air_wk_c", 19.5)
-    t_air_kt_c = _prep_float_col(
-        columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c"
-    )
+    t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c")
     t_slaap_col = _prep_float_col(columns, n, "t_air_slaapkamer_c", 18.0)
     t_bad_col = _prep_float_col(columns, n, "t_air_badkamer_c", 18.5)
     t_werk1e_col = _prep_float_col(columns, n, "t_air_werkkamer_1e_c", 18.0)
@@ -1140,18 +1132,12 @@ def preprocess_history_columns(
         _prep_float_col(columns, n, "q_fh_kt_w", 0.0) if has_q_fh_kt_col else []
     )
 
-    t_top_e_col = _prep_float_col(
-        columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c"
-    )
-    t_top_s_col = _prep_float_col_fallback(
-        columns, n, "t_buf_top_start_c", t_top_e_col
-    )
+    t_top_e_col = _prep_float_col(columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c")
+    t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
     t_bot_e_col = _prep_float_col_fallback(
         columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
     )
-    t_bot_s_col = _prep_float_col_fallback(
-        columns, n, "t_buf_bot_start_c", t_bot_e_col
-    )
+    t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
 
     p_ac_raw = _prep_float_col(columns, n, "p_el_ac_kt_w", 0.0)
     ac_mode_code = _prep_float_col(columns, n, "ac_mode_code", 0.0)
@@ -1166,9 +1152,7 @@ def preprocess_history_columns(
     t_floor_wk_running: float = (t_air_wk_c[0] if n > 0 else 19.5) + 0.8
     t_floor_kt_running: float = (t_air_kt_c[0] if n > 0 else 19.0) + 0.5
 
-    default_flags = (
-        const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-    )
+    default_flags = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     c_wk_j = 3600.0 * priors.DAY1_PRIORS_WK.c_floor_wh_k
     h_fh_wk = 1000.0 / priors.DAY1_PRIORS_WK.r_fh_k_kw
     c_kt_j = 3600.0 * priors.DAY1_PRIORS_KT.c_floor_wh_k
@@ -1191,9 +1175,7 @@ def preprocess_history_columns(
         "badkamer_boven": 18.0,
         "logeerkamer": 17.5,
     }
-    u_valves: dict[str, float] = {
-        g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS
-    }
+    u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
     for k in range(n):
         ts_k = int(ts_seq[k])
@@ -1234,9 +1216,7 @@ def preprocess_history_columns(
             t_dak = opt_float(t_out_direct_seq[k])
         if t_hm is not None:
             hm_ema_c = (
-                t_hm
-                if hm_ema_c is None
-                else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema_c
+                t_hm if hm_ema_c is None else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema_c
             )
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
@@ -1367,19 +1347,9 @@ def preprocess_history_columns(
         q_kt = hyd_res.q_fh_kt_w
         q_tot = sum(hyd_res.q_fh_by_group_w.values())
 
-        if (
-            has_q_fh_wk_col
-            and v_prim == 0.0
-            and u_pump == 0.0
-            and q_fh_wk_in[k] > 0.0
-        ):
+        if has_q_fh_wk_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_wk_in[k] > 0.0:
             q_wk = q_fh_wk_in[k]
-        if (
-            has_q_fh_kt_col
-            and v_prim == 0.0
-            and u_pump == 0.0
-            and q_fh_kt_in[k] > 0.0
-        ):
+        if has_q_fh_kt_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_kt_in[k] > 0.0:
             q_kt = q_fh_kt_in[k]
 
         q_fh_wk_hyd_w[k] = q_wk
@@ -1536,10 +1506,8 @@ def recompute_history_for_khx(
     if (
         abs(base_hist.hyd_k_hx_wk - float(k_hx_map["wk"])) <= 1e-9
         and abs(base_hist.hyd_k_hx_kt - float(k_hx_map["kantoor"])) <= 1e-9
-        and abs(base_hist.buf_top_offset_c - eff_offsets.buf_top_offset_c)
-        <= 1e-9
-        and abs(base_hist.buf_bot_offset_c - eff_offsets.buf_bot_offset_c)
-        <= 1e-9
+        and abs(base_hist.buf_top_offset_c - eff_offsets.buf_top_offset_c) <= 1e-9
+        and abs(base_hist.buf_bot_offset_c - eff_offsets.buf_bot_offset_c) <= 1e-9
     ):
         return base_hist
 
@@ -1580,18 +1548,12 @@ def recompute_history_for_khx(
             columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c"
         )
     else:
-        t_top_e_col = [
-            v - base_hist.buf_top_offset_c for v in base_hist.t_buf_top_c
-        ]
-    t_top_s_col = _prep_float_col_fallback(
-        columns, n, "t_buf_top_start_c", t_top_e_col
-    )
+        t_top_e_col = [v - base_hist.buf_top_offset_c for v in base_hist.t_buf_top_c]
+    t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
     t_bot_e_col = _prep_float_col_fallback(
         columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
     )
-    t_bot_s_col = _prep_float_col_fallback(
-        columns, n, "t_buf_bot_start_c", t_bot_e_col
-    )
+    t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
     buf_top_off = eff_offsets.buf_top_offset_c
     buf_bot_off = eff_offsets.buf_bot_offset_c
     t_buf_top_c = [v + buf_top_off for v in t_top_e_col]
@@ -1638,9 +1600,7 @@ def recompute_history_for_khx(
         "badkamer_boven": 18.0,
         "logeerkamer": 17.5,
     }
-    u_valves: dict[str, float] = {
-        g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS
-    }
+    u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
     for k in range(n):
         fl_k = flags[k]
@@ -1714,19 +1674,9 @@ def recompute_history_for_khx(
         gamma_cal[k] = hyd_res.gamma_cal
         q_wk = hyd_res.q_fh_wk_w
         q_kt = hyd_res.q_fh_kt_w
-        if (
-            has_q_fh_wk_col
-            and v_prim == 0.0
-            and u_pump == 0.0
-            and q_fh_wk_in[k] > 0.0
-        ):
+        if has_q_fh_wk_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_wk_in[k] > 0.0:
             q_wk = q_fh_wk_in[k]
-        if (
-            has_q_fh_kt_col
-            and v_prim == 0.0
-            and u_pump == 0.0
-            and q_fh_kt_in[k] > 0.0
-        ):
+        if has_q_fh_kt_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_kt_in[k] > 0.0:
             q_kt = q_fh_kt_in[k]
 
         q_fh_wk_hyd_w[k] = q_wk
@@ -1877,9 +1827,9 @@ def step_q_fh_for_params(
             return q_hyd * scale
         return 0.0
 
-    is_harvest = bool(
-        fl_k & (const.FLAG_DHW_TANK | const.FLAG_Z1_OFF_HARVEST)
-    ) or (hist.f_comp_hz[k] <= 0.5 and hist.p_prim_th_w[k] <= 50.0)
+    is_harvest = bool(fl_k & (const.FLAG_DHW_TANK | const.FLAG_Z1_OFF_HARVEST)) or (
+        hist.f_comp_hz[k] <= 0.5 and hist.p_prim_th_w[k] <= 50.0
+    )
     if is_harvest:
         gamma_k = hist.gamma_cal[k] if k < len(hist.gamma_cal) else 1.0
         return max(

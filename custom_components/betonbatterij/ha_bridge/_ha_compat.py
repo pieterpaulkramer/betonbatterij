@@ -7,9 +7,9 @@ so pure-Python `pytest` suites run without Home Assistant Core installed.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import datetime, timezone
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 try:
@@ -36,10 +36,10 @@ try:
     HA_AVAILABLE: bool = True
 except ModuleNotFoundError:  # Offline pytest fallback stubs.
     HA_AVAILABLE = False
-    ConfigEntry = Any  # type: ignore[assignment,misc]
-    Event = Any  # type: ignore[assignment,misc]
-    HomeAssistant = Any  # type: ignore[assignment,misc]
-    State = Any  # type: ignore[assignment,misc]
+    ConfigEntry = Any
+    Event = Any
+    HomeAssistant = Any
+    State = Any
     EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
 
     class _CoreEnumStub:
@@ -50,33 +50,27 @@ except ModuleNotFoundError:  # Offline pytest fallback stubs.
         CELSIUS = "°C"
         WATT = "W"
 
-    EntityCategory = _CoreEnumStub  # type: ignore[assignment,misc]
-    UnitOfTemperature = _CoreEnumStub  # type: ignore[assignment,misc]
-    UnitOfPower = _CoreEnumStub  # type: ignore[assignment,misc]
+    EntityCategory = _CoreEnumStub
+    UnitOfTemperature = _CoreEnumStub
+    UnitOfPower = _CoreEnumStub
 
     def callback(
         func: Callable[..., Any],
-    ) -> Callable[..., Any]:  # type: ignore[misc]
+    ) -> Callable[..., Any]:
         """No-op decorator stub for Home Assistant `@callback`."""
         return func
 
-    def async_track_state_change_event(
-        *args: Any, **kwargs: Any
-    ) -> Callable[[], None]:
+    def async_track_state_change_event(*args: Any, **kwargs: Any) -> Callable[[], None]:
         """No-op state-change listener stub."""
         del args, kwargs  # Unused.
         return lambda: None
 
-    def async_track_time_change(
-        *args: Any, **kwargs: Any
-    ) -> Callable[[], None]:
+    def async_track_time_change(*args: Any, **kwargs: Any) -> Callable[[], None]:
         """No-op local time-change listener stub."""
         del args, kwargs  # Unused.
         return lambda: None
 
-    def async_track_utc_time_change(
-        *args: Any, **kwargs: Any
-    ) -> Callable[[], None]:
+    def async_track_utc_time_change(*args: Any, **kwargs: Any) -> Callable[[], None]:
         """No-op UTC time-change listener stub."""
         del args, kwargs  # Unused.
         return lambda: None
@@ -147,13 +141,13 @@ except ModuleNotFoundError:  # Offline pytest fallback stubs.
 
         @staticmethod
         def utcnow() -> datetime:
-            return datetime.now(timezone.utc)
+            return datetime.now(UTC)
 
         @staticmethod
         def as_local(dt_val: datetime) -> datetime:
             return dt_val
 
-    dt_util = _DtUtilStub()  # type: ignore[assignment]
+    dt_util = _DtUtilStub()
 
 
 try:
@@ -162,6 +156,7 @@ try:
         SensorEntity,
         SensorStateClass,
     )
+
     try:
         from homeassistant.helpers.entity_platform import (
             AddConfigEntryEntitiesCallback,
@@ -171,7 +166,7 @@ try:
             AddEntitiesCallback as AddConfigEntryEntitiesCallback,
         )
 except ModuleNotFoundError:  # Offline pytest fallback stubs.
-    AddConfigEntryEntitiesCallback = Any  # type: ignore[assignment,misc]
+    AddConfigEntryEntitiesCallback = Any
 
     class _SensorEnumStub:
         """Offline enum fallback matching Home Assistant sensor constants."""
@@ -180,8 +175,8 @@ except ModuleNotFoundError:  # Offline pytest fallback stubs.
         POWER = "power"
         MEASUREMENT = "measurement"
 
-    SensorDeviceClass = _SensorEnumStub  # type: ignore[assignment,misc]
-    SensorStateClass = _SensorEnumStub  # type: ignore[assignment,misc]
+    SensorDeviceClass = _SensorEnumStub
+    SensorStateClass = _SensorEnumStub
 
     class SensorEntity:  # type: ignore[no-redef]
         """Minimal offline stub for `SensorEntity`."""
@@ -199,14 +194,14 @@ except ModuleNotFoundError:  # Offline pytest fallback stubs.
 
 
 __all__ = [
+    "EVENT_HOMEASSISTANT_STOP",
+    "HA_AVAILABLE",
     "AddConfigEntryEntitiesCallback",
     "ConfigEntry",
     "CoordinatorEntity",
     "DataUpdateCoordinator",
-    "EVENT_HOMEASSISTANT_STOP",
     "EntityCategory",
     "Event",
-    "HA_AVAILABLE",
     "HomeAssistant",
     "SensorDeviceClass",
     "SensorEntity",

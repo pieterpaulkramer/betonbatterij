@@ -39,15 +39,11 @@ class BetonBatterijPersistence:
         episode_store: Dedicated store for the episode bank payload.
     """
 
-    def __init__(
-        self, hass: HomeAssistant, ringbuffer: ColumnarRingBuffer
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, ringbuffer: ColumnarRingBuffer) -> None:
         """Initialize the ringbuffer, state, and episode-bank stores."""
         self.ringbuffer = ringbuffer
         try:
-            self.ring_store: HARingBufferStore = HARingBufferStore(
-                hass, ringbuffer
-            )
+            self.ring_store: HARingBufferStore = HARingBufferStore(hass, ringbuffer)
         except ModuleNotFoundError:
             self.ring_store = _OfflineRingStoreStub()  # type: ignore[assignment]
 
@@ -90,7 +86,7 @@ class BetonBatterijPersistence:
         engine_dict = dict(engine.to_state_dict())
         episode_bank = engine_dict.pop("episode_bank", None)
         if episode_bank is None and hasattr(engine, "episode_bank"):
-            eb_attr = getattr(engine, "episode_bank")
+            eb_attr = engine.episode_bank
             if hasattr(eb_attr, "to_dict"):
                 episode_bank = eb_attr.to_dict()
             elif isinstance(eb_attr, (dict, list)):

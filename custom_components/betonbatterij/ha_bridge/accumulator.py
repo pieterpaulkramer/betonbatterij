@@ -11,7 +11,7 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ..const import (
@@ -50,13 +50,12 @@ from .row_utils import make_empty_raw_row
 if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant, State
 
-_INVALID_HA_STATES: frozenset[str] = frozenset(
-    {"unavailable", "unknown", "none", ""}
-)
+_INVALID_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
 
 ZHA_STALE_THRESHOLD_S: float = 7200.0
 
 __all__ = [
+    "ZHA_STALE_THRESHOLD_S",
     "HAWindowAccumulator",
     "HydraulicPowerAccumulator",
     "HydraulicWindowSummary",
@@ -64,7 +63,6 @@ __all__ = [
     "WaxValveTracker",
     "WindowAccumulatorCore",
     "WindowCloseResult",
-    "ZHA_STALE_THRESHOLD_S",
     "convert_power_to_w",
     "convert_wind_speed_to_ms",
     "encode_ac_mode",
@@ -181,6 +179,7 @@ class StepSignalAccumulator:
         self,
         initial_value: float = 0.0,
         t_mono: float = 0.0,
+        *,
         is_valid: bool = False,
     ) -> None:
         """Initialize the ZOH step accumulator."""
@@ -197,6 +196,7 @@ class StepSignalAccumulator:
         self,
         new_value: float | None,
         t_mono: float,
+        *,
         is_valid: bool = True,
     ) -> None:
         """Advance integral to `t_mono` under previous value, then update state."""
@@ -240,9 +240,7 @@ class StepSignalAccumulator:
         if self.valid_dt > 0.0:
             mean_val: float | None = self.integral / self.valid_dt
             coverage = (
-                min(1.0, max(0.0, self.valid_dt / elapsed))
-                if elapsed > 0.0
-                else 1.0
+                min(1.0, max(0.0, self.valid_dt / elapsed)) if elapsed > 0.0 else 1.0
             )
         elif self.is_valid:
             mean_val = self.value
@@ -278,11 +276,12 @@ class WaxValveTracker:
 
     def __init__(
         self,
-        initial_on: bool = False,
         t_mono: float = 0.0,
         open_time_s: float = WAX_VALVE_OPEN_TIME_S,
         close_time_s: float = WAX_VALVE_CLOSE_TIME_S,
         initial_position: float | None = None,
+        *,
+        initial_on: bool = False,
         has_state: bool = False,
     ) -> None:
         """Initialize the wax-actuator stroke tracker."""
@@ -328,9 +327,9 @@ class WaxValveTracker:
 
     def set_switch(
         self,
-        is_on: bool | None,
         t_mono: float,
         *,
+        is_on: bool | None,
         snap: bool = False,
     ) -> None:
         """Advance stroke to `t_mono` and apply a new binary relay state."""
@@ -448,9 +447,7 @@ class HydraulicPowerAccumulator:
 
         if self.v_valid and self.t_out_valid and self.t_in_valid:
             inst_power_w = (
-                self.power_factor
-                * self.v_prim_l_min
-                * (self.t_out_c - self.t_in_c)
+                self.power_factor * self.v_prim_l_min * (self.t_out_c - self.t_in_c)
             )
             self.integral_raw_w_s += inst_power_w * dt
             if self.is_room_mode:
@@ -460,7 +457,7 @@ class HydraulicPowerAccumulator:
         self.last_t = t_mono
 
     def update_flow(
-        self, v_prim_l_min: float | None, t_mono: float, is_valid: bool = True
+        self, v_prim_l_min: float | None, t_mono: float, *, is_valid: bool = True
     ) -> None:
         """Update primary heat pump water flow [L/min] at `t_mono`."""
         self._advance_to(t_mono)
@@ -471,7 +468,7 @@ class HydraulicPowerAccumulator:
             self.v_valid = False
 
     def update_outlet_temp(
-        self, t_out_c: float | None, t_mono: float, is_valid: bool = True
+        self, t_out_c: float | None, t_mono: float, *, is_valid: bool = True
     ) -> None:
         """Update primary heat pump outlet temperature [°C] at `t_mono`."""
         self._advance_to(t_mono)
@@ -482,7 +479,7 @@ class HydraulicPowerAccumulator:
             self.t_out_valid = False
 
     def update_inlet_temp(
-        self, t_in_c: float | None, t_mono: float, is_valid: bool = True
+        self, t_in_c: float | None, t_mono: float, *, is_valid: bool = True
     ) -> None:
         """Update primary heat pump inlet temperature [°C] at `t_mono`."""
         self._advance_to(t_mono)
@@ -492,9 +489,7 @@ class HydraulicPowerAccumulator:
         else:
             self.t_in_valid = False
 
-    def update_threeway_valve(
-        self, valve_state: str | None, t_mono: float
-    ) -> None:
+    def update_threeway_valve(self, valve_state: str | None, t_mono: float) -> None:
         """Update 3-way valve routing (`"Room"` vs `"Tank"`) at `t_mono`."""
         self._advance_to(t_mono)
         if valve_state is None:
@@ -507,9 +502,7 @@ class HydraulicPowerAccumulator:
         elif "room" in norm or "heat" in norm or norm == "0":
             self.is_room_mode = True
 
-    def update_buffer_top(
-        self, temp_c: float | None, is_valid: bool = True
-    ) -> None:
+    def update_buffer_top(self, temp_c: float | None, *, is_valid: bool = True) -> None:
         """Record 200 L buffer top sensor reading (capturing `t_0` and `t_1`)."""
         if is_valid and temp_c is not None and math.isfinite(temp_c):
             val = float(temp_c)
@@ -517,9 +510,7 @@ class HydraulicPowerAccumulator:
                 self.t_buf_top_start_c = val
             self.t_buf_top_end_c = val
 
-    def update_buffer_bot(
-        self, temp_c: float | None, is_valid: bool = True
-    ) -> None:
+    def update_buffer_bot(self, temp_c: float | None, *, is_valid: bool = True) -> None:
         """Record raw uncalibrated 200 L buffer bottom reading (`t_0`, `t_1`)."""
         if is_valid and temp_c is not None and math.isfinite(temp_c):
             val = float(temp_c)
@@ -543,16 +534,10 @@ class HydraulicPowerAccumulator:
             p_room = self.integral_room_w_s / self.valid_dt
             p_raw = self.integral_raw_w_s / self.valid_dt
             coverage = (
-                min(1.0, max(0.0, self.valid_dt / elapsed))
-                if elapsed > 0.0
-                else 1.0
+                min(1.0, max(0.0, self.valid_dt / elapsed)) if elapsed > 0.0 else 1.0
             )
         elif self.v_valid and self.t_out_valid and self.t_in_valid:
-            inst = (
-                self.power_factor
-                * self.v_prim_l_min
-                * (self.t_out_c - self.t_in_c)
-            )
+            inst = self.power_factor * self.v_prim_l_min * (self.t_out_c - self.t_in_c)
             p_raw = inst
             p_room = inst if self.is_room_mode else 0.0
             coverage = 1.0 if elapsed <= 0.0 else 0.0
@@ -573,9 +558,7 @@ class HydraulicPowerAccumulator:
             else float("nan")
         )
         top_end = (
-            self.t_buf_top_end_c
-            if self.t_buf_top_end_c is not None
-            else top_start
+            self.t_buf_top_end_c if self.t_buf_top_end_c is not None else top_start
         )
         bot_start = (
             self.t_buf_bot_start_c
@@ -583,9 +566,7 @@ class HydraulicPowerAccumulator:
             else float("nan")
         )
         bot_end = (
-            self.t_buf_bot_end_c
-            if self.t_buf_bot_end_c is not None
-            else bot_start
+            self.t_buf_bot_end_c if self.t_buf_bot_end_c is not None else bot_start
         )
 
         # Carry t_1 boundary readings forward as t_0 of the next window.
@@ -898,10 +879,10 @@ class WindowAccumulatorCore:
         if entity_id in self._valve_by_entity:
             v_key = self._valve_by_entity[entity_id]
             if not is_avail:
-                self._valves[v_key].set_switch(None, t_mono)
+                self._valves[v_key].set_switch(t_mono=t_mono, is_on=None)
             else:
                 self._valves[v_key].set_switch(
-                    norm_state == "on", t_mono, snap=is_initial_seed
+                    t_mono=t_mono, is_on=(norm_state == "on"), snap=is_initial_seed
                 )
             return
 
@@ -915,9 +896,7 @@ class WindowAccumulatorCore:
         if entity_id in self._float_signal_by_entity:
             sig_key = self._float_signal_by_entity[entity_id]
             val = _parse_float(state_str)
-            self._signals[sig_key].update(
-                val, t_mono, is_valid=val is not None
-            )
+            self._signals[sig_key].update(val, t_mono, is_valid=val is not None)
             return
 
         if entity_id in self._power_signal_by_entity:
@@ -925,13 +904,9 @@ class WindowAccumulatorCore:
             val = _parse_float(state_str)
             unit = attrs.get("unit_of_measurement")
             val_w = (
-                convert_power_to_w(val, unit, default_unit)
-                if val is not None
-                else None
+                convert_power_to_w(val, unit, default_unit) if val is not None else None
             )
-            self._signals[sig_key].update(
-                val_w, t_mono, is_valid=val_w is not None
-            )
+            self._signals[sig_key].update(val_w, t_mono, is_valid=val_w is not None)
             return
 
         if entity_id in self._screen_signal_by_entity:
@@ -963,19 +938,10 @@ class WindowAccumulatorCore:
         if entity_id == e.wp_operating_mode and is_avail:
             self._wp_op_mode_state = (state_str or "").strip()
             return
-        if (
-            e.bg_manifold_return_temp
-            and entity_id == e.bg_manifold_return_temp
-        ):
+        if e.bg_manifold_return_temp and entity_id == e.bg_manifold_return_temp:
             val = _parse_float(state_str)
-            adj = (
-                val + e.bg_manifold_return_offset_c
-                if val is not None
-                else None
-            )
-            self._signals["t_bg_ret_c"].update(
-                adj, t_mono, is_valid=adj is not None
-            )
+            adj = val + e.bg_manifold_return_offset_c if val is not None else None
+            self._signals["t_bg_ret_c"].update(adj, t_mono, is_valid=adj is not None)
 
     def _ingest_room_signal(
         self,
@@ -1038,28 +1004,18 @@ class WindowAccumulatorCore:
         e = self.entities
         if entity_id == e.wp_pump_flow:
             val = _parse_float(state_str)
-            self._signals["v_prim_l_min"].update(
-                val, t_mono, is_valid=val is not None
-            )
+            self._signals["v_prim_l_min"].update(val, t_mono, is_valid=val is not None)
             self.hydraulics.update_flow(val, t_mono, is_valid=val is not None)
             return True
         if entity_id == e.wp_outlet_temp:
             val = _parse_float(state_str)
-            self._signals["t_wp_out_c"].update(
-                val, t_mono, is_valid=val is not None
-            )
-            self.hydraulics.update_outlet_temp(
-                val, t_mono, is_valid=val is not None
-            )
+            self._signals["t_wp_out_c"].update(val, t_mono, is_valid=val is not None)
+            self.hydraulics.update_outlet_temp(val, t_mono, is_valid=val is not None)
             return True
         if entity_id == e.wp_inlet_temp:
             val = _parse_float(state_str)
-            self._signals["t_wp_in_c"].update(
-                val, t_mono, is_valid=val is not None
-            )
-            self.hydraulics.update_inlet_temp(
-                val, t_mono, is_valid=val is not None
-            )
+            self._signals["t_wp_in_c"].update(val, t_mono, is_valid=val is not None)
+            self.hydraulics.update_inlet_temp(val, t_mono, is_valid=val is not None)
             return True
         if entity_id == e.wp_threeway_valve:
             self.hydraulics.update_threeway_valve(state_str, t_mono)
@@ -1121,9 +1077,7 @@ class WindowAccumulatorCore:
             pos = min(100.0, max(0.0, pos))
         self._signals[sig_key].update(pos, t_mono, is_valid=pos is not None)
 
-    def _ingest_ac_mode(
-        self, state_str: str | None, t_mono: float
-    ) -> None:
+    def _ingest_ac_mode(self, state_str: str | None, t_mono: float) -> None:
         """Ingest attic split-AC climate mode into per-mode duty integrators."""
         code = encode_ac_mode(state_str)
         self._ac_mode_latest = code
@@ -1155,13 +1109,10 @@ class WindowAccumulatorCore:
         next_changed_ts = prev_changed_ts
         if last_changed_utc is not None:
             if not is_initial_seed and (
-                prev_changed_ts is None
-                or last_changed_utc > prev_changed_ts + 1e-6
+                prev_changed_ts is None or last_changed_utc > prev_changed_ts + 1e-6
             ):
                 changed = True
-            next_changed_ts = max(
-                prev_changed_ts or 0.0, float(last_changed_utc)
-            )
+            next_changed_ts = max(prev_changed_ts or 0.0, float(last_changed_utc))
         elif not is_initial_seed and fallback_changed:
             changed = True
 
@@ -1257,9 +1208,7 @@ class WindowAccumulatorCore:
         u_bg = self._valves["bg"].close_window(t_mono, dt_s)
         u_slk_main = self._valves["slaapkamer_main"].close_window(t_mono, dt_s)
         u_slk_voor = self._valves["slaapkamer_voor"].close_window(t_mono, dt_s)
-        u_slk_achter = self._valves["slaapkamer_achter"].close_window(
-            t_mono, dt_s
-        )
+        u_slk_achter = self._valves["slaapkamer_achter"].close_window(t_mono, dt_s)
         if self._valves["slaapkamer_main"].has_state:
             u_slaapkamer = u_slk_main
         elif (
@@ -1277,25 +1226,21 @@ class WindowAccumulatorCore:
         return {
             "u_eff_bg": u_bg,
             "u_eff_slaapkamer": u_slaapkamer,
-            "u_eff_badkamer": self._valves["badkamer"].close_window(
-                t_mono, dt_s
-            ),
+            "u_eff_badkamer": self._valves["badkamer"].close_window(t_mono, dt_s),
             "u_eff_werkkamer_1e": self._valves["werkkamer_1e"].close_window(
                 t_mono, dt_s
             ),
-            "u_eff_kamer_1e_midden": self._valves[
-                "kamer_1e_midden"
-            ].close_window(t_mono, dt_s),
+            "u_eff_kamer_1e_midden": self._valves["kamer_1e_midden"].close_window(
+                t_mono, dt_s
+            ),
             "u_eff_kamer_1e_zuid": self._valves["kamer_1e_zuid"].close_window(
                 t_mono, dt_s
             ),
             "u_eff_kantoor": self._valves["kantoor"].close_window(t_mono, dt_s),
-            "u_eff_badkamer_boven": self._valves[
-                "badkamer_boven"
-            ].close_window(t_mono, dt_s),
-            "u_eff_logeerkamer": self._valves["logeerkamer"].close_window(
+            "u_eff_badkamer_boven": self._valves["badkamer_boven"].close_window(
                 t_mono, dt_s
             ),
+            "u_eff_logeerkamer": self._valves["logeerkamer"].close_window(t_mono, dt_s),
         }
 
     def _resolve_outdoor_and_weather(
@@ -1309,23 +1254,19 @@ class WindowAccumulatorCore:
         has_fallback_out = (t_wea_mean is not None and t_wea_cov >= 0.50) or (
             t_hm_mean is not None and t_hm_cov >= 0.50
         )
-        if t_dak_mean is not None and (
-            t_dak_cov >= 0.50 or not has_fallback_out
-        ):
+        if t_dak_mean is not None and (t_dak_cov >= 0.50 or not has_fallback_out):
             t_out_dak_c = t_dak_mean
         else:
             t_out_dak_c = float("nan")
 
         t_out_weather_c = (
             t_wea_mean
-            if t_wea_mean is not None
-            and (t_wea_cov >= 0.50 or t_hm_mean is None)
+            if t_wea_mean is not None and (t_wea_cov >= 0.50 or t_hm_mean is None)
             else float("nan")
         )
         t_out_hm_c = t_hm_mean if t_hm_mean is not None else float("nan")
         any_outdoor_valid = any(
-            math.isfinite(x)
-            for x in (t_out_dak_c, t_out_weather_c, t_out_hm_c)
+            math.isfinite(x) for x in (t_out_dak_c, t_out_weather_c, t_out_hm_c)
         )
 
         rh_wea, rh_wea_cov = closed["rh_weather_pct"]
@@ -1360,9 +1301,7 @@ class WindowAccumulatorCore:
         `pv_fallback_used` only for genuine PV sensor staleness/unavailability;
         curtailment detection belongs exclusively to `domain/solar_weather.py`.
         """
-        p_pv_forecast_w = max(
-            0.0, self._signal_val_or(closed, "p_pv_forecast_w", 0.0)
-        )
+        p_pv_forecast_w = max(0.0, self._signal_val_or(closed, "p_pv_forecast_w", 0.0))
         p_pv_mean, p_pv_cov = closed["p_pv_w"]
         epex_eur_kwh = self._signal_val_or(closed, "epex_eur_kwh", float("nan"))
 
@@ -1386,9 +1325,7 @@ class WindowAccumulatorCore:
         ac_cool_duty = self._signal_val_or(closed, "ac_mode_cool", 0.0)
         ac_dry_duty = self._signal_val_or(closed, "ac_mode_dry", 0.0)
         ac_other_duty = self._signal_val_or(closed, "ac_mode_other", 0.0)
-        if ac_heat_duty > 0.0 and ac_heat_duty >= max(
-            ac_cool_duty, ac_dry_duty
-        ):
+        if ac_heat_duty > 0.0 and ac_heat_duty >= max(ac_cool_duty, ac_dry_duty):
             return AC_MODE_HEAT
         if ac_cool_duty > 0.0 and ac_cool_duty >= ac_dry_duty:
             return AC_MODE_COOL
@@ -1426,9 +1363,7 @@ class WindowAccumulatorCore:
             flags |= FLAG_AANWEZIG
 
         op_lower = self._wp_op_mode_state.lower()
-        if op_lower == "dhw" or (
-            "cool" in op_lower and "heat" not in op_lower
-        ):
+        if op_lower == "dhw" or ("cool" in op_lower and "heat" not in op_lower):
             flags |= FLAG_SUMMER
         if (
             ("cool" in op_lower and "auto" not in op_lower)
@@ -1509,13 +1444,9 @@ class WindowAccumulatorCore:
 
         # Preserve total primary DHW thermal power whenever FLAG_DHW_TANK is set
         # (hydraulics.py zeroes buffer injection when FLAG_DHW_TANK is set).
-        p_prim_col_w = (
-            hyd.p_prim_raw_w if (flags & FLAG_DHW_TANK) else hyd.p_prim_th_w
-        )
+        p_prim_col_w = hyd.p_prim_raw_w if (flags & FLAG_DHW_TANK) else hyd.p_prim_th_w
         p_desk_mean, _ = closed["p_desk_kt_w"]
-        p_desk_kt_w = (
-            max(0.0, p_desk_mean) if p_desk_mean is not None else float("nan")
-        )
+        p_desk_kt_w = max(0.0, p_desk_mean) if p_desk_mean is not None else float("nan")
 
         row = make_empty_raw_row(int(ts_utc), int(flags))
         row.update(valves)
@@ -1534,12 +1465,8 @@ class WindowAccumulatorCore:
                 "v_prim_l_min": max(
                     0.0, self._signal_val_or(closed, "v_prim_l_min", 0.0)
                 ),
-                "t_wp_out_c": self._signal_val_or(
-                    closed, "t_wp_out_c", float("nan")
-                ),
-                "t_wp_in_c": self._signal_val_or(
-                    closed, "t_wp_in_c", float("nan")
-                ),
+                "t_wp_out_c": self._signal_val_or(closed, "t_wp_out_c", float("nan")),
+                "t_wp_in_c": self._signal_val_or(closed, "t_wp_in_c", float("nan")),
                 "p_prim_th_w": p_prim_col_w,
                 "f_comp_hz": f_comp_hz,
                 "p_wp_raw_el_w": max(
@@ -1578,12 +1505,8 @@ class WindowAccumulatorCore:
                 "p_growlights_kt_w": max(
                     0.0, self._signal_val_or(closed, "p_growlights_kt_w", 0.0)
                 ),
-                "t_bg_sup_c": self._signal_val_or(
-                    closed, "t_bg_sup_c", float("nan")
-                ),
-                "t_bg_ret_c": self._signal_val_or(
-                    closed, "t_bg_ret_c", float("nan")
-                ),
+                "t_bg_sup_c": self._signal_val_or(closed, "t_bg_sup_c", float("nan")),
+                "t_bg_ret_c": self._signal_val_or(closed, "t_bg_ret_c", float("nan")),
                 "t_floor_surf_meas_wk_c": self._signal_val_or(
                     closed, "t_floor_surf_meas_wk_c", float("nan")
                 ),
@@ -1608,18 +1531,13 @@ class WindowAccumulatorCore:
         valves = self._close_valves(t_mono, dt_s)
         hyd = self.hydraulics.close_window(t_mono, dt_s)
         closed: dict[str, tuple[float | None, float]] = {
-            key: acc.close_window(t_mono, dt_s)
-            for key, acc in self._signals.items()
+            key: acc.close_window(t_mono, dt_s) for key, acc in self._signals.items()
         }
 
-        u_pump_sec = min(
-            1.0, max(0.0, self._signal_val_or(closed, "u_pump_sec", 0.0))
-        )
+        u_pump_sec = min(1.0, max(0.0, self._signal_val_or(closed, "u_pump_sec", 0.0)))
         presence_duty = self._signal_val_or(closed, "presence", 1.0)
         defrost_wp_duty = self._signal_val_or(closed, "defrost_wp", 0.0)
-        internal_heater_duty = self._signal_val_or(
-            closed, "internal_heater", 0.0
-        )
+        internal_heater_duty = self._signal_val_or(closed, "internal_heater", 0.0)
         defrost_ac_duty = self._signal_val_or(closed, "defrost_ac", 0.0)
 
         (
@@ -1707,7 +1625,7 @@ def _dt_to_utc_ts(dt_val: datetime | None) -> float | None:
     if dt_val is None:
         return None
     if dt_val.tzinfo is None:
-        return dt_val.replace(tzinfo=timezone.utc).timestamp()
+        return dt_val.replace(tzinfo=UTC).timestamp()
     return dt_val.timestamp()
 
 
@@ -1766,9 +1684,7 @@ class HAWindowAccumulator:
             new_state: State | None = event.data.get("new_state")
             if new_state is None:
                 return
-            self._ingest_ha_state(
-                new_state, time.monotonic(), is_initial_seed=False
-            )
+            self._ingest_ha_state(new_state, time.monotonic(), is_initial_seed=False)
 
         self._unsub = async_track_state_change_event(
             self._hass, watched, _on_state_event
@@ -1784,9 +1700,9 @@ class HAWindowAccumulator:
         self, state: State, t_mono: float, *, is_initial_seed: bool
     ) -> None:
         last_changed = _dt_to_utc_ts(getattr(state, "last_changed", None))
-        last_reported = _dt_to_utc_ts(
-            getattr(state, "last_reported", None)
-        ) or last_changed
+        last_reported = (
+            _dt_to_utc_ts(getattr(state, "last_reported", None)) or last_changed
+        )
         self.core.ingest_state(
             entity_id=state.entity_id,
             state_str=state.state,
@@ -1805,6 +1721,4 @@ class HAWindowAccumulator:
     ) -> WindowCloseResult:
         """Close the active 5-minute window and return `WindowCloseResult`."""
         mono = time.monotonic() if t_mono is None else float(t_mono)
-        return self.core.close_window(
-            ts_utc=ts_utc, t_mono=mono, window_dt=window_dt
-        )
+        return self.core.close_window(ts_utc=ts_utc, t_mono=mono, window_dt=window_dt)

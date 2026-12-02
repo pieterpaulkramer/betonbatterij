@@ -8,22 +8,25 @@ Regimes 1, 2, and 3.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import datetime
+import itertools
 import math
+from collections.abc import Sequence
 
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import engine
-from custom_components.betonbatterij.domain import evaluation
-from custom_components.betonbatterij.domain import hydraulics
-from custom_components.betonbatterij.domain import kalman_tape
-from custom_components.betonbatterij.domain import preprocessing
-from custom_components.betonbatterij.domain import priors
-from custom_components.betonbatterij.domain import solar_weather
-from custom_components.betonbatterij.domain import zoh_kalman
+from custom_components.betonbatterij.domain import (
+    contracts,
+    engine,
+    evaluation,
+    hydraulics,
+    kalman_tape,
+    preprocessing,
+    priors,
+    solar_weather,
+    zoh_kalman,
+)
 
 
 def _utc_ts(
@@ -36,7 +39,7 @@ def _utc_ts(
     """Creates a UTC Unix timestamp in seconds."""
     return int(
         datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.timezone.utc
+            year, month, day, hour, minute, tzinfo=datetime.UTC
         ).timestamp()
     )
 
@@ -73,16 +76,12 @@ class TestSolarGeometryAndProjection:
     def test_fresnel_iam_properties(self) -> None:
         assert solar_weather.fresnel_iam(-0.2) == 0.0
         assert solar_weather.fresnel_iam(0.0) == 0.0
-        assert solar_weather.fresnel_iam(1.0, glazing_panes=1) == pytest.approx(
-            1.0
-        )
-        assert solar_weather.fresnel_iam(1.0, glazing_panes=2) == pytest.approx(
-            1.0
-        )
+        assert solar_weather.fresnel_iam(1.0, glazing_panes=1) == pytest.approx(1.0)
+        assert solar_weather.fresnel_iam(1.0, glazing_panes=2) == pytest.approx(1.0)
 
         grid = [0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
         vals_2 = [solar_weather.fresnel_iam(c, glazing_panes=2) for c in grid]
-        for low, high in zip(vals_2, vals_2[1:], strict=False):
+        for low, high in itertools.pairwise(vals_2):
             assert low < high
 
         # HR++ 2-pane has stronger oblique reflection loss than 1-pane PV glass.
@@ -96,14 +95,14 @@ class TestSolarGeometryAndProjection:
         ts_mar = _utc_ts(2026, 3, 20, 11, 45)
         ts_jun = _utc_ts(2026, 6, 21, 11, 39)
 
-        i_wk_dec, i_kt_dec, tau_dec, fb_dec = (
-            solar_weather.project_solar_irradiance(ts_dec, p_pv_w=2600.0)
+        i_wk_dec, i_kt_dec, tau_dec, fb_dec = solar_weather.project_solar_irradiance(
+            ts_dec, p_pv_w=2600.0
         )
-        i_wk_mar, i_kt_mar, tau_mar, fb_mar = (
-            solar_weather.project_solar_irradiance(ts_mar, p_pv_w=4600.0)
+        i_wk_mar, i_kt_mar, tau_mar, fb_mar = solar_weather.project_solar_irradiance(
+            ts_mar, p_pv_w=4600.0
         )
-        i_wk_jun, i_kt_jun, tau_jun, fb_jun = (
-            solar_weather.project_solar_irradiance(ts_jun, p_pv_w=5100.0)
+        i_wk_jun, i_kt_jun, tau_jun, fb_jun = solar_weather.project_solar_irradiance(
+            ts_jun, p_pv_w=5100.0
         )
 
         kwp = priors.PV_PEAK_KWP
@@ -111,7 +110,9 @@ class TestSolarGeometryAndProjection:
         r_mar = i_wk_mar / (4600.0 / kwp)
         r_jun = i_wk_jun / (5100.0 / kwp)
 
-        assert not (fb_dec or fb_mar or fb_jun)
+        assert not fb_dec
+        assert not fb_mar
+        assert not fb_jun
         assert tau_dec == pytest.approx(1.0)
         assert tau_mar == pytest.approx(1.0)
         assert tau_jun == pytest.approx(1.0)
@@ -120,7 +121,9 @@ class TestSolarGeometryAndProjection:
         assert 0.74 < r_mar < 0.88
         assert 0.38 < r_jun < 0.52
         assert r_dec > r_mar > r_jun
-        assert i_kt_dec > 0.0 and i_kt_mar > 0.0 and i_kt_jun > 0.0
+        assert i_kt_dec > 0.0
+        assert i_kt_mar > 0.0
+        assert i_kt_jun > 0.0
 
     def test_cloudy_winter_avoids_direct_beam_overestimate(self) -> None:
         """Heavy winter cloud cover (`k_c <= 0.25`) uses `0.54` diffuse factor."""
@@ -212,7 +215,8 @@ class TestOutdoorInterfloorAndInternalLoads:
     def test_summer_morning_sun_guard_and_fallbacks(self) -> None:
         ts_jun_early = _utc_ts(2026, 6, 21, 5, 15)
         elev, az = solar_weather.solar_position(ts_jun_early)
-        assert 0.0 < elev < 18.0 and az < 130.0
+        assert 0.0 < elev < 18.0
+        assert az < 130.0
 
         t_guarded = solar_weather.select_outdoor_temp(
             ts_jun_early,
@@ -289,18 +293,50 @@ class TestOutdoorInterfloorAndInternalLoads:
         assert q_ac == pytest.approx(400.0 * 3.6)
 
         q_int_hyst, _ = solar_weather.compute_internal_and_ac_loads_kt(
-            28.0, 0.0, 0.0, 0.0, const.AC_MODE_OFF, False, 7.0, 3.6, desk_state
+            28.0,
+            0.0,
+            0.0,
+            0.0,
+            const.AC_MODE_OFF,
+            ac_defrost=False,
+            t_out_c=7.0,
+            eta_ac=3.6,
+            desk_state=desk_state,
         )
         assert q_int_hyst == pytest.approx(28.0 + 85.0)
 
         q_hold1, _ = solar_weather.compute_internal_and_ac_loads_kt(
-            10.0, 0.0, 0.0, 0.0, const.AC_MODE_OFF, False, 7.0, 3.6, desk_state
+            10.0,
+            0.0,
+            0.0,
+            0.0,
+            const.AC_MODE_OFF,
+            ac_defrost=False,
+            t_out_c=7.0,
+            eta_ac=3.6,
+            desk_state=desk_state,
         )
         q_hold2, _ = solar_weather.compute_internal_and_ac_loads_kt(
-            10.0, 0.0, 0.0, 0.0, const.AC_MODE_OFF, False, 7.0, 3.6, desk_state
+            10.0,
+            0.0,
+            0.0,
+            0.0,
+            const.AC_MODE_OFF,
+            ac_defrost=False,
+            t_out_c=7.0,
+            eta_ac=3.6,
+            desk_state=desk_state,
         )
         q_expired, _ = solar_weather.compute_internal_and_ac_loads_kt(
-            10.0, 0.0, 0.0, 0.0, const.AC_MODE_OFF, False, 7.0, 3.6, desk_state
+            10.0,
+            0.0,
+            0.0,
+            0.0,
+            const.AC_MODE_OFF,
+            ac_defrost=False,
+            t_out_c=7.0,
+            eta_ac=3.6,
+            desk_state=desk_state,
         )
         assert q_hold1 == pytest.approx(10.0 + 85.0)
         assert q_hold2 == pytest.approx(10.0 + 85.0)
@@ -313,10 +349,10 @@ class TestOutdoorInterfloorAndInternalLoads:
             0.0,
             503.0,
             const.AC_MODE_HEAT,
-            True,
-            1.0,
-            3.6,
-            pir_state,
+            ac_defrost=True,
+            t_out_c=1.0,
+            eta_ac=3.6,
+            desk_state=pir_state,
         )
         assert q_pir0 == pytest.approx(140.0)
         assert q_ac_def == pytest.approx(-125.0)
@@ -328,10 +364,10 @@ class TestOutdoorInterfloorAndInternalLoads:
                 0.0,
                 0.0,
                 const.AC_MODE_OFF,
-                False,
-                7.0,
-                3.6,
-                pir_state,
+                ac_defrost=False,
+                t_out_c=7.0,
+                eta_ac=3.6,
+                desk_state=pir_state,
             )
             assert q_pir_hold == pytest.approx(140.0)
         q_pir_off, q_cool = solar_weather.compute_internal_and_ac_loads_kt(
@@ -340,10 +376,10 @@ class TestOutdoorInterfloorAndInternalLoads:
             0.0,
             303.0,
             const.AC_MODE_COOL,
-            False,
-            26.0,
-            3.6,
-            pir_state,
+            ac_defrost=False,
+            t_out_c=26.0,
+            eta_ac=3.6,
+            desk_state=pir_state,
         )
         assert q_pir_off == pytest.approx(0.0)
         assert q_cool == pytest.approx(-3.5 * 300.0)
@@ -354,10 +390,10 @@ class TestOutdoorInterfloorAndInternalLoads:
             0.0,
             203.0,
             const.AC_MODE_DRY,
-            False,
-            24.0,
-            3.6,
-            pir_state,
+            ac_defrost=False,
+            t_out_c=24.0,
+            eta_ac=3.6,
+            desk_state=pir_state,
         )
         assert q_dry == pytest.approx(-2.5 * 200.0)
 
@@ -369,13 +405,29 @@ class TestOutdoorInterfloorAndInternalLoads:
         # 8h active schedule (96 steps) stays active.
         for _ in range(96):
             q_day, _ = solar_weather.compute_internal_and_ac_loads_kt(
-                None, 1.0, 0.0, 0.0, const.AC_MODE_OFF, False, 5.0, 3.6, state
+                None,
+                1.0,
+                0.0,
+                0.0,
+                const.AC_MODE_OFF,
+                ac_defrost=False,
+                t_out_c=5.0,
+                eta_ac=3.6,
+                desk_state=state,
             )
             assert q_day == pytest.approx(solar_weather.PIR_WORKPLACE_GAIN_W)
 
         # Evening OFF resets the consecutive counter.
         solar_weather.compute_internal_and_ac_loads_kt(
-            None, 0.0, 0.0, 0.0, const.AC_MODE_OFF, False, 5.0, 3.6, state
+            None,
+            0.0,
+            0.0,
+            0.0,
+            const.AC_MODE_OFF,
+            ac_defrost=False,
+            t_out_c=5.0,
+            eta_ac=3.6,
+            desk_state=state,
         )
         assert state["pir_consec_on_s"] == pytest.approx(0.0)
 
@@ -383,7 +435,15 @@ class TestOutdoorInterfloorAndInternalLoads:
         q_last = 0.0
         for _ in range(240):
             q_last, _ = solar_weather.compute_internal_and_ac_loads_kt(
-                None, 1.0, 0.0, 0.0, const.AC_MODE_OFF, False, 5.0, 3.6, state
+                None,
+                1.0,
+                0.0,
+                0.0,
+                const.AC_MODE_OFF,
+                ac_defrost=False,
+                t_out_c=5.0,
+                eta_ac=3.6,
+                desk_state=state,
             )
         assert q_last == pytest.approx(0.0)
 
@@ -409,9 +469,7 @@ class TestOutdoorInterfloorAndInternalLoads:
         )
         assert all(v == 0.0 for v in hist.pir_occ_kt[:n_stuck])
         assert all(v == 0.0 for v in hist.q_int_kt_w[:n_stuck])
-        assert hist.q_int_kt_w[-1] == pytest.approx(
-            solar_weather.PIR_WORKPLACE_GAIN_W
-        )
+        assert hist.q_int_kt_w[-1] == pytest.approx(solar_weather.PIR_WORKPLACE_GAIN_W)
 
     def test_surface_temperature_voltage_divider(self) -> None:
         t_surf_wk = zoh_kalman.estimate_surface_temp(
@@ -467,9 +525,7 @@ class TestChoiceC3Hydraulics:
             t_buf_top_c=30.0,
             t_buf_bot_raw_c=24.33,
         )
-        expected_r2 = 0.5 * 30.0 + 0.5 * (
-            24.33 + priors.BUF_BOT_SENSOR_OFFSET_C
-        )
+        expected_r2 = 0.5 * 30.0 + 0.5 * (24.33 + priors.BUF_BOT_SENSOR_OFFSET_C)
         assert t_sup_r2 == pytest.approx(expected_r2)
 
         t_sup_r3 = hyd.compute_effective_supply_temp(
@@ -554,9 +610,7 @@ class TestChoiceC3Hydraulics:
             bg_ret_offset_c=-0.1,
         )
         assert res_def.gamma_cal == pytest.approx(1.0)
-        q_bg_expected = (
-            priors.WATER_POWER_FACTOR_W_PER_LMIN_K * 7.0 * 3.0
-        )
+        q_bg_expected = priors.WATER_POWER_FACTOR_W_PER_LMIN_K * 7.0 * 3.0
         assert res_def.q_fh_wk_w == pytest.approx(q_bg_expected * (5.0 / 7.0))
         assert res_def.q_fh_by_group_w["gang"] == pytest.approx(
             q_bg_expected * (2.0 / 7.0)
@@ -586,21 +640,14 @@ class TestChoiceC3Hydraulics:
         k_doubled_flow = hydraulics.scale_k_hx_eps_ntu(k_old, 5.0, 10.0)
         # Doubling flow increases K_hx physically by ~10..35%, never 2.0x (490)
         assert k_old * 1.10 < k_doubled_flow < k_old * 1.35
-        assert (
-            k_doubled_flow
-            < 0.75 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
-        )
+        assert k_doubled_flow < 0.75 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
         # Round-trip reversibility
         assert hydraulics.scale_k_hx_eps_ntu(
             k_doubled_flow, 10.0, 5.0
         ) == pytest.approx(k_old, rel=1e-9)
         # No-op on identical or non-positive flow
-        assert hydraulics.scale_k_hx_eps_ntu(k_old, 5.0, 5.0) == pytest.approx(
-            k_old
-        )
-        assert hydraulics.scale_k_hx_eps_ntu(k_old, 0.0, 5.0) == pytest.approx(
-            k_old
-        )
+        assert hydraulics.scale_k_hx_eps_ntu(k_old, 5.0, 5.0) == pytest.approx(k_old)
+        assert hydraulics.scale_k_hx_eps_ntu(k_old, 0.0, 5.0) == pytest.approx(k_old)
 
         hyd_init = hydraulics.HydraulicModel(flow_rates_l_min={"wk": 10.0})
         assert hyd_init.k_hx_by_group_w_k["wk"] == pytest.approx(
@@ -671,9 +718,7 @@ class TestChoiceC3Hydraulics:
         assert eng.get_zone_snapshot("kt").params.k_hx_w_k == pytest.approx(
             expected_kt, rel=1e-9
         )
-        assert eng.estimator_kt.params.k_hx_w_k == pytest.approx(
-            expected_kt, rel=1e-9
-        )
+        assert eng.estimator_kt.params.k_hx_w_k == pytest.approx(expected_kt, rel=1e-9)
 
     def test_calibrate_buffer_sensor_offsets_0hz_sniffing_and_gates(
         self,
@@ -751,12 +796,8 @@ class TestChoiceC3Hydraulics:
         extreme_cols["t_buf_bot_start_c"] = [22.0] * n
         extreme_cols["t_buf_bot_end_c"] = [22.0] * n
         clamped = hydraulics.calibrate_buffer_sensor_offsets(extreme_cols)
-        assert clamped.buf_top_offset_c == pytest.approx(
-            priors.BUF_SENSOR_OFFSET_MIN_C
-        )
-        assert clamped.buf_bot_offset_c == pytest.approx(
-            priors.BUF_SENSOR_OFFSET_MAX_C
-        )
+        assert clamped.buf_top_offset_c == pytest.approx(priors.BUF_SENSOR_OFFSET_MIN_C)
+        assert clamped.buf_bot_offset_c == pytest.approx(priors.BUF_SENSOR_OFFSET_MAX_C)
 
     def test_hydraulic_model_applies_buffer_offsets_once(self) -> None:
         """Verifies single offset application in supply temp, step, & dict."""
@@ -796,9 +837,7 @@ class TestChoiceC3Hydraulics:
             room_temps_c=rooms,
         )
         assert res_active.t_sup_sec_c == pytest.approx(27.0, abs=1e-9)
-        assert res_active.q_fh_wk_w == pytest.approx(
-            245.0 * (27.0 - 22.0), rel=1e-9
-        )
+        assert res_active.q_fh_wk_w == pytest.approx(245.0 * (27.0 - 22.0), rel=1e-9)
 
         # Pump-off fast path also applies buf_top_offset_c once.
         res_idle = hyd.step(
@@ -841,9 +880,7 @@ class TestChoiceC3Hydraulics:
         base_ts = 1_763_000_000
         # Raw top = 29.0 -> calibrated 28.0; raw bot = 26.5 -> calibrated 25.0.
         flags = [const.FLAG_VALID_WK | const.FLAG_VALID_KT] * 6 + [
-            const.FLAG_VALID_WK
-            | const.FLAG_VALID_KT
-            | const.FLAG_Z1_OFF_HARVEST
+            const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_Z1_OFF_HARVEST
         ] * 6
         cols: dict[str, Sequence[float | int]] = {
             "ts_utc": [base_ts + k * 300 for k in range(n)],
@@ -866,9 +903,7 @@ class TestChoiceC3Hydraulics:
             "p_pv_w": [0.0] * n,
         }
 
-        hist = preprocessing.preprocess_history_columns(
-            cols, buffer_offsets=offsets
-        )
+        hist = preprocessing.preprocess_history_columns(cols, buffer_offsets=offsets)
         assert hist.buf_top_offset_c == pytest.approx(-1.00)
         assert hist.buf_bot_offset_c == pytest.approx(-1.50)
         assert hist.t_buf_top_c[0] == pytest.approx(28.0)
@@ -908,9 +943,7 @@ class TestChoiceC3Hydraulics:
             assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
             assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
 
-        ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(
-            params_wk, 300.0, 0.0
-        )
+        ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params_wk, 300.0, 0.0)
         errs_fast, q_fhs_fast = kalman_tape.rollout_open_loop_window_fast(
             tape_wk,
             k0=5,
@@ -932,9 +965,7 @@ class TestChoiceC3Hydraulics:
         assert res_eval[0] == pytest.approx(errs_fast[2], abs=1e-11)
         assert res_eval[1] == pytest.approx(errs_fast[5], abs=1e-11)
         assert q_fhs_fast[0] == pytest.approx(
-            hist.gamma_cal[6]
-            * params_wk.k_hx_w_k
-            * (28.0 - states_ref[5].t_floor_c),
+            hist.gamma_cal[6] * params_wk.k_hx_w_k * (28.0 - states_ref[5].t_floor_c),
             rel=1e-11,
         )
         assert q_fh_ref[8] > 0.0

@@ -47,9 +47,7 @@ class BetonBatterijAutoKalibratieSwitch(
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:tune-variant"
 
-    def __init__(
-        self, coordinator: BetonBatterijCoordinator, entry_id: str
-    ) -> None:
+    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
         """Initialize the auto-calibration toggle switch."""
         super().__init__(coordinator)
         object_id = "betonbatterij_auto_kalibratie"
@@ -70,23 +68,23 @@ class BetonBatterijAutoKalibratieSwitch(
             if last_state is not None and last_state.state in ("on", "off"):
                 restored = last_state.state == "on"
                 await self.coordinator.async_set_auto_calibrate(
-                    restored, persist=True
+                    enabled=restored, persist=True
                 )
             else:
                 await self.coordinator.async_set_auto_calibrate(
-                    True, persist=False
+                    enabled=True, persist=False
                 )
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable automatic weekly calibration."""
         del kwargs  # Unused.
-        await self.coordinator.async_set_auto_calibrate(True)
+        await self.coordinator.async_set_auto_calibrate(enabled=True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable automatic weekly calibration."""
         del kwargs  # Unused.
-        await self.coordinator.async_set_auto_calibrate(False)
+        await self.coordinator.async_set_auto_calibrate(enabled=False)
 
 
 async def async_setup_entry(
@@ -97,6 +95,4 @@ async def async_setup_entry(
     """Register the BetonBatterij auto-calibration switch."""
     del hass  # Unused.
     coordinator = entry.runtime_data
-    async_add_entities(
-        [BetonBatterijAutoKalibratieSwitch(coordinator, entry.entry_id)]
-    )
+    async_add_entities([BetonBatterijAutoKalibratieSwitch(coordinator, entry.entry_id)])

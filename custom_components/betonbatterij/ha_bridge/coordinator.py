@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from datetime import datetime
 import logging
 import math
-from pathlib import Path
 import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from ..const import (
@@ -43,9 +43,9 @@ from ..house_config import (
     load_house_config,
 )
 from ._ha_compat import (
+    EVENT_HOMEASSISTANT_STOP,
     ConfigEntry,
     DataUpdateCoordinator,
-    EVENT_HOMEASSISTANT_STOP,
     Event,
     HomeAssistant,
     async_track_time_change,
@@ -120,6 +120,7 @@ def _compute_14d_eval_reports_sync(
 def _format_zone_outcome_summary(
     label: str,
     zone_out: Any,
+    *,
     accepted_fallback: bool,
 ) -> str:
     """Format a concise Dutch activity summary for one zone's calibration."""
@@ -164,8 +165,10 @@ def _format_calibration_activity_message(
     mode_nl = "handmatig" if mode == "manual" else "wekelijks"
     dur = f"{max(0, round(elapsed_s))}s"
 
-    if outcome.get("empty") or outcome.get("aborted_stale_epoch") or (
-        outcome.get("blocked_by_seasonal_gate")
+    if (
+        outcome.get("empty")
+        or outcome.get("aborted_stale_epoch")
+        or (outcome.get("blocked_by_seasonal_gate"))
     ):
         reason = str(outcome.get("reason", "overgeslagen")).strip()
         return f"Kalibratie overgeslagen ({mode_nl}, {dur}) — {reason}"
@@ -174,12 +177,12 @@ def _format_calibration_activity_message(
         _format_zone_outcome_summary(
             "wk",
             outcome.get("outcome_wk"),
-            bool(outcome.get("accepted_wk", False)),
+            accepted_fallback=bool(outcome.get("accepted_wk", False)),
         ),
         _format_zone_outcome_summary(
             "kt",
             outcome.get("outcome_kt"),
-            bool(outcome.get("accepted_kt", False)),
+            accepted_fallback=bool(outcome.get("accepted_kt", False)),
         ),
     ]
 
@@ -243,9 +246,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.entities: HouseEntityConfig = HOUSE_ENTITIES
         self.room_sensors: dict[str, RoomSensorConfig] = dict(ROOM_SENSORS)
         self.local_config_loaded: bool = False
-        self.accumulator = HAWindowAccumulator(
-            hass, self.entities, self.room_sensors
-        )
+        self.accumulator = HAWindowAccumulator(hass, self.entities, self.room_sensors)
         self.clock_guard = ClockJumpGuard()
 
         self.auto_calibrate_enabled: bool = True
@@ -305,9 +306,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         self.accumulator.configure(self.entities, self.room_sensors)
 
-        state_payload, episode_payload, _ = (
-            await self.persistence.async_load_all()
-        )
+        state_payload, episode_payload, _ = await self.persistence.async_load_all()
 
         saved_ts_utc = 0
         engine_dict: dict[str, Any] = {}
@@ -329,7 +328,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if engine_dict:
             try:
                 self.engine.load_state_dict(engine_dict)
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 _LOGGER.warning(
                     "Failed restoring DigitalTwinEngine state; continuing "
                     "with priors: %s",
@@ -366,10 +365,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif not self.last_raw_row:
                 self._seed_last_raw_row_from_ring()
 
-            if (
-                self.engine.eval_report_wk is None
-                or self.engine.eval_report_kt is None
-            ):
+            if self.engine.eval_report_wk is None or self.engine.eval_report_kt is None:
                 self._eval_init_task = self.hass.async_create_background_task(
                     self._async_refresh_eval_only(),
                     f"{DOMAIN}_initial_eval_refresh",
@@ -432,10 +428,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stale_kt=closed.stale_kt,
                 dt_s=float(gap_s),
             )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning(
-                "Failed bridging restart gap (%d s): %s", gap_s, err
-            )
+        except Exception as err:
+            _LOGGER.warning("Failed bridging restart gap (%d s): %s", gap_s, err)
             return
 
         apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
@@ -490,9 +484,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         )
 
-        if has_pure_eval and hasattr(
-            self.engine, "capture_calibration_context"
-        ):
+        if has_pure_eval and hasattr(self.engine, "capture_calibration_context"):
             ctx = self.engine.capture_calibration_context()
         elif is_real_engine:
             ctx = self.engine.capture_calibration_context()
@@ -551,9 +543,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 snap.get("buffer_offsets", DAY1_BUFFER_OFFSETS),
             )
 
-        await self.hass.async_add_executor_job(
-            self.engine.refresh_14d_evaluation, cols
-        )
+        await self.hass.async_add_executor_job(self.engine.refresh_14d_evaluation, cols)
         return None, None
 
     def _apply_eval_reports(
@@ -576,17 +566,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if flush:
                         await self.async_flush_storage()
                         self.fit_sensor_generation += 1
-                        self.async_set_updated_data(
-                            self._build_snapshot_payload()
-                        )
+                        self.async_set_updated_data(self._build_snapshot_payload())
                     return
                 cols = self.ringbuffer.get_columns(RINGBUFFER_ROWS)
                 eval_snap = self._capture_eval_snapshot_unlocked()
 
-            rep_wk, rep_kt = (
-                await self._async_compute_eval_reports_in_executor(
-                    cols, eval_snap
-                )
+            rep_wk, rep_kt = await self._async_compute_eval_reports_in_executor(
+                cols, eval_snap
             )
 
             async with self._processing_lock:
@@ -607,7 +593,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
 
             t_mono = time.monotonic()
-            aligned_utc = int(round(now.timestamp() / DT_STEP_S)) * DT_STEP_S
+            aligned_utc = round(now.timestamp() / DT_STEP_S) * DT_STEP_S
             accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
                 aligned_utc, t_mono
             )
@@ -627,11 +613,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             prev_ring_ts = self.ringbuffer.latest_ts_utc
             if prev_ring_ts > 0 and ts_utc > prev_ring_ts:
                 wall_dt = ts_utc - prev_ring_ts
-                step_dt_s = (
-                    float(DT_STEP_S)
-                    if wall_dt <= 330
-                    else float(wall_dt)
-                )
+                step_dt_s = float(DT_STEP_S) if wall_dt <= 330 else float(wall_dt)
             elif dt_mono <= 330.0:
                 step_dt_s = float(DT_STEP_S)
             elif dt_mono <= MAX_RESTART_BRIDGE_GAP_S:
@@ -664,9 +646,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         tail = self.ringbuffer.get_columns(max_rows=1)
         if tail.get("ts_utc"):
-            self.last_raw_row = {
-                col: seq[-1] for col, seq in tail.items() if seq
-            }
+            self.last_raw_row = {col: seq[-1] for col, seq in tail.items() if seq}
 
     async def _async_on_6h_maintenance(self, now: datetime) -> None:
         del now  # Unused.
@@ -677,9 +657,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if local_now.weekday() != 6:  # 6 == Sunday
             return
         if not self.auto_calibrate_enabled:
-            _LOGGER.debug(
-                "Skipping Sunday 03:15 auto-calibration (switch is off)."
-            )
+            _LOGGER.debug("Skipping Sunday 03:15 auto-calibration (switch is off).")
             return
         await self._async_run_calibration("auto_weekly")
 
@@ -715,9 +693,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     and hasattr(self.engine, "apply_calibration_plan")
                 )
                 ctx: dict[str, Any] = (
-                    self.engine.capture_calibration_context()
-                    if use_three_phase
-                    else {}
+                    self.engine.capture_calibration_context() if use_three_phase else {}
                 )
 
             t0 = time.perf_counter()
@@ -747,9 +723,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     }
                 if use_three_phase:
                     recent_cols = self.ringbuffer.get_columns(SPINUP_48H_STEPS)
-                    outcome = self.engine.apply_calibration_plan(
-                        plan, recent_cols
-                    )
+                    outcome = self.engine.apply_calibration_plan(plan, recent_cols)
                 else:
                     outcome = fallback_outcome
                 cop_diag_snap = (
@@ -771,9 +745,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return outcome
 
-    async def _async_log_activity(
-        self, message: str, *, entity_id: str
-    ) -> None:
+    async def _async_log_activity(self, message: str, *, entity_id: str) -> None:
         """Record a concise activity entry in Home Assistant's Logbook."""
         _LOGGER.info("BetonBatterij activity: %s", message)
         services = getattr(self.hass, "services", None)
@@ -805,18 +777,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.engine.refresh_14d_evaluation(cols)
         return outcome
 
-    def _sync_rollback_and_eval(
-        self, cols: dict[str, list[float | int]]
-    ) -> bool:
+    def _sync_rollback_and_eval(self, cols: dict[str, list[float | int]]) -> bool:
         return self.engine.rollback_parameters(cols)
 
-    def _sync_reset_and_eval(
-        self, cols: dict[str, list[float | int]]
-    ) -> None:
+    def _sync_reset_and_eval(self, cols: dict[str, list[float | int]]) -> None:
         self.engine.reset_parameters(cols)
 
     async def async_set_auto_calibrate(
-        self, enabled: bool, *, persist: bool = True
+        self, *, enabled: bool, persist: bool = True
     ) -> None:
         """Toggle automatic Sunday `03:15` MAP calibration."""
         async with self._processing_lock:
@@ -857,10 +825,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             rep_kt: ZoneEvaluationReport | None = None
             if supports_pure_eval:
                 if cols.get("ts_utc"):
-                    rep_wk, rep_kt = (
-                        await self._async_compute_eval_reports_in_executor(
-                            cols, eval_snap
-                        )
+                    rep_wk, rep_kt = await self._async_compute_eval_reports_in_executor(
+                        cols, eval_snap
                     )
             else:
                 rolled_back = await self.hass.async_add_executor_job(
@@ -907,15 +873,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             rep_kt: ZoneEvaluationReport | None = None
             if supports_pure_eval:
                 if cols.get("ts_utc"):
-                    rep_wk, rep_kt = (
-                        await self._async_compute_eval_reports_in_executor(
-                            cols, eval_snap
-                        )
+                    rep_wk, rep_kt = await self._async_compute_eval_reports_in_executor(
+                        cols, eval_snap
                     )
             else:
-                await self.hass.async_add_executor_job(
-                    self._sync_reset_and_eval, cols
-                )
+                await self.hass.async_add_executor_job(self._sync_reset_and_eval, cols)
 
             async with self._processing_lock:
                 if self._is_shut_down:
@@ -1016,7 +978,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self._processing_lock:
             try:
                 await self.async_flush_storage()
-            except Exception as err:  # noqa: BLE001
+            except Exception as err:
                 _LOGGER.warning(
                     "Error flushing BetonBatterij storage on shutdown: %s", err
                 )

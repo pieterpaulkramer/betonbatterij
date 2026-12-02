@@ -65,7 +65,7 @@ class E2EAssertionError(AssertionError):
     """Raised when an end-to-end Home Assistant assertion fails."""
 
 
-def _assert(condition: bool, message: str) -> None:
+def _assert(*, condition: bool, message: str) -> None:
     if not condition:
         raise E2EAssertionError(message)
 
@@ -80,9 +80,7 @@ def _wait_for_entities(
     deadline = time.monotonic() + timeout_s
     missing: list[str] = []
     while time.monotonic() < deadline:
-        by_id = {
-            str(item["entity_id"]): item for item in client.get_states()
-        }
+        by_id = {str(item["entity_id"]): item for item in client.get_states()}
         missing = [eid for eid in entity_ids if eid not in by_id]
         if not missing:
             return {eid: by_id[eid] for eid in entity_ids}
@@ -99,37 +97,36 @@ def _ensure_betonbatterij_entry(
     existing = client.list_config_entries(domain=const.DOMAIN)
     if existing:
         entry_id = str(existing[0]["entry_id"])
-        _LOGGER.info(
-            "[STEP] Reusing existing BetonBatterij entry_id=%s", entry_id
-        )
+        _LOGGER.info("[STEP] Reusing existing BetonBatterij entry_id=%s", entry_id)
         return entry_id
 
     _LOGGER.info("[STEP] Running 1-click BetonBatterij ConfigFlow...")
     step1 = client.start_config_flow(const.DOMAIN)
     _assert(
-        step1.get("type") == "form" and step1.get("step_id") == "user",
-        f"Unexpected ConfigFlow step 1 response: {step1}",
+        condition=step1.get("type") == "form" and step1.get("step_id") == "user",
+        message=f"Unexpected ConfigFlow step 1 response: {step1}",
     )
     flow_id = str(step1["flow_id"])
     step2 = client.submit_config_flow(flow_id, {})
     _assert(
-        step2.get("type") == "create_entry",
-        f"ConfigFlow failed to create entry: {step2}",
+        condition=step2.get("type") == "create_entry",
+        message=f"ConfigFlow failed to create entry: {step2}",
     )
     result = step2.get("result") or {}
     entry_id = str(result.get("entry_id") or "")
-    _assert(bool(entry_id), f"Missing entry_id in ConfigFlow result: {step2}")
+    _assert(
+        condition=bool(entry_id),
+        message=f"Missing entry_id in ConfigFlow result: {step2}",
+    )
     _LOGGER.info("  PASS: Created config entry %s", entry_id)
 
     # Verify single_config_entry abort guard.
     dup = client.start_config_flow(const.DOMAIN)
     _assert(
-        dup.get("type") == "abort",
-        f"Expected duplicate ConfigFlow to abort, got: {dup}",
+        condition=dup.get("type") == "abort",
+        message=f"Expected duplicate ConfigFlow to abort, got: {dup}",
     )
-    _LOGGER.info(
-        "  PASS: Duplicate ConfigFlow aborted cleanly (%s)", dup.get("reason")
-    )
+    _LOGGER.info("  PASS: Duplicate ConfigFlow aborted cleanly (%s)", dup.get("reason"))
     return entry_id
 
 
@@ -144,18 +141,18 @@ def _verify_entities(
 
     cop_state = states["sensor.betonbatterij_fit_warmtepomp_cop"]
     _assert(
-        cop_state["attributes"].get("unit_of_measurement") == "COP",
-        f"Unexpected COP sensor attributes: {cop_state}",
+        condition=cop_state["attributes"].get("unit_of_measurement") == "COP",
+        message=f"Unexpected COP sensor attributes: {cop_state}",
     )
     _assert(
-        cop_state["state"] not in ("unavailable", "unknown"),
-        f"COP sensor has invalid state: {cop_state}",
+        condition=cop_state["state"] not in ("unavailable", "unknown"),
+        message=f"COP sensor has invalid state: {cop_state}",
     )
 
     wk_floor = states["sensor.woonkamer_geschatte_vloertemperatuur"]
     _assert(
-        wk_floor["attributes"].get("unit_of_measurement") == "°C",
-        f"Unexpected WK floor sensor attributes: {wk_floor}",
+        condition=wk_floor["attributes"].get("unit_of_measurement") == "°C",
+        message=f"Unexpected WK floor sensor attributes: {wk_floor}",
     )
     _LOGGER.info(
         "  PASS: All %d entities online (live COP=%s, wk_floor=%s °C)",
@@ -172,8 +169,8 @@ def _verify_options_flow(
     _LOGGER.info("[STEP] Testing OptionsFlow (rotameter flow rates)...")
     init = client.start_options_flow(entry_id)
     _assert(
-        init.get("type") == "form",
-        f"Unexpected OptionsFlow init response: {init}",
+        condition=init.get("type") == "form",
+        message=f"Unexpected OptionsFlow init response: {init}",
     )
     flow_id = str(init["flow_id"])
 
@@ -186,14 +183,14 @@ def _verify_options_flow(
     try:
         bad_resp = client.submit_options_flow(flow_id, invalid_payload)
         _assert(
-            bad_resp.get("type") == "form" and bool(bad_resp.get("errors")),
-            f"Expected validation error for flow=99.0, got: {bad_resp}",
+            condition=bad_resp.get("type") == "form" and bool(bad_resp.get("errors")),
+            message=f"Expected validation error for flow=99.0, got: {bad_resp}",
         )
     except ha_client.HomeAssistantAPIError as err:
         # HA returns HTTP 400 with schema errors for out-of-range values.
         _assert(
-            err.status_code == 400,
-            f"Expected HTTP 400 on invalid OptionsFlow, got {err}",
+            condition=err.status_code == 400,
+            message=f"Expected HTTP 400 on invalid OptionsFlow, got {err}",
         )
     _LOGGER.info("  PASS: Out-of-range flow rate (99.0 L/min) rejected.")
 
@@ -205,8 +202,8 @@ def _verify_options_flow(
     updated_payload[const.OPT_FLOW_WK_L_MIN] = 6.5
     ok_resp = client.submit_options_flow(flow_id, updated_payload)
     _assert(
-        ok_resp.get("type") == "create_entry",
-        f"Valid OptionsFlow submit failed: {ok_resp}",
+        condition=ok_resp.get("type") == "create_entry",
+        message=f"Valid OptionsFlow submit failed: {ok_resp}",
     )
 
     time.sleep(1.0)
@@ -214,8 +211,8 @@ def _verify_options_flow(
     data = diag.get("data", diag)
     flow_rates = data.get("flow_rates_l_min", {})
     _assert(
-        abs(float(flow_rates.get("wk", 0.0)) - 6.5) < 1e-6,
-        f"Updated wk flow rate not reflected in diagnostics: {flow_rates}",
+        condition=abs(float(flow_rates.get("wk", 0.0)) - 6.5) < 1e-6,
+        message=f"Updated wk flow rate not reflected in diagnostics: {flow_rates}",
     )
 
     # Restore default flow rates cleanly.
@@ -228,8 +225,8 @@ def _verify_options_flow(
         str(restore_init["flow_id"]), restore_payload
     )
     _assert(
-        restore_resp.get("type") == "create_entry",
-        f"Restoring default OptionsFlow failed: {restore_resp}",
+        condition=restore_resp.get("type") == "create_entry",
+        message=f"Restoring default OptionsFlow failed: {restore_resp}",
     )
     _LOGGER.info("  PASS: OptionsFlow update & restore verified.")
 
@@ -244,16 +241,16 @@ def _verify_switch_and_buttons(
     time.sleep(0.5)
     st_off = client.get_state(switch_id)
     _assert(
-        st_off is not None and st_off.get("state") == "off",
-        f"Switch failed to turn off: {st_off}",
+        condition=st_off is not None and st_off.get("state") == "off",
+        message=f"Switch failed to turn off: {st_off}",
     )
 
     client.call_service("switch", "turn_on", {"entity_id": switch_id})
     time.sleep(0.5)
     st_on = client.get_state(switch_id)
     _assert(
-        st_on is not None and st_on.get("state") == "on",
-        f"Switch failed to turn on: {st_on}",
+        condition=st_on is not None and st_on.get("state") == "on",
+        message=f"Switch failed to turn on: {st_on}",
     )
     _LOGGER.info("  PASS: Auto-kalibratie switch toggled off -> on.")
 
@@ -277,19 +274,19 @@ def _verify_switch_and_buttons(
         time.sleep(0.5)
 
     _assert(
-        csv_file.is_file() and json_file.is_file(),
-        f"Expected CSV/JSON exports in {export_dir}, files not created.",
+        condition=csv_file.is_file() and json_file.is_file(),
+        message=f"Expected CSV/JSON exports in {export_dir}, files not created.",
     )
     with csv_file.open("r", encoding="utf-8", newline="") as fh:
         header = next(csv.reader(fh), [])
     _assert(
-        "ts_utc" in header and "flags" in header,
-        f"Unexpected CSV header: {header[:10]}",
+        condition="ts_utc" in header and "flags" in header,
+        message=f"Unexpected CSV header: {header[:10]}",
     )
     report_data = json.loads(json_file.read_text(encoding="utf-8"))
     _assert(
-        isinstance(report_data, dict) and bool(report_data),
-        "fit_report.json is empty or invalid JSON.",
+        condition=isinstance(report_data, dict) and bool(report_data),
+        message="fit_report.json is empty or invalid JSON.",
     )
     _LOGGER.info(
         "  PASS: Export button created valid telemetry_5m.csv (%d cols) & "
@@ -326,10 +323,12 @@ def _verify_diagnostics(
         "cop_params",
         "evaluation_14d",
     ):
-        _assert(key in data, f"Missing '{key}' in diagnostics payload.")
+        _assert(
+            condition=key in data, message=f"Missing '{key}' in diagnostics payload."
+        )
     _assert(
-        "wk" in data["zones"] and "kt" in data["zones"],
-        f"Missing wk/kt in diagnostics zones: {data['zones'].keys()}",
+        condition="wk" in data["zones"] and "kt" in data["zones"],
+        message=f"Missing wk/kt in diagnostics zones: {data['zones'].keys()}",
     )
     _LOGGER.info(
         "  PASS: Diagnostics OK (ringbuffer rows=%s, local_config_loaded=%s).",
@@ -372,8 +371,8 @@ def _verify_reload_and_storage(
     storage_dir = config_dir / ".storage"
     state_file = storage_dir / const.STORAGE_KEY_STATE
     _assert(
-        state_file.is_file(),
-        f"Expected persisted state file {state_file} after reload/flush.",
+        condition=state_file.is_file(),
+        message=f"Expected persisted state file {state_file} after reload/flush.",
     )
     _LOGGER.info("  PASS: Clean reload & persisted %s.", state_file.name)
 
@@ -392,9 +391,7 @@ def _setup_temp_local_json(
     local_json = config_dir / "betonbatterij_local.json"
     created_temp = False
     if not local_json.is_file():
-        _LOGGER.info(
-            "[STEP] Testing betonbatterij_local.json override loading..."
-        )
+        _LOGGER.info("[STEP] Testing betonbatterij_local.json override loading...")
         payload = {
             "entities": {
                 "desk_kantoor_power_w": "sensor.bureau_kantoor_vermogen_test",
@@ -418,8 +415,8 @@ def _setup_temp_local_json(
     diag = client.get_diagnostics(entry_id)
     data = diag.get("data", diag)
     _assert(
-        bool(data.get("local_config_loaded")),
-        f"Expected local_config_loaded=True in diagnostics: {data}",
+        condition=bool(data.get("local_config_loaded")),
+        message=f"Expected local_config_loaded=True in diagnostics: {data}",
     )
     _LOGGER.info("  PASS: local_config_loaded=True verified in diagnostics.")
     return created_temp
@@ -466,8 +463,10 @@ def _verify_real_5m_tick_and_csv(
         time.sleep(3.0)
 
     _assert(
-        post_ts > before_ts and post_rows >= 1,
-        f"Timed out waiting for 5-minute tick (rows={post_rows}, ts={post_ts}).",
+        condition=post_ts > before_ts and post_rows >= 1,
+        message=(
+            f"Timed out waiting for 5-minute tick (rows={post_rows}, ts={post_ts})."
+        ),
     )
     _LOGGER.info(
         "  PASS: 5-minute tick recorded (row_count=%d, latest_ts_utc=%d).",
@@ -489,11 +488,16 @@ def _verify_real_5m_tick_and_csv(
     csv_deadline = time.monotonic() + 15.0
     while time.monotonic() < csv_deadline and not csv_file.is_file():
         time.sleep(0.5)
-    _assert(csv_file.is_file(), f"Exported CSV missing at {csv_file}.")
+    _assert(
+        condition=csv_file.is_file(), message=f"Exported CSV missing at {csv_file}."
+    )
 
     with csv_file.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
-    _assert(len(rows) >= 1, "Expected >= 1 data row in telemetry_5m.csv.")
+    _assert(
+        condition=len(rows) >= 1,
+        message="Expected >= 1 data row in telemetry_5m.csv.",
+    )
     latest = rows[-1]
 
     ts_val = int(float(latest["ts_utc"]))
@@ -504,34 +508,37 @@ def _verify_real_5m_tick_and_csv(
     f_comp_hz = float(latest["f_comp_hz"])
     p_wp_w = float(latest["p_wp_raw_el_w"])
 
-    _assert(ts_val == post_ts, f"CSV ts_utc {ts_val} != ringbuffer {post_ts}.")
     _assert(
-        bool(flags_val & const.FLAG_VALID_WK),
-        f"Expected FLAG_VALID_WK in flags={flags_val}.",
+        condition=ts_val == post_ts,
+        message=f"CSV ts_utc {ts_val} != ringbuffer {post_ts}.",
     )
     _assert(
-        bool(flags_val & const.FLAG_PUMP_SEC_ON),
-        f"Expected FLAG_PUMP_SEC_ON in flags={flags_val}.",
+        condition=bool(flags_val & const.FLAG_VALID_WK),
+        message=f"Expected FLAG_VALID_WK in flags={flags_val}.",
     )
     _assert(
-        abs(wind_ms - 4.0) < 0.05,
-        f"Expected wind_speed 14.4 km/h -> 4.0 m/s, got {wind_ms}.",
+        condition=bool(flags_val & const.FLAG_PUMP_SEC_ON),
+        message=f"Expected FLAG_PUMP_SEC_ON in flags={flags_val}.",
     )
     _assert(
-        abs(t_air_wk - 20.4) < 0.15,
-        f"Expected t_air_wk_c ~20.4 C, got {t_air_wk}.",
+        condition=abs(wind_ms - 4.0) < 0.05,
+        message=f"Expected wind_speed 14.4 km/h -> 4.0 m/s, got {wind_ms}.",
     )
     _assert(
-        math.isfinite(t_floor_wk) and 15.0 < t_floor_wk < 35.0,
-        f"Implausible t_floor_wk_c: {t_floor_wk}.",
+        condition=abs(t_air_wk - 20.4) < 0.15,
+        message=f"Expected t_air_wk_c ~20.4 C, got {t_air_wk}.",
     )
     _assert(
-        abs(f_comp_hz - 24.0) < 1.0,
-        f"Expected f_comp_hz ~24 Hz, got {f_comp_hz}.",
+        condition=math.isfinite(t_floor_wk) and 15.0 < t_floor_wk < 35.0,
+        message=f"Implausible t_floor_wk_c: {t_floor_wk}.",
     )
     _assert(
-        abs(p_wp_w - 800.0) < 50.0,
-        f"Expected p_wp_raw_el_w ~800 W, got {p_wp_w}.",
+        condition=abs(f_comp_hz - 24.0) < 1.0,
+        message=f"Expected f_comp_hz ~24 Hz, got {f_comp_hz}.",
+    )
+    _assert(
+        condition=abs(p_wp_w - 800.0) < 50.0,
+        message=f"Expected p_wp_raw_el_w ~800 W, got {p_wp_w}.",
     )
     _LOGGER.info(
         "  PASS: Populated CSV row verified (t_wk=%.2f C, t_floor=%.2f C, "
@@ -579,15 +586,15 @@ def _verify_container_restart_persistence(
         check=False,
     )
     _assert(
-        result.returncode == 0,
-        f"Docker restart failed (rc={result.returncode}): {result.stderr}",
+        condition=result.returncode == 0,
+        message=f"Docker restart failed (rc={result.returncode}): {result.stderr}",
     )
 
     storage_dir = config_dir / ".storage"
     ring_chunks = list(storage_dir.glob(f"{const.STORAGE_KEY_RING_PREFIX}*"))
     _assert(
-        bool(ring_chunks),
-        f"Expected persisted weekly ringbuffer chunk in {storage_dir}.",
+        condition=bool(ring_chunks),
+        message=f"Expected persisted weekly ringbuffer chunk in {storage_dir}.",
     )
 
     client.wait_until_ready(timeout_s=120.0)
@@ -599,15 +606,17 @@ def _verify_container_restart_persistence(
     restored_rows = int(rb_after.get("row_count") or 0)
     restored_ts = int(rb_after.get("latest_ts_utc") or 0)
     _assert(
-        restored_rows >= expected_rows and restored_ts >= expected_ts,
-        f"Ringbuffer lost data across restart: before=({expected_rows}, "
-        f"{expected_ts}), after=({restored_rows}, {restored_ts}).",
+        condition=restored_rows >= expected_rows and restored_ts >= expected_ts,
+        message=(
+            f"Ringbuffer lost data across restart: before=({expected_rows}, "
+            f"{expected_ts}), after=({restored_rows}, {restored_ts})."
+        ),
     )
 
     sw_state = client.get_state("switch.betonbatterij_auto_kalibratie")
     _assert(
-        sw_state is not None and sw_state.get("state") == "on",
-        f"Auto-kalibratie switch did not restore 'on': {sw_state}",
+        condition=sw_state is not None and sw_state.get("state") == "on",
+        message=f"Auto-kalibratie switch did not restore 'on': {sw_state}",
     )
     _LOGGER.info(
         "  PASS: Cold-boot restart restored %d ringbuffer rows (ts=%d, "
@@ -625,7 +634,9 @@ def _check_ha_logs(
     log_text = client.get_error_log()
     log_file = config_dir / "home-assistant.log"
     if log_file.is_file():
-        log_text = f"{log_text}\n{log_file.read_text(encoding='utf-8', errors='replace')}"
+        log_text = (
+            f"{log_text}\n{log_file.read_text(encoding='utf-8', errors='replace')}"
+        )
 
     suspicious: list[str] = []
     for line in log_text.splitlines():
@@ -645,9 +656,11 @@ def _check_ha_logs(
             suspicious.append(line.strip())
 
     _assert(
-        not suspicious,
-        "Found BetonBatterij errors/warnings in HA logs:\n"
-        + "\n".join(suspicious[:20]),
+        condition=not suspicious,
+        message=(
+            "Found BetonBatterij errors/warnings in HA logs:\n"
+            + "\n".join(suspicious[:20])
+        ),
     )
     _LOGGER.info("  PASS: Zero BetonBatterij errors, tracebacks, or blocking calls.")
 
@@ -681,9 +694,7 @@ def run_smoke_suite(
     if full:
         created_temp_local = False
         try:
-            created_temp_local = _setup_temp_local_json(
-                client, entry_id, config_dir
-            )
+            created_temp_local = _setup_temp_local_json(client, entry_id, config_dir)
             post_rows, post_ts = _verify_real_5m_tick_and_csv(
                 client, entry_id, config_dir, share_dir
             )
@@ -708,8 +719,7 @@ def run_smoke_suite(
                     time.sleep(1.5)
                 except ha_client.HomeAssistantAPIError as cleanup_err:
                     _LOGGER.warning(
-                        "Post-test reload after removing temp local JSON "
-                        "failed: %s",
+                        "Post-test reload after removing temp local JSON failed: %s",
                         cleanup_err,
                     )
 
