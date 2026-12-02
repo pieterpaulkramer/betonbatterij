@@ -1676,8 +1676,8 @@ def test_watchdog_p0_10_frozen_latch_and_p1_8b_missing_entity_offline() -> None:
     assert r5.heishamon_online is False
 
 
-def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_6_repairs() -> None:
-    """Verify P1-8d 24h/48h, P1-8e stale cleanup, P1-8f wall-clock & 6 Repairs."""
+def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> None:
+    """Verify P1-8d 24h/48h, P1-8e stale cleanup, P1-8f wall-clock & 5 Repairs."""
 
     async def _run() -> None:
         now_utc = 1_770_000_000
@@ -1743,7 +1743,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_6_repairs() -> 
         )
         assert f"{const.REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}badkamer" in codes_heat_24h
 
-        # Trigger remaining 5 Repair classes on monotonic timers
+        # Trigger remaining 4 Repair classes on monotonic timers
         hass.states.set(e.wp_outlet_temp, "unavailable")
         wd.check_1m(now_utc + 100, 300_000.0)
         wd.check_1m(now_utc + 300, 300_200.0)  # HeishaMon past 180 s grace
@@ -1759,7 +1759,6 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_6_repairs() -> 
                 monotonic_s=300_200.0 + 24 * 3600.0,
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
-                legionella_watchdog_fault=True,
                 wp_heating_mode="compensation",
                 forecast_quality=l2.ForecastQuality.FALLBACK_BASIS,
                 is_heating_season=True,
@@ -1768,19 +1767,17 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_6_repairs() -> 
         assert f"{const.REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}wk" in codes_all
         assert f"{const.REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX}heishamon" in codes_all
         assert const.REPAIR_ISSUE_EEPROM_DAILY_CAP in codes_all
-        assert const.REPAIR_ISSUE_SONOFF_MAX_RUNTIME in codes_all
         assert const.REPAIR_ISSUE_HEATING_MODE_MISMATCH in codes_all
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H in codes_all
 
-        # Paused control (active_control=False) suppresses eeprom_daily_cap,
-        # sonoff_max_runtime, and heating_mode_mismatch (resetting mismatch timer),
+        # Paused control (active_control=False) suppresses eeprom_daily_cap
+        # and heating_mode_mismatch (resetting mismatch timer),
         # while the 3 passive Repairs stay active!
         codes_paused = await wd.async_reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=300_200.0 + 24 * 3600.0 + 60.0,
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
-                legionella_watchdog_fault=True,
                 wp_heating_mode="compensation",
                 forecast_quality=l2.ForecastQuality.FALLBACK_BASIS,
                 is_heating_season=True,
@@ -1788,7 +1785,6 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_6_repairs() -> 
             )
         )
         assert const.REPAIR_ISSUE_EEPROM_DAILY_CAP not in codes_paused
-        assert const.REPAIR_ISSUE_SONOFF_MAX_RUNTIME not in codes_paused
         assert const.REPAIR_ISSUE_HEATING_MODE_MISMATCH not in codes_paused
         assert f"{const.REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}wk" in codes_paused
         assert f"{const.REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX}heishamon" in codes_paused
@@ -2582,12 +2578,11 @@ def test_translations_p1_7e_no_stuttering_prefixes_and_full_coverage() -> None:
                     f"Missing NL translation for {plat_name}.{tkey}"
                 )
 
-        # All 6 Repair issue keys exist in both en and nl
+        # All 5 Repair issue keys exist in both en and nl
         expected_issue_keys = {
             "sensor_offline",
             "hardware_offline",
             const.REPAIR_ISSUE_EEPROM_DAILY_CAP,
-            const.REPAIR_ISSUE_SONOFF_MAX_RUNTIME,
             const.REPAIR_ISSUE_HEATING_MODE_MISMATCH,
             const.REPAIR_ISSUE_FORECAST_OUTAGE_24H,
         }
@@ -3740,9 +3735,9 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         assert step_resume.mhi_ac_cmd is not None
         assert step_resume.mhi_ac_cmd.hvac_mode == "heat"
 
-        # 4. Mid-tick pause race during a failing Phase-2 actuator call:
-        #    Phase-3 rollback must preserve `mhi_last_sent_cmd=None` and
-        #    `run_started_utc=None` when paused before Phase 3.
+        # 4. Concurrent mid-tick pause during a failing Phase-2 actuator call:
+        #    `_execution_lock` serializes rollback & pause cleanly, preserving
+        #    `mhi_last_sent_cmd=None` and `run_started_utc=None`.
         hass.states.set(e.ac_kantoor_climate, "off", last_reported=ts_dt)
         coord.mhi_guard.restore_override(
             None,
@@ -3765,13 +3760,20 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
             ),
         )
 
+        pause_tasks: list[asyncio.Task[None]] = []
+
         async def _pause_and_fail_mhi(payload: dict[str, Any]) -> None:
             if payload.get("entity_id") == e.ac_kantoor_climate:
-                await coord.async_set_active_control(enabled=False)
+                pause_tasks.append(
+                    asyncio.create_task(coord.async_set_active_control(enabled=False))
+                )
+                await asyncio.sleep(0)
                 raise ha.HomeAssistantError("MHI bridge error mid-pause")
 
         hass.services.register("climate", "set_hvac_mode", _pause_and_fail_mhi)
         await coord.async_run_execution_tick(now_utc=now_utc + 180, mono_now=1180.0)
+        assert len(pause_tasks) == 1
+        await asyncio.wait_for(pause_tasks[0], timeout=2.0)
         assert coord.runtime_state.active_control is False
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
         assert coord.runtime_state.execution.run_started_utc is None
@@ -4328,8 +4330,8 @@ def test_h23_datetime_localizes_naive_and_past_logees_clears_guests() -> None:
     asyncio.run(_run())
 
 
-def test_sww_status_prioritizes_legionella_fault_and_schedule_over_hot_skip() -> None:
-    """SWW status surfaces legionella fault_watchdog & schedule_sonoff over hot skip."""
+def test_sww_status_prioritizes_legionella_schedule_over_hot_skip() -> None:
+    """SWW status surfaces legionella schedule_sonoff over hot skip."""
     now_utc = 1_770_026_400
     hass = _FakeHass()
     entry = _make_entry("sww_prio_entry")
@@ -4341,23 +4343,6 @@ def test_sww_status_prioritizes_legionella_fault_and_schedule_over_hot_skip() ->
         reason=l2.ReasonCode.DHW_SKIPPED_HOT,
         block=None,
     )
-    fault_leg_plan = replace(
-        base_snap.legionella_plan,  # type: ignore[arg-type]
-        action="fault_watchdog",
-        reason=l2.ReasonCode.LEGIONELLA_FAULT,
-        block=None,
-    )
-    snap_fault = replace(
-        base_snap,
-        dhw_active=False,
-        legionella_active=False,
-        dhw_plan=hot_dhw_plan,
-        legionella_plan=fault_leg_plan,
-    )
-    assert sensor._sww_status_value(snap_fault, coord) == (
-        "Storing legionella-element — geblokkeerd"
-    )
-
     sched_leg_plan = replace(
         base_snap.legionella_plan,  # type: ignore[arg-type]
         action="schedule_sonoff",
@@ -4373,3 +4358,108 @@ def test_sww_status_prioritizes_legionella_fault_and_schedule_over_hot_skip() ->
     assert sensor._sww_status_value(snap_sched, coord).startswith(
         "Legionellacyclus gepland om "
     )
+
+
+def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
+    """H21: zero 2 s UI snap-back, persistent boost (incl. kantoor), Zomer gating."""
+
+    async def _run() -> None:
+        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 60) * 60
+        hass = _FakeHass()
+        entry = _make_entry("h21_entry")
+        coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+        entry.runtime_data = coord
+        base_snap = _make_populated_snapshot(coord, now_utc)
+        coord.last_control_intent = base_snap.control_intent
+        coord.last_live_zones = dict(base_snap.zone_live_states)
+        coord.async_set_updated_data(coord._build_snapshot())
+
+        wk_ent = climate.BetonBatterijClimateEntity(coord, "h21_entry", l2.ZoneKey.WK)
+        kt_ent = climate.BetonBatterijClimateEntity(
+            coord, "h21_entry", l2.ZoneKey.KANTOOR
+        )
+
+        # 1. Manual temp override updates target & override_until IMMEDIATELY.
+        await wk_ent.async_set_temperature(temperature=22.5)
+        assert wk_ent.hvac_mode == ha.HVACMode.HEAT
+        assert wk_ent.native_target_temperature == pytest.approx(22.5)
+        assert wk_ent.preset_mode == "none"
+        assert wk_ent.extra_state_attributes["override_active"] is True
+        assert wk_ent.extra_state_attributes["override_until"] is not None
+
+        # 2. Manual OFF updates hvac_mode & target IMMEDIATELY (no 2 s snap-back).
+        await wk_ent.async_turn_off()
+        assert wk_ent.hvac_mode == ha.HVACMode.OFF
+        assert wk_ent.native_target_temperature is None
+        assert wk_ent.extra_state_attributes["override_active"] is True
+        assert wk_ent.extra_state_attributes["override_until"] is not None
+
+        # 3. Boost preset shows "boost" immediately on kantoor AND stays "boost"
+        #    on wk even when zone_intent.reason is ON_TARGET or DHW_ACTIVE.
+        await kt_ent.async_set_preset_mode("boost")
+        assert kt_ent.preset_mode == "boost"
+        kt_comfort = coord.planner_options.zone_profiles[
+            l2.ZoneKey.KANTOOR
+        ].comfort_temp_c
+        assert kt_ent.native_target_temperature == pytest.approx(round(kt_comfort, 1))
+        assert kt_ent.extra_state_attributes["override_active"] is True
+        assert kt_ent.extra_state_attributes["override_until"] is not None
+
+        await wk_ent.async_set_preset_mode("boost")
+        assert wk_ent.preset_mode == "boost"
+        for non_boost_reason in (
+            l2.ReasonCode.ON_TARGET,
+            l2.ReasonCode.DHW_ACTIVE,
+            l2.ReasonCode.WAITING_FOR_SINK,
+        ):
+            assert coord.last_control_intent is not None
+            updated_zones = dict(coord.last_control_intent.zone_intents)
+            updated_zones[l2.ZoneKey.WK] = replace(
+                updated_zones[l2.ZoneKey.WK], reason=non_boost_reason
+            )
+            coord.last_control_intent = replace(
+                coord.last_control_intent, zone_intents=updated_zones
+            )
+            coord.async_set_updated_data(coord._build_snapshot())
+            assert wk_ent.preset_mode == "boost"
+
+        # 4. Kantoor MHI override exposes mhi_override_until_utc when active.
+        mhi_until = now_utc + 3600
+        coord.runtime_state = replace(
+            coord.runtime_state,
+            overrides=replace(
+                coord.runtime_state.overrides,
+                zone_overrides=(),
+                mhi_override_until_utc=mhi_until,
+            ),
+        )
+        coord._last_now_utc = now_utc
+        coord.async_set_updated_data(coord._build_snapshot())
+        assert kt_ent.extra_state_attributes["override_active"] is True
+        assert kt_ent.extra_state_attributes["override_until"] is not None
+
+        # 5. Global stop (Zomer) suppresses override_active/until & boost.
+        await coord.async_set_zone_preset(l2.ZoneKey.WK, "boost")
+        zomer_snap = replace(
+            coord._build_snapshot(),
+            mode=l2.EffectiveModeSnapshot(
+                configured_mode=l2.SystemMode.ZOMER,
+                effective_mode=l2.SystemMode.ZOMER,
+                fallback_basis=False,
+                cooling_active=False,
+                manual_summer_lock=True,
+                reason=l2.ReasonCode.SUMMER,
+            ),
+        )
+        coord.async_set_updated_data(zomer_snap)
+        assert wk_ent.hvac_mode == ha.HVACMode.OFF
+        assert wk_ent.preset_mode == "none"
+        assert wk_ent.native_target_temperature is None
+        assert wk_ent.extra_state_attributes["override_active"] is False
+        assert wk_ent.extra_state_attributes["override_until"] is None
+        assert kt_ent.extra_state_attributes["override_active"] is False
+        assert kt_ent.extra_state_attributes["override_until"] is None
+
+        await coord.async_shutdown()
+
+    asyncio.run(_run())

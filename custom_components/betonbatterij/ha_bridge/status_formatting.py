@@ -1,6 +1,6 @@
 """Single owner of Dutch Home Assistant UI status strings (Layer 2a).
 
-Maps all 45 canonical `ReasonCode` values to concise Dutch text and formats Hub
+Maps all 44 canonical `ReasonCode` values to concise Dutch text and formats Hub
 status, day-plan state, and per-zone thermostat reasons (`<= 255` chars).
 Zero `homeassistant.*` imports (`"requirements": []`).
 """
@@ -55,7 +55,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.LEGIONELLA_ACTIVE: "Legionellacyclus actief (element)",
         ReasonCode.LEGIONELLA_PLANNED: "Legionellacyclus gepland",
         ReasonCode.LEGIONELLA_SKIPPED_7D: "Boiler afgelopen 7 dagen al ≥ 60 °C",
-        ReasonCode.LEGIONELLA_FAULT: "Storing legionella-element — geblokkeerd",
         ReasonCode.ON_TARGET: "Op temperatuur",
         ReasonCode.COASTING: "Uitdrijven op opgeslagen vloerwarmte",
         ReasonCode.BASIC_MODE: "Basis-regeling actief",
@@ -201,10 +200,6 @@ def format_hub_status_nl(
         status_text = "Koelstand actief — verwarming gepauzeerd"
     elif fsm_state in (ExecutionState.DEFROST_HOLD, ExecutionState.SUMMER_EXERCISE):
         status_text = _FSM_NL[fsm_state]
-    elif (step_plan is not None and step_plan.legionella_watchdog_fault) or (
-        leg_plan is not None and leg_plan.action == "fault_watchdog"
-    ):
-        status_text = REASON_CODE_NL[ReasonCode.LEGIONELLA_FAULT]
     elif (step_plan is not None and step_plan.desired.sonoff_heater_on) or (
         leg_plan is not None and leg_plan.action == "hold_active_sonoff"
     ):

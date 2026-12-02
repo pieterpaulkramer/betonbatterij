@@ -129,6 +129,7 @@ def _make_request(
     t_comfort_day_c: float = 19.5,
     vacation_preheat_slots: Sequence[bool] | None = None,
     wk_boost_active: bool = False,
+    wk_heating_blocked: Sequence[bool] | None = None,
     mode: l2.EffectiveModeSnapshot | None = None,
     comfort_value: float = 25.0,
     options: l2.UserPlannerOptions | None = None,
@@ -188,6 +189,11 @@ def _make_request(
         vacation_preheat_slots=vac_t,
         t_comfort_day_c=float(t_comfort_day_c),
         wk_boost_active=wk_boost_active,
+        wk_heating_blocked=(
+            tuple(bool(v) for v in wk_heating_blocked[:n_slots])
+            if wk_heating_blocked is not None
+            else ()
+        ),
     )
     return l2.PlanRequest(
         horizon=horizon,
@@ -1353,3 +1359,71 @@ def test_first_law_buffer_temp_tracks_lower_supply_without_phantom_harvest() -> 
             if plan.slots[k].buffer_harvest_active
         )
         assert harvested_wh <= max_28c_wh + 1e-6
+
+
+def test_k3_wk_heating_blocked_prevents_planning_on_blocked_slots() -> None:
+    """K3: `wk_heating_blocked` prevents CV blocks on ManualOff/SensorLockout slots."""
+    t0 = _utc_epoch(2026, 2, 9, 20, 0)  # 21:00 CET
+    ev = block_evaluator.BlockEvaluator()
+    eng_cold = _make_engine(t_air_c=14.0, t_floor_c=16.0)
+
+    # First produce a previous plan that heats immediately at k=0..7 on negative EPEX.
+    epex = [-0.15] * 8 + [0.05] * 16 + [0.22] * 24
+    prev_plan = ev.plan(
+        eng_cold,
+        _make_request(
+            eng_cold,
+            t0_utc=t0,
+            n_slots=48,
+            epex=epex,
+            t_out=1.0,
+            t_set=19.5,
+        ),
+    )
+    assert prev_plan.slots[0].wp_active is True
+
+    # 1. Partial block (ManualOff until 23:00 = slots 0..7): MUST stay off on 0..7
+    #    even with negative EPEX, <15 °C cold air, wk_boost_active, active min-run,
+    #    and previous_plan, while still scheduling recovery after slot 8!
+    partial_blocked = (True,) * 8 + (False,) * 40
+    plan_partial = ev.plan(
+        eng_cold,
+        _make_request(
+            eng_cold,
+            t0_utc=t0,
+            n_slots=48,
+            epex=epex,
+            t_out=1.0,
+            t_set=[15.5] * 8 + [19.5] * 40,
+            t_warm=[15.5] * 8 + [19.5] * 40,
+            wk_boost_active=True,
+            wk_heating_blocked=partial_blocked,
+            remaining_min_run_slots=2,
+            active_cv_t_sup_c=30,
+            previous_plan=prev_plan,
+        ),
+    )
+    assert all(not plan_partial.slots[k].wp_active for k in range(8))
+    assert all(not plan_partial.slots[k].dhw_reserved for k in range(8))
+    assert any(plan_partial.slots[k].wp_active for k in range(8, 48))
+
+    # 2. Full-horizon block (SensorLockout / permanent ManualOff): zero blocks.
+    plan_full_blocked = ev.plan(
+        eng_cold,
+        _make_request(
+            eng_cold,
+            t0_utc=t0,
+            n_slots=48,
+            epex=-0.15,
+            t_out=1.0,
+            t_set=15.5,
+            t_warm=15.5,
+            wk_boost_active=True,
+            wk_heating_blocked=(True,) * 48,
+            remaining_min_run_slots=2,
+            active_cv_t_sup_c=30,
+            previous_plan=prev_plan,
+        ),
+    )
+    assert plan_full_blocked.blocks == ()
+    assert all(not s.wp_active for s in plan_full_blocked.slots)

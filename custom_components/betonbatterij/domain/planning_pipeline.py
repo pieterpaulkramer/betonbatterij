@@ -559,13 +559,11 @@ def step_domain_execution(
         ntc_fresh=dhw_telemetry.ntc_fresh,
         live_sonoff_on=dhw_telemetry.sonoff_heater_on,
         owned_by_bb=dhw_rt.legionella_owned_by_bb,
-        sonoff_started_utc=dhw_rt.sonoff_started_utc,
         dhw_target_c=effective_dhw_target_c,
         cutoff_c=options.legionella_cutoff_c,
         now_utc=now_utc,
         dt_s=dt_s,
         tank_just_completed=tank_completed_now,
-        sonoff_power_w=dhw_telemetry.sonoff_power_w,
     )
     mhi_result = mhi_guard.step(
         intent.office_ac_intent,
@@ -598,7 +596,6 @@ def step_domain_execution(
         ),
         sonoff_cmd=sonoff_result.sonoff_cmd,
         mhi_ac_cmd=mhi_result.command,
-        legionella_watchdog_fault=(sonoff_result.dhw_runtime.legionella_watchdog_fault),
         reasons=merged_reasons,
     )
     return DomainExecutionResult(

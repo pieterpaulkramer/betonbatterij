@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.2.0"
+VERSION: str = "0.2.1"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",
@@ -216,16 +216,14 @@ DT_PLAN_S: int = 900
 HORIZON_MIN_SLOTS: int = 4
 HORIZON_NOMINAL_MIN_SLOTS: int = 48
 HORIZON_MAX_SLOTS: int = 144
-LEGIONELLA_MAX_RUN_S: int = 9000  # 150 min hard watchdog for 300 L tank
 
 RUNTIME_STORE_KEY: str = "betonbatterij.runtime_state"
 RUNTIME_STORE_VERSION: int = 2
 
-# Home Assistant Repairs issue IDs / prefixes (6 hard fault classes)
+# Home Assistant Repairs issue IDs / prefixes (5 hard fault classes)
 REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX: str = "sensor_offline_"
 REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX: str = "hardware_offline_"
 REPAIR_ISSUE_EEPROM_DAILY_CAP: str = "eeprom_daily_cap"
-REPAIR_ISSUE_SONOFF_MAX_RUNTIME: str = "sonoff_max_runtime"
 REPAIR_ISSUE_HEATING_MODE_MISMATCH: str = "heating_mode_mismatch"
 REPAIR_ISSUE_FORECAST_OUTAGE_24H: str = "forecast_outage_24h"
 
@@ -233,7 +231,6 @@ REPAIR_ISSUE_CLASSES: tuple[str, ...] = (
     REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
     REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX,
     REPAIR_ISSUE_EEPROM_DAILY_CAP,
-    REPAIR_ISSUE_SONOFF_MAX_RUNTIME,
     REPAIR_ISSUE_HEATING_MODE_MISMATCH,
     REPAIR_ISSUE_FORECAST_OUTAGE_24H,
 )

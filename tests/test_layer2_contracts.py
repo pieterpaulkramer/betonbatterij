@@ -15,9 +15,9 @@ Covers:
    dual-SoT `comfort_value_ct_per_c2h`/`auto_calibrate` ignored).
 7. 5-part `RuntimePersistenceState` `to_dict -> json.dumps(allow_nan=False)
    -> from_dict` round-trip (incl. `manual_summer_exit_utc`,
-   `mhi_last_sent_cmd`, `sonoff_run_elapsed_s`), `NaN`/`Inf` sanitization,
-   fail-safe `active_control=False` on empty or corrupt payloads, and legacy
-   `"dry_run"` backwards-compatible hydration.
+   `mhi_last_sent_cmd`), `NaN`/`Inf` sanitization, legacy watchdog-key
+   ignoring, fail-safe `active_control=False` on empty or corrupt payloads, and
+   legacy `"dry_run"` backwards-compatible hydration.
 8. `CoordinatorSnapshot` (`ha_bridge.snapshot`), `manifest.json`/`const.py`/
    `house_config.py` backward-compatibility, freeze-protection safety, and AST
    purity.
@@ -388,7 +388,6 @@ def _sample_all_dataclasses() -> list[Any]:
         saved_dhw_target_c=52.0,
         last_dhw_completed_utc=t0 - 43_200,
         last_legionella_60c_utc=t0 - 172_800,
-        sonoff_run_elapsed_s=420,
         dhw_hot_streak_s=300,
     )
     exec_state = l2.ExecutionPersistenceState(
@@ -571,7 +570,6 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
         "legionella_active",
         "legionella_planned",
         "legionella_skipped_7d",
-        "legionella_fault",
         "on_target",
         "coasting",
         "basic_mode",
@@ -581,7 +579,7 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
         "min_off_cooldown",
         "pvc_floor_cap",
     ]
-    assert len(l2.ReasonCode) == 45
+    assert len(l2.ReasonCode) == 44
     assert len(l2.ZoneKey) == 9
     assert len(l2.ZoneArchetype) == 4
 
@@ -999,9 +997,38 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
         rt_restored.overrides.mhi_last_sent_cmd == rt_orig.overrides.mhi_last_sent_cmd
     )
     assert rt_restored.overrides.mhi_last_sent_cmd is not None
-    assert rt_restored.dhw.sonoff_run_elapsed_s == 420
     assert rt_restored.forecast_cache is not None
     assert len(rt_restored.forecast_cache.weather_anchors) == 1
+
+    # Legacy Store v2 DHW watchdog keys are gracefully ignored on hydration.
+    legacy_dhw = l2.RuntimePersistenceState.from_dict(
+        {
+            "active_control": True,
+            "dhw": {
+                "saved_dhw_target_c": 52.0,
+                "last_dhw_completed_utc": 1_764_200_000,
+                "last_legionella_60c_utc": 1_764_100_000,
+                "legionella_owned_by_bb": True,
+                "legionella_above_60c_s": 180,
+                "legionella_session_latched": True,
+                "dhw_hot_streak_s": 240,
+                "sonoff_started_utc": 1_764_280_000,
+                "sonoff_run_elapsed_s": 5400,
+                "legionella_watchdog_fault": True,
+                "legionella_lockout_until_utc": 1_764_323_200,
+            },
+        }
+    )
+    assert legacy_dhw.active_control is True
+    assert legacy_dhw.dhw == l2.DhwRuntimeState(
+        saved_dhw_target_c=52.0,
+        last_dhw_completed_utc=1_764_200_000,
+        last_legionella_60c_utc=1_764_100_000,
+        legionella_owned_by_bb=True,
+        legionella_above_60c_s=180,
+        legionella_session_latched=True,
+        dhw_hot_streak_s=240,
+    )
 
     # NaN / Inf in memory sanitizes to strict JSON (`None`) and hydrates cleanly.
     rt_nonfinite = l2.RuntimePersistenceState(
@@ -1089,7 +1116,7 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
                 "zone_overrides": [{"bad": "entry"}],
                 "mhi_last_sent_cmd": {"hvac_mode": "cool"},
             },
-            "dhw": {"dhw_hot_streak_s": -99, "sonoff_run_elapsed_s": -120},
+            "dhw": {"dhw_hot_streak_s": -99},
             "execution": {
                 "fsm_state": "invalid_state",
                 "eeprom_write_timestamps_24h": ["bad", 1234, True],
@@ -1107,7 +1134,6 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert corrupt.overrides.zone_overrides == ()
     assert corrupt.overrides.mhi_last_sent_cmd is None
     assert corrupt.dhw.dhw_hot_streak_s == 0
-    assert corrupt.dhw.sonoff_run_elapsed_s == 0
     assert corrupt.execution.fsm_state is l2.ExecutionState.IDLE_OFF
     assert corrupt.execution.eeprom_write_timestamps_24h == (1234,)
     assert corrupt.kpi.today.starts_today == 0
@@ -1190,20 +1216,20 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
 
 
 def test_const_manifest_house_config_and_architectural_safety(tmp_path: Path) -> None:
-    """Verifies v0.2.0 manifest, v0.1.4 house_config compat, safety & AST."""
+    """Verifies v0.2.1 manifest, v0.1.4 house_config compat, safety & AST."""
     repo_root = Path(__file__).resolve().parents[1]
     manifest = json.loads(
         (repo_root / "custom_components" / "betonbatterij" / "manifest.json").read_text(
             encoding="utf-8"
         )
     )
-    assert const.VERSION == "0.2.0"
-    assert manifest["version"] == "0.2.0"
+    assert const.VERSION == "0.2.1"
+    assert manifest["version"] == "0.2.1"
     assert manifest["requirements"] == []
     assert manifest["domain"] == const.DOMAIN
     assert const.RUNTIME_STORE_KEY == "betonbatterij.runtime_state"
     assert const.RUNTIME_STORE_VERSION == 2
-    assert len(const.REPAIR_ISSUE_CLASSES) == 6
+    assert len(const.REPAIR_ISSUE_CLASSES) == 5
     assert tuple(str(z) for z in l2.CANONICAL_ZONE_KEYS) == const.CANONICAL_ZONE_KEYS
     assert l2.compute_next_2300_local_utc is time_utils.compute_next_2300_local_utc
 

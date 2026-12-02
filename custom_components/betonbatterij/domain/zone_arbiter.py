@@ -253,25 +253,6 @@ def _classify_single_solo_zone(
             True,
         )
     if zone_key is zones.ZoneKey.WK:
-        if zone_demand.is_boost and _schmitt_active(
-            air_temp_c,
-            setpoint_c,
-            was_active=was_solo_prev,
-            turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
-        ):
-            return (
-                "urgent",
-                _build_zone_intent(
-                    zone_key,
-                    layer2_contracts.ValveIntentKind.PRIMARY_DEMAND,
-                    valve_open=True,
-                    display_target_c=setpoint_c,
-                    internal_target_c=setpoint_c,
-                    reason=layer2_contracts.ReasonCode.BOOST_ACTIVE,
-                    zone_demand=zone_demand,
-                ),
-                False,
-            )
         return None
     if zone_key.archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR:
         if _schmitt_active(
@@ -716,7 +697,7 @@ class ZoneArbiter:
                 estimated_sink_w=0.0,
             )
 
-        if wp_cv_planned:
+        if wp_cv_planned and zones.ZoneKey.WK in active_targets:
             return self._arbitrate_with_planned_cv(
                 fixed_intents,
                 active_targets,

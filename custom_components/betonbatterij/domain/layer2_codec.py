@@ -54,7 +54,6 @@ _WEEKDAY_MAP: Mapping[str, int] = {
 
 _NONNEG_INT_FIELDS: frozenset[str] = frozenset(
     {
-        "sonoff_run_elapsed_s",
         "legionella_above_60c_s",
         "dhw_hot_streak_s",
         "hybrid_ac_last_switch_utc",

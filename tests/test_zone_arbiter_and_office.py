@@ -753,19 +753,36 @@ def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -
 
 
 def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
-    """Fix P1-5b (`wk` boost forces WP run) & P1-5c (`dhw_active_now` blocks CV)."""
+    """M2 (`wk` boost owned by BlockEvaluator, FROST_GUARD sacred) & P1-5c (DHW)."""
     arbiter = zone_arbiter.ZoneArbiter()
     twin = _make_twin(t_air_wk=19.0, t_floor_wk=20.0)
     opts = l2.UserPlannerOptions()
 
-    # P1-5b: wk boost forces Path-B run with PRIMARY_DEMAND & BOOST_ACTIVE.
+    # M2 single authority: wk boost opens via Path A when BlockEvaluator planned CV,
+    # and does NOT bypass BlockEvaluator via Path B when wp_cv_planned=False.
     dem_boost, live_boost = _default_9(
         demands={
             _ZK.WK: _target(21.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE),
         },
         air={_ZK.WK: 19.5},
     )
-    res_boost = arbiter.arbitrate(
+    res_boost_a = arbiter.arbitrate(
+        demands=dem_boost,
+        live_zones=live_boost,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=True,
+        planned_t_sup_c=30,
+        t_out_c=5.0,
+    )
+    assert res_boost_a.cv_active_for_zones is True
+    assert res_boost_a.forced_wp_run is False
+    assert res_boost_a.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
+    assert res_boost_a.zone_intents[_ZK.WK].reason is _RC.BOOST_ACTIVE
+    assert res_boost_a.zone_intents[_ZK.WK].valve_open is True
+
+    res_boost_b = arbiter.arbitrate(
         demands=dem_boost,
         live_zones=live_boost,
         twin=twin,
@@ -775,10 +792,30 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
         planned_t_sup_c=None,
         t_out_c=5.0,
     )
-    assert res_boost.forced_wp_run is True
-    assert res_boost.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
-    assert res_boost.zone_intents[_ZK.WK].reason is _RC.BOOST_ACTIVE
-    assert res_boost.zone_intents[_ZK.WK].valve_open is True
+    assert res_boost_b.forced_wp_run is False
+    assert res_boost_b.cv_active_for_zones is False
+    assert res_boost_b.zone_intents[_ZK.WK].valve_open is False
+
+    # FROST_GUARD (< 15.0 °C) on wk still forces Path B safely!
+    dem_frost, live_frost = _default_9(
+        demands={
+            _ZK.WK: _target(19.5, source=_SRC.SCHEDULE_ACTIVE),
+        },
+        air={_ZK.WK: 14.5},
+    )
+    res_frost = arbiter.arbitrate(
+        demands=dem_frost,
+        live_zones=live_frost,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=5.0,
+    )
+    assert res_frost.forced_wp_run is True
+    assert res_frost.zone_intents[_ZK.WK].kind is _VK.FROST_GUARD
+    assert res_frost.zone_intents[_ZK.WK].valve_open is True
 
     # P1-5c: dhw_active_now=True blocks Path B (even boost + < 15 °C emergency!).
     dem_dhw, live_dhw = _default_9(
@@ -816,6 +853,44 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
     assert res_dhw.zone_intents[_ZK.LOGEERKAMER].reason is _RC.DHW_ACTIVE
     assert res_dhw.zone_intents[_ZK.SLAAPKAMER].kind is _VK.OFF
     assert res_dhw.zone_intents[_ZK.SLAAPKAMER].reason is _RC.ON_TARGET
+
+
+def test_arbiter_k3_wk_blocked_skips_path_a_and_enforces_sink_gate() -> None:
+    """K3: `wk` ManualOff/SensorLockout skips Path A even when `wp_cv_planned=True`."""
+    arbiter = zone_arbiter.ZoneArbiter()
+    twin = _make_twin(t_air_wk=18.0, t_floor_wk=19.5)
+    opts = l2.UserPlannerOptions()
+
+    for wk_demand, expected_kind, expected_reason in (
+        (l2.ManualOff(), _VK.OFF, _RC.MANUAL_OFF),
+        (l2.SensorLockout(_RC.SENSOR_STALE), _VK.STALE_LOCKOUT, _RC.SENSOR_STALE),
+    ):
+        dem, live_z = _default_9(
+            bonus_allowed=False,
+            demands={_ZK.WK: wk_demand},
+            air={
+                _ZK.WK: 18.0,
+                _ZK.BADKAMER: 19.0,  # urgent deficit 1.5 °C (> 0.6), ~540 W sink alone
+            },
+        )
+        res = arbiter.arbitrate(
+            demands=dem,
+            live_zones=live_z,
+            twin=twin,
+            options=opts,
+            system_mode=_MODE.SLIM,
+            wp_cv_planned=True,
+            planned_t_sup_c=30,
+            t_out_c=5.0,
+        )
+        assert res.forced_wp_run is False
+        assert res.cv_active_for_zones is False
+        assert res.zone_intents[_ZK.WK].kind is expected_kind
+        assert res.zone_intents[_ZK.WK].reason is expected_reason
+        assert res.zone_intents[_ZK.WK].valve_open is False
+        assert res.zone_intents[_ZK.BADKAMER].kind is _VK.DEFERRED_NO_SINK
+        assert res.zone_intents[_ZK.BADKAMER].reason is _RC.WAITING_FOR_SINK
+        assert res.zone_intents[_ZK.BADKAMER].valve_open is False
 
 
 # ============================================================================

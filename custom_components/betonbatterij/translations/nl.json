@@ -311,10 +311,6 @@
       "title": "EEPROM-daglimiet van de warmtepomp bereikt",
       "description": "BetonBatterij heeft in de afgelopen 24 uur {writes} van de maximaal {cap} toegestane setpoint-writes uitgevoerd. Verdere writes worden gepauzeerd totdat de rollende 24-uursteller onder de veiligheidsdrempel zakt."
     },
-    "sonoff_max_runtime": {
-      "title": "Storing extern legionella-element",
-      "description": "Het externe warmtapwater-element heeft de maximale veiligheidslooptijd van 150 minuten bereikt zonder 62 °C te halen, of trok na 5 minuten inschakeltijd minder dan 100 W. Het element is uitgeschakeld; controleer het element, de thermostaat en de slimme schakelaar."
-    },
     "heating_mode_mismatch": {
       "title": "Warmtepomp staat niet in direct-modus",
       "description": "De warmtepomp meldt momenteel verwarmingsmodus `{mode}` in plaats van `direct`. BetonBatterij staat in veilige pauze en stuurt geen aanvoertemperaturen totdat `direct`-modus is hersteld."

@@ -436,7 +436,6 @@ def _make_legionella_plan(
         reason=reason,
         block=scheduled_block,
         cutoff_temp_c=cutoff_temp_c,
-        max_run_s=layer2_contracts.LEGIONELLA_MAX_RUN_S,
         estimated_start_temp_c=start_temp_c,
         estimated_energy_el_kwh=electrical_energy_kwh,
         estimated_cost_eur=est_cost_eur,
@@ -450,7 +449,6 @@ def _plan_active_sonoff_legionella(
     dhw_rt: layer2_contracts.DhwRuntimeState,
     *,
     t0_utc: int,
-    now_utc: int,
     cutoff_temp_c: float,
     last_60c_utc: int | None,
     reference_tank_temp_c: float,
@@ -475,16 +473,6 @@ def _plan_active_sonoff_legionella(
         )
     slot_dt_s = layer2_contracts.DT_PLAN_S
     remaining_slots = estimate_legionella_slots(base_tank_temp_c, cutoff_temp_c)
-    if dhw_rt.sonoff_run_elapsed_s > 0:
-        elapsed_s = dhw_rt.sonoff_run_elapsed_s
-    elif dhw_rt.sonoff_started_utc is not None:
-        elapsed_s = max(0, now_utc - dhw_rt.sonoff_started_utc)
-    else:
-        elapsed_s = 0
-    if elapsed_s > 0:
-        remaining_budget_s = max(0, layer2_contracts.LEGIONELLA_MAX_RUN_S - elapsed_s)
-        max_allowed_slots = max(1, math.ceil(remaining_budget_s / slot_dt_s))
-        remaining_slots = min(remaining_slots, max_allowed_slots)
     scheduled_block = layer2_contracts.ScheduledBlock(
         0, remaining_slots, t0_utc, t0_utc + remaining_slots * slot_dt_s
     )
@@ -685,18 +673,6 @@ def plan_legionella(
         dhw_live.threeway_valve == "Tank" or dhw_live.wp_internal_heater_on
     )
 
-    watchdog_locked_out = dhw_rt.legionella_watchdog_fault and (
-        dhw_rt.legionella_lockout_until_utc is None
-        or now_utc < dhw_rt.legionella_lockout_until_utc
-    )
-    if watchdog_locked_out:
-        return _make_legionella_plan(
-            "fault_watchdog",
-            layer2_contracts.ReasonCode.LEGIONELLA_FAULT,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            start_temp_c=reference_tank_temp_c,
-        )
     if reference_tank_temp_c is None:
         return _make_legionella_plan(
             "blocked_mutex",
@@ -708,7 +684,6 @@ def plan_legionella(
         return _plan_active_sonoff_legionella(
             dhw_rt,
             t0_utc=t0_utc,
-            now_utc=now_utc,
             cutoff_temp_c=cutoff_temp_c,
             last_60c_utc=last_60c_utc,
             reference_tank_temp_c=reference_tank_temp_c,

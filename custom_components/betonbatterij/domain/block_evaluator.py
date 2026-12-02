@@ -1160,8 +1160,8 @@ class CandidateGenerator:
 
     ctx: CompiledPlanContext
     request: layer2_contracts.PlanRequest
-    dhw: tuple[bool, ...]
-    prefix_dhw: tuple[int, ...]
+    blocked: tuple[bool, ...]
+    prefix_blocked: tuple[int, ...]
     r_run: int
     r_off: int
     cur_ts: int
@@ -1175,7 +1175,7 @@ class CandidateGenerator:
         self,
         raw: Sequence[layer2_contracts.HeatingBlock],
     ) -> ScheduleBlocks | None:
-        """Enforces hardware timing, `Room XOR Tank`, and `T_sup` bounds."""
+        """Enforces hardware timing, `Room XOR Tank`, `wk` block mask, and `T_sup`."""
         context = self.ctx
         horizon_len = len(context.slots)
         wp_currently_running = (
@@ -1193,13 +1193,13 @@ class CandidateGenerator:
             else:
                 start_slot = max(0, raw_start)
             end_slot = min(horizon_len, int(block.end_slot))
-            if start_slot >= end_slot or self.dhw[start_slot]:
+            if start_slot >= end_slot or self.blocked[start_slot]:
                 continue
-            if self.prefix_dhw[end_slot] > self.prefix_dhw[start_slot]:
+            if self.prefix_blocked[end_slot] > self.prefix_blocked[start_slot]:
                 end_slot = next(
                     slot_idx
                     for slot_idx in range(start_slot, end_slot)
-                    if self.dhw[slot_idx]
+                    if self.blocked[slot_idx]
                 )
             if wp_currently_running and start_slot == 0:
                 required_len = max(1, self.r_run)
@@ -1306,21 +1306,34 @@ class CandidateGenerator:
             supply_temps.add(extra_temp_c)
         return tuple(sorted(supply_temps))
 
-    def _trim_block_for_dhw(
+    def _trim_block_for_blocked(
         self,
         start_slot: int,
         block_len: int,
         min_len: int,
     ) -> tuple[int, int] | None:
         end_slot = min(len(self.ctx.slots), start_slot + block_len)
-        if self.prefix_dhw[end_slot] > self.prefix_dhw[start_slot]:
+        if self.prefix_blocked[end_slot] > self.prefix_blocked[start_slot]:
             end_slot = next(
                 slot_idx
                 for slot_idx in range(start_slot, end_slot)
-                if self.dhw[slot_idx]
+                if self.blocked[slot_idx]
             )
         if (end_slot - start_slot) >= min_len:
             return start_slot, end_slot
+        return None
+
+    def _advance_past_blocked(
+        self,
+        slot_idx: int,
+        min_start_slot: int,
+    ) -> int | None:
+        horizon_len = len(self.ctx.slots)
+        candidate = max(min_start_slot, slot_idx)
+        while candidate < horizon_len and self.blocked[candidate]:
+            candidate += 1
+        if candidate <= horizon_len - self.min_blk:
+            return candidate
         return None
 
     def _find_price_valleys(
@@ -1330,10 +1343,13 @@ class CandidateGenerator:
         slot_mask: Sequence[bool] | None = None,
     ) -> list[int]:
         context = self.ctx
-        dhw_prefix_counts = self.prefix_dhw
+        blocked_prefix_counts = self.prefix_blocked
         scored_slots: list[tuple[float, int]] = []
         for start_slot in range(min_start_slot, len(context.slots) - 3):
-            if dhw_prefix_counts[start_slot + 4] != dhw_prefix_counts[start_slot]:
+            if (
+                blocked_prefix_counts[start_slot + 4]
+                != blocked_prefix_counts[start_slot]
+            ):
                 continue
             if slot_mask is not None and not all(
                 slot_mask[start_slot : start_slot + 4]
@@ -1363,7 +1379,7 @@ class CandidateGenerator:
         min_start_slot: int,
     ) -> int | None:
         context = self.ctx
-        dhw_prefix_counts = self.prefix_dhw
+        blocked_prefix_counts = self.prefix_blocked
         low_start = max(min_start_slot, anchor_slot - block_len + 1)
         high_start = min(len(context.slots) - block_len, anchor_slot) + 1
         window_candidates = [
@@ -1372,8 +1388,8 @@ class CandidateGenerator:
                 start_slot,
             )
             for start_slot in range(low_start, high_start)
-            if dhw_prefix_counts[start_slot + block_len]
-            == dhw_prefix_counts[start_slot]
+            if blocked_prefix_counts[start_slot + block_len]
+            == blocked_prefix_counts[start_slot]
         ]
         if not window_candidates:
             return None
@@ -1406,13 +1422,15 @@ class CandidateGenerator:
         comfort_anchors = [
             max(min_new_start_slot, slot_idx - lead_slots)
             for slot_idx in range(horizon_len)
-            if self.base_ev.trajectory[0][slot_idx] < setpoint_temps_c[slot_idx] - 0.10
+            if not self.blocked[slot_idx]
+            and self.base_ev.trajectory[0][slot_idx] < setpoint_temps_c[slot_idx] - 0.10
             for lead_slots in (8, 4)
         ][:2]
         setpoint_step_up_anchors = [
             max(min_new_start_slot, slot_idx - 8)
             for slot_idx in range(1, horizon_len)
-            if setpoint_temps_c[slot_idx] > setpoint_temps_c[slot_idx - 1] + 0.50
+            if not self.blocked[slot_idx]
+            and setpoint_temps_c[slot_idx] > setpoint_temps_c[slot_idx - 1] + 0.50
         ][:1]
         comfort_anchors.extend(setpoint_step_up_anchors)
 
@@ -1424,13 +1442,15 @@ class CandidateGenerator:
         raw_anchors.extend(comfort_anchors)
 
         max_anchors = 6 if is_vacation_preheat else 5
-        anchors = list(
-            dict.fromkeys(
-                anchor_slot
-                for anchor_slot in raw_anchors
-                if min_new_start_slot <= anchor_slot <= horizon_len - self.min_blk
+        anchors: list[int] = []
+        for anchor_slot in raw_anchors:
+            resolved_anchor = self._advance_past_blocked(
+                anchor_slot, min_new_start_slot
             )
-        )[:max_anchors]
+            if resolved_anchor is not None and resolved_anchor not in anchors:
+                anchors.append(resolved_anchor)
+                if len(anchors) >= max_anchors:
+                    break
         return anchors, valleys, comfort_anchors
 
     def _build_single_block_lengths(
@@ -1496,7 +1516,7 @@ class CandidateGenerator:
                 )
                 if start_slot is None:
                     continue
-                block_span = self._trim_block_for_dhw(
+                block_span = self._trim_block_for_blocked(
                     start_slot,
                     block_len,
                     self.min_blk,
@@ -1608,7 +1628,7 @@ class CandidateGenerator:
             else:
                 extension_deltas = (1, 2, 4, 8, 12)
             for delta_slots in extension_deltas:
-                block_span = self._trim_block_for_dhw(
+                block_span = self._trim_block_for_blocked(
                     0,
                     self.r_run + delta_slots,
                     self.r_run + 1,
@@ -1634,10 +1654,10 @@ class CandidateGenerator:
                             ),
                         )
                     )
-        elif active_t_sup_c is not None and not self.dhw[0]:
+        elif active_t_sup_c is not None and not self.blocked[0]:
             # Smooth 1/2/3-quarter continuations when minimum run time is already met.
             for continuation_len in (1, 2, 3):
-                block_span = self._trim_block_for_dhw(
+                block_span = self._trim_block_for_blocked(
                     0,
                     continuation_len,
                     continuation_len,
@@ -1678,7 +1698,7 @@ class CandidateGenerator:
                         )
                         if second_start_slot is None:
                             continue
-                        second_span = self._trim_block_for_dhw(
+                        second_span = self._trim_block_for_blocked(
                             second_start_slot,
                             second_len,
                             self.min_blk,
@@ -1868,12 +1888,12 @@ class CandidateGenerator:
                 )
                 if first_start_slot is None or second_start_slot is None:
                     continue
-                first_span = self._trim_block_for_dhw(
+                first_span = self._trim_block_for_blocked(
                     first_start_slot,
                     first_len,
                     self.min_blk,
                 )
-                second_span = self._trim_block_for_dhw(
+                second_span = self._trim_block_for_blocked(
                     second_start_slot,
                     second_len,
                     self.min_blk,
@@ -1982,9 +2002,19 @@ class BlockEvaluator:
         dhw_reserved = tuple(
             slot_idx in request.dhw_reserved_slots for slot_idx in range(horizon_len)
         )
-        dhw_prefix_counts = tuple(
+        raw_wk_blocked = request.wk_schedule.wk_heating_blocked
+        blocked_slots = tuple(
+            dhw_reserved[slot_idx]
+            or (
+                bool(raw_wk_blocked[slot_idx])
+                if slot_idx < len(raw_wk_blocked)
+                else False
+            )
+            for slot_idx in range(horizon_len)
+        )
+        blocked_prefix_counts = tuple(
             itertools.accumulate(
-                (int(reserved) for reserved in dhw_reserved),
+                (int(blocked) for blocked in blocked_slots),
                 initial=0,
             )
         )
@@ -1996,8 +2026,8 @@ class BlockEvaluator:
         ) = _resolve_initial_timing_and_buffer(
             request,
             context,
-            dhw_reserved,
-            dhw_prefix_counts,
+            blocked_slots,
+            blocked_prefix_counts,
         )
 
         rollout_evaluator = RolloutEvaluator(
@@ -2053,7 +2083,7 @@ class BlockEvaluator:
             bool(request.wk_schedule.wk_boost_active)
             and context.init_state.t_air_c < request.wk_schedule.t_set_c[0]
             and remaining_min_off_slots == 0
-            and not dhw_reserved[0]
+            and not blocked_slots[0]
         )
         rollout_evaluator.base_air = baseline_eval.trajectory[0]
         rollout_evaluator.base_surf = baseline_eval.trajectory[2]
@@ -2062,8 +2092,8 @@ class BlockEvaluator:
         generator = CandidateGenerator(
             ctx=context,
             request=request,
-            dhw=dhw_reserved,
-            prefix_dhw=dhw_prefix_counts,
+            blocked=blocked_slots,
+            prefix_blocked=blocked_prefix_counts,
             r_run=remaining_min_run_slots,
             r_off=remaining_min_off_slots,
             cur_ts=current_t_sup_c,
@@ -2099,17 +2129,17 @@ class BlockEvaluator:
                 has_valid_candidate = has_valid_candidate or candidate_eval.valid
             return candidate_eval
 
-        prev_blocks_raw, prev_overlapped_dhw = _extract_shifted_previous_blocks(
+        prev_blocks_raw, prev_overlapped_blocked = _extract_shifted_previous_blocks(
             request.previous_plan,
             context.slots,
-            dhw_reserved,
+            blocked_slots,
         )
         prev_eval: _CandidateEval | None = None
         prev_plan_intact = False
         if prev_blocks_raw is not None:
             prev_blocks_norm = generator.normalize(prev_blocks_raw)
             if prev_blocks_norm is not None:
-                prev_plan_intact = (not prev_overlapped_dhw) and (
+                prev_plan_intact = (not prev_overlapped_blocked) and (
                     prev_blocks_norm == prev_blocks_raw
                 )
                 prev_eval = _evaluate_candidate(prev_blocks_norm, full=True)
@@ -2213,19 +2243,19 @@ def _build_empty_day_plan(
 def _resolve_initial_timing_and_buffer(
     request: layer2_contracts.PlanRequest,
     context: CompiledPlanContext,
-    dhw_reserved: tuple[bool, ...],
-    dhw_prefix_counts: tuple[int, ...],
+    blocked_slots: tuple[bool, ...],
+    blocked_prefix_counts: tuple[int, ...],
 ) -> tuple[int, int, bool, float]:
     horizon_len = len(context.slots)
     remaining_min_run_slots = max(
         0,
         min(horizon_len, int(request.remaining_min_run_slots)),
     )
-    if dhw_prefix_counts[remaining_min_run_slots] > 0:
+    if blocked_prefix_counts[remaining_min_run_slots] > 0:
         remaining_min_run_slots = next(
             slot_idx
             for slot_idx in range(remaining_min_run_slots)
-            if dhw_reserved[slot_idx]
+            if blocked_slots[slot_idx]
         )
     wp_currently_running = (
         remaining_min_run_slots > 0 or request.active_cv_t_sup_c is not None
@@ -2502,7 +2532,7 @@ def _apply_hysteresis(
 def _extract_shifted_previous_blocks(
     previous_plan: layer2_contracts.DayPlan | None,
     forecast_slots: Sequence[layer2_contracts.ForecastSlot],
-    dhw_reserved: Sequence[bool],
+    blocked_slots: Sequence[bool],
 ) -> tuple[ScheduleBlocks | None, bool]:
     if previous_plan is None or not previous_plan.slots or not forecast_slots:
         return None, False
@@ -2511,13 +2541,13 @@ def _extract_shifted_previous_blocks(
     }
     slot_t_sup_by_idx: list[int | None] = [None] * len(forecast_slots)
     any_slot_matched = False
-    overlapped_dhw = False
+    overlapped_blocked = False
     for prev_slot in previous_plan.slots:
         slot_idx = ts_to_slot_index.get(int(prev_slot.ts_utc))
         if slot_idx is not None:
             any_slot_matched = True
             if prev_slot.wp_active and prev_slot.t_sup_c is not None:
-                overlapped_dhw = overlapped_dhw or dhw_reserved[slot_idx]
+                overlapped_blocked = overlapped_blocked or blocked_slots[slot_idx]
                 slot_t_sup_by_idx[slot_idx] = int(prev_slot.t_sup_c)
     if not any_slot_matched:
         return None, False
@@ -2538,7 +2568,7 @@ def _extract_shifted_previous_blocks(
                     t_sup_c=t_sup_c,
                 )
             )
-    return tuple(shifted_blocks), overlapped_dhw
+    return tuple(shifted_blocks), overlapped_blocked
 
 
 __all__ = [

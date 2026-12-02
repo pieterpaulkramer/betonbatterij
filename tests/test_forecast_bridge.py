@@ -1156,7 +1156,36 @@ def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() ->
     assert sched_down.t_set_c[8] == pytest.approx(17.5)
     assert sched_down.t_warm_anchor_c[8] == pytest.approx(19.5)
 
-    # 3. P1-2: BASIS and FALLBACK_BASIS keep night `t_warm_anchor_c == t_comfort_day_c`
+    # 3. K3: `wk_heating_blocked` is True on ManualOff (until 23:00), SensorLockout,
+    #    and GlobalStop, and False on ActiveTarget slots (incl. at/after 23:00).
+    assert all(not b for b in sched_boost.wk_heating_blocked)
+    assert len(sched_boost.wk_heating_blocked) == 16
+
+    ov_off = l2.ManualOffOverride(zones.ZoneKey.WK, t_2100, t_2300)
+    ctx_off = replace(ctx_boost, zone_overrides=(ov_off,))
+    sched_off = schedule_projection.build_wk_horizon_schedule(ctx_off, horizon)
+    assert sched_off.wk_boost_active is False
+    assert sched_off.wk_heating_blocked == (True,) * 8 + (False,) * 8
+
+    ctx_stale = replace(
+        ctx_boost,
+        live_states={
+            zones.ZoneKey.WK: _make_live_state(zones.ZoneKey.WK, sensor_stale=True)
+        },
+        zone_overrides=(),
+    )
+    sched_stale = schedule_projection.build_wk_horizon_schedule(ctx_stale, horizon)
+    assert sched_stale.wk_heating_blocked == (True,) * 16
+
+    ctx_zomer = replace(
+        ctx_boost,
+        mode=_make_mode(l2.SystemMode.ZOMER),
+        zone_overrides=(),
+    )
+    sched_zomer = schedule_projection.build_wk_horizon_schedule(ctx_zomer, horizon)
+    assert sched_zomer.wk_heating_blocked == (True,) * 16
+
+    # 4. P1-2: BASIS and FALLBACK_BASIS keep night `t_warm_anchor_c == t_comfort_day_c`
     #    (19.5 °C, NOT 17.5 °C) so morning preheat is never clipped by air_ceiling_c!
     t_0100 = _local_utc(day, 1, 0)
     night_grid = forecast_bridge.build_quarter_grid_utc(t_0100, 32)  # 01:00..08:45

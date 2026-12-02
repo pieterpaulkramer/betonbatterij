@@ -22,7 +22,6 @@ from ..const import (
     REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX,
     REPAIR_ISSUE_HEATING_MODE_MISMATCH,
     REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
-    REPAIR_ISSUE_SONOFF_MAX_RUNTIME,
 )
 from ..domain import layer2_contracts as l2
 from ..domain import time_utils
@@ -90,7 +89,6 @@ class RepairSignals:
     monotonic_s: float
     eeprom_writes_24h: int = 0
     eeprom_daily_cap: int = REPAIR_EEPROM_DAILY_CAP_DEFAULT
-    legionella_watchdog_fault: bool = False
     wp_heating_mode: str | None = "direct"
     wp_cooling_active: bool = False
     forecast_quality: l2.ForecastQuality = l2.ForecastQuality.FULL
@@ -101,7 +99,7 @@ class RepairSignals:
 
 
 class WatchdogManager:
-    """Monitors sensor staleness, ESPHome/HeishaMon health, and 6 HA Repairs."""
+    """Monitors sensor staleness, ESPHome/HeishaMon health, and 5 HA Repairs."""
 
     def __init__(
         self,
@@ -479,7 +477,7 @@ class WatchdogManager:
         return len(stale_ids)
 
     async def async_reconcile_repairs(self, signals: RepairSignals) -> tuple[str, ...]:
-        """Reconcile the 6 real HA Repair classes idempotently on monotonic timers."""
+        """Reconcile the 5 real HA Repair classes idempotently on monotonic timers."""
         if not self._registry_synced:
             self._active_issues |= self._discover_registry_issues()
             self._registry_synced = True
@@ -527,12 +525,6 @@ class WatchdogManager:
                     "writes": str(int(signals.eeprom_writes_24h)),
                     "cap": str(int(signals.eeprom_daily_cap)),
                 },
-            )
-        if signals.active_control and signals.legionella_watchdog_fault:
-            desired[REPAIR_ISSUE_SONOFF_MAX_RUNTIME] = (
-                IssueSeverity.ERROR,
-                REPAIR_ISSUE_SONOFF_MAX_RUNTIME,
-                None,
             )
 
         if isinstance(signals.wp_heating_mode, str):

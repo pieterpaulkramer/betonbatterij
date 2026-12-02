@@ -1683,32 +1683,53 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
     assert ex228.step_plan.wp_z1_mode_cmd == "heat"
     assert ex228.step_plan.ec_pump_cmd is True
 
-    # Live Sonoff < 100 W defect watchdog through planning_pipeline trips
-    # LEGIONELLA_FAULT after >= 300 s startup grace.
+    # Live Sonoff legionella run through planning_pipeline: ON below cutoff,
+    # OFF + latched at >= 62 °C.
     leg_intent = replace(
         out.control_intent,
         cv_run_requested=False,
         t_sup_target_c=None,
         legionella_heater_requested=True,
     )
-    dhw_rt_leg = l2.DhwRuntimeState(
-        sonoff_started_utc=now_utc,
-        sonoff_run_elapsed_s=300,
-        legionella_owned_by_bb=True,
-    )
-    tel_low_p = _tel(
+    tel_leg_heat = _tel(
         ts_utc=now_utc + 360,
-        sonoff_on=True,
-        sonoff_w=5.0,
+        sonoff_on=False,
         dhw_top=55.0,
         dhw_ntc=54.0,
     )
-    live_leg = pipe.step_domain_execution(
-        fsm, mhi, dhw_rt_leg, leg_intent, tel_low_p, opts, now_utc + 360, 360.0
+    live_leg_on = pipe.step_domain_execution(
+        fsm,
+        mhi,
+        ex228.dhw_runtime,
+        leg_intent,
+        tel_leg_heat,
+        opts,
+        now_utc + 360,
+        360.0,
     )
-    assert live_leg.step_plan.legionella_watchdog_fault is True
-    assert live_leg.step_plan.sonoff_cmd is False
-    assert _RC.LEGIONELLA_FAULT in live_leg.step_plan.reasons
+    assert live_leg_on.step_plan.sonoff_cmd is True
+    assert live_leg_on.dhw_runtime.legionella_owned_by_bb is True
+    assert _RC.LEGIONELLA_ACTIVE in live_leg_on.step_plan.reasons
+
+    tel_leg_cut = _tel(
+        ts_utc=now_utc + 420,
+        sonoff_on=True,
+        dhw_top=62.0,
+        dhw_ntc=60.5,
+    )
+    live_leg_off = pipe.step_domain_execution(
+        fsm,
+        mhi,
+        live_leg_on.dhw_runtime,
+        leg_intent,
+        tel_leg_cut,
+        opts,
+        now_utc + 420,
+        420.0,
+    )
+    assert live_leg_off.step_plan.sonoff_cmd is False
+    assert live_leg_off.dhw_runtime.legionella_session_latched is True
+    assert _RC.ON_TARGET in live_leg_off.step_plan.reasons
 
 
 def test_execution_mhi_kpi_pipeline_ast_pure_python_boundaries() -> None:

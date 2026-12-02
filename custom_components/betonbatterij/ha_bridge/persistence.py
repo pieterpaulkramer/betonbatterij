@@ -53,7 +53,21 @@ _V1_HYBRID_FIELD_MAP: Mapping[str, str] = {
 __all__ = [
     "BetonBatterijPersistence",
     "RuntimeStateStore",
+    "capture_engine_snapshot",
 ]
+
+
+def capture_engine_snapshot(engine: Any) -> tuple[dict[str, Any], Any]:
+    """Capture `(engine_state_dict, episode_bank)` atomically from `engine`."""
+    engine_dict = dict(engine.to_state_dict())
+    episode_bank = engine_dict.pop("episode_bank", None)
+    if episode_bank is None and hasattr(engine, "episode_bank"):
+        eb_attr = engine.episode_bank
+        if hasattr(eb_attr, "to_dict"):
+            episode_bank = eb_attr.to_dict()
+        elif isinstance(eb_attr, (dict, list)):
+            episode_bank = eb_attr
+    return engine_dict, episode_bank
 
 
 class BetonBatterijPersistence:
@@ -98,6 +112,24 @@ class BetonBatterijPersistence:
         row_count = await self.ring_store.async_load_all()
         return state_payload, episode_payload, row_count
 
+    async def async_save_snapshot(
+        self,
+        *,
+        last_ts_utc: int,
+        auto_calibrate_enabled: bool,
+        engine_state: Mapping[str, Any],
+        episode_bank: Any = None,
+    ) -> None:
+        """Persist a pre-captured atomic Layer 1 engine & episode snapshot."""
+        state_doc: dict[str, Any] = {
+            "last_ts_utc": int(last_ts_utc),
+            "auto_calibrate_enabled": bool(auto_calibrate_enabled),
+            "engine": dict(engine_state),
+        }
+        await self.state_store.async_save(state_doc)
+        if episode_bank is not None:
+            await self.episode_store.async_save({"episode_bank": episode_bank})
+
     async def async_save_state_and_episodes(
         self,
         engine: Any,
@@ -106,23 +138,13 @@ class BetonBatterijPersistence:
         auto_calibrate_enabled: bool,
     ) -> None:
         """Persist engine state, preferences, and optional episode bank."""
-        engine_dict = dict(engine.to_state_dict())
-        episode_bank = engine_dict.pop("episode_bank", None)
-        if episode_bank is None and hasattr(engine, "episode_bank"):
-            eb_attr = engine.episode_bank
-            if hasattr(eb_attr, "to_dict"):
-                episode_bank = eb_attr.to_dict()
-            elif isinstance(eb_attr, (dict, list)):
-                episode_bank = eb_attr
-
-        state_doc: dict[str, Any] = {
-            "last_ts_utc": int(last_ts_utc),
-            "auto_calibrate_enabled": bool(auto_calibrate_enabled),
-            "engine": engine_dict,
-        }
-        await self.state_store.async_save(state_doc)
-        if episode_bank is not None:
-            await self.episode_store.async_save({"episode_bank": episode_bank})
+        engine_dict, episode_bank = capture_engine_snapshot(engine)
+        await self.async_save_snapshot(
+            last_ts_utc=last_ts_utc,
+            auto_calibrate_enabled=auto_calibrate_enabled,
+            engine_state=engine_dict,
+            episode_bank=episode_bank,
+        )
 
     async def async_flush_all(
         self,
@@ -132,11 +154,13 @@ class BetonBatterijPersistence:
         auto_calibrate_enabled: bool,
     ) -> None:
         """Persist dirty weekly ringbuffer chunks, engine state, and episodes."""
+        engine_dict, episode_bank = capture_engine_snapshot(engine)
         await self.ring_store.async_save_dirty()
-        await self.async_save_state_and_episodes(
-            engine,
+        await self.async_save_snapshot(
             last_ts_utc=last_ts_utc,
             auto_calibrate_enabled=auto_calibrate_enabled,
+            engine_state=engine_dict,
+            episode_bank=episode_bank,
         )
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "betonbatterij"
-version = "0.2.0"
+version = "0.2.1"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 
@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
+    "concurrency: Deterministic asyncio.Event concurrency and lock-interleaving tests",
     "e2e: End-to-end smoke tests against a running Docker Home Assistant instance (~15s)",
     "e2e_full: Full E2E tests waiting for a real 5-minute UTC tick and Docker restart (up to ~5m)",
 ]

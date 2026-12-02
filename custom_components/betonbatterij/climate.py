@@ -109,6 +109,13 @@ class BetonBatterijClimateEntity(
             or snapshot.mode.cooling_active
         )
 
+    def _active_override(
+        self, snapshot: CoordinatorSnapshot | None
+    ) -> layer2_contracts.ZoneOverride | None:
+        if snapshot is None or self._is_global_stop(snapshot):
+            return None
+        return snapshot.zone_overrides.get(self._zone_key)
+
     def _get_zone_intent(
         self, snapshot: CoordinatorSnapshot | None
     ) -> layer2_contracts.ZoneIntent | None:
@@ -163,6 +170,14 @@ class BetonBatterijClimateEntity(
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
             return ha.HVACMode.OFF
+        active_override = self._active_override(snapshot)
+        if isinstance(active_override, layer2_contracts.ManualOffOverride):
+            return ha.HVACMode.OFF
+        if isinstance(
+            active_override,
+            (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
+        ):
+            return ha.HVACMode.HEAT
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         manual_off_active = (
@@ -181,6 +196,11 @@ class BetonBatterijClimateEntity(
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
             return "none"
+        active_override = self._active_override(snapshot)
+        if isinstance(active_override, layer2_contracts.BoostOverride):
+            return "boost"
+        if active_override is not None:
+            return "none"
         zone_intent = self._get_zone_intent(snapshot)
         if (
             zone_intent is not None
@@ -191,10 +211,18 @@ class BetonBatterijClimateEntity(
 
     @property
     def native_target_temperature(self) -> float | None:
-        """Return stable display target (`zone_intent.t_set_display_c`)."""
+        """Return stable display target (`zone_override` or `t_set_display_c`)."""
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
             return None
+        active_override = self._active_override(snapshot)
+        if isinstance(active_override, layer2_contracts.ManualOffOverride):
+            return None
+        if isinstance(
+            active_override,
+            (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
+        ) and time_utils.is_finite_float(active_override.target_temp_c):
+            return round(float(active_override.target_temp_c), 1)
         zone_intent = self._get_zone_intent(snapshot)
         if zone_intent is not None and time_utils.is_finite_float(
             zone_intent.t_set_display_c
@@ -302,19 +330,36 @@ class BetonBatterijClimateEntity(
             snapshot, zone_intent, zone_live_state, office_ac_intent
         )
 
-        override_active = bool(
-            (snapshot is not None and self._zone_key in snapshot.active_override_zones)
-            or (zone_intent is not None and zone_intent.override_active)
+        global_stop = self._is_global_stop(snapshot)
+        active_override = self._active_override(snapshot)
+        mhi_override_active = bool(
+            not global_stop
+            and self._zone_key == layer2_contracts.ZoneKey.KANTOOR
+            and snapshot is not None
+            and snapshot.mhi_override_active
+        )
+        override_active = (not global_stop) and bool(
+            active_override is not None
             or (
-                self._zone_key == layer2_contracts.ZoneKey.KANTOOR
-                and snapshot is not None
-                and snapshot.mhi_override_active
+                snapshot is not None
+                and self._zone_key in snapshot.active_override_zones
             )
+            or (zone_intent is not None and zone_intent.override_active)
+            or mhi_override_active
         )
 
-        if zone_intent is not None and zone_intent.override_until_utc is not None:
+        override_until_utc: int | None = None
+        if not global_stop:
+            if active_override is not None:
+                override_until_utc = active_override.expires_at_utc
+            elif mhi_override_active and snapshot is not None:
+                override_until_utc = snapshot.mhi_override_until_utc
+            elif zone_intent is not None:
+                override_until_utc = zone_intent.override_until_utc
+
+        if override_until_utc is not None:
             override_until: str | None = time_utils.utc_to_local_dt(
-                zone_intent.override_until_utc, self.coordinator.tz_name
+                override_until_utc, self.coordinator.tz_name
             ).isoformat()
         else:
             override_until = None

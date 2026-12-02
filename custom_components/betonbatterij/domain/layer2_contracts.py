@@ -33,7 +33,6 @@ DT_PLAN_S: int = 900
 HORIZON_MIN_SLOTS: int = 4
 HORIZON_NOMINAL_MIN_SLOTS: int = 48
 HORIZON_MAX_SLOTS: int = 144
-LEGIONELLA_MAX_RUN_S: int = 9000
 
 # Heat-pump operating modes ("Heat only" / "Heat+DHW" / "DHW only").
 DhwOperatingModeIntent = Literal["heat_only", "heat_dhw", "dhw_only"]
@@ -56,7 +55,6 @@ LegionellaActionKind = Literal[
     "skip_away",
     "wait_preheat_wp",
     "blocked_mutex",
-    "fault_watchdog",
 ]
 
 
@@ -117,7 +115,6 @@ class ReasonCode(StrEnum):
     LEGIONELLA_ACTIVE = "legionella_active"
     LEGIONELLA_PLANNED = "legionella_planned"
     LEGIONELLA_SKIPPED_7D = "legionella_skipped_7d"
-    LEGIONELLA_FAULT = "legionella_fault"
     ON_TARGET = "on_target"
     COASTING = "coasting"
     BASIC_MODE = "basic_mode"
@@ -531,6 +528,7 @@ class WkHorizonSchedule:
     vacation_preheat_slots: tuple[bool, ...]
     t_comfort_day_c: float
     wk_boost_active: bool = False
+    wk_heating_blocked: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -707,13 +705,12 @@ class DhwPlan:
 
 @dataclass(frozen=True, slots=True)
 class LegionellaPlan:
-    """Immutable weekly external-element legionella plan (60-62 °C, <=150 m)."""
+    """Immutable weekly external-element legionella plan (60-62 °C)."""
 
     action: LegionellaActionKind
     reason: ReasonCode
     block: ScheduledBlock | None = None
     cutoff_temp_c: float = 62.0
-    max_run_s: int = LEGIONELLA_MAX_RUN_S
     estimated_start_temp_c: float | None = None
     estimated_energy_el_kwh: float = 0.0
     estimated_cost_eur: float = 0.0
@@ -870,7 +867,6 @@ class ActuatorStepPlan:
     eeprom_cap_hit: bool = False
     eeprom_warning: bool = False
     heating_mode_mismatch: bool = False
-    legionella_watchdog_fault: bool = False
     reasons: tuple[ReasonCode, ...] = ()
 
 
@@ -905,18 +901,14 @@ class OverrideState:
 
 @dataclass(frozen=True, slots=True)
 class DhwRuntimeState:
-    """Persisted DHW target backup, completion anchors, and Sonoff safety."""
+    """Persisted DHW target backup, completion anchors, and Sonoff ownership."""
 
     saved_dhw_target_c: float | None = None
     last_dhw_completed_utc: int | None = None
     last_legionella_60c_utc: int | None = None
-    sonoff_started_utc: int | None = None
-    sonoff_run_elapsed_s: int = 0
     legionella_owned_by_bb: bool = False
     legionella_above_60c_s: int = 0
     legionella_session_latched: bool = False
-    legionella_watchdog_fault: bool = False
-    legionella_lockout_until_utc: int | None = None
     dhw_hot_streak_s: int = 0
 
 
@@ -971,7 +963,6 @@ __all__ = [
     "HORIZON_MAX_SLOTS",
     "HORIZON_MIN_SLOTS",
     "HORIZON_NOMINAL_MIN_SLOTS",
-    "LEGIONELLA_MAX_RUN_S",
     "ZONE_REGISTRY",
     "ActiveTarget",
     "ActuatorStepPlan",

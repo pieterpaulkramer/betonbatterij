@@ -1,11 +1,11 @@
 """Unit and regression tests for `domain/sonoff_guard.py` & `domain/dhw_planner.py`.
 
 Covers the 1-minute Sonoff 2.8 kW safety guard (P0-3 2-phase mutex, P0-4 62 °C
-session-latch, 150 m watchdog + 12 h auto-recovery C2, sensor fail-safe, M4
-rising-edge streaks) and Strategy-A DHW/legionella planner (Decisions 1 & 3,
-P0-5 8 K force pulse, P0-11 offline HeishaMon backup, rolling 12..28 h window,
-Choice-I COP-monotone scoring, 1-pass vs <=2 overlap CV coupling, and 2-stage
-vacation return). Runs 100% offline in pure Python (`"requirements": []`).
+session-latch, sensor fail-safe, M4 rising-edge streaks) and Strategy-A
+DHW/legionella planner (Decisions 1 & 3, P0-5 8 K force pulse, P0-11 offline
+HeishaMon backup, rolling 12..28 h window, Choice-I COP-monotone scoring,
+1-pass vs <=2 overlap CV coupling, and 2-stage vacation return). Runs 100%
+offline in pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -324,7 +324,7 @@ class _MockCvEvaluator:
 
 
 # ============================================================================
-# 1. sonoff_guard — P0-3, P0-4, Watchdog + 12h C2, Sensor Fail-Safe, M4 Streaks
+# 1. sonoff_guard — P0-3, P0-4, Sensor Fail-Safe, M4 Streaks
 # ============================================================================
 
 
@@ -332,7 +332,8 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     """Fix P0-3: Phase-1 defers DHW (ext & BB); Phase-2 cuts Sonoff on Tank/heater."""
     assert sg.DHW_SENSOR_FRESH_MAX_AGE_S == 600
     params = inspect.signature(sg.step_sonoff_guard).parameters
-    assert "sonoff_power_w" in params
+    assert "sonoff_power_w" not in params
+    assert "sonoff_started_utc" not in params
     assert "update_passive_dhw_streaks" in sg.__all__
 
     t0 = _cet_ts(2026, 1, 12, 13, 0)
@@ -351,7 +352,6 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
         ntc_fresh=True,
         live_sonoff_on=True,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -374,7 +374,6 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -383,7 +382,6 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     assert bb.desired_sonoff_on is True
     assert bb.owned_by_bb is True
     assert bb.defer_planned_dhw is True
-    assert bb.sonoff_started_utc == t0
 
     # Phase 2: Unconditional OFF on Tank OR wp_internal_heater_on (even external!).
     for valve, heater in (("Tank", False), ("Room", True)):
@@ -399,7 +397,6 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
             ntc_fresh=True,
             live_sonoff_on=True,
             owned_by_bb=False,
-            sonoff_started_utc=t0,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0 + 60,
@@ -407,7 +404,6 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
         assert cut.sonoff_cmd is False
         assert cut.desired_sonoff_on is False
         assert cut.owned_by_bb is False
-        assert cut.sonoff_started_utc is None
         assert cut.reason is _RC.SAFE_HOLD
 
 
@@ -430,7 +426,6 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
             ntc_fresh=True,
             live_sonoff_on=False,
             owned_by_bb=False,
-            sonoff_started_utc=None,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0,
@@ -453,7 +448,6 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
         ntc_fresh=False,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -475,7 +469,6 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
         ntc_fresh=False,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -485,157 +478,12 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
     assert r_stale_req.reason is _RC.SENSOR_STALE
 
 
-def test_sonoff_guard_live_power_defect_watchdog() -> None:
-    """Restored `< 100 W` after 5 min grace trips live BB run; safe in grace/ext."""
-    assert pytest.approx(100.0) == sg.LEGIONELLA_POWER_MIN_W
-    assert sg.LEGIONELLA_POWER_GRACE_S == 300
-
-    t0 = _cet_ts(2026, 1, 12, 13, 0)
-    rt_grace = l2.DhwRuntimeState(
-        sonoff_started_utc=t0,
-        sonoff_run_elapsed_s=239,
-        legionella_owned_by_bb=True,
-    )
-    rt_bb = l2.DhwRuntimeState(
-        sonoff_started_utc=t0,
-        sonoff_run_elapsed_s=240,
-        legionella_owned_by_bb=True,
-    )
-
-    # 1. During < 300 s startup grace (239 + 60 = 299 s): low power (0 W) must NOT trip.
-    r_grace = sg.step_sonoff_guard(
-        rt_grace,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=54.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 + 299,
-        sonoff_power_w=0.0,
-    )
-    assert r_grace.dhw_runtime.legionella_watchdog_fault is False
-    assert r_grace.dhw_runtime.sonoff_run_elapsed_s == 299
-    assert r_grace.desired_sonoff_on is True
-    assert r_grace.reason is _RC.LEGIONELLA_ACTIVE
-
-    # 2. At >= 300 s (240 + 60 = 300 s) with < 100 W on live BB run -> fault!
-    t_fault = t0 + sg.LEGIONELLA_POWER_GRACE_S
-    r_fault = sg.step_sonoff_guard(
-        rt_bb,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=54.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_fault,
-        sonoff_power_w=12.5,
-    )
-    assert r_fault.sonoff_cmd is False
-    assert r_fault.desired_sonoff_on is False
-    assert r_fault.owned_by_bb is False
-    assert r_fault.dhw_runtime.legionella_watchdog_fault is True
-    assert (
-        r_fault.dhw_runtime.legionella_lockout_until_utc
-        == t_fault + sg.LEGIONELLA_LOCKOUT_S
-    )
-    assert r_fault.reason is _RC.LEGIONELLA_FAULT
-
-    # 3. Normal draw (>= 100 W) at >= 300 s -> stays active, no fault.
-    r_ok = sg.step_sonoff_guard(
-        rt_bb,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=54.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_fault + 60,
-        sonoff_power_w=2750.0,
-    )
-    assert r_ok.dhw_runtime.legionella_watchdog_fault is False
-    assert r_ok.desired_sonoff_on is True
-
-    # 4. Unavailable / NaN power meter -> never false-trips.
-    for bad_p in (None, float("nan")):
-        r_na = sg.step_sonoff_guard(
-            rt_bb,
-            legionella_requested=True,
-            wp_threeway_valve="Room",
-            wp_internal_heater_on=False,
-            wp_cooling_active=False,
-            t_dhw_top_c=54.0,
-            t_dhw_ntc_c=52.0,
-            top_fresh=True,
-            ntc_fresh=True,
-            live_sonoff_on=True,
-            owned_by_bb=True,
-            sonoff_started_utc=t0,
-            dhw_target_c=52.0,
-            cutoff_c=62.0,
-            now_utc=t_fault + 60,
-            sonoff_power_w=bad_p,
-        )
-        assert r_na.dhw_runtime.legionella_watchdog_fault is False
-        assert r_na.desired_sonoff_on is True
-
-    # 5. External run (`owned_by_bb=False`) with 0 W -> never trips.
-    r_ext = sg.step_sonoff_guard(
-        l2.DhwRuntimeState(),
-        legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=54.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=False,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_fault + 60,
-        sonoff_power_w=0.0,
-    )
-    assert r_ext.dhw_runtime.legionella_watchdog_fault is False
-    assert r_ext.sonoff_cmd is None
-
-
-def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed() -> (
-    None
-):
-    """Fix P0-4 + P1-1: 62 °C latches session, keeps monotonic elapsed across dips."""
+def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
+    """Fix P0-4: 62 °C latches session with 2 K hysteresis and resets on end."""
     t0 = _cet_ts(2026, 1, 12, 14, 0)
-    rt = l2.DhwRuntimeState(
-        sonoff_started_utc=t0 - 1800,
-        sonoff_run_elapsed_s=1800,
-        legionella_owned_by_bb=True,
-    )
+    rt = l2.DhwRuntimeState(legionella_owned_by_bb=True)
 
-    # Hits 62.0 °C -> OFF, session latched, monotonic elapsed & started_utc kept!
+    # Hits 62.0 °C -> OFF, session latched!
     r_hit = sg.step_sonoff_guard(
         rt,
         legionella_requested=True,
@@ -648,19 +496,16 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed(
         ntc_fresh=True,
         live_sonoff_on=True,
         owned_by_bb=True,
-        sonoff_started_utc=t0 - 1800,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
     )
     assert r_hit.sonoff_cmd is False
     assert r_hit.desired_sonoff_on is False
-    assert r_hit.sonoff_started_utc == t0 - 1800
-    assert r_hit.dhw_runtime.sonoff_run_elapsed_s == 1860
     assert r_hit.dhw_runtime.legionella_session_latched is True
     assert r_hit.reason is _RC.ON_TARGET
 
-    # Drops to 61.9 °C (>= 60.0 °C = 62 - 2 K) -> stays OFF (no chatter!), elapsed kept.
+    # Drops to 61.9 °C (>= 60.0 °C = 62 - 2 K) -> stays OFF (no chatter!).
     r_619 = sg.step_sonoff_guard(
         r_hit.dhw_runtime,
         legionella_requested=True,
@@ -673,7 +518,6 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed(
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=r_hit.sonoff_started_utc,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 60,
@@ -681,9 +525,8 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed(
     assert r_619.sonoff_cmd is None
     assert r_619.desired_sonoff_on is False
     assert r_619.dhw_runtime.legionella_session_latched is True
-    assert r_619.dhw_runtime.sonoff_run_elapsed_s == 1860
 
-    # Drops below 60.0 °C (59.9 °C) -> latch resets, resumes heating, keeps elapsed!
+    # Drops below 60.0 °C (59.9 °C) -> latch resets, resumes heating!
     r_599 = sg.step_sonoff_guard(
         r_619.dhw_runtime,
         legionella_requested=True,
@@ -696,132 +539,14 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed(
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=r_619.sonoff_started_utc,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 120,
     )
     assert r_599.dhw_runtime.legionella_session_latched is False
     assert r_599.sonoff_cmd is True
-    assert r_599.sonoff_started_utc == t0 - 1800
-    assert r_599.dhw_runtime.sonoff_run_elapsed_s == 1860
 
-    # Monotonic 9000 s watchdog still trips across 62 °C latch + < 60 °C dip even if
-    # wall-clock `now_utc` jumps backward by 1 hour (NTP step)!
-    rt_near = l2.DhwRuntimeState(
-        sonoff_started_utc=t0,
-        sonoff_run_elapsed_s=sg.LEGIONELLA_MAX_RUN_S - 180,  # 8820 s
-        legionella_owned_by_bb=True,
-    )
-    # Step A: hits 62 °C -> 8880 s, latched OFF.
-    r_a = sg.step_sonoff_guard(
-        rt_near,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=62.1,
-        t_dhw_ntc_c=60.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 + 60,
-    )
-    assert r_a.dhw_runtime.sonoff_run_elapsed_s == 8880
-    # Step B: dips < 60 °C -> resumes ON with elapsed still 8880 s.
-    r_b = sg.step_sonoff_guard(
-        r_a.dhw_runtime,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=59.5,
-        t_dhw_ntc_c=58.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
-        sonoff_started_utc=r_a.sonoff_started_utc,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 - 3600,  # Backward NTP clock jump!
-    )
-    assert r_b.sonoff_cmd is True
-    assert r_b.dhw_runtime.sonoff_run_elapsed_s == 8880
-    # Step C (+60 s active -> 8940 s, still backward NTP clock) -> still running.
-    r_c = sg.step_sonoff_guard(
-        r_b.dhw_runtime,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=59.8,
-        t_dhw_ntc_c=58.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=r_b.sonoff_started_utc,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 - 3540,
-        sonoff_power_w=2750.0,
-    )
-    assert r_c.dhw_runtime.sonoff_run_elapsed_s == 8940
-    assert r_c.dhw_runtime.legionella_watchdog_fault is False
-    # Step D (+60 s active -> 9000 s, still backward NTP clock) -> LEGIONELLA_FAULT!
-    r_d = sg.step_sonoff_guard(
-        r_c.dhw_runtime,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=59.8,
-        t_dhw_ntc_c=58.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=r_c.sonoff_started_utc,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 - 3480,
-        sonoff_power_w=2750.0,
-    )
-    assert r_d.sonoff_cmd is False
-    assert r_d.dhw_runtime.legionella_watchdog_fault is True
-    assert r_d.reason is _RC.LEGIONELLA_FAULT
-
-    # Forward NTP jump (+20000 s) with 0 s accumulated must NOT false-trip watchdog!
-    r_fwd = sg.step_sonoff_guard(
-        l2.DhwRuntimeState(
-            sonoff_started_utc=t0, sonoff_run_elapsed_s=0, legionella_owned_by_bb=True
-        ),
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=55.0,
-        t_dhw_ntc_c=54.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 + 20_000,
-        sonoff_power_w=2750.0,
-    )
-    assert r_fwd.dhw_runtime.sonoff_run_elapsed_s == 60
-    assert r_fwd.dhw_runtime.legionella_watchdog_fault is False
-    assert r_fwd.desired_sonoff_on is True
-
-    # End of request (`legionella_requested=False`) resets latch AND monotonic elapsed!
+    # End of request (`legionella_requested=False`) resets session latch!
     r_end = sg.step_sonoff_guard(
         r_hit.dhw_runtime,
         legionella_requested=False,
@@ -834,26 +559,18 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter_and_monotonic_elapsed(
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 180,
     )
     assert r_end.dhw_runtime.legionella_session_latched is False
-    assert r_end.dhw_runtime.sonoff_run_elapsed_s == 0
-    assert r_end.sonoff_started_utc is None
 
 
-def test_sonoff_guard_watchdog_150m_lockout_12h_recovery_c2_and_sensor_loss() -> None:
-    """Tests 150 m watchdog, 12 h lockout, auto-recovery C2, and sensor fail-safe."""
+def test_sonoff_guard_sensor_loss_failsafe() -> None:
+    """Sensor loss during BB-owned run turns Sonoff OFF with SENSOR_STALE."""
     t0 = _cet_ts(2026, 1, 12, 12, 0)
-    rt = l2.DhwRuntimeState(
-        sonoff_started_utc=t0,
-        sonoff_run_elapsed_s=sg.LEGIONELLA_MAX_RUN_S - 60,
-        legionella_owned_by_bb=True,
-    )
+    rt = l2.DhwRuntimeState(legionella_owned_by_bb=True)
 
-    # Sensor loss -> unconditional OFF & SENSOR_STALE.
     r_stale = sg.step_sonoff_guard(
         rt,
         legionella_requested=True,
@@ -866,81 +583,13 @@ def test_sonoff_guard_watchdog_150m_lockout_12h_recovery_c2_and_sensor_loss() ->
         ntc_fresh=False,
         live_sonoff_on=True,
         owned_by_bb=True,
-        sonoff_started_utc=t0,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 600,
     )
     assert r_stale.sonoff_cmd is False
+    assert r_stale.owned_by_bb is False
     assert r_stale.reason is _RC.SENSOR_STALE
-
-    # Watchdog trips at 9000 s (150 min) -> 12 h (43200 s) lockout.
-    t_wd = t0 + sg.LEGIONELLA_MAX_RUN_S
-    r_wd = sg.step_sonoff_guard(
-        rt,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=58.0,
-        t_dhw_ntc_c=56.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
-        sonoff_started_utc=t0,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_wd,
-    )
-    assert r_wd.sonoff_cmd is False
-    assert r_wd.dhw_runtime.legionella_watchdog_fault is True
-    assert (
-        r_wd.dhw_runtime.legionella_lockout_until_utc == t_wd + sg.LEGIONELLA_LOCKOUT_S
-    )
-    assert r_wd.reason is _RC.LEGIONELLA_FAULT
-
-    # Still locked out at +43140 s; auto-recovers cleanly at +43200 s (C2)!
-    r_locked = sg.step_sonoff_guard(
-        r_wd.dhw_runtime,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=55.0,
-        t_dhw_ntc_c=53.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
-        sonoff_started_utc=None,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_wd + sg.LEGIONELLA_LOCKOUT_S - 60,
-    )
-    assert r_locked.dhw_runtime.legionella_watchdog_fault is True
-    assert r_locked.desired_sonoff_on is False
-
-    r_rec = sg.step_sonoff_guard(
-        r_locked.dhw_runtime,
-        legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
-        wp_cooling_active=False,
-        t_dhw_top_c=55.0,
-        t_dhw_ntc_c=53.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
-        sonoff_started_utc=None,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t_wd + sg.LEGIONELLA_LOCKOUT_S,
-    )
-    assert r_rec.dhw_runtime.legionella_watchdog_fault is False
-    assert r_rec.dhw_runtime.legionella_lockout_until_utc is None
-    assert r_rec.sonoff_cmd is True
 
 
 def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
@@ -963,7 +612,6 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
             ntc_fresh=True,
             live_sonoff_on=False,
             owned_by_bb=False,
-            sonoff_started_utc=None,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0 + i * 60,
@@ -989,7 +637,6 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 17 * 60,
@@ -1007,7 +654,6 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
         ntc_fresh=True,
         live_sonoff_on=False,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 18 * 60,
@@ -1016,26 +662,18 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
 
 
 def test_sonoff_guard_update_passive_dhw_streaks() -> None:
-    """Verifies read-only passive streaks & preservation of all 7 active fields."""
+    """Verifies read-only passive streaks & preservation of active DHW fields."""
     t0 = _cet_ts(2026, 1, 12, 16, 0)
     seed_rt = l2.DhwRuntimeState(
         saved_dhw_target_c=52.0,
-        sonoff_started_utc=t0 - 1200,
-        sonoff_run_elapsed_s=600,
         legionella_owned_by_bb=True,
         legionella_session_latched=True,
-        legionella_watchdog_fault=True,
-        legionella_lockout_until_utc=t0 + 1800,
     )
 
     def _assert_active_fields_untouched(rt: l2.DhwRuntimeState) -> None:
         assert rt.saved_dhw_target_c == seed_rt.saved_dhw_target_c
-        assert rt.sonoff_started_utc == seed_rt.sonoff_started_utc
-        assert rt.sonoff_run_elapsed_s == seed_rt.sonoff_run_elapsed_s
         assert rt.legionella_owned_by_bb is seed_rt.legionella_owned_by_bb
         assert rt.legionella_session_latched is seed_rt.legionella_session_latched
-        assert rt.legionella_watchdog_fault is seed_rt.legionella_watchdog_fault
-        assert rt.legionella_lockout_until_utc == seed_rt.legionella_lockout_until_utc
 
     # 1. Hot-hold streak (>= target - 1 °C for >= 300 s) stamps on rising edge.
     rt = seed_rt
@@ -1059,8 +697,8 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     assert rt.dhw_hot_streak_s == 360
 
     # 2. 60 °C legionella streak (>= 900 s) stamps on tick 15, holds in [59.5, 60),
-    #    resets below 59.5 °C, and keeps all 7 active fields intact even past lockout.
-    t_leg0 = t0 + 2000  # Strictly past seed_rt.legionella_lockout_until_utc!
+    #    resets below 59.5 °C, and keeps active fields intact.
+    t_leg0 = t0 + 2000
     for i in range(1, 17):
         rt = sg.update_passive_dhw_streaks(
             rt,
@@ -1716,26 +1354,12 @@ def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
     assert c_bas.legionella_plan.block is not None
     assert c_bas.legionella_plan.block.start_slot >= c_bas.dhw_plan.block.end_slot
 
-    # Legionella guard states: fault_watchdog, wait_preheat_wp, hold_active_sonoff.
+    # Legionella guard states: wait_preheat_wp, hold_active_sonoff.
     no_dhw = l2.DhwPlan(
         action="skip_min_interval",
         reason=_RC.DHW_SKIPPED_INTERVAL,
         target_temp_c=52.0,
         guest_mode_active=False,
-    )
-    assert (
-        dp.plan_legionella(
-            forecast=f48,
-            dhw_live=_dhw_live(),
-            dhw_rt=l2.DhwRuntimeState(
-                legionella_watchdog_fault=True, legionella_lockout_until_utc=t0 + 3600
-            ),
-            mode=_mode_snap(_MODE.SLIM),
-            dhw_plan=no_dhw,
-            options=opts,
-            now_utc=t0,
-        ).action
-        == "fault_watchdog"
     )
     assert (
         dp.plan_legionella(
@@ -1753,9 +1377,7 @@ def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
         dp.plan_legionella(
             forecast=f48,
             dhw_live=_dhw_live(t_top=56.0, t_bot=54.0, t_ntc=55.0, sonoff_on=True),
-            dhw_rt=l2.DhwRuntimeState(
-                legionella_owned_by_bb=True, sonoff_started_utc=t0 - 600
-            ),
+            dhw_rt=l2.DhwRuntimeState(legionella_owned_by_bb=True),
             mode=_mode_snap(_MODE.SLIM),
             dhw_plan=no_dhw,
             options=opts,
@@ -1815,10 +1437,8 @@ def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> No
     assert comb_done.legionella_plan.requires_wp_preheat_first is False
 
 
-def test_sonoff_guard_m_stale_external_preserved_and_cutoff_before_power_fault() -> (
-    None
-):
-    """Fix M: Stale sensors spare external Sonoff; >=cutoff beats <100 W power fault."""
+def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
+    """Fix M: Stale sensors spare external Sonoff; >=cutoff latches ON_TARGET."""
     t0 = _cet_ts(2026, 1, 12, 13, 0)
 
     # 1. External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW!
@@ -1834,7 +1454,6 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_before_power_fault()
         ntc_fresh=False,
         live_sonoff_on=True,
         owned_by_bb=False,
-        sonoff_started_utc=None,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -1843,13 +1462,8 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_before_power_fault()
     assert r_ext_stale.owned_by_bb is False
     assert r_ext_stale.defer_planned_dhw is True
 
-    # 2. Mechanical thermostat opens (0 W) right at 62.0 °C after grace -> ON_TARGET,
-    #    NO false 12 h LEGIONELLA_FAULT lockout!
-    rt_bb = l2.DhwRuntimeState(
-        sonoff_started_utc=t0 - 1800,
-        sonoff_run_elapsed_s=1800,
-        legionella_owned_by_bb=True,
-    )
+    # 2. Hitting 62.0 °C cutoff turns Sonoff OFF and latches ON_TARGET cleanly.
+    rt_bb = l2.DhwRuntimeState(legionella_owned_by_bb=True)
     r_cut = sg.step_sonoff_guard(
         rt_bb,
         legionella_requested=True,
@@ -1862,17 +1476,13 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_before_power_fault()
         ntc_fresh=True,
         live_sonoff_on=True,
         owned_by_bb=True,
-        sonoff_started_utc=t0 - 1800,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
-        sonoff_power_w=0.0,
     )
     assert r_cut.sonoff_cmd is False
     assert r_cut.reason is _RC.ON_TARGET
     assert r_cut.dhw_runtime.legionella_session_latched is True
-    assert r_cut.dhw_runtime.legionella_watchdog_fault is False
-    assert r_cut.dhw_runtime.legionella_lockout_until_utc is None
 
 
 def test_dhw_and_sonoff_ast_pure_python_boundaries() -> None:

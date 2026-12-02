@@ -311,10 +311,6 @@
       "title": "Heat-pump EEPROM daily write limit reached",
       "description": "BetonBatterij reached {writes} of {cap} allowed heat-pump setpoint writes in the last 24 hours. Further setpoint writes are paused until the rolling 24-hour count drops below the safety threshold."
     },
-    "sonoff_max_runtime": {
-      "title": "External legionella heater watchdog fault",
-      "description": "The external domestic hot water legionella heater either reached its 150-minute safety cutoff without achieving 62 °C or drew less than 100 W after 5 minutes while switched on. The heater has been turned off; inspect the element, thermostat, and smart switch."
-    },
     "heating_mode_mismatch": {
       "title": "Heat pump is not in direct heating mode",
       "description": "The heat pump currently reports heating mode `{mode}` instead of `direct`. BetonBatterij has entered safe hold and paused supply-temperature writes until `direct` mode is restored."

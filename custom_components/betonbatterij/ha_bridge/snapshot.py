@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain import layer2_contracts as l2
@@ -38,7 +39,11 @@ class CoordinatorSnapshot:
     kpi: l2.KpiSnapshot | None = None
     active_problem_codes: tuple[str, ...] = ()
     active_override_zones: tuple[l2.ZoneKey, ...] = ()
+    zone_overrides: Mapping[l2.ZoneKey, l2.ZoneOverride] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     mhi_override_active: bool = False
+    mhi_override_until_utc: int | None = None
     heartbeat_utc: int | None = None
     status_summary_nl: str = ""
     last_legionella_60c_utc: int | None = None

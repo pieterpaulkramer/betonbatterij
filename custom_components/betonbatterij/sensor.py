@@ -948,14 +948,6 @@ def _sww_status_value(
     dhw_plan = snapshot.dhw_plan
     legionella_plan = snapshot.legionella_plan
 
-    is_legionella_fault = (
-        snapshot.step_plan is not None and snapshot.step_plan.legionella_watchdog_fault
-    ) or (legionella_plan is not None and legionella_plan.action == "fault_watchdog")
-    if is_legionella_fault:
-        return status_formatting.reason_to_nl(
-            layer2_contracts.ReasonCode.LEGIONELLA_FAULT
-        )
-
     is_dhw_heating = snapshot.dhw_active or (
         dhw_plan is not None and dhw_plan.action == "hold_active_wp"
     )

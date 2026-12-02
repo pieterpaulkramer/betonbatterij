@@ -716,6 +716,7 @@ def build_wk_horizon_schedule(
             vacation_preheat_slots=(),
             t_comfort_day_c=day_comfort_c,
             wk_boost_active=False,
+            wk_heating_blocked=(),
         )
 
     ref_today = time_utils.utc_to_local_dt(ctx.now_utc, ctx.tz_name).date()
@@ -729,6 +730,7 @@ def build_wk_horizon_schedule(
     target_temps_c: list[float] = []
     warm_anchor_temps_c: list[float] = []
     vacation_preheat_flags: list[bool] = []
+    blocked_slots: list[bool] = []
     wk_boost_active = False
 
     for slot_index, forecast_slot in enumerate(horizon.slots):
@@ -745,6 +747,7 @@ def build_wk_horizon_schedule(
             is_vacation_slot = (
                 zone_demand.source is layer2_contracts.SetpointSource.VACATION_PREHEAT
             )
+            slot_blocked = False
             if slot_index == 0 and zone_demand.is_boost:
                 wk_boost_active = True
             if zone_demand.is_boost or zone_demand.is_override:
@@ -760,10 +763,12 @@ def build_wk_horizon_schedule(
             slot_target_c = away_target_c
             slot_warm_anchor_c = away_target_c
             is_vacation_slot = False
+            slot_blocked = True
 
         target_temps_c.append(slot_target_c)
         warm_anchor_temps_c.append(slot_warm_anchor_c)
         vacation_preheat_flags.append(is_vacation_slot)
+        blocked_slots.append(slot_blocked)
 
     return layer2_contracts.WkHorizonSchedule(
         t_set_c=tuple(target_temps_c),
@@ -771,6 +776,7 @@ def build_wk_horizon_schedule(
         vacation_preheat_slots=tuple(vacation_preheat_flags),
         t_comfort_day_c=day_comfort_c,
         wk_boost_active=wk_boost_active,
+        wk_heating_blocked=tuple(blocked_slots),
     )
 
 
