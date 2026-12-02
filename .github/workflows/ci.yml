@@ -1,3 +1,4 @@
+# Name is referenced by .github/workflows/release.yml (workflow_run trigger).
 name: CI
 
 on:

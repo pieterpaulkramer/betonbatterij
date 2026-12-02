@@ -1,26 +1,41 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
-    paths:
-      - custom_components/betonbatterij/manifest.json
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Tag & publish release from manifest.json
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Create GitHub Release if version is new
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           VERSION=$(jq -r '.version' custom_components/betonbatterij/manifest.json)
+          if [[ -z "${VERSION}" || "${VERSION}" == "null" ]]; then
+            echo "::error::Could not read version from custom_components/betonbatterij/manifest.json"
+            exit 1
+          fi
           TAG="v${VERSION}"
 
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
@@ -28,7 +43,7 @@ jobs:
             exit 0
           fi
 
-          args=(release create "${TAG}" --target "${GITHUB_SHA}" --title "${TAG}" --generate-notes)
+          args=(release create "${TAG}" --target "${TARGET_SHA}" --title "${TAG}" --generate-notes)
           if [[ "${VERSION}" == *-* ]]; then
             args+=(--prerelease)
           fi
