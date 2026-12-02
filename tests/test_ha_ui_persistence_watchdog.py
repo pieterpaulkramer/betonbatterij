@@ -692,6 +692,9 @@ def _exercise_entity(ent: Any) -> None:
         "options",
         "hvac_mode",
         "hvac_action",
+        "native_temperature_unit",
+        "native_current_temperature",
+        "native_target_temperature",
         "current_temperature",
         "target_temperature",
         "preset_mode",
@@ -862,9 +865,21 @@ def test_climate_epex_preheating_ux_kantoor_hybrid_and_overrides() -> None:
         )
         by_zone = {e.extra_state_attributes["zone_key"]: e for e in entities}
 
+        # HA 2026.11+ ClimateEntity native_* properties (no deprecated overrides)
+        own_climate_attrs = set(climate.BetonBatterijClimateEntity.__dict__)
+        for deprecated_attr in (
+            "_enable_turn_on_off_backwards_compatibility",
+            "_attr_temperature_unit",
+            "current_temperature",
+            "target_temperature",
+        ):
+            assert deprecated_attr not in own_climate_attrs
+
         # EPEX preheating UX: display target stays 20.0 while internal is 20.8
         wk_ent = by_zone["wk"]
+        assert wk_ent.native_temperature_unit == ha.UnitOfTemperature.CELSIUS
         assert wk_ent.hvac_mode == ha.HVACMode.HEAT
+        assert wk_ent.native_target_temperature == pytest.approx(20.0)
         assert wk_ent.target_temperature == pytest.approx(20.0)
         assert wk_ent.hvac_action == ha.HVACAction.PREHEATING
         assert wk_ent.extra_state_attributes[

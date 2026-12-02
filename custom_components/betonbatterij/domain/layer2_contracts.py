@@ -203,9 +203,12 @@ class SensorLockout:
     reason: ReasonCode
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ManualOff:
     """Zone manually switched off until local 23:00 (no frost guard applied)."""
+
+    # Explicit empty slots avoids CPython 3.12 gh-105936 TypeError on setattr/delattr.
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True)

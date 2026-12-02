@@ -604,6 +604,7 @@ def test_all_dataclasses_frozen_slotted_and_jsonable() -> None:
 
     for inst in samples:
         cls = type(inst)
+        assert cls.__dataclass_params__.frozen is True, f"{cls.__name__} not frozen"
         assert hasattr(cls, "__slots__"), f"{cls.__name__} missing slots=True"
         assert not hasattr(inst, "__dict__"), f"{cls.__name__} has __dict__"
 
@@ -615,6 +616,8 @@ def test_all_dataclasses_frozen_slotted_and_jsonable() -> None:
         else:
             with pytest.raises((FrozenInstanceError, AttributeError)):
                 inst._dummy = 1
+            with pytest.raises((FrozenInstanceError, AttributeError)):
+                delattr(inst, "_dummy")
 
         payload = l2.to_jsonable(inst)
         decoded = json.loads(json.dumps(payload, allow_nan=False))

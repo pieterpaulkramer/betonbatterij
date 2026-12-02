@@ -54,13 +54,12 @@ class BetonBatterijClimateEntity(
 ):
     """Per-room BetonBatterij thermostat linked to a zone sub-device."""
 
-    _enable_turn_on_off_backwards_compatibility = False
     _attr_has_entity_name = True
     _attr_translation_key = "zone_thermostat"
     _attr_min_temp = 15.0
     _attr_max_temp = 24.0
     _attr_target_temperature_step = 0.5
-    _attr_temperature_unit = ha.UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = ha.UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[ha.HVACMode]] = [ha.HVACMode.HEAT, ha.HVACMode.OFF]
     _attr_preset_modes: ClassVar[list[str]] = ["none", "boost"]
     _attr_supported_features = (
@@ -145,7 +144,7 @@ class BetonBatterijClimateEntity(
         )
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return live measured room air temperature rounded to 0.1 °C."""
         zone_live_state = self._get_zone_live_state(self._snapshot())
         if zone_live_state is None or not time_utils.is_finite_float(
@@ -187,7 +186,7 @@ class BetonBatterijClimateEntity(
         return "none"
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return stable display target (`zone_intent.t_set_display_c`)."""
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):

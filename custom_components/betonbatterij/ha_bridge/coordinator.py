@@ -731,6 +731,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             return
         self._is_setup_done = True
 
+        await self._run_in_executor(time_utils.get_zoneinfo, self.tz_name)
         await self._async_load_local_config()
         saved_ts_utc = await self._async_restore_layer1_state()
 

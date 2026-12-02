@@ -1114,12 +1114,12 @@ def _register_climate_number_select_stubs(
         _attr_hvac_mode: HVACMode | None = None
         _attr_hvac_modes: Sequence[HVACMode] = ()
         _attr_hvac_action: HVACAction | None = None
-        _attr_current_temperature: float | None = None
-        _attr_target_temperature: float | None = None
+        _attr_native_current_temperature: float | None = None
+        _attr_native_target_temperature: float | None = None
         _attr_preset_mode: str | None = None
         _attr_preset_modes: Sequence[str] | None = None
         _attr_supported_features: ClimateEntityFeature = ClimateEntityFeature(0)
-        _attr_temperature_unit: str = str(unit_temp_cls["CELSIUS"])
+        _attr_native_temperature_unit: str = str(unit_temp_cls["CELSIUS"])
         _attr_min_temp: float = 15.0
         _attr_max_temp: float = 24.0
         _attr_target_temperature_step: float = 0.5
@@ -1139,12 +1139,28 @@ def _register_climate_number_select_stubs(
             return self._attr_hvac_action
 
         @property
+        def native_temperature_unit(self) -> str:
+            return self._attr_native_temperature_unit
+
+        @property
+        def temperature_unit(self) -> str:
+            return self.native_temperature_unit
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            return self._attr_native_current_temperature
+
+        @property
         def current_temperature(self) -> float | None:
-            return self._attr_current_temperature
+            return self.native_current_temperature
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return self._attr_native_target_temperature
 
         @property
         def target_temperature(self) -> float | None:
-            return self._attr_target_temperature
+            return self.native_target_temperature
 
         @property
         def preset_mode(self) -> str | None:
