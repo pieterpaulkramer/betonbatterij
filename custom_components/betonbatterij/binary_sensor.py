@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import build_dhw_device_info, build_hub_device_info
+from .device_info import (
+    build_dhw_device_info,
+    build_hub_device_info,
+    resolve_coordinator_hub_device_id,
+)
 from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -41,7 +45,10 @@ class _BetonBatterijBinarySensorBase(
         self._attr_unique_id = f"{entry_id}_{entity_key}"
         self._attr_translation_key = entity_key
         if is_dhw_device:
-            self._attr_device_info = build_dhw_device_info(entry_id)
+            self._attr_device_info = build_dhw_device_info(
+                entry_id,
+                via_device_id=resolve_coordinator_hub_device_id(coordinator, entry_id),
+            )
         else:
             self._attr_device_info = build_hub_device_info(entry_id)
 

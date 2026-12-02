@@ -720,7 +720,10 @@ def test_entity_inventory_frozen_l1_ids_11_devices_and_snapshot_rendering() -> N
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         entry.runtime_data = coord
         coord.async_set_updated_data(coord._build_snapshot())
-        await async_register_hub_device(hass, entry)
+        hub_device_id = await async_register_hub_device(hass, entry)
+        assert isinstance(hub_device_id, str)
+        assert hub_device_id
+        coord.hub_device_id = hub_device_id
 
         assert len(PLATFORMS) == 8
         by_plat, all_ents = await _collect_all_entities(hass, entry)
@@ -755,14 +758,15 @@ def test_entity_inventory_frozen_l1_ids_11_devices_and_snapshot_rendering() -> N
         hub_id = (const.DOMAIN, "inv_entry")
         dhw_id = (const.DOMAIN, "inv_entry_dhw")
         assert len(devices) == 11
+        assert all("via_device" not in dinfo for dinfo in devices.values())
         assert hub_id in devices
-        assert "via_device" not in devices[hub_id]
+        assert "via_device_id" not in devices[hub_id]
         assert dhw_id in devices
-        assert devices[dhw_id]["via_device"] == hub_id
+        assert devices[dhw_id]["via_device_id"] == hub_device_id
         for zk in const.CANONICAL_ZONE_KEYS:
             z_id = (const.DOMAIN, f"inv_entry_zone_{zk}")
             assert z_id in devices
-            assert devices[z_id]["via_device"] == hub_id
+            assert devices[z_id]["via_device_id"] == hub_device_id
 
         # L1 wk/kt sensors share exact same zone sub-devices as climate entities
         by_eid = {ent.entity_id: ent for ent in all_ents}

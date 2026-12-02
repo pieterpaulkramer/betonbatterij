@@ -316,6 +316,9 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         ) = None,
     ) -> None:
         """Initialize the Layer 1 zone telemetry sensor with frozen `unique_id`."""
+        hub_device_id = device_info_builder.resolve_coordinator_hub_device_id(
+            coordinator, entry_id
+        )
         super().__init__(
             coordinator,
             entry_id,
@@ -328,7 +331,9 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
             zero_clamp_threshold=zero_clamp_threshold,
             zero_transition_immediate=zero_transition_immediate,
             unique_id=f"{const.DOMAIN}_{object_id}",
-            device_info=device_info_builder.build_zone_device_info(entry_id, zone),
+            device_info=device_info_builder.build_zone_device_info(
+                entry_id, zone, via_device_id=hub_device_id
+            ),
         )
         self._zone = zone
         self._extractor = extractor
@@ -431,7 +436,11 @@ class BetonBatterijZoneFitSensor(
         self._attr_unique_id = f"{const.DOMAIN}_{object_id}"
         self._attr_translation_key = translation_key
         self._attr_device_info = device_info_builder.build_zone_device_info(
-            entry_id, zone
+            entry_id,
+            zone,
+            via_device_id=device_info_builder.resolve_coordinator_hub_device_id(
+                coordinator, entry_id
+            ),
         )
         self._last_fit_gen: int | None = None
 
@@ -1331,7 +1340,12 @@ class BetonBatterijL2Sensor(
         self._attr_unique_id = f"{entry_id}_{description.key}"
         self._attr_translation_key = description.translation_key or description.key
         if description.device_scope == "dhw":
-            self._attr_device_info = device_info_builder.build_dhw_device_info(entry_id)
+            self._attr_device_info = device_info_builder.build_dhw_device_info(
+                entry_id,
+                via_device_id=device_info_builder.resolve_coordinator_hub_device_id(
+                    coordinator, entry_id
+                ),
+            )
         else:
             self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
         self._unrecorded_attributes = description.unrecorded_attributes

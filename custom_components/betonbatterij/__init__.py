@@ -21,6 +21,7 @@ try:
         build_hub_device_info,
         build_zone_device_info,
         canonical_zone_key,
+        resolve_hub_device_id,
     )
 except ModuleNotFoundError as _err:
     if _err.name != "homeassistant" and not str(_err.name or "").startswith(
@@ -70,6 +71,7 @@ __all__ = [
     "build_hub_device_info",
     "build_zone_device_info",
     "canonical_zone_key",
+    "resolve_hub_device_id",
 ]
 
 
@@ -98,7 +100,7 @@ async def async_setup_entry(
 
     entry.runtime_data = coordinator
     try:
-        await async_register_hub_device(hass, entry)
+        coordinator.hub_device_id = await async_register_hub_device(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except Exception:
         await coordinator.async_shutdown()

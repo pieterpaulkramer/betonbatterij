@@ -229,6 +229,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             always_update=False,
         )
         self.entry = entry
+        self.hub_device_id: str | None = None
         options = getattr(entry, "options", None) or {}
         self.flow_rates_l_min = row_utils.extract_flow_rates_from_entry(entry)
 

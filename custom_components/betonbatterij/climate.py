@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import build_zone_device_info
+from .device_info import build_zone_device_info, resolve_coordinator_hub_device_id
 from .domain import layer2_contracts, time_utils
 from .ha_bridge import _ha_compat as ha
 from .ha_bridge import status_formatting
@@ -90,7 +90,11 @@ class BetonBatterijClimateEntity(
         self._zone_key: layer2_contracts.ZoneKey = zone_key
         self.entity_id = f"climate.{DOMAIN}_{zone_key.value}"
         self._attr_unique_id = f"{entry_id}_climate_{zone_key.value}"
-        self._attr_device_info = build_zone_device_info(entry_id, zone_key.value)
+        self._attr_device_info = build_zone_device_info(
+            entry_id,
+            zone_key.value,
+            via_device_id=resolve_coordinator_hub_device_id(coordinator, entry_id),
+        )
 
     def _snapshot(self) -> CoordinatorSnapshot | None:
         snapshot: CoordinatorSnapshot | None = self.coordinator.data

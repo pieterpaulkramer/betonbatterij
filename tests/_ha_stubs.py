@@ -802,10 +802,30 @@ def _register_registry_stubs(device_info_cls: type[Any]) -> None:
             self.devices: dict[tuple[str, str], dict[str, Any]] = {}
 
         def async_get_or_create(self, **kwargs: Any) -> dict[str, Any]:
-            identifiers = kwargs.get("identifiers", ())
+            identifiers = [tuple(ident) for ident in kwargs.get("identifiers", ())]
+            existing_id: str | None = None
             for ident in identifiers:
-                self.devices[tuple(ident)] = dict(kwargs)
-            return dict(kwargs)
+                existing = self.devices.get(ident)
+                if existing is not None and isinstance(existing.get("id"), str):
+                    existing_id = existing["id"]
+                    break
+            device_id = existing_id or f"dev_{len(self.devices) + 1}"
+            record = {"id": device_id, **kwargs}
+            for ident in identifiers:
+                self.devices[ident] = record
+            return dict(record)
+
+        def async_get_device(
+            self,
+            identifiers: Iterable[tuple[str, str]] | None = None,
+        ) -> dict[str, Any] | None:
+            if not identifiers:
+                return None
+            for ident in identifiers:
+                found = self.devices.get(tuple(ident))
+                if found is not None:
+                    return dict(found)
+            return None
 
     dev_reg_fallback: dict[int, DeviceRegistry] = {}
 
@@ -814,9 +834,30 @@ def _register_registry_stubs(device_info_cls: type[Any]) -> None:
             hass, "_bb_offline_device_registry", DeviceRegistry, dev_reg_fallback
         )
 
+    def _get_device_id_by_identifier(
+        hass: Any,
+        identifier: tuple[str, str],
+        *,
+        config_entry_id: str | None = None,
+    ) -> str | None:
+        registry = _get_device_registry(hass)
+        entry = registry.async_get_device(identifiers={tuple(identifier)})
+        if entry is None:
+            return None
+        if config_entry_id is not None and entry.get("config_entry_id") not in (
+            None,
+            config_entry_id,
+        ):
+            return None
+        raw_id = entry.get("id")
+        return raw_id if isinstance(raw_id, str) and raw_id else None
+
     devreg_mod.DeviceInfo = device_info_cls  # type: ignore[attr-defined]
     devreg_mod.DeviceRegistry = DeviceRegistry  # type: ignore[attr-defined]
     devreg_mod.async_get = _get_device_registry  # type: ignore[attr-defined]
+    devreg_mod.async_get_device_id_by_identifier = (  # type: ignore[attr-defined]
+        _get_device_id_by_identifier
+    )
 
     class IssueSeverity(StrEnum):
         WARNING = "warning"
