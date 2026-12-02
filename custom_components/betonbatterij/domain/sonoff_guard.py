@@ -291,6 +291,8 @@ def _check_watchdog_and_lockout(
     *,
     owned_by_bb: bool,
     live_on: bool,
+    reference_tank_temp_c: float,
+    cutoff_c: float,
     sonoff_power_w: float | None,
     now_utc: int,
 ) -> SonoffStepResult | None:
@@ -320,6 +322,7 @@ def _check_watchdog_and_lockout(
     if (
         owned_by_bb
         and live_on
+        and reference_tank_temp_c < cutoff_c
         and state.run_elapsed_s >= LEGIONELLA_POWER_GRACE_S
         and measured_power_w is not None
         and measured_power_w < LEGIONELLA_POWER_MIN_W
@@ -434,7 +437,7 @@ def step_sonoff_guard(
         )
 
     if reference_tank_temp_c is None:
-        if live_on or owned_by_bb:
+        if owned_by_bb:
             return _build_result(
                 replace(state, session_latched=False),
                 sonoff_command=False,
@@ -446,14 +449,16 @@ def step_sonoff_guard(
                 reason=layer2_contracts.ReasonCode.SENSOR_STALE,
             )
         stale_reason = (
-            layer2_contracts.ReasonCode.SENSOR_STALE if legionella_requested else None
+            layer2_contracts.ReasonCode.SENSOR_STALE
+            if legionella_requested or live_on
+            else None
         )
         return _build_result(
             state,
             sonoff_command=None,
             desired_on=False,
             owned=False,
-            defer_dhw=False,
+            defer_dhw=live_on,
             start_ts_utc=None,
             elapsed_s=0,
             reason=stale_reason,
@@ -463,6 +468,8 @@ def step_sonoff_guard(
         state,
         owned_by_bb=owned_by_bb,
         live_on=live_on,
+        reference_tank_temp_c=reference_tank_temp_c,
+        cutoff_c=cutoff_c,
         sonoff_power_w=sonoff_power_w,
         now_utc=now_utc,
     )

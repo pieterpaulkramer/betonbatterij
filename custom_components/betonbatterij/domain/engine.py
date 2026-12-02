@@ -1377,7 +1377,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         # Initialize estimators on very first tick or >3h outage
         t_top_cal = t_top_e + self._buffer_offsets.buf_top_offset_c
-        if not self.estimator_wk.initialized or dt_s > max_gap:
+        cold_wk = not self.estimator_wk.initialized or dt_s > max_gap
+        cold_kt = not self.estimator_kt.initialized or dt_s > max_gap
+        if cold_wk:
             ex_init_wk = contracts.ExogenousStepInput(
                 t_out_c=t_out_c,
                 v_wind_ms=v_wind,
@@ -1397,7 +1399,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             if dt_s > max_gap:
                 self.hindcast_wk.clear()
 
-        if not self.estimator_kt.initialized or dt_s > max_gap:
+        if cold_kt:
             ex_init_kt = contracts.ExogenousStepInput(
                 t_out_c=t_out_c,
                 v_wind_ms=v_wind,
@@ -1417,8 +1419,13 @@ class DigitalTwinEngine(_ThermalTwinBase):
             if dt_s > max_gap:
                 self.hindcast_kt.clear()
 
+        hyd_dt_s = (
+            float(const.DT_STEP_S)
+            if (cold_wk or cold_kt or dt_s > max_gap)
+            else min(dt_s, max_gap)
+        )
         hyd_res = self.hydraulics.step(
-            dt_s=min(dt_s, max_gap),
+            dt_s=hyd_dt_s,
             u_pump_sec=u_pump,
             u_valves=u_valves,
             threeway_room=parsed.threeway_room,
@@ -1484,50 +1491,72 @@ class DigitalTwinEngine(_ThermalTwinBase):
         if 450.0 < dt_s <= max_gap:
             # Bridge short restart gap before regular tick semantics
             gap_extra = dt_s - float(const.DT_STEP_S)
-            self.hindcast_wk.bridge_gap(
-                gap_extra, self._params_wk, exog_wk, q_fh_wk, 0.0
-            )
-            self.hindcast_kt.bridge_gap(
-                gap_extra, self._params_kt, exog_kt, q_fh_kt, q_ac_kt
-            )
+            if not cold_wk:
+                self.hindcast_wk.bridge_gap(
+                    gap_extra, self._params_wk, exog_wk, q_fh_wk, 0.0
+                )
+            if not cold_kt:
+                self.hindcast_kt.bridge_gap(
+                    gap_extra, self._params_kt, exog_kt, q_fh_kt, q_ac_kt
+                )
             step_hind_dt = float(const.DT_STEP_S)
         else:
             step_hind_dt = dt_s if dt_s <= max_gap else float(const.DT_STEP_S)
 
-        state_wk = self.estimator_wk.step(
-            ts_utc=ts_utc,
-            dt_s=min(dt_s, max_gap),
-            exog=exog_wk,
-            q_fh_w=q_fh_wk,
-            q_ac_w=0.0,
-            u_pump=u_pump,
-            t_air_meas_c=meas_wk,
-            temp_changed=temp_changed_wk,
-            hum_changed=hum_changed_wk,
-            sensor_stale=eff_stale_wk,
-            aanwezig=aanwezig,
-            t_surf_meas_c=t_surf_meas_wk,
-        )
-        state_kt = self.estimator_kt.step(
-            ts_utc=ts_utc,
-            dt_s=min(dt_s, max_gap),
-            exog=exog_kt,
-            q_fh_w=q_fh_kt,
-            q_ac_w=q_ac_kt,
-            u_pump=u_pump,
-            t_air_meas_c=meas_kt,
-            temp_changed=temp_changed_kt,
-            hum_changed=hum_changed_kt,
-            sensor_stale=eff_stale_kt,
-            aanwezig=aanwezig,
-            t_surf_meas_c=None,
-        )
+        if cold_wk and (dt_s > max_gap or not eff_stale_wk):
+            self.estimator_wk.sensor_stale = bool(eff_stale_wk)
+            state_wk = self.estimator_wk.state
+        else:
+            step_dt_wk = float(const.DT_STEP_S) if cold_wk else min(dt_s, max_gap)
+            state_wk = self.estimator_wk.step(
+                ts_utc=ts_utc,
+                dt_s=step_dt_wk,
+                exog=exog_wk,
+                q_fh_w=q_fh_wk,
+                q_ac_w=0.0,
+                u_pump=u_pump,
+                t_air_meas_c=meas_wk,
+                temp_changed=temp_changed_wk,
+                hum_changed=hum_changed_wk,
+                sensor_stale=eff_stale_wk,
+                aanwezig=aanwezig,
+                t_surf_meas_c=t_surf_meas_wk,
+            )
+        if cold_kt and (dt_s > max_gap or not eff_stale_kt):
+            self.estimator_kt.sensor_stale = bool(eff_stale_kt)
+            state_kt = self.estimator_kt.state
+        else:
+            step_dt_kt = float(const.DT_STEP_S) if cold_kt else min(dt_s, max_gap)
+            state_kt = self.estimator_kt.step(
+                ts_utc=ts_utc,
+                dt_s=step_dt_kt,
+                exog=exog_kt,
+                q_fh_w=q_fh_kt,
+                q_ac_w=q_ac_kt,
+                u_pump=u_pump,
+                t_air_meas_c=meas_kt,
+                temp_changed=temp_changed_kt,
+                hum_changed=hum_changed_kt,
+                sensor_stale=eff_stale_kt,
+                aanwezig=aanwezig,
+                t_surf_meas_c=None,
+            )
 
         t_hind_wk, _ = self.hindcast_wk.step(
-            state_wk, self._params_wk, exog_wk, q_fh_wk, 0.0, step_hind_dt
+            state_wk,
+            self._params_wk,
+            exog_wk,
+            q_fh_wk,
+            0.0,
+            float(const.DT_STEP_S) if cold_wk else step_hind_dt,
         )
         t_hind_kt, _ = self.hindcast_kt.step(
-            state_kt, self._params_kt, exog_kt, q_fh_kt, q_ac_kt, step_hind_dt
+            state_kt,
+            self._params_kt,
+            exog_kt,
+            q_fh_kt,
+            q_ac_kt,
+            float(const.DT_STEP_S) if cold_kt else step_hind_dt,
         )
 
         self._last_ts_utc = ts_utc
@@ -1660,6 +1689,12 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "memory_wk": calibration.posterior_memory_to_dict(self.memory_wk),
             "memory_kt": calibration.posterior_memory_to_dict(self.memory_kt),
             "memory_cop": calibration.posterior_memory_to_dict(self.memory_cop),
+            "posterior_std_wk": dict(self._last_posterior_std_wk),
+            "posterior_std_kt": dict(self._last_posterior_std_kt),
+            "corr_wk": {k: dict(v) for k, v in self._last_corr_wk.items()},
+            "corr_kt": {k: dict(v) for k, v in self._last_corr_kt.items()},
+            "collinear_wk": list(self._last_collinear_wk),
+            "collinear_kt": list(self._last_collinear_kt),
             "bound_warnings_wk": list(self._last_bound_warnings_wk),
             "bound_warnings_kt": list(self._last_bound_warnings_kt),
         }
@@ -1701,6 +1736,18 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self.memory_wk = calibration.posterior_memory_from_dict(snap.get("memory_wk"))
         self.memory_kt = calibration.posterior_memory_from_dict(snap.get("memory_kt"))
         self.memory_cop = calibration.posterior_memory_from_dict(snap.get("memory_cop"))
+        std_wk = _parse_finite_float_map(snap.get("posterior_std_wk"))
+        self._last_posterior_std_wk = std_wk if std_wk is not None else {}
+        std_kt = _parse_finite_float_map(snap.get("posterior_std_kt"))
+        self._last_posterior_std_kt = std_kt if std_kt is not None else {}
+        corr_wk = _parse_nested_float_map(snap.get("corr_wk"))
+        self._last_corr_wk = corr_wk if corr_wk is not None else {}
+        corr_kt = _parse_nested_float_map(snap.get("corr_kt"))
+        self._last_corr_kt = corr_kt if corr_kt is not None else {}
+        col_wk = _parse_str_list(snap.get("collinear_wk"))
+        self._last_collinear_wk = col_wk if col_wk is not None else []
+        col_kt = _parse_str_list(snap.get("collinear_kt"))
+        self._last_collinear_kt = col_kt if col_kt is not None else []
         if isinstance(snap.get("bound_warnings_wk"), Sequence):
             self._last_bound_warnings_wk = [str(x) for x in snap["bound_warnings_wk"]]
         else:
@@ -1729,6 +1776,12 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "memory_kt": _clone_memory(self.memory_kt),
             "memory_cop": _clone_memory(self.memory_cop),
             "episode_bank": self.episode_bank.clone(),
+            "posterior_std_wk": dict(self._last_posterior_std_wk),
+            "posterior_std_kt": dict(self._last_posterior_std_kt),
+            "corr_wk": {k: dict(v) for k, v in self._last_corr_wk.items()},
+            "corr_kt": {k: dict(v) for k, v in self._last_corr_kt.items()},
+            "collinear_wk": list(self._last_collinear_wk),
+            "collinear_kt": list(self._last_collinear_kt),
             "bound_warnings_wk": list(self._last_bound_warnings_wk),
             "bound_warnings_kt": list(self._last_bound_warnings_kt),
             "snapshot_depth": len(self.snapshot_stack),
@@ -1840,6 +1893,20 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "memory_wk": calibration.posterior_memory_to_dict(mem_wk_in),
             "memory_kt": calibration.posterior_memory_to_dict(mem_kt_in),
             "memory_cop": calibration.posterior_memory_to_dict(mem_cop_in),
+            "posterior_std_wk": dict(context.get("posterior_std_wk") or {}),
+            "posterior_std_kt": dict(context.get("posterior_std_kt") or {}),
+            "corr_wk": {
+                str(k): dict(v)
+                for k, v in (context.get("corr_wk") or {}).items()
+                if isinstance(v, Mapping)
+            },
+            "corr_kt": {
+                str(k): dict(v)
+                for k, v in (context.get("corr_kt") or {}).items()
+                if isinstance(v, Mapping)
+            },
+            "collinear_wk": list(context.get("collinear_wk", ())),
+            "collinear_kt": list(context.get("collinear_kt", ())),
             "bound_warnings_wk": list(context.get("bound_warnings_wk", ())),
             "bound_warnings_kt": list(context.get("bound_warnings_kt", ())),
         }
@@ -2007,11 +2074,11 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lon_deg=lon_deg,
             eval_columns=columns,
         )
+        zones_accepted = out_wk.accepted or out_kt.accepted
         cop_changed = new_cop != cop_params
-        buf_offsets_changed = cand_buf_offsets != buf_offsets_in
-        accepted_any = (
-            out_wk.accepted or out_kt.accepted or cop_changed or buf_offsets_changed
-        )
+        next_buf_offsets = cand_buf_offsets if zones_accepted else buf_offsets_in
+        buf_offsets_changed = next_buf_offsets != buf_offsets_in
+        accepted_any = zones_accepted or cop_changed
 
         next_params_wk = out_wk.params_applied if out_wk.accepted else params_wk
         next_params_kt = out_kt.params_applied if out_kt.accepted else params_kt
@@ -2021,7 +2088,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
             next_khx["gang"] = cand_khx.get("gang", next_khx["gang"])
         if out_kt.accepted:
             next_khx["kantoor"] = next_params_kt.k_hx_w_k
-        next_buf_offsets = cand_buf_offsets if accepted_any else buf_offsets_in
 
         eval_wk, eval_kt = _resolve_post_calibration_eval_14d(
             columns,
@@ -2139,8 +2205,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         out_wk: contracts.CalibrationZoneOutcome = plan["outcome_wk"]
         out_kt: contracts.CalibrationZoneOutcome = plan["outcome_kt"]
-        accepted_any = bool(plan["accepted_any"])
+        zones_accepted = out_wk.accepted or out_kt.accepted
         cop_changed = bool(plan["cop_changed"])
+        accepted_any = zones_accepted or cop_changed
 
         self.cop_diagnostics = dict(plan["cop_diagnostics"])
         self.eval_report_wk = plan["eval_wk"]
@@ -2148,7 +2215,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         if accepted_any:
             self.snapshot_stack.append(dict(plan["pre_snap"]))
-            self._prev_buffer_offsets = self._buffer_offsets
             if out_wk.accepted:
                 self._params_wk = out_wk.params_applied
                 self.memory_wk = _clone_memory(plan["memory_wk"])
@@ -2161,13 +2227,15 @@ class DigitalTwinEngine(_ThermalTwinBase):
             if cop_changed:
                 self.cop_params = plan["new_cop"]
                 self.memory_cop = _clone_memory(plan["memory_cop"])
-            next_buf = plan.get("next_buffer_offsets")
-            if isinstance(next_buf, contracts.BufferSensorOffsets):
-                self._buffer_offsets = next_buf
-            elif isinstance(next_buf, Mapping):
-                self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
-                    next_buf, defaults=self._buffer_offsets
-                )
+            if zones_accepted:
+                self._prev_buffer_offsets = self._buffer_offsets
+                next_buf = plan.get("next_buffer_offsets")
+                if isinstance(next_buf, contracts.BufferSensorOffsets):
+                    self._buffer_offsets = next_buf
+                elif isinstance(next_buf, Mapping):
+                    self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
+                        next_buf, defaults=self._buffer_offsets
+                    )
 
             self.estimator_wk.params = self._params_wk
             self.estimator_kt.params = self._params_kt
@@ -2175,14 +2243,20 @@ class DigitalTwinEngine(_ThermalTwinBase):
             self.hydraulics.update_buffer_offsets(self._buffer_offsets)
             self._param_epoch += 1
 
-        self._last_posterior_std_wk = dict(out_wk.posterior_std)
-        self._last_posterior_std_kt = dict(out_kt.posterior_std)
-        self._last_corr_wk = dict(out_wk.correlation_matrix)
-        self._last_corr_kt = dict(out_kt.correlation_matrix)
-        self._last_collinear_wk = list(out_wk.collinearity_warnings)
-        self._last_collinear_kt = list(out_kt.collinearity_warnings)
-        self._last_bound_warnings_wk = list(out_wk.bound_warnings)
-        self._last_bound_warnings_kt = list(out_kt.bound_warnings)
+        if out_wk.accepted:
+            self._last_posterior_std_wk = dict(out_wk.posterior_std)
+            self._last_corr_wk = {
+                k: dict(v) for k, v in out_wk.correlation_matrix.items()
+            }
+            self._last_collinear_wk = list(out_wk.collinearity_warnings)
+            self._last_bound_warnings_wk = list(out_wk.bound_warnings)
+        if out_kt.accepted:
+            self._last_posterior_std_kt = dict(out_kt.posterior_std)
+            self._last_corr_kt = {
+                k: dict(v) for k, v in out_kt.correlation_matrix.items()
+            }
+            self._last_collinear_kt = list(out_kt.collinearity_warnings)
+            self._last_bound_warnings_kt = list(out_kt.bound_warnings)
 
         if (
             accepted_any
@@ -2390,16 +2464,31 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self,
         rep_wk: contracts.ZoneEvaluationReport,
         rep_kt: contracts.ZoneEvaluationReport,
-    ) -> None:
+        *,
+        expected_param_epoch: int | None = None,
+    ) -> bool:
         """Applies newly computed 14-day evaluation reports and refreshes cache.
 
         Args:
             rep_wk: Evaluated 14-day hindcast report for `wk`.
             rep_kt: Evaluated 14-day hindcast report for `kt`.
+            expected_param_epoch: Optional parameter epoch captured before the
+                background evaluation ran. When provided and mismatched with
+                the live `param_epoch`, the stale reports are discarded.
+
+        Returns:
+            True if the reports were applied, or False if discarded due to a
+            concurrent `param_epoch` mismatch.
         """
+        if (
+            expected_param_epoch is not None
+            and expected_param_epoch != self._param_epoch
+        ):
+            return False
         self.eval_report_wk = rep_wk
         self.eval_report_kt = rep_kt
         self._refresh_cached_snapshots()
+        return True
 
     def refresh_14d_evaluation(
         self,

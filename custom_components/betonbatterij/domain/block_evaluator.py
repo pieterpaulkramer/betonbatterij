@@ -211,6 +211,12 @@ def compile_plan_context(
     outdoor_temp_prefix: list[float] = [0.0]
 
     basis_ref_price_eur_kwh = planner_objective.BASIS_REF_PRICE_EUR_KWH
+    basis_cop_ref = planner_objective.COP_REF_CV
+    flat_thermal_cost_ct = effective_heat_price_fn(
+        basis_ref_price_eur_kwh,
+        basis_cop_ref,
+    )
+    flat_slot_thermal_costs_ct = (flat_thermal_cost_ct,) * len(supply_temp_grid_c)
     flat_aux_cost_ct = planner_objective.compute_energy_cost_ct(
         basis_ref_price_eur_kwh,
         0.0,
@@ -251,12 +257,14 @@ def compile_plan_context(
         else:
             cop_live_28c = max(1.0, raw_cop_values[-1])
 
-        cop_eff_28c = cop_live_28c
         if use_flat_basis_price:
             effective_price_eur_kwh = basis_ref_price_eur_kwh
+            cop_eff_28c = basis_cop_ref
             slot_aux_cost_ct = flat_aux_cost_ct
+            slot_thermal_costs_ct = flat_slot_thermal_costs_ct
         else:
             effective_price_eur_kwh = float(slot.p_kaal_eur_kwh)
+            cop_eff_28c = cop_live_28c
             slot_aux_cost_ct = planner_objective.compute_energy_cost_ct(
                 effective_price_eur_kwh,
                 0.0,
@@ -264,10 +272,10 @@ def compile_plan_context(
                 _DT_PLAN_H,
                 _P_AUX_EC_PUMP_W,
             )
-        slot_thermal_costs_ct = tuple(
-            effective_heat_price_fn(effective_price_eur_kwh, cop_val)
-            for cop_val in slot_live_cops
-        )
+            slot_thermal_costs_ct = tuple(
+                effective_heat_price_fn(effective_price_eur_kwh, cop_val)
+                for cop_val in slot_live_cops
+            )
 
         air_ceiling_val_c = planner_objective.air_ceiling_c(
             warm_anchor_temps_c[slot_idx]
@@ -988,19 +996,13 @@ def _compute_active_wp_slot_thermal(
     ground_floor_energy_wh = (
         ground_floor_to_living_ratio * nominal_living_power_w * _DT_PLAN_H
     )
-    buffer_charge_energy_wh = (
-        C_BUF_WH_K * (supply_temp_c - buffer_temp_c)
-        if supply_temp_c > buffer_temp_c
-        else 0.0
-    )
-    total_unclamped_wh = (
-        ground_floor_energy_wh + buffer_charge_energy_wh + _SLOT_BUFFER_LOSS_WH
+    buffer_charge_energy_wh = C_BUF_WH_K * (supply_temp_c - buffer_temp_c)
+    total_unclamped_wh = max(
+        0.0,
+        ground_floor_energy_wh + buffer_charge_energy_wh + _SLOT_BUFFER_LOSS_WH,
     )
     if total_unclamped_wh <= _SLOT_MAX_THERMAL_WH:
-        next_buffer_temp_c = (
-            supply_temp_c if supply_temp_c > buffer_temp_c else buffer_temp_c
-        )
-        return nominal_living_power_w, total_unclamped_wh, next_buffer_temp_c
+        return nominal_living_power_w, total_unclamped_wh, supply_temp_c
     if ground_floor_energy_wh > _SLOT_AVAILABLE_THERMAL_WH:
         floor_heat_w = nominal_living_power_w * (
             _SLOT_AVAILABLE_THERMAL_WH / ground_floor_energy_wh

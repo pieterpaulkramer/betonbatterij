@@ -135,6 +135,7 @@ class MhiAcGuard:
         self._sent_mono = None
         self._observed_mode = None
         self._reacquire_pending = True
+        self._rollback_snapshot = None
 
     def rollback_failed_command(self) -> None:
         """Restores echo-tracker state when an HA AC service call fails."""
@@ -238,6 +239,7 @@ class MhiAcGuard:
             live_command,
             monotonic_s,
             in_echo_grace=in_echo_grace,
+            clear_override=clear_override,
         )
 
     def _detect_ir_override(
@@ -262,9 +264,16 @@ class MhiAcGuard:
         if last_command.hvac_mode != "heat":
             return False
         expected_fan_mode = _normalize_label(last_command.fan_mode)
-        temp_mismatch = not _temps_close(live_target_temp_c, last_command.target_temp_c)
+        temp_mismatch = (
+            live_target_temp_c is not None
+            and math.isfinite(live_target_temp_c)
+            and not _temps_close(live_target_temp_c, last_command.target_temp_c)
+        )
         fan_mismatch = (
-            expected_fan_mode is not None and live_fan_mode != expected_fan_mode
+            expected_fan_mode is not None
+            and live_fan_mode is not None
+            and live_fan_mode not in _OFFLINE_MODES
+            and live_fan_mode != expected_fan_mode
         )
         return temp_mismatch or fan_mismatch
 
@@ -278,9 +287,11 @@ class MhiAcGuard:
         monotonic_s: float,
         *,
         in_echo_grace: bool,
+        clear_override: bool = False,
     ) -> MhiAcStepResult:
         if (
             self._reacquire_pending
+            and (ac_intent.send_command or clear_override)
             and ac_intent.hvac_mode == "off"
             and live_hvac_mode != "off"
         ):

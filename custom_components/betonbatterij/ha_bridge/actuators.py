@@ -8,6 +8,7 @@ step-dependency barriers and per-bucket failure feedback for execution rollback.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -17,6 +18,7 @@ from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
 from ._ha_compat import HomeAssistant, HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
+_ACTUATOR_CALL_TIMEOUT_S: float = 15.0
 _OFFLINE_STATES: frozenset[str] = frozenset({"unavailable", "unknown"})
 _OP_MODE_MATCH: Mapping[l2.DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
@@ -313,7 +315,10 @@ class ActuatorAdapter:
     ) -> bool:
         _LOGGER.debug("Dispatching actuator %s.%s: %s", domain, service, payload)
         try:
-            await self.hass.services.async_call(domain, service, payload, blocking=True)
+            async with asyncio.timeout(_ACTUATOR_CALL_TIMEOUT_S):
+                await self.hass.services.async_call(
+                    domain, service, payload, blocking=True
+                )
             return True
         except (HomeAssistantError, TimeoutError, Exception) as err:
             _LOGGER.warning(

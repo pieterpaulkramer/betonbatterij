@@ -4070,3 +4070,302 @@ def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves() -> None:
         await coord.async_shutdown()
 
     asyncio.run(_run())
+
+
+def test_h1_summer_cooling_mhi_ac_untouched_while_heating_stopped() -> None:
+    """H1: ZOMER / cooling leaves attic AC cool/dry/fan_only untouched, stops heat."""
+
+    async def _run() -> None:
+        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 60) * 60
+        ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
+        e = house_config.HOUSE_ENTITIES
+        hass = _FakeHass()
+        _seed_healthy_house(hass, now_utc, entities=e)
+        entry = _make_entry("h1_summer_ac_entry")
+        coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+        await coord.async_setup()
+        await coord.async_set_active_control(enabled=True)
+        await coord.async_set_system_mode(l2.SystemMode.ZOMER)
+        if coord._plan_debounce_unsub is not None:
+            coord._plan_debounce_unsub()
+            coord._plan_debounce_unsub = None
+
+        # Even if stale 15m base intent still wanted AC heat, cooling modes stay on.
+        pop_intent = _make_populated_snapshot(coord, now_utc).control_intent
+        assert pop_intent is not None
+        coord.last_control_intent = pop_intent
+
+        for idx, cool_mode in enumerate(("cool", "dry", "fan_only"), start=1):
+            hass.states.set(
+                e.ac_kantoor_climate,
+                cool_mode,
+                {"temperature": 22.0, "fan_mode": "low"},
+                last_reported=ts_dt,
+            )
+            hass.services.calls.clear()
+            await coord.async_run_execution_tick(
+                now_utc=now_utc + idx * 60, mono_now=1000.0 + idx * 60.0
+            )
+            assert not any(
+                dom == "climate" and data.get("entity_id") == e.ac_kantoor_climate
+                for dom, _, data, _ in hass.services.calls
+            )
+
+        # If attic AC is actively heating during ZOMER, it MUST be turned off!
+        hass.states.set(
+            e.ac_kantoor_climate,
+            "heat",
+            {"temperature": 21.0, "fan_mode": "low"},
+            last_reported=ts_dt,
+        )
+        hass.services.calls.clear()
+        await coord.async_run_execution_tick(now_utc=now_utc + 300, mono_now=1300.0)
+        assert any(
+            dom == "climate"
+            and srv == "set_hvac_mode"
+            and data.get("entity_id") == e.ac_kantoor_climate
+            and data.get("hvac_mode") == "off"
+            for dom, srv, data, _ in hass.services.calls
+        )
+        await coord.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_h2_actuator_service_call_timeout_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2/R3: Hung HA service call times out cleanly and reports failed step."""
+
+    async def _run() -> None:
+        now_utc = 1_770_000_000
+        e = house_config.HOUSE_ENTITIES
+        hass = _FakeHass()
+        _seed_healthy_house(hass, now_utc, entities=e)
+
+        async def _hang(_payload: dict[str, Any]) -> None:
+            await asyncio.Event().wait()
+
+        hass.services.register("switch", "turn_on", _hang)
+        monkeypatch.setattr(actuators, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
+
+        adapter = actuators.ActuatorAdapter(hass, e)  # type: ignore[arg-type]
+        plan = l2.ActuatorStepPlan(
+            fsm_state=l2.ExecutionState.CV_RUNNING,
+            desired=_make_desired(
+                ec_pump_on=True,
+                valve_open_by_zone={
+                    zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
+                },
+            ),
+            valve_cmds={l2.ZoneKey.WK: True},
+            ec_pump_cmd=True,
+        )
+        failed = await asyncio.wait_for(
+            adapter.async_apply(
+                plan,
+                live_telemetry=_make_telemetry(ts_utc=now_utc, ec_pump_on=False),
+                active_control=True,
+            ),
+            timeout=1.0,
+        )
+        assert "valves_open" in failed
+        assert "pump_on" in failed
+
+    asyncio.run(_run())
+
+
+def test_read_live_epex_skips_synthesized_basis_fallback_prices() -> None:
+    """KPI 1 EPEX reader skips synthesized_basis fallback slots (dummy 0.10)."""
+    now_utc = 1_770_026_400
+    hass = _FakeHass()
+    e = house_config.HOUSE_ENTITIES
+    _seed_healthy_house(hass, now_utc, entities=e)
+    hass.states.set(e.epex_price_eur_kwh, "unavailable")
+    entry = _make_entry("synth_epex_entry")
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+
+    slot = l2.ForecastSlot(
+        ts_utc=now_utc,
+        p_kaal_eur_kwh=0.10,
+        t_out_c=7.0,
+        v_wind_ms=3.0,
+        rh_out_pct=80.0,
+        rh_source="fallback",
+        p_pv_forecast_w=0.0,
+        solar_source="fallback",
+        cloud_cover_frac=0.5,
+    )
+    coord.last_horizon = l2.HorizonForecast(
+        t0_utc=now_utc,
+        slots=(slot,),
+        quality=l2.ForecastQuality.FALLBACK_BASIS,
+        fallback_basis_required=True,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+        synthesized_basis=True,
+    )
+    # Synthesized dummy 0.10 EUR/kWh is skipped; no live sensor -> None.
+    assert coord._read_live_epex_eur_kwh(now_utc) is None
+
+    # Live HA EPEX sensor is still used when available.
+    hass.states.set(e.epex_price_eur_kwh, "0.24")
+    assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
+
+    # Real (non-synthesized) horizon slot is used directly.
+    coord.last_horizon = replace(coord.last_horizon, synthesized_basis=False)
+    assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.10)
+
+
+def test_runtime_store_and_coordinator_keep_dirty_flags_when_save_fails() -> None:
+    """Save-after-await: RuntimeStateStore and coordinator keep dirty state on error."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        entry = _make_entry("save_err_entry")
+        coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+
+        async def _boom(_payload: dict[str, Any]) -> None:
+            raise OSError("disk error")
+
+        orig_store_save = coord.runtime_store.store.async_save
+        coord.runtime_store.store.async_save = _boom  # type: ignore[method-assign]
+
+        # Mutate state and attempt direct persist -> must fail and preserve dirty/fp.
+        fp_before = coord._last_persisted_rt_fp
+        coord.runtime_state = replace(
+            coord.runtime_state,
+            mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=45.0),
+        )
+        with pytest.raises(OSError, match="disk error"):
+            await coord._async_persist_runtime_state_unlocked()
+        assert coord.runtime_store.is_dirty is True
+        assert coord._last_persisted_rt_fp == fp_before
+
+        # Once disk recovers, save succeeds and clears dirty + updates fp.
+        coord.runtime_store.store.async_save = orig_store_save  # type: ignore[method-assign]
+        await coord._async_persist_runtime_state_unlocked()
+        assert coord.runtime_store.is_dirty is False
+        assert coord._last_persisted_rt_fp != fp_before
+        await coord.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_setup_entry_shuts_down_coordinator_on_platform_setup_error() -> None:
+    """__init__.async_setup_entry calls coordinator.async_shutdown() on setup error."""
+    from custom_components.betonbatterij import async_setup_entry
+
+    async def _run() -> None:
+        now_utc = 1_770_026_400
+        hass = _FakeHass()
+        _seed_healthy_house(hass, now_utc)
+        entry = _make_entry("setup_err_entry")
+
+        async def _fail_forward(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("platform setup boom")
+
+        hass.config_entries.async_forward_entry_setups = _fail_forward  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="platform setup boom"):
+            await async_setup_entry(hass, entry)  # type: ignore[arg-type]
+
+        coord = entry.runtime_data
+        assert coord is not None
+        assert coord._is_shut_down is True
+        assert coord._unsubs == []
+        assert coord._stop_unsub is None
+
+    asyncio.run(_run())
+
+
+def test_h23_datetime_localizes_naive_and_past_logees_clears_guests() -> None:
+    """H23: naive datetimes use coordinator local tz; past logees_tot clears guests."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        entry = _make_entry("h23_dt_entry")
+        coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+        coord.async_set_updated_data(coord._build_snapshot())
+
+        # Naive winter (CET = UTC+1) & summer (CEST = UTC+2) localized to Amsterdam.
+        naive_winter = datetime(2099, 1, 15, 18, 0, 0)
+        expected_winter_utc = datetime(2099, 1, 15, 17, 0, 0, tzinfo=UTC)
+        dt_vac = dt_platform.BetonBatterijVakantieTerugkeerDateTime(
+            coord, "h23_dt_entry"
+        )
+        await dt_vac.async_set_value(naive_winter)
+        assert dt_vac.native_value == expected_winter_utc
+
+        naive_summer = datetime(2099, 7, 15, 18, 0, 0)
+        expected_summer_utc = datetime(2099, 7, 15, 16, 0, 0, tzinfo=UTC)
+        await dt_vac.async_set_value(naive_summer)
+        assert dt_vac.native_value == expected_summer_utc
+
+        # Past timestamp on logees_tot must NOT force guests_active=True!
+        dt_guests = dt_platform.BetonBatterijLogeesTotDateTime(coord, "h23_dt_entry")
+        sw_guests = switch.BetonBatterijLogeesSwitch(coord, "h23_dt_entry")
+        future_dt = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
+        await dt_guests.async_set_value(future_dt)
+        assert sw_guests.is_on is True
+        assert dt_guests.native_value == future_dt
+
+        past_dt = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
+        await dt_guests.async_set_value(past_dt)
+        assert sw_guests.is_on is False
+        assert coord.runtime_state.mode.guests_active is False
+        assert dt_guests.native_value is None
+
+        # Direct coordinator call with past until_utc also clears guests.
+        await coord.async_set_guests(enabled=True, until_utc=int(past_dt.timestamp()))
+        assert coord.runtime_state.mode.guests_active is False
+        assert coord.runtime_state.mode.guests_until_utc is None
+        await coord.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_sww_status_prioritizes_legionella_fault_and_schedule_over_hot_skip() -> None:
+    """SWW status surfaces legionella fault_watchdog & schedule_sonoff over hot skip."""
+    now_utc = 1_770_026_400
+    hass = _FakeHass()
+    entry = _make_entry("sww_prio_entry")
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+    base_snap = _make_populated_snapshot(coord, now_utc)
+    hot_dhw_plan = replace(
+        base_snap.dhw_plan,  # type: ignore[arg-type]
+        action="skip_already_hot",
+        reason=l2.ReasonCode.DHW_SKIPPED_HOT,
+        block=None,
+    )
+    fault_leg_plan = replace(
+        base_snap.legionella_plan,  # type: ignore[arg-type]
+        action="fault_watchdog",
+        reason=l2.ReasonCode.LEGIONELLA_FAULT,
+        block=None,
+    )
+    snap_fault = replace(
+        base_snap,
+        dhw_active=False,
+        legionella_active=False,
+        dhw_plan=hot_dhw_plan,
+        legionella_plan=fault_leg_plan,
+    )
+    assert sensor._sww_status_value(snap_fault, coord) == (
+        "Storing legionella-element — geblokkeerd"
+    )
+
+    sched_leg_plan = replace(
+        base_snap.legionella_plan,  # type: ignore[arg-type]
+        action="schedule_sonoff",
+        reason=l2.ReasonCode.LEGIONELLA_PLANNED,
+    )
+    snap_sched = replace(
+        base_snap,
+        dhw_active=False,
+        legionella_active=False,
+        dhw_plan=hot_dhw_plan,
+        legionella_plan=sched_leg_plan,
+    )
+    assert sensor._sww_status_value(snap_sched, coord).startswith(
+        "Legionellacyclus gepland om "
+    )

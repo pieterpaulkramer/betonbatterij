@@ -29,6 +29,7 @@ EEPROM_WARNING_RATIO: float = 0.80
 VALVE_PREOPEN_S: float = priors.WAX_VALVE_OPEN_TIME_S
 PUMP_STOP_DRAIN_S: float = 5.0
 PUMP_STOP_DRAIN_MAX_WAIT_S: float = 10.0
+PUMP_STOP_DRAIN_RETRY_S: float = 2.0
 DEFROST_RECOVERY_S: float = 300.0
 BUFFER_HARVEST_MARGIN_C: float = 1.5
 BUFFER_HARVEST_MAX_S: float = 1800.0
@@ -140,6 +141,14 @@ def reconstruct_max_guard_mono(
         return None
     elapsed_s = max(60.0, min(86_400.0, float(utc_now - event_utc) + 60.0))
     return mono_now - elapsed_s
+
+
+def _drain_follow_up_s(elapsed_s: float) -> float:
+    """Computes follow-up delay during pump-stop drain (`2.0 s` retry >= 5 s)."""
+    if elapsed_s >= PUMP_STOP_DRAIN_S - 1e-9:
+        remaining_wait_s = max(0.0, PUMP_STOP_DRAIN_MAX_WAIT_S - elapsed_s)
+        return min(PUMP_STOP_DRAIN_RETRY_S, remaining_wait_s)
+    return max(0.5, PUMP_STOP_DRAIN_S - elapsed_s)
 
 
 def _eeprom_step_bucket(step_attr: str, desired_value: object) -> str:
@@ -255,6 +264,7 @@ class HpExecutionFSM:
         # Explicit monotonic timer anchors (seconds).
         self._cv_started_mono: float | None = None
         self._comp_stopped_mono: float | None = None
+        self._defrost_started_mono: float | None = None
         self._defrost_ended_mono: float | None = None
         self._last_z1_write_mono: float | None = None
         self._step_down_mono: float | None = None
@@ -369,6 +379,7 @@ class HpExecutionFSM:
         self._last_clock = (mono_now, utc_now)
         self._pvc_ticks = 0
         self._pre_defrost = None
+        self._defrost_started_mono = None
         self._dhw_comp_ran = False
         self._dhw_pulse_sent = False
         self._dhw_seen_tank = False
@@ -420,48 +431,14 @@ class HpExecutionFSM:
             return
 
         telemetry = live_telemetry
-        if time_utils.is_finite_float(telemetry.wp_compressor_freq_hz):
-            compressor_freq_hz = float(telemetry.wp_compressor_freq_hz)
-        else:
-            compressor_freq_hz = 0.0
+        inferred_state = self._infer_restored_state(persisted, telemetry, mono_now)
 
-        if telemetry.wp_cooling_active:
-            inferred_state = layer2_contracts.ExecutionState.COOLING_PASSTHROUGH
-        elif not telemetry.heishamon_online or telemetry.wp_heating_mode != "direct":
-            inferred_state = layer2_contracts.ExecutionState.SAFE_HOLD
-        elif telemetry.dhw.threeway_valve == "Tank":
-            inferred_state = layer2_contracts.ExecutionState.DHW_RUNNING
-            self._dhw_seen_tank = True
-            self._dhw_comp_ran = compressor_freq_hz >= 15.0
-            self._sec_harvest = bool(
-                persisted.harvest_started_utc is not None and telemetry.ec_pump_on
-            )
-        elif telemetry.wp_z1_hvac_mode == "heat" and compressor_freq_hz >= 15.0:
-            inferred_state = layer2_contracts.ExecutionState.CV_RUNNING
-            if self._cv_started_mono is None:
-                self._cv_started_mono = mono_now
-        elif (
-            persisted.fsm_state is layer2_contracts.ExecutionState.CV_RUNNING
-            and telemetry.wp_z1_hvac_mode != "heat"
-            and compressor_freq_hz < 15.0
+        if (
+            persisted.fsm_state is layer2_contracts.ExecutionState.DEFROST_HOLD
+            and not telemetry.wp_defrosting
+            and self._defrost_ended_mono is None
         ):
-            inferred_state = layer2_contracts.ExecutionState.IDLE_OFF
-            self._comp_stopped_mono = mono_now
-            self._cv_started_mono = None
-        elif (
-            persisted.fsm_state is layer2_contracts.ExecutionState.BUFFER_HARVEST
-            and telemetry.ec_pump_on is True
-        ):
-            inferred_state = layer2_contracts.ExecutionState.BUFFER_HARVEST
-            if self._harvest_started_mono is None:
-                self._harvest_started_mono = mono_now - 60.0
-        elif (
-            persisted.fsm_state is layer2_contracts.ExecutionState.MIN_OFF_COOLDOWN
-            and not self._cooldown_ok(mono_now, frost_active=False)
-        ):
-            inferred_state = layer2_contracts.ExecutionState.MIN_OFF_COOLDOWN
-        else:
-            inferred_state = layer2_contracts.ExecutionState.IDLE_OFF
+            self._defrost_ended_mono = mono_now
 
         in_defrost_recovery = (
             self._defrost_ended_mono is not None
@@ -470,6 +447,7 @@ class HpExecutionFSM:
         if telemetry.wp_defrosting or in_defrost_recovery:
             self._state = layer2_contracts.ExecutionState.DEFROST_HOLD
             self._pre_defrost = inferred_state
+            self._defrost_started_mono = mono_now
             if telemetry.wp_defrosting:
                 self._defrost_ended_mono = None
         else:
@@ -492,6 +470,66 @@ class HpExecutionFSM:
             if zone_key.manifold_node_id not in telemetry.offline_manifolds
             and telemetry.valve_open_by_zone.get(zone_key) is True
         }
+
+    def _infer_restored_state(
+        self,
+        persisted: layer2_contracts.ExecutionPersistenceState,
+        telemetry: layer2_contracts.ExecutionTelemetry,
+        mono_now: float,
+    ) -> layer2_contracts.ExecutionState:
+        """Infers non-defrost FSM state from persisted state + live telemetry."""
+        if time_utils.is_finite_float(telemetry.wp_compressor_freq_hz):
+            compressor_freq_hz = float(telemetry.wp_compressor_freq_hz)
+        else:
+            compressor_freq_hz = 0.0
+
+        if telemetry.wp_cooling_active:
+            return layer2_contracts.ExecutionState.COOLING_PASSTHROUGH
+        if not telemetry.heishamon_online or telemetry.wp_heating_mode != "direct":
+            return layer2_contracts.ExecutionState.SAFE_HOLD
+        if telemetry.dhw.threeway_valve == "Tank":
+            self._dhw_seen_tank = True
+            self._dhw_comp_ran = compressor_freq_hz >= 15.0
+            self._sec_harvest = bool(
+                persisted.harvest_started_utc is not None and telemetry.ec_pump_on
+            )
+            return layer2_contracts.ExecutionState.DHW_RUNNING
+        if telemetry.wp_z1_hvac_mode == "heat" and compressor_freq_hz >= 15.0:
+            if self._cv_started_mono is None:
+                self._cv_started_mono = mono_now
+            return layer2_contracts.ExecutionState.CV_RUNNING
+        if telemetry.wp_z1_hvac_mode == "heat" and telemetry.ec_pump_on is True:
+            if persisted.fsm_state is layer2_contracts.ExecutionState.START_KICK:
+                self._kick_started_mono = mono_now
+                return layer2_contracts.ExecutionState.START_KICK
+            if persisted.fsm_state is layer2_contracts.ExecutionState.CV_RUNNING or (
+                persisted.fsm_state is layer2_contracts.ExecutionState.DEFROST_HOLD
+                and persisted.wp_currently_running
+            ):
+                if self._cv_started_mono is None:
+                    self._cv_started_mono = mono_now
+                return layer2_contracts.ExecutionState.CV_RUNNING
+        if (
+            persisted.fsm_state is layer2_contracts.ExecutionState.CV_RUNNING
+            and telemetry.wp_z1_hvac_mode != "heat"
+            and compressor_freq_hz < 15.0
+        ):
+            self._comp_stopped_mono = mono_now
+            self._cv_started_mono = None
+            return layer2_contracts.ExecutionState.IDLE_OFF
+        if (
+            persisted.fsm_state is layer2_contracts.ExecutionState.BUFFER_HARVEST
+            and telemetry.ec_pump_on is True
+        ):
+            if self._harvest_started_mono is None:
+                self._harvest_started_mono = mono_now - 60.0
+            return layer2_contracts.ExecutionState.BUFFER_HARVEST
+        if (
+            persisted.fsm_state is layer2_contracts.ExecutionState.MIN_OFF_COOLDOWN
+            and not self._cooldown_ok(mono_now, frost_active=False)
+        ):
+            return layer2_contracts.ExecutionState.MIN_OFF_COOLDOWN
+        return layer2_contracts.ExecutionState.IDLE_OFF
 
     def export_persistence(
         self,
@@ -699,6 +737,8 @@ class HpExecutionFSM:
             surface_temp_wk_c >= max_surface_temp_c + PVC_IMMEDIATE_DELTA_C - 1e-9
             or self._pvc_ticks >= 2
         )
+        if step_ctx.pvc_overtemp_trip:
+            step_ctx.reasons[layer2_contracts.ReasonCode.PVC_FLOOR_CAP] = None
 
         step_ctx.online_zones = [
             zone_key
@@ -754,6 +794,7 @@ class HpExecutionFSM:
         if step_ctx.telemetry.wp_defrosting:
             if self._state is not layer2_contracts.ExecutionState.DEFROST_HOLD:
                 self._pre_defrost = self._state
+                self._defrost_started_mono = step_ctx.monotonic_s
             self._state = layer2_contracts.ExecutionState.DEFROST_HOLD
             self._defrost_ended_mono = None
             step_ctx.reasons[layer2_contracts.ReasonCode.DEFROST_ACTIVE] = None
@@ -769,11 +810,22 @@ class HpExecutionFSM:
             step_ctx.reasons[layer2_contracts.ReasonCode.DEFROST_ACTIVE] = None
             return True
 
+        if (
+            self._pre_defrost is layer2_contracts.ExecutionState.START_KICK
+            and self._kick_started_mono is not None
+            and self._defrost_started_mono is not None
+        ):
+            defrost_duration_s = max(
+                0.0, step_ctx.monotonic_s - self._defrost_started_mono
+            )
+            self._kick_started_mono += defrost_duration_s
+
         if self._pre_defrost is not None:
             self._state = self._pre_defrost
         else:
             self._state = layer2_contracts.ExecutionState.IDLE_OFF
         self._pre_defrost = None
+        self._defrost_started_mono = None
         return False
 
     def _step_min_off(self, step_ctx: _StepContext) -> None:
@@ -859,13 +911,17 @@ class HpExecutionFSM:
             "off",
             is_stop_or_safety=True,
         )
-        self._write_eeprom(
-            step_ctx,
-            "operating_mode",
-            normalize_operating_mode(step_ctx.telemetry.wp_operating_mode),
-            "heat_only",
-            is_stop_or_safety=True,
+        normalized_op_mode = normalize_operating_mode(
+            step_ctx.telemetry.wp_operating_mode
         )
+        if normalized_op_mode is not None:
+            self._write_eeprom(
+                step_ctx,
+                "operating_mode",
+                normalized_op_mode,
+                "heat_only",
+                is_stop_or_safety=True,
+            )
         if step_ctx.telemetry.ec_pump_on is True and step_ctx.open_online_zones:
             self._enter_pump_stop_drain(step_ctx)
         else:
@@ -1110,7 +1166,7 @@ class HpExecutionFSM:
                 self._state = layer2_contracts.ExecutionState.PUMP_STOP_DRAIN
                 self._pump_stop_mono = drain_start_mono_s
                 elapsed_drain_s = step_ctx.monotonic_s - drain_start_mono_s
-                step_ctx.follow_up_s = max(0.5, PUMP_STOP_DRAIN_S - elapsed_drain_s)
+                step_ctx.follow_up_s = _drain_follow_up_s(elapsed_drain_s)
                 self._set_outputs(step_ctx, pump=False)
             elif compressor_ran_during_dhw and not self._cooldown_ok(
                 step_ctx.monotonic_s, frost_active=False
@@ -1142,10 +1198,13 @@ class HpExecutionFSM:
             self._enter_dhw(step_ctx, allow_sec_harvest=False, preserve_harvest=True)
             return
 
-        if cv_ready and self._preopen_ready(
-            step_ctx.requested_online_zones, step_ctx.monotonic_s
+        if (
+            cv_ready
+            and self._preopen_ready(
+                step_ctx.requested_online_zones, step_ctx.monotonic_s
+            )
+            and self._enter_start_kick_or_cv(step_ctx)
         ):
-            self._enter_start_kick_or_cv(step_ctx)
             return
 
         harvest_zones = self._filter_harvest_valves(
@@ -1266,7 +1325,7 @@ class HpExecutionFSM:
             step_ctx.follow_up_s = PUMP_STOP_DRAIN_S
             self._set_outputs(step_ctx, pump=False)
 
-    def _enter_start_kick_or_cv(self, step_ctx: _StepContext) -> None:
+    def _enter_start_kick_or_cv(self, step_ctx: _StepContext) -> bool:
         if not self._write_eeprom(
             step_ctx,
             "z1_hvac_mode",
@@ -1274,7 +1333,7 @@ class HpExecutionFSM:
             "heat",
             is_stop_or_safety=step_ctx.frost_guard_active,
         ):
-            return
+            return False
 
         target_supply_c = self._resolve_goal_c(step_ctx.intent)
         if time_utils.is_finite_float(step_ctx.telemetry.wp_inlet_temp_c):
@@ -1319,6 +1378,7 @@ class HpExecutionFSM:
             bypass_min=True,
             is_safety=step_ctx.frost_guard_active,
         )
+        return True
 
     def _enter_pump_stop_drain(self, step_ctx: _StepContext) -> None:
         self._clear_transient()
@@ -1350,7 +1410,7 @@ class HpExecutionFSM:
             return True
 
         self._set_outputs(step_ctx, pump=False)
-        step_ctx.follow_up_s = max(0.5, PUMP_STOP_DRAIN_S - elapsed_s)
+        step_ctx.follow_up_s = _drain_follow_up_s(elapsed_s)
         return False
 
     def _drive_cv(self, step_ctx: _StepContext) -> None:
@@ -1508,15 +1568,32 @@ class HpExecutionFSM:
             not self._preopen_ready(desired_open, step_ctx.monotonic_s)
             and step_ctx.open_online_zones
         ):
-            if zones.ZoneKey.WK in step_ctx.open_online_zones:
+            wk_eligible = (
+                not step_ctx.pvc_overtemp_trip
+                and zones.ZoneKey.WK in step_ctx.open_online_zones
+                and self._preopen_ready((zones.ZoneKey.WK,), step_ctx.monotonic_s)
+            )
+            if wk_eligible:
                 held_open_zone = zones.ZoneKey.WK
             else:
-                held_open_zone = min(
-                    step_ctx.open_online_zones,
-                    key=lambda zone_key: self._valve_opened_mono.get(
-                        zone_key, step_ctx.monotonic_s
-                    ),
-                )
+                eligible_open = [
+                    zone_key
+                    for zone_key in step_ctx.open_online_zones
+                    if not (step_ctx.pvc_overtemp_trip and zone_key is zones.ZoneKey.WK)
+                ]
+                preopened_eligible = [
+                    zone_key
+                    for zone_key in eligible_open
+                    if self._preopen_ready((zone_key,), step_ctx.monotonic_s)
+                ]
+                fallback_pool = preopened_eligible or eligible_open
+                if fallback_pool:
+                    held_open_zone = min(
+                        fallback_pool,
+                        key=lambda zone_key: self._valve_opened_mono.get(
+                            zone_key, step_ctx.monotonic_s
+                        ),
+                    )
         desired_set = set(desired_open)
         zones_to_close = [
             zone_key
@@ -1587,6 +1664,15 @@ class HpExecutionFSM:
             and self._harvest_started_mono is not None
             and (step_ctx.monotonic_s - self._harvest_started_mono)
             >= BUFFER_HARVEST_MAX_S - 1e-9
+        ):
+            return False
+        if step_ctx.pvc_overtemp_trip and not self._preopen_ready(
+            [
+                zone_key
+                for zone_key in harvest_zones
+                if zone_key is not zones.ZoneKey.WK
+            ],
+            step_ctx.monotonic_s,
         ):
             return False
         if not (

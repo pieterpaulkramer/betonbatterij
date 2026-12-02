@@ -545,7 +545,7 @@ def step_domain_execution(
     tank_completed_now = tank_just_completed or (
         fsm.state is layer2_contracts.ExecutionState.DHW_RUNNING
         and dhw_telemetry.threeway_valve == "Room"
-        and (fsm.dhw_seen_tank or not intent.dhw_run_requested)
+        and fsm.dhw_seen_tank
     )
     sonoff_result = sonoff_guard.step_sonoff_guard(
         dhw_rt,

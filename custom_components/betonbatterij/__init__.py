@@ -97,8 +97,12 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
-    await async_register_hub_device(hass, entry)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await async_register_hub_device(hass, entry)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        await coordinator.async_shutdown()
+        raise
 
     async def _async_update_options(
         hass_instance: HomeAssistant, updated_entry: BetonBatterijConfigEntry

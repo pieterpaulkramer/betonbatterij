@@ -292,10 +292,18 @@ class RuntimeStateStore:
         return state
 
     async def async_save(self, state: RuntimePersistenceState) -> None:
-        """Immediately persist `state` atomically and cancel pending timers."""
+        """Immediately persist `state` atomically and cancel pending timers.
+
+        Clears `_dirty` before awaiting disk I/O so a concurrent `schedule_save`
+        re-marks the store dirty, and restores `_dirty` on error or cancellation.
+        """
         self._latest_state = state
         self._dirty = False
-        await self._store.async_save(to_jsonable(state.to_dict()))
+        try:
+            await self._store.async_save(to_jsonable(state.to_dict()))
+        except BaseException:
+            self._dirty = True
+            raise
 
     def _serialize_latest(self) -> dict[str, Any]:
         """Data callback invoked by `Store.async_delay_save`."""

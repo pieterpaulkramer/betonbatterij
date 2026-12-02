@@ -734,7 +734,17 @@ def plan_legionella(
         dhw_plan.block if dhw_plan.action in ("schedule_wp", "hold_active_wp") else None
     )
     dhw_reserved_slots = _block_slots(dhw_block)
-    needs_wp_preheat = base_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C
+    vacation_preheat_done = (
+        is_vacation_mode
+        and vacation_return_utc is not None
+        and dhw_rt.last_dhw_completed_utc is not None
+        and dhw_rt.last_dhw_completed_utc >= vacation_return_utc - DHW_MIN_INTERVAL_S
+    )
+    needs_wp_preheat = (
+        base_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C
+        and reference_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C
+        and not vacation_preheat_done
+    )
     if needs_wp_preheat and dhw_block is None:
         return _make_legionella_plan(
             "wait_preheat_wp",

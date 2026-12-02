@@ -245,6 +245,17 @@ def compute_wk_vacation_lead_min(ctx: ScheduleContext) -> int:
         EMERGENCY_MIN_AIR_C,
         float(zone_profile.comfort_temp_c),
     )
+    wk_live_state = ctx.live_states.get(zones.ZoneKey.WK)
+    if wk_live_state is not None and time_utils.is_finite_float(wk_live_state.t_air_c):
+        wk_air_temp_c = float(wk_live_state.t_air_c)
+    else:
+        wk_air_temp_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.away_temp_c))
+    unmodeled_fallback_min = 15 * compute_unmodeled_preheat_lead_slots(
+        wk_air_temp_c,
+        wk_comfort_target_c,
+        heat_rate_c_per_h=0.30,
+        dead_time_min=VACATION_WK_LEAD_BUFFER_MIN,
+    )
     if ctx.twin is not None and ctx.exog_wk:
         preheat_supply_temp_c = min(
             float(ctx.options.t_sup_max_c),
@@ -272,20 +283,10 @@ def compute_wk_vacation_lead_min(ctx: ScheduleContext) -> int:
         horizon_lead_min = len(ctx.exog_wk) * 15
         return min(
             VACATION_WK_LEAD_MAX_MIN,
-            max(horizon_lead_min, buffered_lead_min),
+            max(horizon_lead_min, buffered_lead_min, unmodeled_fallback_min),
         )
 
-    wk_live_state = ctx.live_states.get(zones.ZoneKey.WK)
-    if wk_live_state is not None and time_utils.is_finite_float(wk_live_state.t_air_c):
-        wk_air_temp_c = float(wk_live_state.t_air_c)
-    else:
-        wk_air_temp_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.away_temp_c))
-    return 15 * compute_unmodeled_preheat_lead_slots(
-        wk_air_temp_c,
-        wk_comfort_target_c,
-        heat_rate_c_per_h=0.30,
-        dead_time_min=VACATION_WK_LEAD_BUFFER_MIN,
-    )
+    return unmodeled_fallback_min
 
 
 def compute_vacation_lead_times_min(
@@ -515,7 +516,7 @@ def _resolve_inactive_schedule_demand(
             if (
                 0 < seconds_until_active <= lead_time_min * 60
                 and current_air_temp_c is not None
-                and current_air_temp_c < day_comfort_c - PREHEAT_URGENT_MARGIN_C
+                and current_air_temp_c < day_comfort_c + PREHEAT_URGENT_MARGIN_C
             ):
                 is_preheat_urgent = True
 

@@ -1047,6 +1047,341 @@ def test_fsm_p0_1_rollback_failed_steps_dhw_start_and_heat_ac() -> None:
     assert p_up2.eeprom_writes_24h == eeprom_before + 1
 
 
+def test_fsm_h3_buffer_harvest_eeprom_cap_keeps_failsafes_active() -> None:
+    """Fix H3: EEPROM cap blocking CV start in BUFFER_HARVEST still runs failsafes."""
+    opts = l2.UserPlannerOptions(eeprom_daily_cap=40, min_off_s=60)
+    full_log = tuple(BASE_UTC - 100 - i for i in range(40))
+    it_cv = _intent(ts_utc=BASE_UTC, cv_run=True, open_zones=(_ZK.WK,))
+
+    # 1. 30-min max harvest duration still exits to PUMP_STOP_DRAIN under 40/40 cap.
+    fsm_max = fsm_mod.HpExecutionFSM(opts)
+    fsm_max.restore_from_persistence(
+        l2.ExecutionPersistenceState(
+            fsm_state=_ES.BUFFER_HARVEST,
+            harvest_started_utc=BASE_UTC - 1740,
+            eeprom_write_timestamps_24h=full_log,
+        ),
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(pump=True, open_valves=(_ZK.WK,), buf_top_raw=32.0),
+    )
+    p_max = fsm_max.step(
+        it_cv,
+        _tel(z1_mode="off", pump=True, open_valves=(_ZK.WK,), buf_top_raw=32.0),
+        BASE_UTC + 1,
+        1001.0,
+    )
+    assert p_max.wp_z1_mode_cmd is None
+    assert p_max.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_max.ec_pump_cmd is False
+
+    # 2. T_buf <= T_floor + 1.5 °C (60 s debounce) exits under 40/40 cap.
+    fsm_low = fsm_mod.HpExecutionFSM(opts)
+    fsm_low.restore_from_persistence(
+        l2.ExecutionPersistenceState(
+            fsm_state=_ES.BUFFER_HARVEST,
+            harvest_started_utc=BASE_UTC - 60,
+            eeprom_write_timestamps_24h=full_log,
+        ),
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(pump=True, open_valves=(_ZK.WK,), buf_top_raw=30.0),
+    )
+    tel_low = _tel(
+        z1_mode="off",
+        pump=True,
+        open_valves=(_ZK.WK,),
+        buf_top_raw=24.0,
+        t_floor_wk=23.0,
+    )
+    assert (
+        fsm_low.step(it_cv, tel_low, BASE_UTC + 1, 1001.0).fsm_state
+        is _ES.BUFFER_HARVEST
+    )
+    p_low = fsm_low.step(it_cv, tel_low, BASE_UTC + 61, 1061.0)
+    assert p_low.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_low.ec_pump_cmd is False
+
+    # 3. Missing buffer top sensor (None) exits immediately under 40/40 cap.
+    fsm_none = fsm_mod.HpExecutionFSM(opts)
+    fsm_none.restore_from_persistence(
+        l2.ExecutionPersistenceState(
+            fsm_state=_ES.BUFFER_HARVEST,
+            harvest_started_utc=BASE_UTC - 60,
+            eeprom_write_timestamps_24h=full_log,
+        ),
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(pump=True, open_valves=(_ZK.WK,), buf_top_raw=30.0),
+    )
+    p_none = fsm_none.step(
+        it_cv,
+        _tel(z1_mode="off", pump=True, open_valves=(_ZK.WK,), buf_top_raw=None),
+        BASE_UTC + 1,
+        1001.0,
+    )
+    assert p_none.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_none.ec_pump_cmd is False
+
+
+def test_fsm_h4_pvc_trip_valve_safety_and_reason_code() -> None:
+    """Fix H4: PVC trip skips WK hold, drains if no preopened non-WK, logs reason."""
+    opts = l2.UserPlannerOptions(min_run_s=60)
+
+    # 1. WK pre-opened + SLAAPKAMER newly opened (<228 s) -> PVC trip drains directly!
+    fsm_dr = fsm_mod.HpExecutionFSM(opts)
+    t_cv, u_cv = _boot_cv(fsm_dr, open_zones=(_ZK.WK,))
+    # Open SLAAPKAMER at t_cv + 60 (only 60 s elapsed by t_cv + 120 -> not pre-opened).
+    fsm_dr.step(
+        _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
+        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
+        u_cv + 60,
+        t_cv + 60.0,
+    )
+    p_pvc_dr = fsm_dr.step(
+        _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
+        _tel(
+            z1_mode="heat",
+            f_comp=25.0,
+            pump=True,
+            open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
+            t_surface_wk=27.2,
+            buf_top_raw=32.0,
+        ),
+        u_cv + 120,
+        t_cv + 120.0,
+    )
+    assert p_pvc_dr.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_pvc_dr.ec_pump_cmd is False
+    assert p_pvc_dr.wp_z1_mode_cmd == "off"
+    assert _RC.PVC_FLOOR_CAP in p_pvc_dr.reasons
+
+    # 2. Both WK & SLAAPKAMER pre-opened -> PVC harvests into SLAAPKAMER, closes WK.
+    fsm_hv = fsm_mod.HpExecutionFSM(opts)
+    t_hv, u_hv = _boot_cv(fsm_hv, open_zones=(_ZK.WK, _ZK.SLAAPKAMER))
+    p_pvc_hv = fsm_hv.step(
+        _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
+        _tel(
+            z1_mode="heat",
+            f_comp=25.0,
+            pump=True,
+            open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
+            t_surface_wk=27.2,
+            buf_top_raw=32.0,
+        ),
+        u_hv + 60,
+        t_hv + 60.0,
+    )
+    assert p_pvc_hv.fsm_state is _ES.BUFFER_HARVEST
+    assert p_pvc_hv.valve_cmds.get(_ZK.WK) is False
+    assert _ZK.SLAAPKAMER not in p_pvc_hv.valve_cmds
+    assert _RC.PVC_FLOOR_CAP in p_pvc_hv.reasons
+
+    # 3. WK not pre-opened while SLAAPKAMER is -> holds SLAAPKAMER, closes WK!
+    fsm_keep = fsm_mod.HpExecutionFSM(opts)
+    t_k, u_k = _boot_cv(fsm_keep, open_zones=(_ZK.SLAAPKAMER,))
+    fsm_keep.step(
+        _intent(cv_run=True, open_zones=(_ZK.SLAAPKAMER, _ZK.WK)),
+        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.SLAAPKAMER,)),
+        u_k + 60,
+        t_k + 60.0,
+    )
+    p_sw = fsm_keep.step(
+        _intent(cv_run=True, open_zones=(_ZK.BADKAMER,)),
+        _tel(
+            z1_mode="heat",
+            f_comp=25.0,
+            pump=True,
+            open_valves=(_ZK.SLAAPKAMER, _ZK.WK),
+        ),
+        u_k + 120,
+        t_k + 120.0,
+    )
+    assert p_sw.valve_cmds.get(_ZK.BADKAMER) is True
+    assert p_sw.valve_cmds.get(_ZK.WK) is False
+    assert _ZK.SLAAPKAMER not in p_sw.valve_cmds
+
+
+def test_pipeline_h5_dhw_exit_without_seen_tank_no_false_completion() -> None:
+    """Fix H5: Exiting DHW_RUNNING without Tank must not stamp completion."""
+    opts = l2.UserPlannerOptions()
+    fsm = fsm_mod.HpExecutionFSM(opts)
+    mhi = mhi_mod.MhiAcGuard()
+    dhw_rt = l2.DhwRuntimeState()
+
+    r0 = pipe.step_domain_execution(
+        fsm,
+        mhi,
+        dhw_rt,
+        _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True),
+        _tel(ts_utc=BASE_UTC, wp_threeway_valve="Room", op_mode="Heat only"),
+        opts,
+        BASE_UTC,
+        0.0,
+    )
+    assert r0.step_plan.fsm_state is _ES.DHW_RUNNING
+    assert fsm.dhw_seen_tank is False
+
+    # Request withdrawn before 3-way valve ever moved to "Tank".
+    r1 = pipe.step_domain_execution(
+        fsm,
+        mhi,
+        r0.dhw_runtime,
+        _intent(ts_utc=BASE_UTC + 60, dhw_run=False),
+        _tel(ts_utc=BASE_UTC + 60, wp_threeway_valve="Room", op_mode="Heat+DHW"),
+        opts,
+        BASE_UTC + 60,
+        60.0,
+    )
+    assert r1.step_plan.fsm_state is _ES.IDLE_OFF
+    assert r1.dhw_runtime.last_dhw_completed_utc is None
+
+
+def test_fsm_h7_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> None:
+    """Fix H7: Mid-defrost restart hold, heat+pump CV/SK restore, SK defrost shift."""
+    # 1. Restart mid-defrost (defrost_ended_utc=None, defrost=False) keeps 300 s hold.
+    fsm_def = fsm_mod.HpExecutionFSM()
+    fsm_def.restore_from_persistence(
+        l2.ExecutionPersistenceState(
+            fsm_state=_ES.DEFROST_HOLD,
+            wp_currently_running=True,
+            run_started_utc=BASE_UTC - 600,
+            defrost_ended_utc=None,
+        ),
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(
+            defrost=False,
+            z1_mode="heat",
+            f_comp=0.0,
+            pump=True,
+            open_valves=(_ZK.WK,),
+        ),
+    )
+    assert fsm_def.state is _ES.DEFROST_HOLD
+    it_cv = _intent(cv_run=True, open_zones=(_ZK.WK,))
+    tel_post = _tel(
+        defrost=False, z1_mode="heat", f_comp=20.0, pump=True, open_valves=(_ZK.WK,)
+    )
+    assert (
+        fsm_def.step(it_cv, tel_post, BASE_UTC + 299, 1299.0).fsm_state
+        is _ES.DEFROST_HOLD
+    )
+    assert (
+        fsm_def.step(it_cv, tel_post, BASE_UTC + 300, 1300.0).fsm_state
+        is _ES.CV_RUNNING
+    )
+
+    # 2. START_KICK / CV_RUNNING with z1_mode="heat" & pump=True & f_comp<15 restores!
+    for persisted_state in (_ES.START_KICK, _ES.CV_RUNNING):
+        fsm_re = fsm_mod.HpExecutionFSM()
+        fsm_re.restore_from_persistence(
+            l2.ExecutionPersistenceState(
+                fsm_state=persisted_state,
+                wp_currently_running=True,
+                run_started_utc=BASE_UTC - 120,
+            ),
+            BASE_UTC,
+            1000.0,
+            live_telemetry=_tel(
+                z1_mode="heat", f_comp=0.0, pump=True, open_valves=(_ZK.WK,)
+            ),
+        )
+        assert fsm_re.state is persisted_state
+        p_next = fsm_re.step(
+            it_cv,
+            _tel(z1_mode="heat", f_comp=0.0, pump=True, open_valves=(_ZK.WK,)),
+            BASE_UTC + 60,
+            1060.0,
+        )
+        assert p_next.fsm_state is persisted_state
+        assert p_next.wp_z1_mode_cmd is None
+        assert p_next.ec_pump_cmd is None
+
+    # 3. Defrost during START_KICK shifts kick_started_mono forward by defrost duration.
+    fsm_sk = fsm_mod.HpExecutionFSM()
+    it26 = _intent(cv_run=True, t_sup_c=26, open_zones=(_ZK.WK,))
+    fsm_sk.step(it26, _tel(z1_target=26), BASE_UTC, 0.0)
+    p_sk0 = fsm_sk.step(
+        it26,
+        _tel(z1_mode="off", z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
+        BASE_UTC + 228,
+        228.0,
+    )
+    assert p_sk0.fsm_state is _ES.START_KICK
+    # Defrost from t=628 to t=928, recovery until t=1228 (total 600 s in DEFROST_HOLD).
+    tel_sk_def = _tel(
+        z1_mode="heat",
+        z1_target=30,
+        t_in_c=26.5,
+        f_comp=0.0,
+        pump=True,
+        open_valves=(_ZK.WK,),
+        defrost=True,
+    )
+    assert (
+        fsm_sk.step(it26, tel_sk_def, BASE_UTC + 628, 628.0).fsm_state
+        is _ES.DEFROST_HOLD
+    )
+    tel_sk_rec = replace(tel_sk_def, wp_defrosting=False, t_buf_top_raw_c=23.0)
+    assert (
+        fsm_sk.step(it26, tel_sk_rec, BASE_UTC + 928, 928.0).fsm_state
+        is _ES.DEFROST_HOLD
+    )
+    # At t=1228 (1000 s raw wall elapsed, 400 s non-defrost): back in START_KICK!
+    assert (
+        fsm_sk.step(it26, tel_sk_rec, BASE_UTC + 1228, 1228.0).fsm_state
+        is _ES.START_KICK
+    )
+    # Still START_KICK at t=1727 (899 s non-defrost), times out at t=1728 (900 s)!
+    assert (
+        fsm_sk.step(it26, tel_sk_rec, BASE_UTC + 1727, 1727.0).fsm_state
+        is _ES.START_KICK
+    )
+    assert (
+        fsm_sk.step(it26, tel_sk_rec, BASE_UTC + 1728, 1728.0).fsm_state
+        is _ES.PUMP_STOP_DRAIN
+    )
+
+
+def test_fsm_m_idle_off_none_op_mode_and_drain_2s_retry() -> None:
+    """Fix M: IDLE_OFF skips heat_only write on op_mode=None; drain retries at 2.0 s."""
+    fsm = fsm_mod.HpExecutionFSM()
+    p_none = fsm.step(
+        _intent(),
+        _tel(z1_mode="off", op_mode=None),
+        BASE_UTC,
+        0.0,
+    )
+    assert p_none.fsm_state is _ES.IDLE_OFF
+    assert p_none.wp_operating_mode_cmd is None
+    assert p_none.eeprom_writes_24h == 0
+
+    # PUMP_STOP_DRAIN retry delay: 2.0 s once elapsed >= 5.0 s, capped at 10.0 s.
+    fsm_dr = fsm_mod.HpExecutionFSM()
+    fsm_dr.restore_from_persistence(
+        l2.ExecutionPersistenceState(fsm_state=_ES.PUMP_STOP_DRAIN),
+        BASE_UTC,
+        100.0,
+    )
+    tel_pump_on = _tel(pump=True, open_valves=(_ZK.WK,))
+    p_5 = fsm_dr.step(_intent(), tel_pump_on, BASE_UTC + 5, 105.0)
+    assert p_5.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_5.follow_up_delay_s == pytest.approx(2.0)
+
+    p_7 = fsm_dr.step(_intent(), tel_pump_on, BASE_UTC + 7, 107.0)
+    assert p_7.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_7.follow_up_delay_s == pytest.approx(2.0)
+
+    p_9 = fsm_dr.step(_intent(), tel_pump_on, BASE_UTC + 9, 109.0)
+    assert p_9.fsm_state is _ES.PUMP_STOP_DRAIN
+    assert p_9.follow_up_delay_s == pytest.approx(1.0)
+
+    p_10 = fsm_dr.step(_intent(), tel_pump_on, BASE_UTC + 10, 110.0)
+    assert p_10.fsm_state is _ES.IDLE_OFF
+    assert p_10.valve_cmds.get(_ZK.WK) is False
+
+
 # ============================================================================
 # 2. MhiAcGuard — P0-1, P1-6a, P1-6b, C1 Reacquire
 # ============================================================================

@@ -294,6 +294,7 @@ async def async_refresh_14d_eval(coordinator: Any, *, flush: bool = False) -> No
                 )
             else:
                 calibration_context = None
+            param_epoch = int(getattr(coordinator.engine, "param_epoch", 0))
             if columns is None:
                 _bump_and_notify(coordinator)
         if columns is None:
@@ -306,7 +307,11 @@ async def async_refresh_14d_eval(coordinator: Any, *, flush: bool = False) -> No
             if coordinator._is_shut_down:
                 return
             if report_wk is not None and report_kt is not None:
-                coordinator.engine.apply_14d_evaluation_reports(report_wk, report_kt)
+                coordinator.engine.apply_14d_evaluation_reports(
+                    report_wk,
+                    report_kt,
+                    expected_param_epoch=param_epoch,
+                )
             _bump_and_notify(coordinator)
         if flush:
             await _flush_if_alive(coordinator)
@@ -450,6 +455,7 @@ async def _async_param_mutation(
                 )
             else:
                 calibration_context = None
+            param_epoch = int(getattr(coordinator.engine, "param_epoch", 0))
 
         if supports_pure_eval and columns.get("ts_utc"):
             report_wk, report_kt = await _eval_reports(
@@ -474,7 +480,11 @@ async def _async_param_mutation(
             if coordinator._is_shut_down:
                 return False
             if report_wk is not None and report_kt is not None:
-                coordinator.engine.apply_14d_evaluation_reports(report_wk, report_kt)
+                coordinator.engine.apply_14d_evaluation_reports(
+                    report_wk,
+                    report_kt,
+                    expected_param_epoch=param_epoch,
+                )
             _bump_and_notify(coordinator, replan=True)
 
         await _flush_if_alive(coordinator)

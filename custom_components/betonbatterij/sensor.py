@@ -484,7 +484,7 @@ class BetonBatterijZoneFitSensor(
         else:
             attributes["ringbuffer_rows"] = self.coordinator.ringbuffer.row_count
 
-        self._attr_extra_state_attributes = attributes
+        self._attr_extra_state_attributes = time_utils.to_jsonable(attributes)
         self._attr_native_value = _round_finite(rmse, 2)
         self.async_write_ha_state()
 
@@ -618,33 +618,31 @@ class BetonBatterijCopFitSensor(
         self._last_published_cop = live_cop
         self._last_write_mono = now_mono
         self._attr_native_value = live_cop
-        self._attr_extra_state_attributes = {
-            "eta_carnot_cv": round(
-                float(cached_params.get("eta_carnot_cv", default_params.eta_carnot_cv)),
-                4,
-            ),
-            "beta_defrost": round(
-                float(cached_params.get("beta_defrost", default_params.beta_defrost)),
-                4,
-            ),
-            "eta_carnot_dhw": round(
-                float(
-                    cached_params.get("eta_carnot_dhw", default_params.eta_carnot_dhw)
+        self._attr_extra_state_attributes = time_utils.to_jsonable(
+            {
+                "eta_carnot_cv": _round_finite(
+                    cached_params.get("eta_carnot_cv", default_params.eta_carnot_cv),
+                    4,
                 ),
-                4,
-            ),
-            "delta_p_wp_bias_w": round(
-                float(
+                "beta_defrost": _round_finite(
+                    cached_params.get("beta_defrost", default_params.beta_defrost),
+                    4,
+                ),
+                "eta_carnot_dhw": _round_finite(
+                    cached_params.get("eta_carnot_dhw", default_params.eta_carnot_dhw),
+                    4,
+                ),
+                "delta_p_wp_bias_w": _round_finite(
                     cached_params.get(
                         "delta_p_wp_bias_w", default_params.delta_p_wp_bias_w
-                    )
+                    ),
+                    1,
                 ),
-                1,
-            ),
-            "live_expected_cop": live_cop,
-            "cop_diagnostics": self._cached_cop_diag,
-            "buffer_offsets": self._cached_buf_offsets,
-        }
+                "live_expected_cop": _round_finite(live_cop, 2),
+                "cop_diagnostics": self._cached_cop_diag,
+                "buffer_offsets": self._cached_buf_offsets,
+            }
+        )
         self.async_write_ha_state()
 
 
@@ -941,6 +939,14 @@ def _sww_status_value(
     dhw_plan = snapshot.dhw_plan
     legionella_plan = snapshot.legionella_plan
 
+    is_legionella_fault = (
+        snapshot.step_plan is not None and snapshot.step_plan.legionella_watchdog_fault
+    ) or (legionella_plan is not None and legionella_plan.action == "fault_watchdog")
+    if is_legionella_fault:
+        return status_formatting.reason_to_nl(
+            layer2_contracts.ReasonCode.LEGIONELLA_FAULT
+        )
+
     is_dhw_heating = snapshot.dhw_active or (
         dhw_plan is not None and dhw_plan.action == "hold_active_wp"
     )
@@ -967,6 +973,16 @@ def _sww_status_value(
                 f"Gepland om {local_start_dt:%H:%M} ({dhw_plan.target_temp_c:.0f} °C)"
             )
         return "Warmtapwater gepland"
+
+    if legionella_plan is not None and legionella_plan.action == "schedule_sonoff":
+        if legionella_plan.block is not None:
+            local_leg_dt = time_utils.utc_to_local_dt(
+                legionella_plan.block.start_utc, coordinator.tz_name
+            )
+            return f"Legionellacyclus gepland om {local_leg_dt:%H:%M}"
+        return status_formatting.reason_to_nl(
+            layer2_contracts.ReasonCode.LEGIONELLA_PLANNED
+        )
 
     idle_status_labels = {
         "skip_already_hot": "Boiler op temperatuur",

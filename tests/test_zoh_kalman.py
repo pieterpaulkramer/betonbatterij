@@ -12,10 +12,17 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import decimal
+import math
 
 import pytest
 
-from custom_components.betonbatterij.domain import contracts, zoh_kalman
+from custom_components.betonbatterij import const
+from custom_components.betonbatterij.domain import (
+    contracts,
+    engine,
+    preprocessing,
+    zoh_kalman,
+)
 from custom_components.betonbatterij.domain import priors as domain_priors
 
 
@@ -676,3 +683,149 @@ class TestResolutionTobitAndKalmanGuards:
         info = zoh_kalman.discretize_qd_basis_cached.cache_info()
         assert info.misses == 1
         assert info.hits == 49
+
+
+class TestEngineColdStartAndPreprocessingGuards:
+    """Verifies K4 cold-start no-double-step, K5 dt guards, and H14 None rooms."""
+
+    def test_k4_cold_start_and_outage_do_not_double_step(self) -> None:
+        eng = engine.DigitalTwinEngine()
+        ts0 = _utc_ts(2026, 1, 20, 8, 0)
+        row_heat: dict[str, float | int] = {
+            "ts_utc": ts0,
+            "t_out_dak_c": 2.0,
+            "v_wind_ms": 2.0,
+            "t_air_wk_c": 19.5,
+            "t_air_kantoor_c": 18.8,
+            "u_pump_sec": 1.0,
+            "u_eff_bg": 1.0,
+            "u_eff_kantoor": 1.0,
+            "v_prim_l_min": 14.0,
+            "p_prim_th_w": 3600.0,
+            "f_comp_hz": 22.0,
+            "t_buf_top_start_c": 35.0,
+            "t_buf_top_end_c": 35.0,
+            "t_buf_bot_start_c": 30.0,
+            "t_buf_bot_end_c": 30.0,
+        }
+
+        hyd_dts: list[float] = []
+        orig_hyd_step = eng.hydraulics.step
+
+        def _spy_hyd_step(*args: object, **kwargs: object) -> object:
+            dt_arg = kwargs.get("dt_s", args[0] if args else None)
+            assert isinstance(dt_arg, (int, float))
+            hyd_dts.append(float(dt_arg))
+            return orig_hyd_step(*args, **kwargs)  # type: ignore[arg-type]
+
+        eng.hydraulics.step = _spy_hyd_step  # type: ignore[method-assign]
+
+        # Expected exact cold_start equilibrium for wk
+        ref_est = zoh_kalman.ZoneKalmanEstimator("wk", domain_priors.DAY1_PRIORS_WK)
+        ref_est.cold_start(
+            t_air_c=19.5,
+            exog=contracts.ExogenousStepInput(
+                t_out_c=2.0,
+                v_wind_ms=2.0,
+                i_sol_wm2=0.0,
+                t_down_c=domain_priors.T_GROUND_MEAN_C,
+                q_int_known_w=domain_priors.BASELOAD_WK_W,
+                t_up_c=18.0,
+            ),
+            q_fh_w=0.0,
+            q_ac_w=0.0,
+            u_pump=1.0,
+            t_buf_top_c=35.0 + eng.buffer_offsets.buf_top_offset_c,
+        )
+
+        # First tick with a large dt_s must cold-start without double-stepping
+        res0 = eng.process_5m_window(row_heat, dt_s=10800.0)
+        assert hyd_dts[-1] == pytest.approx(float(const.DT_STEP_S))
+        assert res0["t_floor_wk_c"] == pytest.approx(ref_est.state.t_floor_c, abs=1e-9)
+        assert res0["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
+        assert len(eng.hindcast_wk.queue) == 1
+        assert int(eng.hindcast_wk.queue[0][0]) == 0
+
+        # Normal 5m step advances estimator and hindcast
+        row_next = dict(row_heat, ts_utc=ts0 + 300)
+        eng.process_5m_window(row_next, dt_s=300.0)
+        assert hyd_dts[-1] == pytest.approx(300.0)
+        assert len(eng.hindcast_wk.queue) == 2
+
+        # >3h outage clears hindcast, cold-starts cleanly, and avoids 3h phantom step
+        row_outage = dict(row_heat, ts_utc=ts0 + 300 + 14400)
+        res_out = eng.process_5m_window(row_outage, dt_s=14400.0)
+        assert hyd_dts[-1] == pytest.approx(float(const.DT_STEP_S))
+        assert res_out["t_floor_wk_c"] == pytest.approx(
+            ref_est.state.t_floor_c, abs=1e-9
+        )
+        assert res_out["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
+        assert len(eng.hindcast_wk.queue) == 1
+
+    def test_k5_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
+        ts0 = _utc_ts(2026, 1, 20, 0, 0)
+        ts_list = [ts0, ts0 + 300, ts0 + 300 + 90000, ts0 + 300 + 90000, ts0 + 90000]
+        clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
+        cols: dict[str, list[float | int]] = {
+            "ts_utc": ts_list,
+            "flags": [clean_flag] * len(ts_list),
+            "t_air_wk_c": [19.5] * len(ts_list),
+            "t_air_kantoor_c": [19.0] * len(ts_list),
+            "t_out_dak_c": [3.0] * len(ts_list),
+        }
+        hist = preprocessing.preprocess_history_columns(cols)
+        assert hist.dt_s[1] == pytest.approx(300.0)
+        # >24h outage preserves dt > MAX_RESTART_BRIDGE_GAP_S (no shrink to 300s)
+        assert hist.dt_s[2] > const.MAX_RESTART_BRIDGE_GAP_S
+        assert hist.dt_s[2] == pytest.approx(const.MAX_RESTART_BRIDGE_GAP_S + 1.0)
+        # Duplicate (diff == 0) and backward (diff < 0) timestamps set FLAG_GAP_BRIDGED
+        assert hist.dt_s[3] == pytest.approx(float(const.DT_STEP_S))
+        assert (hist.flags[3] & const.FLAG_GAP_BRIDGED) != 0
+        assert hist.dt_s[4] == pytest.approx(float(const.DT_STEP_S))
+        assert (hist.flags[4] & const.FLAG_GAP_BRIDGED) != 0
+
+        # Stuck PIR sanitizer accumulates >24h gap instead of shrinking to 300s
+        pir_san = preprocessing.sanitize_stuck_pir_occupancy(
+            [1.0, 1.0], [ts0, ts0 + 90000]
+        )
+        assert pir_san == [0.0, 0.0]
+
+    def test_h14_optional_room_temps_none_preserves_interfloor_hold_and_peer_fallback(
+        self,
+    ) -> None:
+        ts0 = _utc_ts(2026, 1, 20, 6, 0)
+        parsed = preprocessing.parse_raw_step(
+            {
+                "ts_utc": ts0,
+                "t_air_wk_c": 20.0,
+                "t_air_kantoor_c": 19.0,
+                "t_air_slaapkamer_c": math.nan,
+            }
+        )
+        assert parsed.room_temps["slaapkamer"] is None
+        assert parsed.room_temps["badkamer"] is None
+        assert parsed.room_temps["kamer_1e_zuid"] is None
+        assert parsed.room_temps["kamer_1e_midden"] is None
+        assert parsed.room_temps["werkkamer_1e"] is None
+
+        # Step 0: all 1st-floor sensors valid (slaapkamer=22.0, badkamer=21.0,
+        # south rooms=20.0). Step 1 (+1h): slaapkamer NaN -> 12h soft-hold.
+        # Step 2 (+14h): hold expired -> North peer fallback uses badkamer=21.0.
+        cols: dict[str, list[float | int]] = {
+            "ts_utc": [ts0, ts0 + 3600, ts0 + 14 * 3600],
+            "t_air_wk_c": [20.0, 20.0, 20.0],
+            "t_air_kantoor_c": [19.0, 19.0, 19.0],
+            "t_out_dak_c": [4.0, 4.0, 4.0],
+            "t_air_slaapkamer_c": [22.0, math.nan, math.nan],
+            "t_air_badkamer_c": [21.0, 21.0, 21.0],
+            "t_air_kamer_1e_zuid_c": [20.0, 20.0, 20.0],
+            "t_air_werkkamer_1e_c": [20.0, 20.0, 20.0],
+            "t_air_kamer_1e_midden_c": [20.0, 20.0, 20.0],
+        }
+        hist = preprocessing.preprocess_history_columns(cols)
+        # (2*22 + 20 + 20) / 4 = 21.0
+        assert hist.t_up_wk_c[0] == pytest.approx(21.0)
+        # Within 12h: soft hold preserves slaapkamer=22.0 -> t_up_wk_c == 21.0
+        assert hist.t_up_wk_c[1] == pytest.approx(21.0)
+        # After 12h: North peer fallback uses badkamer=21.0 -> (2*21 + 20 + 20)/4 = 20.5
+        assert hist.t_up_wk_c[2] == pytest.approx(20.5)

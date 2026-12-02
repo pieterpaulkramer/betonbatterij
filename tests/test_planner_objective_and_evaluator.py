@@ -1260,3 +1260,96 @@ def test_rippled_night_trough_pairs_distinct_valleys_and_dodges_morning_peak() -
     assert peak_active <= 4, (
         f"Expected morning peak dodge, got {peak_active}/16 active slots"
     )
+
+
+def test_h8_basis_flat_cop_ref_cost_preserves_live_cop_telemetry() -> None:
+    """H8: Basis/fallback/away use flat `COP_REF_CV` cost while keeping live COP."""
+    t0 = _utc_epoch(2026, 2, 7, 0, 0)
+    eng = _make_engine(t_air_c=18.6, t_floor_c=20.8)
+    n = 32
+    # Strong outdoor weather contrast: cold foggy start vs mild dry finish.
+    t_out = [-3.0] * 16 + [12.0] * 16
+    rh = [96.0] * 16 + [60.0] * 16
+    expected_flat_ct = planner_objective.effective_heat_price_ct_kwh(
+        planner_objective.BASIS_REF_PRICE_EUR_KWH,
+        planner_objective.COP_REF_CV,
+    )
+    expected_flat_lambda = planner_objective.compute_lambda_term_ct_kwh_th(
+        [planner_objective.BASIS_REF_PRICE_EUR_KWH],
+        [planner_objective.COP_REF_CV],
+    )
+
+    for mode in (
+        _make_mode(l2.SystemMode.BASIS),
+        _make_mode(
+            l2.SystemMode.BASIS, configured=l2.SystemMode.SLIM, fallback_basis=True
+        ),
+        _make_mode(l2.SystemMode.AFWEZIG),
+    ):
+        req = _make_request(
+            eng, t0_utc=t0, n_slots=n, epex=0.10, t_out=t_out, rh=rh, mode=mode
+        )
+        ctx = block_evaluator.compile_plan_context(eng, req)
+        assert ctx.lambda_term == pytest.approx(expected_flat_lambda, abs=1e-12)
+        for slot_costs in ctx.c_th_eff:
+            assert all(
+                c == pytest.approx(expected_flat_ct, abs=1e-12) for c in slot_costs
+            )
+        # Live COP grid still reflects weather contrast for display telemetry.
+        assert ctx.cop_live_28[0] < ctx.cop_live_28[-1] - 0.5
+        plan = block_evaluator.BlockEvaluator().plan(eng, req, precompiled=ctx)
+        assert plan.slots[0].predicted_cop_cv < plan.slots[-1].predicted_cop_cv - 0.5
+
+    # Slim mode continues using slot-varying live COP thermal costs.
+    req_slim = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=n,
+        epex=0.10,
+        t_out=t_out,
+        rh=rh,
+        mode=_make_mode(l2.SystemMode.SLIM),
+    )
+    ctx_slim = block_evaluator.compile_plan_context(eng, req_slim)
+    assert ctx_slim.c_th_eff[0][0] > ctx_slim.c_th_eff[-1][0]
+
+
+def test_first_law_buffer_temp_tracks_lower_supply_without_phantom_harvest() -> None:
+    """First-Law: active `T_sup <= T_buf` sets `next_t_buf = T_sup`."""
+    t0 = _utc_epoch(2026, 2, 8, 0, 0)
+    eng = _make_engine(t_air_c=18.5, t_floor_c=20.0)
+    # Warm buffer (34 °C) with WP forced to run at 28 °C (well under 9 kW cap).
+    opts_28 = l2.UserPlannerOptions(t_sup_min_c=28, t_sup_max_c=28)
+    req = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=16,
+        epex=[0.01] * 8 + [0.30] * 8,
+        t_out=2.0,
+        options=opts_28,
+        t_buf_top_cal_c=34.0,
+    )
+    plan = block_evaluator.BlockEvaluator().plan(eng, req)
+    assert len(plan.blocks) >= 1
+    first_blk = plan.blocks[0]
+    for k in range(first_blk.start_slot, first_blk.end_slot):
+        assert plan.slots[k].wp_active is True
+        assert plan.slots[k].t_sup_c == 28
+        # Buffer must track supply temp (28 °C), NEVER stay pinned at 34 °C!
+        assert plan.slots[k].predicted_t_buf_c == pytest.approx(28.0, abs=1e-9)
+
+    # Post-run harvest energy cannot exceed buffer energy stored at 28 °C.
+    k_map = eng.effective_k_hx_by_group_w_k()
+    one_fg = (k_map["wk"] + k_map["gang"]) / k_map["wk"]
+    end_slot = first_blk.end_slot
+    if end_slot < len(plan.slots):
+        last_active = plan.slots[end_slot - 1]
+        max_28c_wh = block_evaluator.C_BUF_WH_K * max(
+            0.0, 28.0 - (last_active.predicted_t_floor_c + 1.5)
+        )
+        harvested_wh = sum(
+            one_fg * plan.slots[k].q_fh_wk_w * 0.25
+            for k in range(end_slot, min(end_slot + 2, len(plan.slots)))
+            if plan.slots[k].buffer_harvest_active
+        )
+        assert harvested_wh <= max_28c_wh + 1e-6

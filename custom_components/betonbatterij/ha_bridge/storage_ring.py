@@ -459,9 +459,9 @@ class HARingBufferStore:
     async def async_save_dirty(self) -> int:
         """Persist only modified weekly chunk slots to disk.
 
-        Discards each slot from `dirty_slots` before suspending on `async_save`
-        (restoring it on failure) so concurrent writes arriving during the I/O
-        await remain marked dirty for the next flush.
+        Discards each slot before awaiting disk I/O so concurrent appends
+        during the await re-mark the slot dirty, while restoring the dirty flag
+        on failure or cancellation so failed writes are retried on next flush.
         """
         slots_to_save = sorted(self.ringbuffer.dirty_slots)
         saved_count = 0
@@ -470,7 +470,7 @@ class HARingBufferStore:
             self.ringbuffer.dirty_slots.discard(slot)
             try:
                 await self._stores[slot].async_save(payload)
-            except Exception:
+            except BaseException:
                 self.ringbuffer.dirty_slots.add(slot)
                 raise
             saved_count += 1

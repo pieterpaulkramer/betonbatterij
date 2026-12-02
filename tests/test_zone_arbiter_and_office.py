@@ -9,6 +9,7 @@ Runs 100% offline in pure Python (`"requirements": []`).
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime
 import inspect
 import math
@@ -16,11 +17,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from custom_components.betonbatterij.domain import (
     contracts,
     engine,
     hybrid_office,
+    kpi_tracker,
+    mhi_ac_guard,
+    mode_controller,
     priors,
+    schedule_projection,
+    time_utils,
     zone_arbiter,
     zones,
 )
@@ -1118,3 +1126,377 @@ def test_zone_arbiter_and_office_ast_pure_python_boundaries() -> None:
                 names = {a.name for a in node.names}
                 assert parts.isdisjoint(forbidden)
                 assert names.isdisjoint({"engine", "priors"})
+
+
+# ============================================================================
+# 3. Group 1 Regressions: H11, H12, H13, MhiAcGuard, KPI Backward NTP
+# ============================================================================
+
+
+def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
+    """H11: `preheat_urgent` stays True in `[t_day-0.15, t_day+0.15)`."""
+    opts = l2.UserPlannerOptions()
+    prof_wk1 = dataclasses.replace(
+        opts.zone_profiles[_ZK.WERKKAMER_1E], comfort_temp_c=19.0
+    )
+    opts_wk1 = dataclasses.replace(
+        opts, zone_profiles={**opts.zone_profiles, _ZK.WERKKAMER_1E: prof_wk1}
+    )
+    wk1_sched = l2.WeeklySchedule(
+        days={d: (l2.TimeBlock(540, 1020),) for d in range(7)}
+    )
+    schedules = {prof_wk1.schedule_entity_id: wk1_sched}
+    ts_0830 = time_utils.local_wall_to_utc(2026, 2, 10, 8, 30)
+    mode = l2.EffectiveModeSnapshot(
+        configured_mode=_MODE.SLIM,
+        effective_mode=_MODE.SLIM,
+        fallback_basis=False,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=_RC.EPEX_CHARGING,
+    )
+
+    def _wk1_demand(t_air: float) -> l2.ActiveTarget:
+        ctx = schedule_projection.ScheduleContext(
+            now_utc=ts_0830,
+            mode=mode,
+            options=opts_wk1,
+            live_states={_ZK.WERKKAMER_1E: _live(_ZK.WERKKAMER_1E, t_air_c=t_air)},
+            schedules_by_entity=schedules,
+        )
+        dem = schedule_projection.resolve_zone_demand(ctx, _ZK.WERKKAMER_1E)
+        assert isinstance(dem, l2.ActiveTarget)
+        return dem
+
+    # Inside upper Schmitt band [18.85, 19.15): urgent=True so arbiter owns hysteresis.
+    dem_band = _wk1_demand(18.9)
+    assert dem_band.preheat_urgent is True
+    # Above upper Schmitt ceiling (>= 19.15): urgent=False.
+    assert _wk1_demand(19.2).preheat_urgent is False
+
+    arbiter = zone_arbiter.ZoneArbiter()
+    twin = _make_twin(t_air_wk=19.5, t_floor_wk=20.0)
+    dem_map, live_map = _default_9(
+        demands={_ZK.WERKKAMER_1E: dem_band},
+        air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 18.9},
+    )
+    # Cold start at 18.9 °C (>= 18.85) does NOT start solo run.
+    res_cold = arbiter.arbitrate(
+        demands=dem_map,
+        live_zones=live_map,
+        twin=twin,
+        options=opts_wk1,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+        was_solo_active={_ZK.WERKKAMER_1E: False},
+    )
+    assert res_cold.forced_wp_run is False
+
+    # Already-active solo preheat holds smoothly through 18.9 °C without chattering.
+    res_hold = arbiter.arbitrate(
+        demands=dem_map,
+        live_zones=live_map,
+        twin=twin,
+        options=opts_wk1,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+        was_solo_active={_ZK.WERKKAMER_1E: True},
+    )
+    assert res_hold.forced_wp_run is True
+    assert res_hold.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_URGENT
+
+
+def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
+    """H12: `Slim -> Afwezig -> Slim` preserves `manual_summer_exit_utc` cooldown."""
+    opts = l2.UserPlannerOptions()
+    t0 = _utc_ts(2026, 5, 22, 12, 0)
+    warm_ring = tuple((t0 - (199 - i) * 900, 17.5) for i in range(200))
+    st_zomer = l2.ModeState(
+        system_mode=_MODE.ZOMER,
+        previous_heating_mode=_MODE.SLIM,
+        t_out_72h_ring=warm_ring,
+    )
+
+    st_slim, exit_ts = mode_controller.apply_manual_mode_selection(
+        st_zomer, _MODE.SLIM, t0
+    )
+    assert exit_ts == t0
+    assert st_slim.manual_summer_exit_utc == t0
+
+    st_away, away_exit_ts = mode_controller.apply_manual_mode_selection(
+        st_slim, _MODE.AFWEZIG, t0 + 600
+    )
+    assert st_away.system_mode is _MODE.AFWEZIG
+    assert st_away.manual_summer_exit_utc == t0
+    assert away_exit_ts == t0
+
+    st_back, back_exit_ts = mode_controller.apply_manual_mode_selection(
+        st_away, _MODE.SLIM, t0 + 1200
+    )
+    assert st_back.system_mode is _MODE.SLIM
+    assert st_back.manual_summer_exit_utc == t0
+    assert back_exit_ts == t0
+
+    # Evaluating on warm 72h ring stays in SLIM due to preserved 24h cooldown.
+    t_check = t0 + 3600
+    ring_now = mode_controller.update_t_out_72h_ring(warm_ring, t_check, 17.8)
+    step_res = mode_controller.evaluate_mode_step(
+        dataclasses.replace(st_back, t_out_72h_ring=ring_now),
+        opts,
+        wp_cooling_active=False,
+        t_air_wk_c=20.0,
+        t_set_wk_c=19.5,
+        now_utc=t_check,
+    )
+    assert step_res.mode_state.system_mode is _MODE.SLIM
+    assert step_res.manual_summer_exit_utc == t0
+    assert step_res.reason == "manual_exit_cooldown"
+
+
+def test_h13_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() -> (
+    None
+):
+    """H13: Unreachable short horizon uses `unmodeled_fallback_min`, not 90 min."""
+
+    class _ShortUnreachableTwin:
+        def estimate_preheat_lead_time(self, **_: Any) -> contracts.PreheatEstimate:
+            return contracts.PreheatEstimate(
+                reachable=False,
+                lead_time_min=60.0,
+                predicted_t_air_end_c=16.2,
+                predicted_t_floor_end_c=17.5,
+                total_thermal_energy_kwh=1.5,
+            )
+
+    t_now = _utc_ts(2026, 2, 10, 6, 0)
+    opts = l2.UserPlannerOptions()
+    ctx = schedule_projection.ScheduleContext(
+        now_utc=t_now,
+        mode=l2.EffectiveModeSnapshot(
+            configured_mode=_MODE.AFWEZIG,
+            effective_mode=_MODE.AFWEZIG,
+            fallback_basis=False,
+            cooling_active=False,
+            manual_summer_lock=False,
+            reason=_RC.AWAY,
+        ),
+        options=opts,
+        live_states={_ZK.WK: _live(_ZK.WK, t_air_c=15.5)},
+        vacation_return_utc=t_now + 12 * 3600,
+        twin=_ShortUnreachableTwin(),  # type: ignore[arg-type]
+        exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=0.0) for _ in range(4)),
+    )
+    lead_min = schedule_projection.compute_wk_vacation_lead_min(ctx)
+    assert lead_min == 360
+
+
+def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() -> None:
+    """MhiAcGuard: None temp/fan, clear_override rollback, and send_command."""
+    guard = mhi_ac_guard.MhiAcGuard()
+    t0 = _utc_ts(2026, 1, 15, 10, 0)
+    it_heat = l2.OfficeAcIntent(
+        mode=_OM.AC_MAINTAIN,
+        hvac_mode="heat",
+        target_temp_c=20.0,
+        fan_mode="low",
+        swing_mode="lowest",
+        request_floor_valve=False,
+        send_command=True,
+        override_respected=False,
+        reason=_RC.OFFICE_AC_MAINTAIN,
+    )
+
+    def _make_tel(
+        ts_utc: int,
+        *,
+        ac_hvac_mode: str = "heat",
+        ac_target_temp_c: float | None = 20.0,
+        ac_fan_mode: str | None = "low",
+    ) -> l2.ExecutionTelemetry:
+        return l2.ExecutionTelemetry(
+            ts_utc=ts_utc,
+            heishamon_online=True,
+            wp_heating_mode="direct",
+            wp_compressor_freq_hz=0.0,
+            wp_outlet_temp_c=23.0,
+            wp_inlet_temp_c=22.5,
+            wp_z1_hvac_mode="off",
+            wp_z1_target_temp_c=27,
+            wp_operating_mode="Heat only",
+            wp_defrosting=False,
+            wp_cooling_active=False,
+            t_buf_top_raw_c=23.0,
+            t_buf_bot_raw_c=22.5,
+            dhw=l2.DhwLiveState(
+                t_top_c=48.0,
+                t_bot_c=44.0,
+                t_ntc_c=47.0,
+                top_fresh=True,
+                ntc_fresh=True,
+                threeway_valve="Room",
+                heishamon_dhw_target_c=52.0,
+                sonoff_heater_on=False,
+                wp_internal_heater_on=False,
+                sonoff_power_w=0.0,
+            ),
+            ec_pump_on=False,
+            valve_open_by_zone={zk: False for zk in l2.CANONICAL_ZONE_KEYS},
+            offline_manifolds=frozenset(),
+            t_air_by_zone={zk: 19.0 for zk in l2.CANONICAL_ZONE_KEYS},
+            t_surface_wk_c=21.0,
+            t_floor_wk_c=21.5,
+            t_floor_kt_c=18.5,
+            t_floor_proxies_c={},
+            ac_hvac_mode=ac_hvac_mode,
+            ac_target_temp_c=ac_target_temp_c,
+            ac_fan_mode=ac_fan_mode,
+            ac_swing_mode="lowest",
+        )
+
+    tel_heat = _make_tel(t0)
+    res_boot = guard.step(it_heat, tel_heat, t0, 0.0)
+    assert res_boot.override_active is False
+
+    # 1. Transient ESPHome reconnect (None temp or fan) must NOT latch override.
+    res_none_temp = guard.step(
+        it_heat,
+        dataclasses.replace(tel_heat, ts_utc=t0 + 60, ac_target_temp_c=None),
+        t0 + 60,
+        60.0,
+    )
+    assert res_none_temp.override_active is False
+    res_none_fan = guard.step(
+        it_heat,
+        dataclasses.replace(tel_heat, ts_utc=t0 + 120, ac_fan_mode=None),
+        t0 + 120,
+        120.0,
+    )
+    assert res_none_fan.override_active is False
+
+    # 2. clear_override() drops rollback snapshot so failed rollback cannot undo it.
+    g_clr = mhi_ac_guard.MhiAcGuard()
+    r_send = g_clr.step(
+        it_heat,
+        _make_tel(t0, ac_hvac_mode="off", ac_target_temp_c=None, ac_fan_mode=None),
+        t0,
+        0.0,
+    )
+    assert r_send.command is not None
+    g_clr.clear_override()
+    g_clr.rollback_failed_command()
+    assert g_clr.last_sent_cmd is None
+    assert g_clr.override_until_utc is None
+
+    # 3. _reacquire_pending respects send_command=False unless clear_override=True.
+    it_off_nosend = l2.OfficeAcIntent(
+        mode=_OM.OFF,
+        hvac_mode="off",
+        target_temp_c=None,
+        fan_mode=None,
+        swing_mode=None,
+        request_floor_valve=False,
+        send_command=False,
+        override_respected=False,
+        reason=_RC.OFFICE_OVERRIDE,
+    )
+    g_reacq = mhi_ac_guard.MhiAcGuard()
+    g_reacq.restore_override(t0 + 60)
+    r_exp = g_reacq.step(
+        it_off_nosend,
+        dataclasses.replace(tel_heat, ts_utc=t0 + 60),
+        t0 + 60,
+        60.0,
+    )
+    assert r_exp.override_active is False
+    assert r_exp.command is None
+
+    # Explicit clear_override=True still emits OFF even when send_command=False.
+    g_reacq.restore_override(t0 + 3600)
+    r_explicit = g_reacq.step(
+        it_off_nosend,
+        dataclasses.replace(tel_heat, ts_utc=t0 + 120),
+        t0 + 120,
+        120.0,
+        clear_override=True,
+    )
+    assert r_explicit.override_active is False
+    assert r_explicit.command == l2.MhiAcCommand(hvac_mode="off")
+
+
+def test_kpi_tracker_ignores_backward_ntp_jump_across_midnight() -> None:
+    """KPI tracker: backward NTP jump across midnight preserves `history_7d`."""
+    t_day1 = time_utils.local_wall_to_utc(2026, 1, 15, 12, 0)
+    t_day2_start = time_utils.local_wall_to_utc(2026, 1, 16, 0, 0) + 10
+    t_ntp_back = time_utils.local_wall_to_utc(2026, 1, 15, 23, 59) + 50
+    t_day2_next = t_day2_start + 40
+
+    st = l2.KpiState()
+    st = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day1,
+        dt_s=900.0,
+        p_kaal_eur_kwh=0.10,
+        wp_power_el_w=1000.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=10,
+    )
+    st = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day1 + 900,
+        dt_s=900.0,
+        p_kaal_eur_kwh=0.10,
+        wp_power_el_w=1000.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,  # +3 starts on Day 1
+    )
+    st_day2 = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day2_start,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,
+    )
+    assert len(st_day2.history_7d) == 1
+    assert st_day2.history_7d[0].day_local == "2026-01-15"
+    assert st_day2.history_7d[0].starts_today == 3
+
+    # Backward NTP jump (00:00:10 -> 23:59:50) followed by forward tick (00:00:50).
+    st_back = kpi_tracker.update_kpi_state(
+        st_day2,
+        now_utc=t_ntp_back,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,
+    )
+    assert st_back.today.day_local == "2026-01-16"
+    assert len(st_back.history_7d) == 1
+    assert st_back.history_7d[0].starts_today == 3
+
+    st_recovered = kpi_tracker.update_kpi_state(
+        st_back,
+        now_utc=t_day2_next,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=14,
+    )
+    assert st_recovered.today.day_local == "2026-01-16"
+    assert st_recovered.today.starts_today == 1
+    assert len(st_recovered.history_7d) == 1
+    assert st_recovered.history_7d[0].day_local == "2026-01-15"
+    assert st_recovered.history_7d[0].starts_today == 3
+    assert st_recovered.history_7d[0].epex_weighted_den == pytest.approx(0.5)

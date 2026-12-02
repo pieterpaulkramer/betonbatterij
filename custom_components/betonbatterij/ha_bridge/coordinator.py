@@ -860,6 +860,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         pending_dhw_target_c: float | None,
         *,
         clear_ac_now: bool,
+        live_ac_mode: str | None = None,
     ) -> l2.ControlIntent:
         is_summer_or_cooling = (
             effective_mode.effective_mode is l2.SystemMode.ZOMER
@@ -908,23 +909,44 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                     reason=effective_mode.reason,
                 )
 
-        # Immediate 1m attic AC emergency stop on stale sensor or summer/cooling stop.
+        # Immediate 1m attic AC emergency stop on stale sensor or summer/cooling
+        # stop, without disturbing user-initiated cooling ("cool"/"dry"/"fan_only").
         office_sensor_stale = l2.ZoneKey.KANTOOR in watchdog_result.stale_zones
-        if office_sensor_stale or is_summer_or_cooling:
-            if office_sensor_stale:
-                ac_stop_reason = l2.ReasonCode.SENSOR_STALE
-            else:
-                ac_stop_reason = effective_mode.reason
+        normalized_ac_mode = (
+            live_ac_mode.strip().lower()
+            if isinstance(live_ac_mode, str) and live_ac_mode.strip()
+            else None
+        )
+        is_non_heating_ac_mode = normalized_ac_mode in ("cool", "dry", "fan_only")
+        ac_heating_to_stop = normalized_ac_mode == "heat" or (
+            not is_non_heating_ac_mode and base.office_ac_intent.hvac_mode == "heat"
+        )
+        force_clear_ac_override = False
+        if office_sensor_stale:
+            stop_stale_ac = not is_non_heating_ac_mode
             ac_intent = l2.OfficeAcIntent(
                 l2.OfficeMode.OFF,
                 "off",
                 None,
                 "quiet",
                 request_floor_valve=False,
-                send_command=True,
+                send_command=stop_stale_ac,
                 override_respected=False,
-                reason=ac_stop_reason,
+                reason=l2.ReasonCode.SENSOR_STALE,
             )
+            force_clear_ac_override = stop_stale_ac
+        elif is_summer_or_cooling:
+            ac_intent = l2.OfficeAcIntent(
+                l2.OfficeMode.OFF,
+                "off",
+                None,
+                "quiet",
+                request_floor_valve=False,
+                send_command=ac_heating_to_stop,
+                override_respected=False,
+                reason=effective_mode.reason,
+            )
+            force_clear_ac_override = ac_heating_to_stop
         else:
             ac_intent = base.office_ac_intent
 
@@ -959,13 +981,15 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             base.summer_exercise_requested,
             zones,
             ac_intent,
-            clear_ac_override=(
-                clear_ac_now or office_sensor_stale or is_summer_or_cooling
-            ),
+            clear_ac_override=(clear_ac_now or force_clear_ac_override),
         )
 
     def _read_live_epex_eur_kwh(self, now_utc: int) -> float | None:
-        if self.last_horizon is not None and self.last_horizon.slots:
+        if (
+            self.last_horizon is not None
+            and not self.last_horizon.synthesized_basis
+            and self.last_horizon.slots
+        ):
             current_quarter_utc = (int(now_utc) // const.DT_PLAN_S) * const.DT_PLAN_S
             for slot in self.last_horizon.slots:
                 if slot.ts_utc == current_quarter_utc:
@@ -1190,6 +1214,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                         watchdog_result,
                         guests_dhw.pending_target_write_c,
                         clear_ac_now=clear_ac_now,
+                        live_ac_mode=bundle.telemetry.ac_hvac_mode,
                     )
                     raw_buffer_offsets = getattr(
                         self.engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS
@@ -1987,17 +2012,29 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_set_guests(
         self, *, enabled: bool, until_utc: int | None = None
     ) -> None:
-        """Toggle Guest mode, keeping existing `guests_until_utc` when turning ON."""
+        """Toggle Guest mode; clear when `until_utc` is in the past."""
 
-        def _apply_guests(_utc_now: int) -> None:
+        def _apply_guests(utc_now: int) -> None:
             if not enabled:
+                resolved_enabled = False
                 resolved_until_utc: int | None = None
             elif until_utc is not None:
-                resolved_until_utc = int(until_utc)
+                if int(until_utc) > utc_now:
+                    resolved_enabled = True
+                    resolved_until_utc = int(until_utc)
+                else:
+                    resolved_enabled = False
+                    resolved_until_utc = None
             else:
-                resolved_until_utc = self.runtime_state.mode.guests_until_utc
+                existing_until = self.runtime_state.mode.guests_until_utc
+                resolved_enabled = True
+                resolved_until_utc = (
+                    existing_until
+                    if existing_until is not None and existing_until > utc_now
+                    else None
+                )
             self._set_mode(
-                guests_active=bool(enabled),
+                guests_active=resolved_enabled,
                 guests_until_utc=resolved_until_utc,
             )
 
@@ -2208,10 +2245,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     async def _async_persist_runtime_state_unlocked(self) -> None:
         async with self._runtime_save_lock:
             runtime_snapshot = self.runtime_state
-            self._last_persisted_rt_fp = _persisted_runtime_fingerprint(
-                runtime_snapshot
-            )
+            runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
             await self.runtime_store.async_save(runtime_snapshot)
+            self._last_persisted_rt_fp = runtime_fingerprint
 
     async def async_save_state_only(self) -> None:
         """Persist Layer 1 engine state, preferences, and episode bank."""

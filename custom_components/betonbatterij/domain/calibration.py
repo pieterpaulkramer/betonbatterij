@@ -1075,12 +1075,13 @@ class SeasonalEpisodeBank:
         self._cached_dict: dict[str, Any] | None = None
 
     def clone(self) -> SeasonalEpisodeBank:
-        """Returns an isolated shallow copy of all regime episode buckets."""
+        """Returns an isolated copy of all regime episode buckets."""
         copy_bank = SeasonalEpisodeBank(max_per_regime=self._max_per_regime)
         for zone in ("wk", "kt"):
             z_id: contracts.ZoneId = "wk" if zone == "wk" else "kt"
             copy_bank._buckets[z_id] = {
-                reg: list(ep_list) for reg, ep_list in self._buckets[z_id].items()
+                reg: [dataclasses.replace(ep) for ep in ep_list]
+                for reg, ep_list in self._buckets[z_id].items()
             }
         return copy_bank
 
@@ -1358,7 +1359,13 @@ class SeasonalEpisodeBank:
                     for zone, reg_map in self._buckets.items()
                 },
             }
-        return self._cached_dict
+        return {
+            "max_per_regime": self._cached_dict["max_per_regime"],
+            "buckets": {
+                zone: {reg: list(ep_list) for reg, ep_list in reg_map.items()}
+                for zone, reg_map in self._cached_dict["buckets"].items()
+            },
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SeasonalEpisodeBank:
@@ -1819,7 +1826,7 @@ def calibrate_k_hx_robust(
         scaled_day1_g = _scaled_day1_khx(group_name)
         cap_g = min(
             1.65 * scaled_day1_g,
-            0.75 * flows[group_name] * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
+            0.85 * flows[group_name] * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
         )
         return max(1.0, min(cap_g, max(0.4 * scaled_day1_g, raw_val)))
 
@@ -2299,7 +2306,12 @@ def _evaluate_holdout_acceptance(
     reject_reasons: list[str] = []
     j_before = holdout_before.overall_6h.j_eval_c
     j_after = holdout_after.overall_6h.j_eval_c
-    if j_before is not None and j_after is not None and j_after > j_before + 1e-6:
+    if j_before is None or j_after is None:
+        reject_reasons.append(
+            "Insufficient clean holdout windows to verify candidate parameters"
+        )
+        return False, reject_reasons
+    if j_after > j_before + 1e-6:
         reject_reasons.append(
             f"Holdout J_eval degraded ({j_after:.4f} °C > {j_before:.4f} °C)"
         )
@@ -2756,7 +2768,7 @@ def calibrate_zone_a2(
         )
     )
     states_hold_ref = kalman_tape.reconstruct_states_tuples(
-        hist_hold, zone, params_map_raw
+        hist_hold_before, zone, current_params
     )
     ref_d_hold = [s[2] for s in states_hold_ref]
 

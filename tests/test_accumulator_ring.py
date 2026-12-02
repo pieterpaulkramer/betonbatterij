@@ -675,6 +675,10 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
 
     eng_occ = DigitalTwinEngine()
     eng_empty = DigitalTwinEngine()
+    seed_row = dict(row_empty)
+    seed_row["ts_utc"] = int(t0)
+    eng_occ.process_5m_window(seed_row, stale_kt=True)
+    eng_empty.process_5m_window(seed_row, stale_kt=True)
     eng_occ.process_5m_window(row_occ, stale_kt=True)
     eng_empty.process_5m_window(row_empty, stale_kt=True)
     # Active PIR radar (+140 W workplace gain) must warm `kt` air vs unoccupied
@@ -1396,9 +1400,11 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
 
     class _PureEvalEngineStub:
         def __init__(self) -> None:
+            self.param_epoch = 7
             self.eval_report_wk: Any = None
             self.eval_report_kt: Any = None
             self.captured_ctx: Mapping[str, Any] | None = None
+            self.applied_expected_epoch: int | None = None
             self.refreshed_snapshots = False
 
         def capture_calibration_context(self) -> dict[str, Any]:
@@ -1413,9 +1419,16 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
             self.captured_ctx = ctx
             return ("rep_wk_stub", "rep_kt_stub")
 
-        def apply_14d_evaluation_reports(self, rep_wk: Any, rep_kt: Any) -> None:
+        def apply_14d_evaluation_reports(
+            self,
+            rep_wk: Any,
+            rep_kt: Any,
+            *,
+            expected_param_epoch: int | None = None,
+        ) -> None:
             self.eval_report_wk = rep_wk
             self.eval_report_kt = rep_kt
+            self.applied_expected_epoch = expected_param_epoch
             self.refreshed_snapshots = True
 
         def get_zone_snapshot(self, zone: str) -> Any:
@@ -1453,6 +1466,7 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         )
         assert stub_eng.eval_report_wk == "rep_wk_stub"
         assert stub_eng.eval_report_kt == "rep_kt_stub"
+        assert stub_eng.applied_expected_epoch == 7
         assert stub_eng.refreshed_snapshots is True
         assert coord.fit_sensor_generation == 1
 
@@ -1566,3 +1580,121 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     assert logged[0][0] == "logbook"
     assert logged[0][1] == "log"
     assert "kt: geaccepteerd (0.58 -> 0.37 °C)" in logged[0][2]["message"]
+
+
+def test_ringbuffer_store_keeps_slot_dirty_on_error_or_cancellation() -> None:
+    """HARingBufferStore removes a slot from dirty_slots only after save succeeds."""
+    from custom_components.betonbatterij.ha_bridge.storage_ring import (
+        HARingBufferStore,
+    )
+
+    rb = ColumnarRingBuffer(chunk_rows=4, num_chunks=2)
+    slot = rb.append_row(_sample_row(1_763_670_000, 0))
+    assert slot in rb.dirty_slots
+
+    ring_store = HARingBufferStore(SimpleNamespace(), rb)  # type: ignore[arg-type]
+
+    async def _run() -> None:
+        async def _fail_os(_payload: dict[str, Any]) -> None:
+            raise OSError("disk full")
+
+        async def _fail_cancel(_payload: dict[str, Any]) -> None:
+            raise asyncio.CancelledError
+
+        saved_payloads: list[dict[str, Any]] = []
+
+        async def _ok_save(payload: dict[str, Any]) -> None:
+            saved_payloads.append(payload)
+
+        ring_store._stores[slot].async_save = _fail_os  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="disk full"):
+            await ring_store.async_save_dirty()
+        assert slot in rb.dirty_slots
+
+        ring_store._stores[slot].async_save = _fail_cancel  # type: ignore[method-assign]
+        with pytest.raises(asyncio.CancelledError):
+            await ring_store.async_save_dirty()
+        assert slot in rb.dirty_slots
+
+        ring_store._stores[slot].async_save = _ok_save  # type: ignore[method-assign]
+        saved_count = await ring_store.async_save_dirty()
+        assert saved_count == 1
+        assert len(saved_payloads) == 1
+        assert slot not in rb.dirty_slots
+
+    asyncio.run(_run())
+
+
+def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
+    """ZoneFitSensor & CopFitSensor sanitize NaN/Inf via to_jsonable."""
+    base_eng = DigitalTwinEngine()
+
+    class _NanFitEngine:
+        def __init__(self) -> None:
+            self.cop_params: dict[str, Any] = {
+                "eta_carnot_cv": float("nan"),
+                "beta_defrost": 0.08,
+                "eta_carnot_dhw": float("inf"),
+                "delta_p_wp_bias_w": 50.0,
+            }
+            self.cop_diagnostics: dict[str, Any] = {
+                "rmse_cop_14d": float("nan"),
+                "nested": [1.0, float("-inf")],
+            }
+            self.buffer_offsets: dict[str, Any] = {
+                "buf_top_offset_c": float("nan"),
+                "buf_bot_offset_c": 0.1,
+            }
+
+        def get_zone_fit_summary(self, zone: str) -> dict[str, Any]:
+            summary = base_eng.get_zone_fit_summary(zone)  # type: ignore[arg-type]
+            summary["fisher_1sigma_std"] = {"h_loss_w_k": float("nan")}
+            summary["correlation_matrix"] = {"h_loss_w_k": {"c_air_j_k": float("inf")}}
+            summary["overall_6h"] = {"rmse_end_c": float("nan")}
+            return summary
+
+        def predict_live_expected_cop(self, _raw_row: Any) -> float:
+            return 4.2
+
+    class _StubCoord:
+        def __init__(self) -> None:
+            self.fit_sensor_generation = 1
+            self.engine = _NanFitEngine()
+            self.ringbuffer = ColumnarRingBuffer()
+            self.last_raw_row: dict[str, float | int] = {}
+
+    stub_coord = _StubCoord()
+    zone_fit = BetonBatterijZoneFitSensor(
+        coordinator=stub_coord,  # type: ignore[arg-type]
+        entry_id="nan_entry",
+        zone="wk",
+        object_id="betonbatterij_fit_woonkamer",
+        translation_key="fit_woonkamer",
+    )
+    zone_fit._refresh_from_engine(force=True)
+    assert zone_fit._attr_extra_state_attributes is not None
+    json.dumps(zone_fit._attr_extra_state_attributes, allow_nan=False)
+    assert zone_fit._attr_extra_state_attributes["fisher_1sigma_std"] == {
+        "h_loss_w_k": None
+    }
+    assert zone_fit._attr_extra_state_attributes["correlation_matrix"] == {
+        "h_loss_w_k": {"c_air_j_k": None}
+    }
+
+    cop_fit = BetonBatterijCopFitSensor(
+        coordinator=stub_coord,  # type: ignore[arg-type]
+        entry_id="nan_entry",
+    )
+    cop_fit._refresh_from_engine(force=True)
+    assert cop_fit._attr_extra_state_attributes is not None
+    json.dumps(cop_fit._attr_extra_state_attributes, allow_nan=False)
+    assert cop_fit._attr_extra_state_attributes["eta_carnot_cv"] is None
+    assert cop_fit._attr_extra_state_attributes["eta_carnot_dhw"] is None
+    assert cop_fit._attr_extra_state_attributes["cop_diagnostics"] == {
+        "rmse_cop_14d": None,
+        "nested": [1.0, None],
+    }
+    assert (
+        cop_fit._attr_extra_state_attributes["buffer_offsets"]["buf_top_offset_c"]
+        is None
+    )

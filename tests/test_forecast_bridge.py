@@ -1361,8 +1361,10 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     assert d_0500.preheat_bundled_window is True
     assert d_0500.preheat_urgent is True
     assert d_0500.reason is l2.ReasonCode.SCHEDULE_PREHEAT
-    # Already within 0.15 °C (18.9 >= 18.85) at 08:30 -> NOT urgent.
-    assert _demand_wk1(8, 30, 18.9).preheat_urgent is False
+    # Within Schmitt hold band [18.85, 19.15) stays urgent for ZoneArbiter hold;
+    # at/above upper hysteresis bound (19.15 °C) -> NOT urgent.
+    assert _demand_wk1(8, 30, 18.9).preheat_urgent is True
+    assert _demand_wk1(8, 30, 19.2).preheat_urgent is False
 
 
 # ---------------------------------------------------------------------------

@@ -669,3 +669,33 @@ class TestP1FlankAndCopCalibration:
         assert diag["n_cv_runs"] == 6
         assert fitted.beta_defrost > 0.38
         assert fitted.beta_defrost == pytest.approx(0.45, abs=0.05)
+
+    def test_cop_nan_inputs_return_safe_finite_values(self) -> None:
+        """Non-finite inputs return safe finite values in frost & COP grid."""
+        day1 = priors.DAY1_COP_PARAMS
+        assert cop_model.frost_penalty_factor(math.nan, 90.0) == 0.0
+        assert cop_model.frost_penalty_factor(math.inf, 90.0) == 0.0
+        frost_nan_rh = cop_model.frost_penalty_factor(0.0, math.nan)
+        assert math.isfinite(frost_nan_rh)
+        assert frost_nan_rh == pytest.approx(
+            cop_model.frost_penalty_factor(0.0, 80.0), rel=1e-9
+        )
+
+        assert cop_model.predict_cop_cv(day1, math.nan, 28.0, 85.0) == 1.0
+        assert cop_model.predict_cop_cv(day1, 5.0, math.nan, 85.0) == 1.0
+        assert cop_model.predict_cop_cv_grid(math.nan, 85.0, (25.0, 30.0), day1) == (
+            1.0,
+            1.0,
+        )
+
+        grid_mixed = cop_model.predict_cop_cv_grid(
+            5.0, math.nan, (25.0, math.nan, 35.0), day1
+        )
+        assert all(math.isfinite(v) for v in grid_mixed)
+        assert grid_mixed[1] == 1.0
+        assert grid_mixed[0] == pytest.approx(
+            cop_model.predict_cop_cv(day1, 5.0, 25.0, 80.0), rel=1e-9
+        )
+        assert grid_mixed[2] == pytest.approx(
+            cop_model.predict_cop_cv(day1, 5.0, 35.0, 80.0), rel=1e-9
+        )

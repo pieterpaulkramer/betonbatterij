@@ -66,6 +66,8 @@ def frost_penalty_factor(t_out_c: float, rh_out_pct: float = 80.0) -> float:
     Returns:
         Dimensionless frost penalty intensity in `[0.0, 1.0]`.
     """
+    if not _is_finite(t_out_c):
+        return 0.0
     t_out = float(t_out_c)
     if t_out < -10.0 or t_out > 4.5:
         return 0.0
@@ -97,6 +99,8 @@ def predict_cop_cv(
     Returns:
         Expected net space-heating COP (`>= 1.0`).
     """
+    if not _is_finite(t_out_c) or not _is_finite(t_sup_c):
+        return 1.0
     t_out = float(t_out_c)
     t_sup = float(t_sup_c)
     t_evap_c = t_out - 4.0
@@ -108,7 +112,7 @@ def predict_cop_cv(
     cop = (
         params.eta_carnot_cv * (t_cond_k / lift_k) * (1.0 - params.beta_defrost * frost)
     )
-    return max(1.0, cop)
+    return 1.0 if not math.isfinite(cop) or cop < 1.0 else cop
 
 
 def predict_cop_cv_grid(
@@ -135,6 +139,8 @@ def predict_cop_cv_grid(
     """
     if not t_sup_values:
         return ()
+    if not _is_finite(t_out_c):
+        return tuple(1.0 for _ in t_sup_values)
     t_out = float(t_out_c)
     t_evap_c = t_out - 4.0
     t_evap_k = t_evap_c + 273.15
@@ -142,11 +148,14 @@ def predict_cop_cv_grid(
     eff_eta = params.eta_carnot_cv * (1.0 - params.beta_defrost * frost)
     out: list[float] = []
     for raw_sup in t_sup_values:
+        if not _is_finite(raw_sup):
+            out.append(1.0)
+            continue
         lift_k = (float(raw_sup) + 3.0) - t_evap_c
         if lift_k < 14.0:
             lift_k = 14.0
         cop = eff_eta * ((t_evap_k + lift_k) / lift_k)
-        out.append(1.0 if cop < 1.0 else cop)
+        out.append(1.0 if not math.isfinite(cop) or cop < 1.0 else cop)
     return tuple(out)
 
 

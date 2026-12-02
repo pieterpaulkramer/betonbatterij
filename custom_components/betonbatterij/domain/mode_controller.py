@@ -167,18 +167,15 @@ def apply_manual_mode_selection(
             system_mode=layer2_contracts.SystemMode.AFWEZIG,
             previous_non_away_mode=previous_non_away_mode,
             previous_heating_mode=previous_heating_mode,
-            manual_summer_exit_utc=None,
             away_started_utc=mode_state.away_started_utc or now_ts_utc,
         )
-        return next_mode_state, None
+        return next_mode_state, next_mode_state.manual_summer_exit_utc
 
     # Record manual summer exit timestamp so auto-summer cannot bounce back.
     if current_mode is layer2_contracts.SystemMode.ZOMER:
         manual_exit_utc: int | None = now_ts_utc
-    elif current_mode in _HEATING_MODES:
-        manual_exit_utc = mode_state.manual_summer_exit_utc
     else:
-        manual_exit_utc = None
+        manual_exit_utc = mode_state.manual_summer_exit_utc
 
     next_mode_state = replace(
         mode_state,

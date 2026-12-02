@@ -84,6 +84,8 @@ def _rollover_day_if_needed(
             kpi_state,
             today=replace(kpi_state.today, day_local=day_local),
         )
+    if day_local < current_day:
+        return kpi_state
     retained_history = tuple(
         day_record
         for day_record in kpi_state.history_7d
@@ -234,7 +236,7 @@ def update_kpi_state(
 
     return layer2_contracts.KpiState(
         today=layer2_contracts.KpiDayRecord(
-            day_local=day_local,
+            day_local=today.day_local,
             epex_weighted_num=weighted_cost_sum,
             epex_weighted_den=energy_sum_kwh,
             epex_price_sum_ct=price_sum_ct,

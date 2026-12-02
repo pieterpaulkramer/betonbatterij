@@ -1245,7 +1245,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
         params_wk=dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=245.0),
         params_kt=priors.DAY1_PRIORS_KT,
     )
-    # Artificially inflate primary thermal power 1.6x -> must clamp at eps<=0.75
+    # Artificially inflate primary thermal power 1.6x -> must clamp at eps<=0.85
     cols_high_khx["p_prim_th_w"] = [
         float(v) * 1.6 for v in cols_high_khx["p_prim_th_w"]
     ]
@@ -1255,8 +1255,8 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
         priors.DAY1_K_HX_BY_GROUP_W_K,
     )
     wk_cap = min(
-        1.45 * priors.DAY1_K_HX_BY_GROUP_W_K["wk"],
-        0.75
+        1.65 * priors.DAY1_K_HX_BY_GROUP_W_K["wk"],
+        0.85
         * const.DEFAULT_FLOW_RATES_L_MIN["wk"]
         * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
     )
@@ -1348,11 +1348,14 @@ def test_calibrate_k_hx_robust_10_lmin_flow_cap_and_buffer_offsets() -> None:
     assert fit_10["wk"] > 355.25
     assert abs(fit_10["wk"] - true_khx_wk) / true_khx_wk < 0.03
 
-    # Inflating primary power reaches `0.75 * 10.0 * 69.73 = 522.975` cap.
+    # Inflating primary power reaches min(1.65 * scaled_day1, 0.85 * flow * 69.73) cap.
     cols_cap = {k: list(v) for k, v in cols.items()}
     cols_cap["p_prim_th_w"] = [float(v) * 1.45 for v in cols["p_prim_th_w"]]
     fit_cap = calibration.calibrate_k_hx_robust(cols_cap, flows_10, init_khx_10)
-    phys_cap_10 = 0.75 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+    phys_cap_10 = min(
+        1.65 * init_khx_10["wk"],
+        0.85 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
+    )
     assert 515.0 < fit_cap["wk"] <= phys_cap_10 + 1e-6
 
     # Non-zero BufferSensorOffsets: shift raw sensors by (-top_off, -bot_off)
@@ -1647,3 +1650,257 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
     )
     assert out_sev.accepted is False
     assert "|bias_end| degraded" in out_sev.reason
+
+
+def test_h15_zero_holdout_windows_rejected_and_ref_d_uses_current_params(
+    monkeypatch: Any,
+) -> None:
+    """Zero holdout windows must reject and `ref_d_hold` must use `current_params`."""
+    empty_metric = contracts.RegimeHindcastMetrics(
+        regime="overall_6h",
+        horizon_steps=72,
+        n_windows=0,
+        rmse_end_c=None,
+        rmse_path_c=None,
+        mae_end_c=None,
+        bias_end_c=None,
+        j_eval_c=None,
+        prior_rmse_end_c=None,
+        skill_score_pct=None,
+    )
+    empty_rep = contracts.ZoneEvaluationReport(
+        zone="wk",
+        ts_evaluated_utc=1_760_000_000,
+        overall_6h=empty_metric,
+        by_regime={},
+    )
+    acc_empty, reasons_empty = calibration._evaluate_holdout_acceptance(
+        empty_rep, empty_rep
+    )
+    assert acc_empty is False
+    assert reasons_empty
+
+    true_wk = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=54.0)
+    cols = _generate_calibration_dataset(
+        n_days=8, params_wk=true_wk, params_kt=priors.DAY1_PRIORS_KT
+    )
+    reconstruct_params: list[contracts.ZoneParameters] = []
+    orig_reconstruct = kalman_tape.reconstruct_states_tuples
+
+    def _spy_reconstruct(
+        hist: preprocessing.PreprocessedHistory,
+        zone: contracts.ZoneId,
+        params: contracts.ZoneParameters,
+    ) -> list[tuple[float, float, float]]:
+        reconstruct_params.append(params)
+        return orig_reconstruct(hist, zone, params)
+
+    monkeypatch.setattr(kalman_tape, "reconstruct_states_tuples", _spy_reconstruct)
+    out, _ = calibration.calibrate_zone_a2(
+        cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
+    )
+    # Every reconstruct_states_tuples call inside calibrate_zone_a2 uses current_params
+    assert len(reconstruct_params) >= 2
+    assert reconstruct_params[-1] == priors.DAY1_PRIORS_WK
+    assert out.params_map_raw != priors.DAY1_PRIORS_WK
+
+
+def test_h16_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
+    """Rejected zones preserve offsets & fit diagnostics; rollback restores them."""
+    eng = engine.DigitalTwinEngine()
+    orig_std = {"h_loss_w_k": 1.25}
+    orig_corr = {"h_loss_w_k": {"h_loss_w_k": 1.0}}
+    orig_collin = ["Initial warning"]
+    eng._last_posterior_std_wk = dict(orig_std)
+    eng._last_corr_wk = {k: dict(v) for k, v in orig_corr.items()}
+    eng._last_collinear_wk = list(orig_collin)
+
+    empty_metric = contracts.RegimeHindcastMetrics(
+        regime="overall_6h",
+        horizon_steps=72,
+        n_windows=10,
+        rmse_end_c=0.30,
+        rmse_path_c=0.25,
+        mae_end_c=0.20,
+        bias_end_c=0.0,
+        j_eval_c=0.28,
+        prior_rmse_end_c=0.40,
+        skill_score_pct=25.0,
+    )
+    rep_wk = contracts.ZoneEvaluationReport("wk", 1000, empty_metric, {})
+    rep_kt = contracts.ZoneEvaluationReport("kt", 1000, empty_metric, {})
+
+    def _make_outcome(
+        zone: contracts.ZoneId,
+        *,
+        accepted: bool,
+        params: contracts.ZoneParameters,
+        std_val: float,
+        collin: list[str],
+    ) -> contracts.CalibrationZoneOutcome:
+        return contracts.CalibrationZoneOutcome(
+            zone=zone,
+            accepted=accepted,
+            reason="ok" if accepted else "rejected",
+            mode="manual",
+            ts_utc=1000,
+            params_old=params,
+            params_map_raw=params,
+            params_candidate=params,
+            params_applied=params,
+            posterior_std={"h_loss_w_k": std_val},
+            correlation_matrix={"h_loss_w_k": {"h_loss_w_k": 1.0}},
+            collinearity_warnings=collin,
+            holdout_before=rep_wk if zone == "wk" else rep_kt,
+            holdout_after=rep_wk if zone == "wk" else rep_kt,
+        )
+
+    rej_buf = contracts.BufferSensorOffsets(buf_top_offset_c=0.9, buf_bot_offset_c=-0.8)
+    new_cop = dataclasses.replace(priors.DAY1_COP_PARAMS, eta_carnot_cv=0.52)
+
+    # 1. Both zones rejected & cop unchanged -> no snapshot push, no offset/diag drift
+    plan_rej = {
+        "empty": False,
+        "param_epoch": eng.param_epoch,
+        "accepted_any": True,  # Even if caller passes True, engine gates on zone/cop
+        "cop_changed": False,
+        "pre_snap": eng._capture_snapshot("pre_rej"),
+        "outcome_wk": _make_outcome(
+            "wk",
+            accepted=False,
+            params=priors.DAY1_PRIORS_WK,
+            std_val=9.9,
+            collin=["bad"],
+        ),
+        "outcome_kt": _make_outcome(
+            "kt",
+            accepted=False,
+            params=priors.DAY1_PRIORS_KT,
+            std_val=9.9,
+            collin=["bad"],
+        ),
+        "memory_wk": None,
+        "memory_kt": None,
+        "new_cop": priors.DAY1_COP_PARAMS,
+        "memory_cop": None,
+        "cop_diagnostics": {},
+        "next_k_hx": dict(eng._k_hx_by_group_w_k),
+        "next_buffer_offsets": rej_buf,
+        "eval_wk": rep_wk,
+        "eval_kt": rep_kt,
+        "history_entry": {"event": "test_rej"},
+    }
+    res_rej = eng.apply_calibration_plan(plan_rej)
+    assert res_rej["accepted_any"] is False
+    assert len(eng.snapshot_stack) == 0
+    assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
+    assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == orig_std
+    assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == orig_collin
+
+    # 2. Both zones rejected, COP changed -> COP updates, offsets/diags stay fixed
+    plan_cop = dict(plan_rej, cop_changed=True, new_cop=new_cop)
+    res_cop = eng.apply_calibration_plan(plan_cop)
+    assert res_cop["accepted_any"] is True
+    assert eng.cop_params == new_cop
+    assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
+    assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == orig_std
+
+    # 3. Accepted wk updates diags; rollback restores pre-calibration diags
+    acc_wk = _make_outcome(
+        "wk",
+        accepted=True,
+        params=priors.DAY1_PRIORS_WK,
+        std_val=0.42,
+        collin=["new_collin"],
+    )
+    plan_acc = dict(
+        plan_rej,
+        param_epoch=eng.param_epoch,
+        pre_snap=eng._capture_snapshot("pre_acc"),
+        outcome_wk=acc_wk,
+        next_buffer_offsets=rej_buf,
+    )
+    eng.apply_calibration_plan(plan_acc)
+    assert eng.buffer_offsets == rej_buf
+    assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == {"h_loss_w_k": 0.42}
+    assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == ["new_collin"]
+
+    assert eng.rollback_parameters(columns=None) is True
+    assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
+    assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == orig_std
+    assert eng.get_zone_fit_diagnostics("wk")["correlation_matrix"] == orig_corr
+    assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == orig_collin
+
+
+def test_h19_calibrate_khx_kantoor_ceiling_allows_56_w_k_at_1_l_min() -> None:
+    """Relaxed 0.85 ceiling in `_clamp_khx` lets `kantoor` reach 56 W/K @ 1.0 L/min."""
+    true_kt = dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=56.0)
+    cols = _generate_calibration_dataset(
+        n_days=4, params_wk=priors.DAY1_PRIORS_WK, params_kt=true_kt
+    )
+    est_khx = calibration.calibrate_k_hx_robust(
+        cols,
+        const.DEFAULT_FLOW_RATES_L_MIN,
+        dict(priors.DAY1_K_HX_BY_GROUP_W_K),
+    )
+    assert est_khx["kantoor"] > 54.0
+    assert abs(est_khx["kantoor"] - 56.0) < 2.5
+
+
+def test_h20a_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None:
+    """Epoch guard rejects stale 14d reports; bank clone/to_dict are isolated."""
+    eng = engine.DigitalTwinEngine()
+    m1 = contracts.RegimeHindcastMetrics(
+        "overall_6h", 72, 20, 0.25, 0.20, 0.18, 0.0, 0.23, 0.40, 35.0
+    )
+    m2 = contracts.RegimeHindcastMetrics(
+        "overall_6h", 72, 20, 0.99, 0.99, 0.99, 0.0, 0.99, 0.40, -100.0
+    )
+    rep1_wk = contracts.ZoneEvaluationReport("wk", 1000, m1, {})
+    rep1_kt = contracts.ZoneEvaluationReport("kt", 1000, m1, {})
+    rep2_wk = contracts.ZoneEvaluationReport("wk", 2000, m2, {})
+    rep2_kt = contracts.ZoneEvaluationReport("kt", 2000, m2, {})
+
+    epoch0 = eng.param_epoch
+    assert (
+        eng.apply_14d_evaluation_reports(rep1_wk, rep1_kt, expected_param_epoch=epoch0)
+        is True
+    )
+    assert eng.eval_report_wk == rep1_wk
+    assert eng.eval_report_kt == rep1_kt
+
+    eng.reset_parameters(columns=None)
+    assert eng.param_epoch > epoch0
+    assert (
+        eng.apply_14d_evaluation_reports(rep2_wk, rep2_kt, expected_param_epoch=epoch0)
+        is False
+    )
+    assert eng.eval_report_wk == rep1_wk
+    assert eng.eval_report_kt == rep1_kt
+
+    bank = calibration.SeasonalEpisodeBank()
+    ep = calibration.StoredEpisode(
+        zone="wk",
+        regime="night",
+        start_ts_utc=1_760_000_000,
+        end_ts_utc=1_760_021_600,
+        spinup_steps=10,
+        window_steps=10,
+        quality_score=12.0,
+        columns={"ts_utc": [1_760_000_000], "flags": [const.FLAG_VALID_WK]},
+        clean_verified=False,
+    )
+    bank._buckets["wk"]["night"].append(ep)
+
+    cloned = bank.clone()
+    cloned_ep = cloned._buckets["wk"]["night"][0]
+    assert cloned_ep is not ep
+    cloned_ep.clean_verified = True
+    assert ep.clean_verified is False
+
+    d1 = bank.to_dict()
+    d1["extra"] = "mutated"
+    d1["buckets"]["wk"]["night"].clear()
+    d2 = bank.to_dict()
+    assert "extra" not in d2
+    assert len(d2["buckets"]["wk"]["night"]) == 1

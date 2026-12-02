@@ -1765,6 +1765,116 @@ def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
     )
 
 
+def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> None:
+    """Fix H6: Stratified cold tank (52/35 °C) or done preheat avoids deadlock."""
+    opts = l2.UserPlannerOptions()
+    twin = _StubTwin()
+    away_start = _cet_ts(2026, 1, 1, 10, 0)
+    ret_10d = away_start + 10 * 86400
+    t_now = ret_10d - 3 * 3600
+    f_vac = _make_horizon(t_now, 24, default_price=0.15)
+
+    # 1. Stratified tank: t_top=52.0, t_bot=35.0 -> effective=45.2 < 48.0, t_ref=52.0!
+    comb_strat = dp.plan_dhw_and_cv(
+        forecast=f_vac,
+        twin=twin,
+        dhw_live=_dhw_live(t_top=52.0, t_bot=35.0, t_ntc=51.5),
+        dhw_rt=l2.DhwRuntimeState(
+            dhw_hot_streak_s=300,
+            last_legionella_60c_utc=away_start - 3600,
+        ),
+        mode=_mode_snap(_MODE.AFWEZIG),
+        options=opts,
+        evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
+        now_utc=t_now,
+        away_started_utc=away_start,
+        vacation_return_utc=ret_10d,
+    )
+    assert comb_strat.dhw_plan.action == "skip_already_hot"
+    assert comb_strat.legionella_plan.action == "schedule_sonoff"
+    assert comb_strat.legionella_plan.requires_wp_preheat_first is False
+
+    # 2. WP DHW already completed in current vacation-return window even if t_top=46.5.
+    comb_done = dp.plan_dhw_and_cv(
+        forecast=f_vac,
+        twin=twin,
+        dhw_live=_dhw_live(t_top=46.5, t_bot=35.0, t_ntc=45.0),
+        dhw_rt=l2.DhwRuntimeState(
+            last_dhw_completed_utc=ret_10d - 5 * 3600,
+            last_legionella_60c_utc=away_start - 3600,
+        ),
+        mode=_mode_snap(_MODE.AFWEZIG),
+        options=opts,
+        evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
+        now_utc=t_now,
+        away_started_utc=away_start,
+        vacation_return_utc=ret_10d,
+    )
+    assert comb_done.dhw_plan.action == "skip_min_interval"
+    assert comb_done.legionella_plan.action == "schedule_sonoff"
+    assert comb_done.legionella_plan.requires_wp_preheat_first is False
+
+
+def test_sonoff_guard_m_stale_external_preserved_and_cutoff_before_power_fault() -> (
+    None
+):
+    """Fix M: Stale sensors spare external Sonoff; >=cutoff beats <100 W power fault."""
+    t0 = _cet_ts(2026, 1, 12, 13, 0)
+
+    # 1. External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW!
+    r_ext_stale = sg.step_sonoff_guard(
+        l2.DhwRuntimeState(),
+        legionella_requested=False,
+        wp_threeway_valve="Room",
+        wp_internal_heater_on=False,
+        wp_cooling_active=False,
+        t_dhw_top_c=None,
+        t_dhw_ntc_c=None,
+        top_fresh=False,
+        ntc_fresh=False,
+        live_sonoff_on=True,
+        owned_by_bb=False,
+        sonoff_started_utc=None,
+        dhw_target_c=52.0,
+        cutoff_c=62.0,
+        now_utc=t0,
+    )
+    assert r_ext_stale.sonoff_cmd is None
+    assert r_ext_stale.owned_by_bb is False
+    assert r_ext_stale.defer_planned_dhw is True
+
+    # 2. Mechanical thermostat opens (0 W) right at 62.0 °C after grace -> ON_TARGET,
+    #    NO false 12 h LEGIONELLA_FAULT lockout!
+    rt_bb = l2.DhwRuntimeState(
+        sonoff_started_utc=t0 - 1800,
+        sonoff_run_elapsed_s=1800,
+        legionella_owned_by_bb=True,
+    )
+    r_cut = sg.step_sonoff_guard(
+        rt_bb,
+        legionella_requested=True,
+        wp_threeway_valve="Room",
+        wp_internal_heater_on=False,
+        wp_cooling_active=False,
+        t_dhw_top_c=62.0,
+        t_dhw_ntc_c=60.5,
+        top_fresh=True,
+        ntc_fresh=True,
+        live_sonoff_on=True,
+        owned_by_bb=True,
+        sonoff_started_utc=t0 - 1800,
+        dhw_target_c=52.0,
+        cutoff_c=62.0,
+        now_utc=t0,
+        sonoff_power_w=0.0,
+    )
+    assert r_cut.sonoff_cmd is False
+    assert r_cut.reason is _RC.ON_TARGET
+    assert r_cut.dhw_runtime.legionella_session_latched is True
+    assert r_cut.dhw_runtime.legionella_watchdog_fault is False
+    assert r_cut.dhw_runtime.legionella_lockout_until_utc is None
+
+
 def test_dhw_and_sonoff_ast_pure_python_boundaries() -> None:
     """Verifies zero HA/NumPy/SciPy/`engine` imports in sonoff_guard & dhw_planner."""
     domain_dir = (

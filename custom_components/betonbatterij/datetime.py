@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import build_hub_device_info
+from .domain import time_utils
 from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -29,14 +30,32 @@ def _epoch_to_utc_datetime(ts_utc: int | None) -> datetime | None:
     return datetime.fromtimestamp(int(ts_utc), tz=UTC)
 
 
-def _datetime_to_utc_epoch(value: datetime) -> int:
-    """Convert a `datetime` (naive treated as UTC) to UTC epoch seconds."""
+def _datetime_to_utc_epoch(
+    value: datetime,
+    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+) -> int:
+    """Convert a `datetime` (naive localized to `tz_name`) to UTC epoch seconds."""
     if not isinstance(value, datetime):
         raise ha.ServiceValidationError(
             f"Expected datetime value, got {type(value).__name__}"
         )
     if value.tzinfo is None:
-        utc_datetime = value.replace(tzinfo=UTC)
+        tz = time_utils.get_zoneinfo(tz_name)
+        if tz is not None:
+            utc_datetime = value.replace(tzinfo=tz).astimezone(UTC)
+        else:
+            return (
+                time_utils.local_wall_to_utc(
+                    value.year,
+                    value.month,
+                    value.day,
+                    value.hour,
+                    value.minute,
+                    tz_name=tz_name,
+                    fold=value.fold,
+                )
+                + value.second
+            )
     else:
         utc_datetime = value.astimezone(UTC)
     return int(utc_datetime.timestamp())
@@ -67,10 +86,13 @@ class BetonBatterijLogeesTotDateTime(
         return _epoch_to_utc_datetime(snapshot.guests_until_utc)
 
     async def async_set_value(self, value: datetime) -> None:
-        """Enable Guest mode until the specified timestamp."""
-        await self.coordinator.async_set_guests(
-            enabled=True, until_utc=_datetime_to_utc_epoch(value)
-        )
+        """Enable Guest mode until a future timestamp, or clear it if in the past."""
+        until_utc = _datetime_to_utc_epoch(value, self.coordinator.tz_name)
+        now_utc = int(ha.dt_util.utcnow().timestamp())
+        if until_utc <= now_utc:
+            await self.coordinator.async_set_guests(enabled=False, until_utc=None)
+        else:
+            await self.coordinator.async_set_guests(enabled=True, until_utc=until_utc)
 
 
 class BetonBatterijVakantieTerugkeerDateTime(
@@ -99,7 +121,9 @@ class BetonBatterijVakantieTerugkeerDateTime(
 
     async def async_set_value(self, value: datetime) -> None:
         """Schedule (or clear if in the past) vacation-return preheating."""
-        await self.coordinator.async_set_vacation_return(_datetime_to_utc_epoch(value))
+        await self.coordinator.async_set_vacation_return(
+            _datetime_to_utc_epoch(value, self.coordinator.tz_name)
+        )
 
 
 async def async_setup_entry(

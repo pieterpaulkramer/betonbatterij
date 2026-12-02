@@ -379,14 +379,14 @@ def parse_raw_step(
     room_temps: dict[str, float | None] = {
         "wk": t_wk,
         "gang": t_wk - 0.8,
-        "slaapkamer": row_float(raw_row, "t_air_slaapkamer_c", 18.0),
-        "badkamer": row_float(raw_row, "t_air_badkamer_c", 18.5),
-        "werkkamer_1e": row_float(raw_row, "t_air_werkkamer_1e_c", 18.0),
-        "kamer_1e_midden": row_float(raw_row, "t_air_kamer_1e_midden_c", 18.0),
-        "kamer_1e_zuid": row_float(raw_row, "t_air_kamer_1e_zuid_c", 18.0),
+        "slaapkamer": opt_temp_c(raw_row.get("t_air_slaapkamer_c")),
+        "badkamer": opt_temp_c(raw_row.get("t_air_badkamer_c")),
+        "werkkamer_1e": opt_temp_c(raw_row.get("t_air_werkkamer_1e_c")),
+        "kamer_1e_midden": opt_temp_c(raw_row.get("t_air_kamer_1e_midden_c")),
+        "kamer_1e_zuid": opt_temp_c(raw_row.get("t_air_kamer_1e_zuid_c")),
         "kantoor": t_kt,
-        "badkamer_boven": row_float(raw_row, "t_air_badkamer_boven_c", 18.0),
-        "logeerkamer": row_float(raw_row, "t_air_logeerkamer_c", 17.5),
+        "badkamer_boven": opt_temp_c(raw_row.get("t_air_badkamer_boven_c")),
+        "logeerkamer": opt_temp_c(raw_row.get("t_air_logeerkamer_c")),
     }
 
     u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0, "u_eff_wk")))
@@ -919,13 +919,42 @@ def sanitize_stuck_pir_occupancy(
         while idx < n and out[idx] > threshold:
             if idx < len(ts_utc) and (idx - 1) < len(ts_utc):
                 diff = float(int(ts_utc[idx]) - int(ts_utc[idx - 1]))
-                run_s += diff if 1.0 <= diff <= 86400.0 else default_dt
+                if diff <= 0.0:
+                    run_s += default_dt
+                elif diff > 86400.0:
+                    run_s += 86400.0
+                else:
+                    run_s += max(1.0, diff)
             else:
                 run_s += default_dt
             idx += 1
         if run_s >= max_consec_s:
             for j in range(start, idx):
                 out[j] = 0.0
+    return out
+
+
+def _prep_opt_temp_col(
+    columns: Mapping[str, Sequence[float | int]],
+    n: int,
+    key: str,
+    min_valid: float = -100.0,
+) -> list[float | None]:
+    """Extracts an optional `n`-element temperature list (`None` if missing/NaN)."""
+    seq = columns.get(key)
+    if seq is None:
+        return [None] * n
+    m_len = len(seq)
+    pos_inf = math.inf
+    neg_inf = -math.inf
+    out: list[float | None] = [None] * n
+    lim = min(n, m_len)
+    for i in range(lim):
+        v = seq[i]
+        if v is not None and not isinstance(v, bool):
+            fv = float(v)
+            if fv == fv and fv != pos_inf and fv != neg_inf and fv >= min_valid:
+                out[i] = fv
     return out
 
 
@@ -1103,13 +1132,13 @@ def preprocess_history_columns(
 
     t_air_wk_c = _prep_float_col(columns, n, "t_air_wk_c", 19.5)
     t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c")
-    t_slaap_col = _prep_float_col(columns, n, "t_air_slaapkamer_c", 18.0)
-    t_bad_col = _prep_float_col(columns, n, "t_air_badkamer_c", 18.5)
-    t_werk1e_col = _prep_float_col(columns, n, "t_air_werkkamer_1e_c", 18.0)
-    t_mid1e_col = _prep_float_col(columns, n, "t_air_kamer_1e_midden_c", 18.0)
-    t_zuid1e_col = _prep_float_col(columns, n, "t_air_kamer_1e_zuid_c", 18.0)
-    t_badbov_col = _prep_float_col(columns, n, "t_air_badkamer_boven_c", 18.0)
-    t_logeer_col = _prep_float_col(columns, n, "t_air_logeerkamer_c", 17.5)
+    t_slaap_col = _prep_opt_temp_col(columns, n, "t_air_slaapkamer_c")
+    t_bad_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_c")
+    t_werk1e_col = _prep_opt_temp_col(columns, n, "t_air_werkkamer_1e_c")
+    t_mid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_midden_c")
+    t_zuid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_zuid_c")
+    t_badbov_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_boven_c")
+    t_logeer_col = _prep_opt_temp_col(columns, n, "t_air_logeerkamer_c")
 
     u_bg_raw = _prep_float_col(columns, n, "u_eff_bg", 0.0, "u_eff_wk")
     u_kt_raw = _prep_float_col(columns, n, "u_eff_kantoor", 0.0, "u_eff_kt")
@@ -1170,14 +1199,14 @@ def preprocess_history_columns(
     room_temps: dict[str, float | None] = {
         "wk": 19.5,
         "gang": 18.7,
-        "slaapkamer": 18.0,
-        "badkamer": 18.5,
-        "werkkamer_1e": 18.0,
-        "kamer_1e_midden": 18.0,
-        "kamer_1e_zuid": 18.0,
+        "slaapkamer": None,
+        "badkamer": None,
+        "werkkamer_1e": None,
+        "kamer_1e_midden": None,
+        "kamer_1e_zuid": None,
         "kantoor": 19.0,
-        "badkamer_boven": 18.0,
-        "logeerkamer": 17.5,
+        "badkamer_boven": None,
+        "logeerkamer": None,
     }
     u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
@@ -1193,7 +1222,14 @@ def preprocess_history_columns(
 
         if k > 0:
             diff = float(ts_k - ts_utc[k - 1])
-            dt_s[k] = diff if 1.0 <= diff <= 86400.0 else float(const.DT_STEP_S)
+            if diff <= 0.0:
+                dt_s[k] = float(const.DT_STEP_S)
+                fl_k |= const.FLAG_GAP_BRIDGED
+                flags[k] = fl_k
+            elif diff > 86400.0:
+                dt_s[k] = float(const.MAX_RESTART_BRIDGE_GAP_S + 1.0)
+            else:
+                dt_s[k] = max(1.0, diff)
 
         t_dak = (
             opt_float(t_dak_seq[k])
@@ -1521,13 +1557,13 @@ def recompute_history_for_khx(
         buffer_offsets=eff_offsets,
     )
 
-    t_slaap_col = _prep_float_col(columns, n, "t_air_slaapkamer_c", 18.0)
-    t_bad_col = _prep_float_col(columns, n, "t_air_badkamer_c", 18.5)
-    t_werk1e_col = _prep_float_col(columns, n, "t_air_werkkamer_1e_c", 18.0)
-    t_mid1e_col = _prep_float_col(columns, n, "t_air_kamer_1e_midden_c", 18.0)
-    t_zuid1e_col = _prep_float_col(columns, n, "t_air_kamer_1e_zuid_c", 18.0)
-    t_badbov_col = _prep_float_col(columns, n, "t_air_badkamer_boven_c", 18.0)
-    t_logeer_col = _prep_float_col(columns, n, "t_air_logeerkamer_c", 17.5)
+    t_slaap_col = _prep_opt_temp_col(columns, n, "t_air_slaapkamer_c")
+    t_bad_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_c")
+    t_werk1e_col = _prep_opt_temp_col(columns, n, "t_air_werkkamer_1e_c")
+    t_mid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_midden_c")
+    t_zuid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_zuid_c")
+    t_badbov_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_boven_c")
+    t_logeer_col = _prep_opt_temp_col(columns, n, "t_air_logeerkamer_c")
 
     u_slaap_col = _prep_float_col(columns, n, "u_eff_slaapkamer", 0.0)
     u_bad_col = _prep_float_col(columns, n, "u_eff_badkamer", 0.0)
@@ -1595,14 +1631,14 @@ def recompute_history_for_khx(
     room_temps: dict[str, float | None] = {
         "wk": 19.5,
         "gang": 18.7,
-        "slaapkamer": 18.0,
-        "badkamer": 18.5,
-        "werkkamer_1e": 18.0,
-        "kamer_1e_midden": 18.0,
-        "kamer_1e_zuid": 18.0,
+        "slaapkamer": None,
+        "badkamer": None,
+        "werkkamer_1e": None,
+        "kamer_1e_midden": None,
+        "kamer_1e_zuid": None,
         "kantoor": 19.0,
-        "badkamer_boven": 18.0,
-        "logeerkamer": 17.5,
+        "badkamer_boven": None,
+        "logeerkamer": None,
     }
     u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
