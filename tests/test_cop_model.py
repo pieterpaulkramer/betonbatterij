@@ -599,9 +599,9 @@ class TestP1FlankAndCopCalibration:
         )
 
     def test_beta_defrost_upper_bound_recovers_heavy_frost_runs(self) -> None:
-        """Widened `beta_defrost` bound (`0.55`) fits heavy sub-zero frost."""
-        assert priors.COP_PARAM_BOUNDS["beta_defrost"].upper == pytest.approx(0.55)
-        assert priors.PARAM_BOUNDS_WK["c_floor_wh_k"].upper == pytest.approx(12000.0)
+        """Widened `beta_defrost` bound (`0.70`) fits heavy sub-zero frost."""
+        assert priors.COP_PARAM_BOUNDS["beta_defrost"].upper == pytest.approx(0.70)
+        assert priors.PARAM_BOUNDS_WK["c_floor_wh_k"].upper == pytest.approx(28000.0)
         true_params = contracts.CopParameters(
             eta_carnot_cv=0.46,
             beta_defrost=0.45,
@@ -699,3 +699,151 @@ class TestP1FlankAndCopCalibration:
         assert grid_mixed[2] == pytest.approx(
             cop_model.predict_cop_cv(day1, 5.0, 35.0, 80.0), rel=1e-9
         )
+
+    def test_cop_fit_no_double_counting_kkt_bound_step_and_fisher_gate(self) -> None:
+        """Verifies no double-counting, exact 2D KKT bound step, and 0.05 gate."""
+        # 1. Exact 2D KKT box projection: when `beta_defrost` pins at upper bound
+        #    (`0.70`), `eta_carnot_cv` must satisfy `g0 == 0` without cross-bias.
+        bnd_eta = priors.COP_PARAM_BOUNDS["eta_carnot_cv"]
+        bnd_beta = priors.COP_PARAM_BOUNDS["beta_defrost"]
+        mu_d1 = {k: b.prior_mean for k, b in priors.COP_PARAM_BOUNDS.items()}
+        tau_d1 = {
+            k: 1.0 / (b.prior_std * b.prior_std)
+            for k, b in priors.COP_PARAM_BOUNDS.items()
+        }
+        # Synthetic runs with extreme frost loss (true beta = 0.85 > upper 0.70)
+        # and mild dry runs with true eta = 0.45.
+        runs_bound = []
+        for idx, (t_o, t_s, rh) in enumerate(
+            [
+                (8.0, 27.0, 75.0),
+                (7.5, 28.0, 75.0),
+                (0.0, 29.0, 95.0),
+                (-0.5, 29.0, 95.0),
+            ]
+        ):
+            t_evap = t_o - 4.0
+            lift = max(14.0, (t_s + 3.0) - t_evap)
+            c_carnot = ((t_evap + 273.15) + lift) / lift
+            phi = cop_model.frost_penalty_factor(t_o, rh)
+            y_obs = 0.45 * c_carnot * (1.0 - 0.85 * phi)
+            runs_bound.append((idx, t_o, t_s, rh, y_obs))
+
+        eta_fit, beta_fit, _f_eta, f_beta = cop_model._fit_cv_carnot_huber(
+            runs_bound, mu_d1, tau_d1
+        )
+        assert beta_fit == pytest.approx(bnd_beta.upper, abs=1e-6)
+        assert bnd_eta.lower < eta_fit < bnd_eta.upper
+        # Verify exact 1D KKT optimality `g0 == 0` at `(eta_fit, beta_fit)`.
+        sigma_cop = 0.20
+        inv_var = 1.0 / (sigma_cop * sigma_cop)
+        g0_check = tau_d1["eta_carnot_cv"] * (eta_fit - mu_d1["eta_carnot_cv"])
+        for _, t_o, t_s, rh, y_obs in runs_bound:
+            t_evap = t_o - 4.0
+            lift = max(14.0, (t_s + 3.0) - t_evap)
+            c_carnot = ((t_evap + 273.15) + lift) / lift
+            phi = cop_model.frost_penalty_factor(t_o, rh)
+            j0 = c_carnot * (1.0 - beta_fit * phi)
+            err = eta_fit * j0 - y_obs
+            z = abs(err) / sigma_cop
+            w = 1.0 if z <= 1.35 else 1.35 / z
+            g0_check += w * inv_var * err * j0
+        assert abs(g0_check) < 1e-3
+
+        # 2. Boundary-pinned `beta_defrost` keeps Day-1 precision (no wall lock-in).
+        _, _, mem_tau_beta = cop_model._update_cop_memory_entry(
+            "beta_defrost",
+            beta_fit,
+            f_beta,
+            0.18,
+            None,
+            tau_d1["beta_defrost"],
+            tau_d1["beta_defrost"],
+        )
+        assert mem_tau_beta == pytest.approx(tau_d1["beta_defrost"], rel=1e-9)
+
+        # 3. Repeated `fit_cop_parameters` on the same overlapping dataset must be
+        #    idempotent (no additive double-counting of precision or prior drift)
+        #    and a single mild 4°C/75% run must NOT wipe winter `beta_defrost`.
+        ts_utc: list[int] = []
+        flags: list[int] = []
+        f_comp: list[float] = []
+        p_raw: list[float] = []
+        p_prim: list[float] = []
+        t_out: list[float] = []
+        rh_out: list[float] = []
+        t_sup: list[float] = []
+        p_p1: list[float] = []
+        t_cur = _utc_ts(2026, 11, 20, 1, 0)
+        true_p = contracts.CopParameters(
+            eta_carnot_cv=0.45,
+            beta_defrost=0.42,
+            eta_carnot_dhw=0.30,
+            delta_p_wp_bias_w=120.0,
+        )
+        for t_o, t_s, rh in [(8.0, 27.0, 75.0), (0.0, 29.0, 92.0)]:
+            for _ in range(3):
+                ts_utc.append(t_cur)
+                flags.append(const.FLAG_VALID_WK)
+                f_comp.append(0.0)
+                p_raw.append(0.0)
+                p_prim.append(0.0)
+                t_out.append(t_o)
+                rh_out.append(rh)
+                t_sup.append(t_s)
+                p_p1.append(300.0)
+                t_cur += const.DT_STEP_S
+            cop_r = cop_model.predict_cop_cv(true_p, t_o, t_s, rh)
+            for _ in range(14):
+                ts_utc.append(t_cur)
+                flags.append(const.FLAG_VALID_WK)
+                f_comp.append(22.0)
+                p_raw.append(800.0)
+                p_el = 800.0 + true_p.delta_p_wp_bias_w
+                p_prim.append(cop_r * p_el)
+                t_out.append(t_o)
+                rh_out.append(rh)
+                t_sup.append(t_s)
+                p_p1.append(300.0 + p_el)
+                t_cur += const.DT_STEP_S
+
+        cols = {
+            "ts_utc": ts_utc,
+            "flags": flags,
+            "f_comp_hz": f_comp,
+            "p_wp_raw_el_w": p_raw,
+            "p_prim_th_w": p_prim,
+            "t_out_dak_c": t_out,
+            "rh_out_pct": rh_out,
+            "t_wp_out_c": t_sup,
+            "t_dhw_top_c": [48.0] * len(ts_utc),
+            "p_p1_net_w": p_p1,
+        }
+        fit1, mem1, _ = cop_model.fit_cop_parameters(cols, priors.DAY1_COP_PARAMS)
+        fit2, mem2, _ = cop_model.fit_cop_parameters(cols, fit1, memory=mem1)
+        assert fit2.eta_carnot_cv == pytest.approx(fit1.eta_carnot_cv, abs=1e-6)
+        assert fit2.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)
+        assert fit2.delta_p_wp_bias_w == pytest.approx(fit1.delta_p_wp_bias_w, abs=1e-6)
+        assert mem2.precision["eta_carnot_cv"] == pytest.approx(
+            mem1.precision["eta_carnot_cv"], rel=1e-6
+        )
+
+        # Single mild 4.0°C / 75% RH run (`phi = 0.019`): fisher_beta < 0.05 * tau_0
+        # so winter-learned `beta_defrost` must remain preserved from `mem1`.
+        mild_cols = dict(
+            cols,
+            t_out_dak_c=[4.0 if i < 17 else 10.0 for i in range(len(ts_utc))],
+            rh_out_pct=[75.0] * len(ts_utc),
+        )
+        mild_p_prim = [
+            cop_model.predict_cop_cv(
+                true_p, mild_cols["t_out_dak_c"][i], t_sup[i], 75.0
+            )
+            * (p_raw[i] + true_p.delta_p_wp_bias_w)
+            if f_comp[i] > 0
+            else 0.0
+            for i in range(len(ts_utc))
+        ]
+        mild_cols["p_prim_th_w"] = mild_p_prim
+        fit_mild, _, _ = cop_model.fit_cop_parameters(mild_cols, fit1, memory=mem1)
+        assert fit_mild.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)

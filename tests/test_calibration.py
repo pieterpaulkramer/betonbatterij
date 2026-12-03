@@ -1699,9 +1699,11 @@ def test_h15_zero_holdout_windows_rejected_and_ref_d_uses_current_params(
     out, _ = calibration.calibrate_zone_a2(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
-    # Every reconstruct_states_tuples call inside calibrate_zone_a2 uses current_params
-    assert len(reconstruct_params) >= 2
-    assert reconstruct_params[-1] == priors.DAY1_PRIORS_WK
+    # Symmetric holdout filtering reconstructs both `current_params` and
+    # `params_candidate` so neither parameter set enjoys selection bias.
+    assert len(reconstruct_params) >= 3
+    assert reconstruct_params[-2] == priors.DAY1_PRIORS_WK
+    assert reconstruct_params[-1] == out.params_candidate
     assert out.params_map_raw != priors.DAY1_PRIORS_WK
 
 
@@ -1904,3 +1906,185 @@ def test_h20a_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None
     d2 = bank.to_dict()
     assert "extra" not in d2
     assert len(d2["buckets"]["wk"]["night"]) == 1
+
+
+def test_widened_bounds_recover_heavy_concrete_mass_and_escape_wall_memory() -> None:
+    """Widened thermal bounds recover heavy concrete mass and avoid wall lock-in."""
+    bounds_wk = {k: v for k, v in priors.PARAM_BOUNDS_WK.items() if k != "h_up_w_k"}
+    b_cfloor = bounds_wk["c_floor_wh_k"]
+    b_rfh = bounds_wk["r_fh_k_kw"]
+    tau_0_cfloor = 1.0 / (b_cfloor.prior_std * b_cfloor.prior_std)
+    tau_0_rfh = 1.0 / (b_rfh.prior_std * b_rfh.prior_std)
+
+    # 1. Bound-pinned parameter must NOT inherit inflated wall Fisher precision.
+    _, new_prec, _ = calibration.update_posterior_memory(
+        old_memory=None,
+        bounds=bounds_wk,
+        fitted_mean={
+            "c_floor_wh_k": b_cfloor.upper,
+            "r_fh_k_kw": b_rfh.lower,
+            "h_loss_w_k": 52.0,
+            "a_sol_m2": 1.2,
+        },
+        fisher_diag={
+            "c_floor_wh_k": 5e-5,
+            "r_fh_k_kw": 250.0,
+            "h_loss_w_k": 0.4,
+            "a_sol_m2": 10.0,
+        },
+    )
+    assert math.isclose(new_prec["c_floor_wh_k"], tau_0_cfloor, rel_tol=1e-9)
+    assert math.isclose(new_prec["r_fh_k_kw"], tau_0_rfh, rel_tol=1e-9)
+    assert new_prec["h_loss_w_k"] > 1.0 / (bounds_wk["h_loss_w_k"].prior_std ** 2)
+
+    # 2. Both `manual` and `auto_weekly` use Day-1 priors on active parameters,
+    #    avoiding double-counting and escaping stale tight wall-pinned memory.
+    true_wk = dataclasses.replace(
+        priors.DAY1_PRIORS_WK,
+        c_floor_wh_k=19000.0,
+        r_fh_k_kw=1.45,
+        h_loss_w_k=50.0,
+        a_sol_m2=0.65,
+        k_hx_w_k=320.0,
+    )
+    true_kt = dataclasses.replace(
+        priors.DAY1_PRIORS_KT,
+        c_floor_wh_k=5500.0,
+        r_fh_k_kw=2.60,
+        h_loss_w_k=18.0,
+        a_sol_m2=0.25,
+        k_hx_w_k=75.0,
+    )
+    cols = _generate_calibration_dataset(
+        n_days=10, params_wk=true_wk, params_kt=true_kt
+    )
+    stale_pinned_wk = dataclasses.replace(
+        priors.DAY1_PRIORS_WK,
+        c_floor_wh_k=12000.0,
+        r_fh_k_kw=1.80,
+        h_loss_w_k=50.0,
+        a_sol_m2=1.00,
+        k_hx_w_k=320.0,
+    )
+    stale_mem_wk = contracts.ParameterPosteriorMemory(
+        mean={
+            "c_floor_wh_k": 12000.0,
+            "r_fh_k_kw": 1.80,
+            "h_loss_w_k": 50.0,
+            "a_sol_m2": 1.00,
+        },
+        precision={
+            "c_floor_wh_k": 1.0 / (333.0 * 333.0),
+            "r_fh_k_kw": 1.0 / (0.06 * 0.06),
+            "h_loss_w_k": 1.0 / (1.0 * 1.0),
+            "a_sol_m2": 1.0 / (0.08 * 0.08),
+        },
+    )
+    out_wk, _ = calibration.calibrate_zone_a2(
+        cols,
+        "wk",
+        stale_pinned_wk,
+        mode="manual",
+        memory=stale_mem_wk,
+        flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
+        k_hx_by_group={**priors.DAY1_K_HX_BY_GROUP_W_K, "wk": 320.0, "kantoor": 75.0},
+    )
+    assert out_wk.accepted is True
+    assert out_wk.params_applied.c_floor_wh_k > 15000.0
+    assert out_wk.params_applied.r_fh_k_kw < 1.75
+    assert out_wk.params_applied.a_sol_m2 < 0.95
+    assert not out_wk.bound_warnings
+
+    # `auto_weekly` solves the exact same MAP objective (only damping 80/20 after).
+    out_wk_auto, _ = calibration.calibrate_zone_a2(
+        cols,
+        "wk",
+        stale_pinned_wk,
+        mode="auto_weekly",
+        memory=stale_mem_wk,
+        flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
+        k_hx_by_group={**priors.DAY1_K_HX_BY_GROUP_W_K, "wk": 320.0, "kantoor": 75.0},
+    )
+    assert math.isclose(
+        out_wk_auto.params_map_raw.c_floor_wh_k,
+        out_wk.params_map_raw.c_floor_wh_k,
+        rel_tol=1e-6,
+    )
+
+    out_kt, _ = calibration.calibrate_zone_a2(
+        cols,
+        "kt",
+        dataclasses.replace(priors.DAY1_PRIORS_KT, c_floor_wh_k=3500.0, r_fh_k_kw=3.50),
+        mode="manual",
+        flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
+        k_hx_by_group={**priors.DAY1_K_HX_BY_GROUP_W_K, "wk": 320.0, "kantoor": 75.0},
+    )
+    assert out_kt.accepted is True
+    assert out_kt.params_applied.c_floor_wh_k > 4200.0
+    assert out_kt.params_applied.r_fh_k_kw < 3.40
+    assert not out_kt.bound_warnings
+
+
+def test_symmetric_holdout_ref_d_and_episode_bank_window_length() -> None:
+    """Verifies symmetric holdout filtering and truncated episode lengths."""
+    # 1. Symmetric `_ref_d_act` / `_ref_d_act_alt` filtering in evaluation:
+    #    swapping before/after gives identical window count & score, keeps a
+    #    window where only one model sees >200 W mismatch, and still truncates
+    #    when BOTH models see an unmodeled >250 W disturbance jump.
+    cols = _generate_calibration_dataset(
+        n_days=4,
+        params_wk=priors.DAY1_PRIORS_WK,
+        params_kt=priors.DAY1_PRIORS_KT,
+    )
+    n_rows = len(cols["ts_utc"])
+    d_bad = [300.0] * n_rows
+    d_good = [20.0] * n_rows
+    rep_ab = evaluation.evaluate_14d_hindcast(
+        cols,
+        "wk",
+        priors.DAY1_PRIORS_WK,
+        priors.DAY1_PRIORS_WK,
+        _ref_d_act=d_bad,
+        _ref_d_act_alt=d_good,
+        eval_steps=n_rows,
+    )
+    rep_ba = evaluation.evaluate_14d_hindcast(
+        cols,
+        "wk",
+        priors.DAY1_PRIORS_WK,
+        priors.DAY1_PRIORS_WK,
+        _ref_d_act=d_good,
+        _ref_d_act_alt=d_bad,
+        eval_steps=n_rows,
+    )
+    rep_only_bad = evaluation.evaluate_14d_hindcast(
+        cols,
+        "wk",
+        priors.DAY1_PRIORS_WK,
+        priors.DAY1_PRIORS_WK,
+        _ref_d_act=d_bad,
+        _ref_d_act_alt=d_bad,
+        eval_steps=n_rows,
+    )
+    assert rep_ab.overall_6h.n_windows > 0
+    assert rep_ab.overall_6h.n_windows == rep_ba.overall_6h.n_windows
+    assert rep_ab.overall_6h.j_eval_c == rep_ba.overall_6h.j_eval_c
+    assert rep_only_bad.overall_6h.n_windows == 0
+
+    # 2. SeasonalEpisodeBank must keep truncated `w.length_steps` instead of
+    #    extending past an open-window exclusion to full 72 steps.
+    cols_ow = {k: list(v) for k, v in cols.items()}
+    # Inject open-window flag every 48 steps so every clean window truncates < 72
+    for idx in range(48, n_rows, 48):
+        cols_ow["flags"][idx] = int(cols_ow["flags"][idx]) | const.FLAG_OPEN_WIN_WK
+
+    bank = calibration.SeasonalEpisodeBank(max_per_regime=8)
+    bank.update_from_columns(cols_ow)
+    stored_wk = [
+        ep for reg in ("night", "heat", "solar") for ep in bank.get_episodes("wk", reg)
+    ]
+    assert stored_wk
+    for ep in stored_wk:
+        assert ep.window_steps < calibration.EPISODE_WINDOW_STEPS
+        tail_flags = ep.columns["flags"][ep.spinup_steps + 1 :]
+        assert all((int(fl) & const.FLAG_OPEN_WIN_WK) == 0 for fl in tail_flags)

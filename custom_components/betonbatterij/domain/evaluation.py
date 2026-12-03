@@ -482,6 +482,7 @@ def _is_valid_eval_start(
     k0: int,
     t_meas_arr: Sequence[float],
     d_act: Sequence[float],
+    d_act_alt: Sequence[float] | None = None,
 ) -> bool:
     """Checks causal evaluation start-point validity at step `k0`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
@@ -493,6 +494,8 @@ def _is_valid_eval_start(
         return False
     if k0 >= 3 and (t_meas_arr[k0] - t_meas_arr[k0 - 3]) / 0.25 < -0.8:
         return False
+    if d_act_alt is not None:
+        return abs(d_act[k0]) <= 200.0 or abs(d_act_alt[k0]) <= 200.0
     return abs(d_act[k0]) <= 200.0
 
 
@@ -506,11 +509,13 @@ def _truncate_on_unmodeled_event(
     t_meas_arr: Sequence[float],
     *,
     is_ac_window: bool = False,
+    d_act_alt: Sequence[float] | None = None,
 ) -> int:
     """Returns clean causal rollout length `L_w <= horizon_steps`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
     open_win_flag = const.FLAG_OPEN_WIN_WK if zone == "wk" else const.FLAG_OPEN_WIN_KT
     d0 = d_act[k0]
+    d0_alt = d_act_alt[k0] if d_act_alt is not None else 0.0
 
     for s in range(1, horizon_steps + 1):
         idx = k0 + s
@@ -534,8 +539,12 @@ def _truncate_on_unmodeled_event(
             and hist.p_el_ac_kt_w[idx] > 80.0
         )
         if not active_ac_step:
-            expected_d = d0 * math.exp(-(s * float(const.DT_STEP_S)) / tau_d_s)
-            if abs(d_act[idx] - expected_d) > 250.0:
+            decay = math.exp(-(s * float(const.DT_STEP_S)) / tau_d_s)
+            jump_main = abs(d_act[idx] - d0 * decay) > 250.0
+            if d_act_alt is None:
+                if jump_main:
+                    return s - 1
+            elif jump_main and abs(d_act_alt[idx] - d0_alt * decay) > 250.0:
                 return s - 1
 
     return horizon_steps
@@ -698,6 +707,7 @@ class _RolloutContext:
     prior_khx_ratio: float
     prior_khx_act: float
     d_act: Sequence[float]
+    d_act_alt: Sequence[float] | None
     t_meas: Sequence[float]
     i_sol_arr: Sequence[float]
     tau_d_s: float
@@ -719,7 +729,9 @@ def _collect_6h_regime_errors(
     max_k0_6h = n_slice - 1 - HORIZON_6H_STEPS
 
     for k0 in range(spinup_steps, max_k0_6h + 1, STRIDE_6H_STEPS):
-        if not _is_valid_eval_start(hist_eval, zone, k0, ctx.t_meas, ctx.d_act):
+        if not _is_valid_eval_start(
+            hist_eval, zone, k0, ctx.t_meas, ctx.d_act, ctx.d_act_alt
+        ):
             continue
         lw = _truncate_on_unmodeled_event(
             hist_eval,
@@ -730,6 +742,7 @@ def _collect_6h_regime_errors(
             ctx.tau_d_s,
             ctx.t_meas,
             is_ac_window=False,
+            d_act_alt=ctx.d_act_alt,
         )
         if lw < MIN_CLEAN_6H_STEPS:
             continue
@@ -810,7 +823,9 @@ def _collect_kt_1h_ac_errors(
             cand_k0_set.add(k)
 
     for k0 in sorted(cand_k0_set):
-        if not _is_valid_eval_start(hist_eval, ctx.zone, k0, ctx.t_meas, ctx.d_act):
+        if not _is_valid_eval_start(
+            hist_eval, ctx.zone, k0, ctx.t_meas, ctx.d_act, ctx.d_act_alt
+        ):
             continue
         first_9_high = sum(
             1
@@ -836,6 +851,7 @@ def _collect_kt_1h_ac_errors(
             ctx.tau_d_s,
             ctx.t_meas,
             is_ac_window=True,
+            d_act_alt=ctx.d_act_alt,
         )
         if lw_ac < HORIZON_AC_1H_STEPS:
             continue
@@ -880,6 +896,7 @@ def evaluate_14d_hindcast(
     lon_deg: float = priors.LONGITUDE_DEG,
     buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
     _ref_d_act: Sequence[float] | None = None,
+    _ref_d_act_alt: Sequence[float] | None = None,
     precomputed_hist_eval: preprocessing.PreprocessedHistory | None = None,
     precomputed_hist_prior: preprocessing.PreprocessedHistory | None = None,
     eval_steps: int = EVAL_14D_STEPS,
@@ -904,6 +921,9 @@ def evaluate_14d_hindcast(
             `params_eval` (`params_prior` always uses `DAY1_BUFFER_OFFSETS`).
         _ref_d_act: Optional shared disturbance series used by the holdout gate
             to guarantee identical window selection between two parameter sets.
+        _ref_d_act_alt: Optional second disturbance series paired symmetrically
+            with `_ref_d_act` so holdout filtering keeps windows valid under
+            either parameter set (eliminating selection bias toward old params).
         precomputed_hist_eval: Optional precomputed history for `params_eval`.
         precomputed_hist_prior: Optional precomputed history for `params_prior`.
         eval_steps: Number of tail evaluation steps after 48h spin-up
@@ -993,6 +1013,11 @@ def evaluate_14d_hindcast(
         if (_ref_d_act is not None and len(_ref_d_act) == n_slice)
         else [st[2] for st in states_eval]
     )
+    d_act_alt = (
+        list(_ref_d_act_alt)
+        if (_ref_d_act_alt is not None and len(_ref_d_act_alt) == n_slice)
+        else None
+    )
     ctx = _RolloutContext(
         hist_eval=hist_eval,
         zone=zone,
@@ -1011,6 +1036,7 @@ def evaluate_14d_hindcast(
         prior_khx_ratio=prior_khx_ratio,
         prior_khx_act=prior_khx_act,
         d_act=d_act,
+        d_act_alt=d_act_alt,
         t_meas=hist_eval.t_air_wk_c if zone == "wk" else hist_eval.t_air_kt_c,
         i_sol_arr=hist_eval.i_sol_wk_wm2 if zone == "wk" else hist_eval.i_sol_kt_wm2,
         tau_d_s=max(300.0, params_eval.tau_d_h * 3600.0),

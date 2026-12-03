@@ -36,6 +36,7 @@ DHW_COMP_MAX_TEMP_C: float = 51.0
 DHW_FIT_MAX_TEMP_C: float = 50.5
 BACKUP_HEATER_POWER_W: float = 3000.0
 MEMORY_DECAY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
+COP_FISHER_GATE_REL_THRESHOLD: float = 0.05
 TCAP_MIN_TH_REF_W: float = 3550.0  # 19-20 Hz ref output @ (7 °C, 27 °C).
 TCAP_MIN_TH_MIN_W: float = 3100.0
 TCAP_MIN_TH_MAX_W: float = 4300.0
@@ -919,6 +920,64 @@ def _extract_cop_runs(
     return cv_runs, dhw_runs
 
 
+def _kkt_box_step_2d(
+    x0: float,
+    x1: float,
+    g0: float,
+    g1: float,
+    a00: float,
+    h01: float,
+    a11: float,
+    b0: contracts.ParameterBounds,
+    b1: contracts.ParameterBounds,
+) -> tuple[float, float] | None:
+    """Computes an exact 2D KKT active-set Newton step inside box bounds."""
+    lock0 = (x0 <= b0.lower + 1e-9 and g0 > 0.0) or (x0 >= b0.upper - 1e-9 and g0 < 0.0)
+    lock1 = (x1 <= b1.lower + 1e-9 and g1 > 0.0) or (x1 >= b1.upper - 1e-9 and g1 < 0.0)
+    if lock0 and lock1:
+        return None
+    if lock0:
+        return (0.0, -g1 / a11 if a11 > 1e-15 else 0.0)
+    if lock1:
+        return (-g0 / a00 if a00 > 1e-15 else 0.0, 0.0)
+    det = a00 * a11 - h01 * h01
+    if det <= 1e-15:
+        return None
+    return (
+        -(a11 * g0 - h01 * g1) / det,
+        -(-h01 * g0 + a00 * g1) / det,
+    )
+
+
+def _update_cop_memory_entry(
+    name: str,
+    fitted_val: float,
+    fisher_info: float,
+    current_val: float,
+    memory: contracts.ParameterPosteriorMemory | None,
+    tau_prior_j: float,
+    tau_day1_j: float,
+) -> tuple[float, float, float]:
+    """Applies Fisher gating and wall-bound precision guard for one COP param."""
+    bnd = priors.COP_PARAM_BOUNDS[name]
+    if fisher_info >= COP_FISHER_GATE_REL_THRESHOLD * tau_day1_j:
+        val = max(bnd.lower, min(bnd.upper, float(fitted_val)))
+        tol_b = 1e-3 * (bnd.upper - bnd.lower)
+        if val <= bnd.lower + tol_b or val >= bnd.upper - tol_b:
+            mem_tau = tau_day1_j
+        else:
+            mem_tau = min(25.0 * tau_day1_j, tau_day1_j + fisher_info)
+        return val, val, mem_tau
+
+    raw_hold = (
+        float(memory.mean[name])
+        if (memory is not None and name in memory.mean)
+        else float(current_val)
+    )
+    val = max(bnd.lower, min(bnd.upper, raw_hold))
+    return val, val, tau_prior_j
+
+
 def _fit_cv_carnot_huber(
     cv_runs: Sequence[_CvRunSample],
     mu_prior: Mapping[str, float],
@@ -974,11 +1033,12 @@ def _fit_cv_carnot_huber(
 
         a00 = h00 + lam
         a11 = h11 + lam
-        det = a00 * a11 - h01 * h01
-        if det <= 1e-15:
+        step = _kkt_box_step_2d(
+            eta_cv, beta_def, g0, g1, a00, h01, a11, bnd_eta, bnd_beta
+        )
+        if step is None:
             break
-        d0 = -(a11 * g0 - h01 * g1) / det
-        d1 = -(-h01 * g0 + a00 * g1) / det
+        d0, d1 = step
 
         eta_next = max(bnd_eta.lower, min(bnd_eta.upper, eta_cv + d0))
         beta_next = max(bnd_beta.lower, min(bnd_beta.upper, beta_def + d1))
@@ -1063,37 +1123,34 @@ def fit_cop_parameters(
         `diagnostics` includes `rmse_cop_14d`, `prior_rmse_cop_14d`,
         `n_cv_runs`, `n_dhw_runs`, `p1_bias_calibrated_w`, and `posterior_std`.
     """
-    mu_prior, tau_prior, tau_day1 = preprocessing.age_precision_memory(
+    _, tau_prior, tau_day1 = preprocessing.age_precision_memory(
         memory, priors.COP_PARAM_BOUNDS, MEMORY_DECAY_GAMMA
     )
+    mu_day1 = {k: b.prior_mean for k, b in priors.COP_PARAM_BOUNDS.items()}
 
-    # 1. Calibrate electrical bias from P1 nocturnal flanks (information-gated).
+    # 1. Calibrate electrical bias from P1 nocturnal flanks against Day-1 prior
+    #    (no double-counting of the overlapping 90-day RingBuffer).
     p1_bias_meas = calibrate_p1_power_bias(columns)
-    bnd_bias = priors.COP_PARAM_BOUNDS["delta_p_wp_bias_w"]
     if p1_bias_meas is not None:
         tau_obs_bias = 1.0 / (10.0 * 10.0)
-        tau_post_bias = min(
-            25.0 * tau_day1["delta_p_wp_bias_w"],
-            tau_prior["delta_p_wp_bias_w"] + tau_obs_bias,
-        )
-        bias_w = (
-            tau_prior["delta_p_wp_bias_w"] * mu_prior["delta_p_wp_bias_w"]
-            + tau_obs_bias * p1_bias_meas
-        ) / (tau_prior["delta_p_wp_bias_w"] + tau_obs_bias)
-        bias_w = max(bnd_bias.lower, min(bnd_bias.upper, bias_w))
-        mem_bias_mean = bias_w
-        mem_bias_tau = tau_post_bias
-    elif memory is not None and "delta_p_wp_bias_w" in memory.mean:
-        bias_w = max(
-            bnd_bias.lower,
-            min(bnd_bias.upper, float(memory.mean["delta_p_wp_bias_w"])),
-        )
-        mem_bias_mean = bias_w
-        mem_bias_tau = tau_prior["delta_p_wp_bias_w"]
+        tau_0_b = tau_day1["delta_p_wp_bias_w"]
+        bias_raw = (
+            tau_0_b * mu_day1["delta_p_wp_bias_w"] + tau_obs_bias * p1_bias_meas
+        ) / (tau_0_b + tau_obs_bias)
+        bias_fisher = tau_obs_bias
     else:
-        bias_w = current_params.delta_p_wp_bias_w
-        mem_bias_mean = bias_w
-        mem_bias_tau = tau_prior["delta_p_wp_bias_w"]
+        bias_raw = current_params.delta_p_wp_bias_w
+        bias_fisher = 0.0
+
+    bias_w, mem_bias_mean, mem_bias_tau = _update_cop_memory_entry(
+        "delta_p_wp_bias_w",
+        bias_raw,
+        bias_fisher,
+        current_params.delta_p_wp_bias_w,
+        memory,
+        tau_prior["delta_p_wp_bias_w"],
+        tau_day1["delta_p_wp_bias_w"],
+    )
 
     bias_ref_params = contracts.CopParameters(
         eta_carnot_cv=current_params.eta_carnot_cv,
@@ -1107,73 +1164,57 @@ def fit_cop_parameters(
         columns, bias_ref_params, lat_deg=lat_deg, lon_deg=lon_deg
     )
 
-    # 3. Fit CV Carnot + defrost penalty with Fisher information gating.
+    # 3. Fit CV Carnot + defrost penalty against Day-1 priors with Fisher gating.
     if cv_runs:
-        eta_cv, beta_def, fisher_eta_cv, fisher_beta = _fit_cv_carnot_huber(
-            cv_runs, mu_prior, tau_prior
+        eta_cv_raw, beta_def_raw, fisher_eta_cv, fisher_beta = _fit_cv_carnot_huber(
+            cv_runs, mu_day1, tau_day1
         )
     else:
-        eta_cv = current_params.eta_carnot_cv
-        beta_def = current_params.beta_defrost
+        eta_cv_raw = current_params.eta_carnot_cv
+        beta_def_raw = current_params.beta_defrost
         fisher_eta_cv = 0.0
         fisher_beta = 0.0
 
-    if fisher_eta_cv >= 1e-3 * tau_day1["eta_carnot_cv"]:
-        mem_eta_cv_mean = eta_cv
-        mem_eta_cv_tau = min(
-            25.0 * tau_day1["eta_carnot_cv"],
-            tau_prior["eta_carnot_cv"] + fisher_eta_cv,
-        )
-    else:
-        eta_cv = (
-            float(memory.mean["eta_carnot_cv"])
-            if memory is not None and "eta_carnot_cv" in memory.mean
-            else current_params.eta_carnot_cv
-        )
-        mem_eta_cv_mean = eta_cv
-        mem_eta_cv_tau = tau_prior["eta_carnot_cv"]
+    eta_cv, mem_eta_cv_mean, mem_eta_cv_tau = _update_cop_memory_entry(
+        "eta_carnot_cv",
+        eta_cv_raw,
+        fisher_eta_cv,
+        current_params.eta_carnot_cv,
+        memory,
+        tau_prior["eta_carnot_cv"],
+        tau_day1["eta_carnot_cv"],
+    )
+    beta_def, mem_beta_mean, mem_beta_tau = _update_cop_memory_entry(
+        "beta_defrost",
+        beta_def_raw,
+        fisher_beta,
+        current_params.beta_defrost,
+        memory,
+        tau_prior["beta_defrost"],
+        tau_day1["beta_defrost"],
+    )
 
-    if fisher_beta >= 1e-3 * tau_day1["beta_defrost"]:
-        mem_beta_mean = beta_def
-        mem_beta_tau = min(
-            25.0 * tau_day1["beta_defrost"],
-            tau_prior["beta_defrost"] + fisher_beta,
-        )
-    else:
-        beta_def = (
-            float(memory.mean["beta_defrost"])
-            if memory is not None and "beta_defrost" in memory.mean
-            else current_params.beta_defrost
-        )
-        mem_beta_mean = beta_def
-        mem_beta_tau = tau_prior["beta_defrost"]
-
-    # 4. Fit DHW Carnot efficiency with Fisher information gating.
+    # 4. Fit DHW Carnot efficiency against Day-1 prior with Fisher gating.
     if dhw_runs:
-        eta_dhw, fisher_eta_dhw = _fit_dhw_carnot_huber(
+        eta_dhw_raw, fisher_eta_dhw = _fit_dhw_carnot_huber(
             dhw_runs,
             beta_def,
-            mu_prior["eta_carnot_dhw"],
-            tau_prior["eta_carnot_dhw"],
+            mu_day1["eta_carnot_dhw"],
+            tau_day1["eta_carnot_dhw"],
         )
     else:
-        eta_dhw = current_params.eta_carnot_dhw
+        eta_dhw_raw = current_params.eta_carnot_dhw
         fisher_eta_dhw = 0.0
 
-    if fisher_eta_dhw >= 1e-3 * tau_day1["eta_carnot_dhw"]:
-        mem_eta_dhw_mean = eta_dhw
-        mem_eta_dhw_tau = min(
-            25.0 * tau_day1["eta_carnot_dhw"],
-            tau_prior["eta_carnot_dhw"] + fisher_eta_dhw,
-        )
-    else:
-        eta_dhw = (
-            float(memory.mean["eta_carnot_dhw"])
-            if memory is not None and "eta_carnot_dhw" in memory.mean
-            else current_params.eta_carnot_dhw
-        )
-        mem_eta_dhw_mean = eta_dhw
-        mem_eta_dhw_tau = tau_prior["eta_carnot_dhw"]
+    eta_dhw, mem_eta_dhw_mean, mem_eta_dhw_tau = _update_cop_memory_entry(
+        "eta_carnot_dhw",
+        eta_dhw_raw,
+        fisher_eta_dhw,
+        current_params.eta_carnot_dhw,
+        memory,
+        tau_prior["eta_carnot_dhw"],
+        tau_day1["eta_carnot_dhw"],
+    )
 
     fitted = contracts.CopParameters(
         eta_carnot_cv=eta_cv,

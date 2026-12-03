@@ -209,7 +209,10 @@ def age_precision_memory(
             and name in old_memory.mean
             and name in old_memory.precision
         ):
-            tau_mem = max(0.1 * tau_0, float(old_memory.precision[name]))
+            tau_mem = min(
+                100.0 * tau_0,
+                max(0.1 * tau_0, float(old_memory.precision[name])),
+            )
             mu_mem = float(old_memory.mean[name])
             tau_w = (1.0 - gamma) * tau_0 + gamma * tau_mem
             mu_w = (

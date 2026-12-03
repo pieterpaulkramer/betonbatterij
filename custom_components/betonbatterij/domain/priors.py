@@ -77,16 +77,16 @@ DAY1_PRIORS_KT: contracts.ZoneParameters = contracts.ZoneParameters(
 
 PARAM_BOUNDS_WK: dict[str, contracts.ParameterBounds] = {
     "c_floor_wh_k": contracts.ParameterBounds(
-        lower=3500.0, upper=12000.0, prior_mean=8000.0, prior_std=2000.0
+        lower=3500.0, upper=28000.0, prior_mean=8000.0, prior_std=5000.0
     ),
     "r_fh_k_kw": contracts.ParameterBounds(
-        lower=1.80, upper=3.60, prior_mean=2.60, prior_std=0.50
+        lower=1.00, upper=4.50, prior_mean=2.60, prior_std=0.70
     ),
     "h_loss_w_k": contracts.ParameterBounds(
-        lower=35.0, upper=105.0, prior_mean=65.0, prior_std=18.0
+        lower=25.0, upper=120.0, prior_mean=65.0, prior_std=18.0
     ),
     "a_sol_m2": contracts.ParameterBounds(
-        lower=1.00, upper=6.00, prior_mean=3.20, prior_std=1.20
+        lower=0.20, upper=8.00, prior_mean=3.20, prior_std=1.50
     ),
     "h_up_w_k": contracts.ParameterBounds(
         lower=80.0, upper=170.0, prior_mean=120.0, prior_std=20.0
@@ -95,19 +95,19 @@ PARAM_BOUNDS_WK: dict[str, contracts.ParameterBounds] = {
 
 PARAM_BOUNDS_KT: dict[str, contracts.ParameterBounds] = {
     "c_floor_wh_k": contracts.ParameterBounds(
-        lower=1500.0, upper=3500.0, prior_mean=2400.0, prior_std=500.0
+        lower=1500.0, upper=9000.0, prior_mean=2400.0, prior_std=1500.0
     ),
     "r_fh_k_kw": contracts.ParameterBounds(
-        lower=3.50, upper=6.50, prior_mean=5.00, prior_std=0.80
+        lower=1.80, upper=8.50, prior_mean=5.00, prior_std=1.20
     ),
     "h_loss_w_k": contracts.ParameterBounds(
-        lower=12.0, upper=65.0, prior_mean=25.0, prior_std=10.0
+        lower=12.0, upper=75.0, prior_mean=25.0, prior_std=10.0
     ),
     "a_sol_m2": contracts.ParameterBounds(
-        lower=0.10, upper=2.00, prior_mean=0.40, prior_std=0.40
+        lower=0.05, upper=3.00, prior_mean=0.40, prior_std=0.40
     ),
     "eta_ac": contracts.ParameterBounds(
-        lower=2.00, upper=5.50, prior_mean=3.60, prior_std=0.70
+        lower=1.80, upper=6.00, prior_mean=3.60, prior_std=0.70
     ),
     "h_down_w_k": contracts.ParameterBounds(
         lower=20.0, upper=75.0, prior_mean=40.0, prior_std=12.0
@@ -152,12 +152,12 @@ COP_PARAM_BOUNDS: dict[str, contracts.ParameterBounds] = {
         lower=0.34, upper=0.62, prior_mean=0.48, prior_std=0.06
     ),
     "beta_defrost": contracts.ParameterBounds(
-        lower=0.05, upper=0.55, prior_mean=0.18, prior_std=0.12
+        lower=0.05, upper=0.70, prior_mean=0.18, prior_std=0.15
     ),
     "eta_carnot_dhw": contracts.ParameterBounds(
         lower=0.22, upper=0.48, prior_mean=0.34, prior_std=0.06
     ),
     "delta_p_wp_bias_w": contracts.ParameterBounds(
-        lower=80.0, upper=220.0, prior_mean=145.0, prior_std=35.0
+        lower=50.0, upper=260.0, prior_mean=145.0, prior_std=40.0
     ),
 }

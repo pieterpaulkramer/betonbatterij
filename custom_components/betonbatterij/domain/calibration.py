@@ -582,9 +582,18 @@ def update_posterior_memory(
                 new_prec[name] = tau_0
         else:
             val = float(fitted_mean.get(name, aged_mean[name]))
-            new_mean[name] = min(b.upper, max(b.lower, val))
-            # Envelope precision so repeated manual fits never explode
-            new_prec[name] = min(100.0 * tau_0, max(aged_prec[name], tau_0 + info_j))
+            clamped = min(b.upper, max(b.lower, val))
+            new_mean[name] = clamped
+            tol_b = 1e-3 * (b.upper - b.lower)
+            if clamped <= b.lower + tol_b or clamped >= b.upper - tol_b:
+                # Active box constraint: interior Gaussian curvature at the wall
+                # is invalid; keep Day-1 prior precision so future runs can move.
+                new_prec[name] = tau_0
+            else:
+                # Envelope precision so repeated manual fits never explode
+                new_prec[name] = min(
+                    100.0 * tau_0, max(aged_prec[name], tau_0 + info_j)
+                )
 
     mem = contracts.ParameterPosteriorMemory(
         mean=dict(new_mean), precision=dict(new_prec)
@@ -1234,11 +1243,7 @@ class SeasonalEpisodeBank:
                             break
                     if spin < 96:
                         continue
-                w_len = (
-                    min(EPISODE_WINDOW_STEPS, n - 1 - w.k0)
-                    if w.regime != "ac"
-                    else w.length_steps
-                )
+                w_len = min(EPISODE_WINDOW_STEPS, w.length_steps, n - 1 - w.k0)
                 e_idx = min(n, w.k0 + w_len + 1)
                 if (
                     w.regime in ("heat", "ac")
@@ -2709,13 +2714,20 @@ def calibrate_zone_a2(
             )
         return residuals
 
+    # Regularize actively excited parameters against Day-1 priors in both modes
+    # so the overlapping 90-day RingBuffer + SeasonalEpisodeBank are never
+    # double-counted; unexcited seasonal parameters remain frozen at
+    # `prior_mean_init` upstream, and `auto_weekly` damps via 80/20 blending.
     sol = solve_b2_box_huber_lm(
         residual_fn=_residual_fn,
         theta0=[float(getattr(current_params, k)) for k in fit_param_names],
         lower=[active_bounds[k].lower for k in fit_param_names],
         upper=[active_bounds[k].upper for k in fit_param_names],
-        prior_mean=[prior_mean_init[k] for k in fit_param_names],
-        prior_prec_diag=[prior_prec_init[k] for k in fit_param_names],
+        prior_mean=[active_bounds[k].prior_mean for k in fit_param_names],
+        prior_prec_diag=[
+            1.0 / max(1e-12, active_bounds[k].prior_std * active_bounds[k].prior_std)
+            for k in fit_param_names
+        ],
         huber_delta=2.5,
         max_iter=18,
         tol=1e-4,
@@ -2767,10 +2779,14 @@ def calibrate_zone_a2(
             precomputed_holdout_prior_hist,
         )
     )
-    states_hold_ref = kalman_tape.reconstruct_states_tuples(
+    states_hold_before = kalman_tape.reconstruct_states_tuples(
         hist_hold_before, zone, current_params
     )
-    ref_d_hold = [s[2] for s in states_hold_ref]
+    states_hold_after = kalman_tape.reconstruct_states_tuples(
+        hist_hold, zone, params_candidate
+    )
+    ref_d_before = [s[2] for s in states_hold_before]
+    ref_d_after = [s[2] for s in states_hold_after]
 
     holdout_before = evaluation.evaluate_14d_hindcast(
         eval_cols_arg,
@@ -2782,7 +2798,8 @@ def calibrate_zone_a2(
         lat_deg=lat_deg,
         lon_deg=lon_deg,
         buffer_offsets=eff_old_buf_offsets,
-        _ref_d_act=ref_d_hold,
+        _ref_d_act=ref_d_before,
+        _ref_d_act_alt=ref_d_after,
         precomputed_hist_eval=hist_hold_before,
         precomputed_hist_prior=hist_hold_prior,
         eval_steps=holdout_steps,
@@ -2797,7 +2814,8 @@ def calibrate_zone_a2(
         lat_deg=lat_deg,
         lon_deg=lon_deg,
         buffer_offsets=buffer_offsets,
-        _ref_d_act=ref_d_hold,
+        _ref_d_act=ref_d_before,
+        _ref_d_act_alt=ref_d_after,
         precomputed_hist_eval=hist_hold,
         precomputed_hist_prior=hist_hold_prior,
         eval_steps=holdout_steps,
