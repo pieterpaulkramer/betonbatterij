@@ -473,9 +473,6 @@ def discretize_zoh_3x3(
     return a_d, b_d, q_d
 
 
-discretize_zoh_step = discretize_zoh_3x3
-
-
 def export_2r2c_solver_model(
     zone: contracts.ZoneId,
     params: contracts.ZoneParameters,
@@ -645,10 +642,6 @@ class ResolutionDetector:
             self.flags.append(is_fine)
             self.last_distinct_value = val
         return self.is_fine_resolution
-
-    def update(self, y_c: float) -> bool:
-        """Alias for `observe(y_c)`."""
-        return self.observe(y_c)
 
     def reset(self) -> None:
         """Clears the stored resolution history."""

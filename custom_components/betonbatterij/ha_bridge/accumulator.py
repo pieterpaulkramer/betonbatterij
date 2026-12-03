@@ -640,7 +640,6 @@ class WindowAccumulatorCore:
 
         self._valves: dict[str, WaxValveTracker] = {
             "bg": WaxValveTracker(t_mono=t_mono),
-            "slaapkamer_main": WaxValveTracker(t_mono=t_mono),
             "slaapkamer_voor": WaxValveTracker(t_mono=t_mono),
             "slaapkamer_achter": WaxValveTracker(t_mono=t_mono),
             "badkamer": WaxValveTracker(t_mono=t_mono),
@@ -707,7 +706,6 @@ class WindowAccumulatorCore:
 
         self._valve_by_entity: dict[str, str] = {
             entities.valve_bg: "bg",
-            entities.valve_slaapkamer: "slaapkamer_main",
             entities.valve_slaapkamer_voor: "slaapkamer_voor",
             entities.valve_slaapkamer_achter: "slaapkamer_achter",
             entities.valve_badkamer: "badkamer",
@@ -800,7 +798,6 @@ class WindowAccumulatorCore:
             e.dhw_bot_temp,
             e.pump_secondary_switch,
             e.valve_bg,
-            e.valve_slaapkamer,
             e.valve_slaapkamer_voor,
             e.valve_slaapkamer_achter,
             e.valve_badkamer,
@@ -1206,12 +1203,9 @@ class WindowAccumulatorCore:
     def _close_valves(self, t_mono: float, dt_s: float) -> dict[str, float]:
         """Close all wax-valve trackers and compute effective group openings."""
         u_bg = self._valves["bg"].close_window(t_mono, dt_s)
-        u_slk_main = self._valves["slaapkamer_main"].close_window(t_mono, dt_s)
         u_slk_voor = self._valves["slaapkamer_voor"].close_window(t_mono, dt_s)
         u_slk_achter = self._valves["slaapkamer_achter"].close_window(t_mono, dt_s)
-        if self._valves["slaapkamer_main"].has_state:
-            u_slaapkamer = u_slk_main
-        elif (
+        if (
             self._valves["slaapkamer_voor"].has_state
             and self._valves["slaapkamer_achter"].has_state
         ):

@@ -480,7 +480,6 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
     assert [m.value for m in l2.SystemMode] == ["slim", "basis", "afwezig", "zomer"]
     assert [m.value for m in l2.ForecastQuality] == [
         "full",
-        "degraded_solar_or_rh",
         "short_horizon",
         "fallback_basis",
     ]
@@ -1065,44 +1064,6 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
         {"active_control": None},
     ):
         assert l2.RuntimePersistenceState.from_dict(bad_raw).active_control is False
-
-    # Legacy `"dry_run"` JSON backwards-compatible hydration & fail-safe bounds.
-    assert (
-        l2.RuntimePersistenceState.from_dict({"dry_run": False}).active_control is True
-    )
-    assert (
-        l2.RuntimePersistenceState.from_dict({"dry_run": True}).active_control is False
-    )
-    for bad_legacy in (
-        {"dry_run": "false"},
-        {"dry_run": 0},
-        {"dry_run": 1},
-        {"dry_run": None},
-    ):
-        assert l2.RuntimePersistenceState.from_dict(bad_legacy).active_control is False
-    # Explicit `active_control` bool takes precedence over legacy `dry_run`.
-    assert (
-        l2.RuntimePersistenceState.from_dict(
-            {"active_control": False, "dry_run": False}
-        ).active_control
-        is False
-    )
-    assert (
-        l2.RuntimePersistenceState.from_dict(
-            {"active_control": True, "dry_run": True}
-        ).active_control
-        is True
-    )
-    # Present-but-corrupt `active_control` fails safe (never falls back to `dry_run`).
-    for corrupt_override in (
-        {"active_control": "true", "dry_run": False},
-        {"active_control": None, "dry_run": False},
-        {"active_control": 1, "dry_run": False},
-    ):
-        assert (
-            l2.RuntimePersistenceState.from_dict(corrupt_override).active_control
-            is False
-        )
 
     corrupt = l2.RuntimePersistenceState.from_dict(
         {

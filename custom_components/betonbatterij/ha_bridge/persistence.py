@@ -5,16 +5,15 @@ Encapsulates:
   (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
   and 14-chunk rotating ringbuffer store (`betonbatterij.ringbuffer_w00..13`).
 - Layer 2a atomic runtime state store behind `RuntimeStateStore`
-  (`betonbatterij.runtime_state`, schema v2) with automatic v1 -> v2 schema
-  migration, failing safe to `RuntimePersistenceState(active_control=False)`
-  (paused) whenever missing or corrupt.
+  (`betonbatterij.runtime_state`, schema v2), failing safe to
+  `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
+  corrupt.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import fields
 from typing import Any
 
 from ..const import (
@@ -24,31 +23,12 @@ from ..const import (
     STORAGE_KEY_STATE,
     STORAGE_VERSION,
 )
-from ..domain.layer2_contracts import (
-    DhwRuntimeState,
-    ExecutionPersistenceState,
-    ModeState,
-    OverrideState,
-    RuntimePersistenceState,
-)
+from ..domain.layer2_contracts import RuntimePersistenceState
 from ..domain.time_utils import to_jsonable
 from ._ha_compat import HomeAssistant, Store
 from .storage_ring import ColumnarRingBuffer, HARingBufferStore
 
 _LOGGER = logging.getLogger(__name__)
-
-_V1_SECTION_FIELDS: Mapping[str, tuple[str, ...]] = {
-    "mode": tuple(f.name for f in fields(ModeState)),
-    "overrides": tuple(f.name for f in fields(OverrideState)),
-    "dhw": tuple(f.name for f in fields(DhwRuntimeState)),
-    "execution": tuple(f.name for f in fields(ExecutionPersistenceState)),
-}
-_V1_HYBRID_FIELD_MAP: Mapping[str, str] = {
-    "mode": "hybrid_office_mode",
-    "ac_last_switch_utc": "hybrid_ac_last_switch_utc",
-    "last_fan_mode": "hybrid_last_fan_mode",
-    "manual_override_until_utc": "mhi_override_until_utc",
-}
 
 __all__ = [
     "BetonBatterijPersistence",
@@ -164,69 +144,6 @@ class BetonBatterijPersistence:
         )
 
 
-def _migrate_v1_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Map legacy Store v1 flat fields into the nested v2 runtime schema."""
-    migrated: dict[str, Any] = dict(raw)
-    for section, field_names in _V1_SECTION_FIELDS.items():
-        existing = migrated.get(section)
-        sec_map = dict(existing) if isinstance(existing, Mapping) else {}
-        for fname in field_names:
-            if fname not in sec_map and fname in raw:
-                sec_map[fname] = raw[fname]
-        if sec_map:
-            migrated[section] = sec_map
-
-    if isinstance(legacy_ho := raw.get("hybrid_office_state"), Mapping):
-        ov_map = (
-            dict(migrated["overrides"])
-            if isinstance(migrated.get("overrides"), Mapping)
-            else {}
-        )
-        for old_k, new_k in _V1_HYBRID_FIELD_MAP.items():
-            if new_k not in ov_map and old_k in legacy_ho:
-                ov_map[new_k] = legacy_ho[old_k]
-        migrated["overrides"] = ov_map
-
-    if not isinstance(migrated.get("kpi"), Mapping) and isinstance(
-        legacy_kpi := raw.get("kpi_state"), Mapping
-    ):
-        migrated["kpi"] = (
-            dict(legacy_kpi) if "today" in legacy_kpi else {"today": dict(legacy_kpi)}
-        )
-
-    migrated["schema_version"] = RUNTIME_STORE_VERSION
-    return migrated
-
-
-class _MigratingRuntimeStore(Store[dict[str, Any]]):
-    """Home Assistant `Store` subclass implementing v1 -> v2 schema migration."""
-
-    async def _async_migrate_func(
-        self,
-        old_major_version: int,
-        old_minor_version: int,
-        old_data: Any,
-    ) -> dict[str, Any]:
-        """Migrate older runtime store payloads to the current v2 schema.
-
-        Preserves all valid fields (mapping flat v1 fields into the 5-part
-        `RuntimePersistenceState` structure) so a schema bump never silently
-        wipes persisted state back to empty defaults.
-        """
-        _LOGGER.info(
-            "Migrating %s store from v%s.%s to v%s.%s",
-            self.key,
-            old_major_version,
-            old_minor_version,
-            self.version,
-            self.minor_version,
-        )
-        if not isinstance(old_data, Mapping):
-            return to_jsonable(RuntimePersistenceState(active_control=False).to_dict())
-        migrated = RuntimePersistenceState.from_dict(_migrate_v1_payload(old_data))
-        return to_jsonable(migrated.to_dict())
-
-
 class RuntimeStateStore:
     """Atomic Home Assistant `Store` v2 wrapper for `RuntimePersistenceState`.
 
@@ -245,8 +162,8 @@ class RuntimeStateStore:
         key: str = RUNTIME_STORE_KEY,
         version: int = RUNTIME_STORE_VERSION,
     ) -> None:
-        """Initialize the migrating atomic Store v2 for Layer 2a runtime state."""
-        self._store: Store[dict[str, Any]] = _MigratingRuntimeStore(
+        """Initialize the atomic Store v2 for Layer 2a runtime state."""
+        self._store: Store[dict[str, Any]] = Store(
             hass,
             int(version),
             str(key),

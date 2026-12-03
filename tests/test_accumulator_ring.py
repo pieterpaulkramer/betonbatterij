@@ -276,13 +276,6 @@ def test_window_accumulator_core_schema_p1_valves_and_zha_staleness() -> None:
         is_initial_seed=True,
     )
     core.ingest_state(
-        HOUSE_ENTITIES.valve_slaapkamer,
-        "unavailable",
-        {},
-        t_mono=0.0,
-        is_initial_seed=True,
-    )
-    core.ingest_state(
         HOUSE_ENTITIES.valve_slaapkamer_voor,
         "on",
         {},
@@ -847,7 +840,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             entry_id="test_entry",
         )
         sensor._refresh_from_engine(force=True)
-        live = sensor._compute_live_expected_cop({}, {})
+        live = sensor._compute_live_expected_cop()
         assert sensor.native_value == round(live, 2)
         return live, float(sensor.native_value)
 

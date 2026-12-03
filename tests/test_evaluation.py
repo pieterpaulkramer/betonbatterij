@@ -39,7 +39,6 @@ from custom_components.betonbatterij.domain import (
     solar_weather,
     zoh_kalman,
 )
-from custom_components.betonbatterij.ha_bridge import storage_ring
 
 
 def _generate_synthetic_columns(
@@ -847,82 +846,6 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     assert calibration.posterior_memory_from_dict(
         {"mean": {"x": 1.0}, "precision": {"x": None}}
     ) == contracts.ParameterPosteriorMemory(mean={}, precision={})
-
-
-def test_ringbuffer_float32_roundtrip_legacy_lts_detection_and_flat_bridging() -> None:
-    """Verifies float32-safe legacy v0.1.0 LTS detection & multi-hour flat bridge."""
-    rb = storage_ring.ColumnarRingBuffer(chunk_rows=128, num_chunks=2)
-    t0 = int(datetime.datetime(2026, 1, 14, 0, 0, 0, tzinfo=datetime.UTC).timestamp())
-
-    # 4 legacy LTS hours (0..48): hour 0 linear with ~1200 W P1, hours 1 & 2
-    # flat sandwiched, hour 3 linear; followed by 24 rows of real 5m Recorder.
-    n_lts = 49
-    n_rec = 24
-    n_tot = n_lts + n_rec
-
-    def _interp_4h(
-        v0: float, v1: float, v2: float, v3: float, v4: float
-    ) -> list[float]:
-        out = [0.0] * n_lts
-        knots = (v0, v1, v2, v3, v4)
-        for h in range(4):
-            a, b = knots[h], knots[h + 1]
-            for j in range(13):
-                out[h * 12 + j] = a + (b - a) * (j / 12.0)
-        return out
-
-    t_dak_lts = _interp_4h(2.1, 2.7, 2.7, 2.7, 3.3)
-    t_hm_lts = _interp_4h(2.3, 2.9, 2.9, 2.9, 3.5)
-    t_wk_lts = _interp_4h(19.7, 19.4, 19.4, 19.4, 19.1)
-    t_kt_lts = _interp_4h(18.9, 18.6, 18.6, 18.6, 18.4)
-    p1_lts = _interp_4h(950.0, 1450.0, 1450.0, 1450.0, 1080.0)
-
-    upstairs_zero = {
-        c: 0.0
-        for c in (
-            "u_eff_slaapkamer",
-            "u_eff_badkamer",
-            "u_eff_werkkamer_1e",
-            "u_eff_kamer_1e_midden",
-            "u_eff_kamer_1e_zuid",
-            "u_eff_badkamer_boven",
-            "u_eff_logeerkamer",
-        )
-    }
-
-    for k in range(n_tot):
-        row: dict[str, float | int] = {
-            "ts_utc": t0 + k * const.DT_STEP_S,
-            "flags": const.FLAG_VALID_WK | const.FLAG_VALID_KT,
-            "p_prim_th_w": 2400.0 if k >= 12 else 0.0,
-            "t_wp_out_c": 29.0,
-            "t_wp_in_c": 26.0,
-            **upstairs_zero,
-        }
-        if k < n_lts:
-            row["t_out_weather_c"] = math.nan
-            row["t_out_dak_c"] = t_dak_lts[k]
-            row["t_out_hm_c"] = t_hm_lts[k]
-            row["t_air_wk_c"] = t_wk_lts[k]
-            row["t_air_kantoor_c"] = t_kt_lts[k]
-            row["p_p1_net_w"] = p1_lts[k]
-        else:
-            # Real 5-min Recorder measurements with nonlinear fluctuations
-            dt_i = k - n_lts
-            row["t_out_weather_c"] = 3.4 + 0.12 * math.sin(0.9 * dt_i)
-            row["t_out_dak_c"] = 3.3 + 0.15 * math.cos(0.7 * dt_i)
-            row["t_out_hm_c"] = 3.5 + 0.10 * math.sin(0.5 * dt_i)
-            row["t_air_wk_c"] = 19.1 + 0.08 * math.sin(0.6 * dt_i)
-            row["t_air_kantoor_c"] = 18.4 + 0.06 * math.cos(0.8 * dt_i)
-            row["p_p1_net_w"] = 1150.0 + 180.0 * math.sin(1.1 * dt_i)
-        rb.append_row(row)
-
-    cols_f32 = rb.get_columns()
-    is_lts, miss_prim = preprocessing.detect_lts_and_missing_prim_rows(cols_f32)
-    assert all(is_lts[:n_lts])
-    assert all(miss_prim[:n_lts])
-    assert not any(is_lts[n_lts:])
-    assert not any(miss_prim[n_lts:])
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:

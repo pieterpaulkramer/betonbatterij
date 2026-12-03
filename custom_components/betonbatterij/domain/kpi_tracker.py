@@ -10,7 +10,7 @@ Pure Python (`"requirements": []`) with zero `homeassistant.*`, `numpy`,
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 
 from custom_components.betonbatterij.domain import (
@@ -27,12 +27,6 @@ KPI_MAX_OPS_STEP: int = 10
 KPI_HISTORY_MAX_DAYS: int = 7
 COMFORT_LOWER_TOL_C: float = 0.5
 COMFORT_UPPER_TOL_C: float = 1.0
-
-_NON_WK_ZONES: tuple[layer2_contracts.ZoneKey, ...] = tuple(
-    zone_key
-    for zone_key in layer2_contracts.CANONICAL_ZONE_KEYS
-    if zone_key is not layer2_contracts.ZoneKey.WK
-)
 
 
 def compute_wp_electrical_power_w(
@@ -106,7 +100,7 @@ def _update_comfort(
     t_set_wk_c: float | None,
     *,
     wk_active_hour: bool,
-    active_zone_in_band: (tuple[bool, ...] | Mapping[layer2_contracts.ZoneKey, bool]),
+    active_zone_in_band: Mapping[layer2_contracts.ZoneKey, bool],
 ) -> tuple[
     dict[layer2_contracts.ZoneKey, int],
     dict[layer2_contracts.ZoneKey, int],
@@ -115,12 +109,8 @@ def _update_comfort(
     comfort_hits_by_zone = dict(today.comfort_hits_by_zone)
     comfort_totals_by_zone = dict(today.comfort_total_by_zone)
     recorded_any = False
-    has_wk_mapping = (
-        isinstance(active_zone_in_band, Mapping)
-        and layer2_contracts.ZoneKey.WK in active_zone_in_band
-    )
     if (
-        not has_wk_mapping
+        layer2_contracts.ZoneKey.WK not in active_zone_in_band
         and wk_active_hour
         and t_air_wk_c is not None
         and t_set_wk_c is not None
@@ -135,15 +125,7 @@ def _update_comfort(
             comfort_hits_by_zone[wk_key] = comfort_hits_by_zone.get(wk_key, 0) + 1
         recorded_any = True
 
-    zone_band_items: Iterable[tuple[layer2_contracts.ZoneKey, bool]]
-    if isinstance(active_zone_in_band, Mapping):
-        zone_band_items = active_zone_in_band.items()
-    else:
-        zone_band_items = (
-            (_NON_WK_ZONES[index % len(_NON_WK_ZONES)], is_in_band)
-            for index, is_in_band in enumerate(active_zone_in_band)
-        )
-    for zone_key, is_in_band in zone_band_items:
+    for zone_key, is_in_band in active_zone_in_band.items():
         comfort_totals_by_zone[zone_key] = comfort_totals_by_zone.get(zone_key, 0) + 1
         if is_in_band:
             comfort_hits_by_zone[zone_key] = comfort_hits_by_zone.get(zone_key, 0) + 1
@@ -164,9 +146,7 @@ def update_kpi_state(
     t_air_wk_c: float | None = None,
     t_set_wk_c: float | None = None,
     wk_active_hour: bool = False,
-    active_zone_in_band: (
-        tuple[bool, ...] | Mapping[layer2_contracts.ZoneKey, bool]
-    ) = (),
+    active_zone_in_band: Mapping[layer2_contracts.ZoneKey, bool] | None = None,
     is_heating_mode: bool = True,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> layer2_contracts.KpiState:
@@ -229,7 +209,7 @@ def update_kpi_state(
             t_air_wk_c,
             t_set_wk_c,
             wk_active_hour=wk_active_hour,
-            active_zone_in_band=active_zone_in_band,
+            active_zone_in_band=active_zone_in_band or {},
         )
         if recorded_any:
             last_comfort_quarter_utc = current_quarter_utc

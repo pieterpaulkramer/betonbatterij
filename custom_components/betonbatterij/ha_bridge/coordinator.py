@@ -312,11 +312,6 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         self._is_shut_down = False
         self._last_persisted_rt_fp = _persisted_runtime_fingerprint(self.runtime_state)
 
-    @property
-    def planner_config(self) -> l2.UserPlannerOptions:
-        """Read-only alias for `planner_options`."""
-        return self.planner_options
-
     # --- Snapshot Publishing & Async Helpers ---
 
     def _resolve_effective_mode(
@@ -2283,8 +2278,6 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_trigger_manual_calibration(self) -> dict[str, Any]:
         """Run manual MAP calibration in executor and refresh fit sensors."""
         return await maintenance.async_run_calibration_job(self, mode="manual")
-
-    async_trigger_calibration = async_trigger_manual_calibration
 
     async def async_trigger_rollback(self) -> bool:
         """Restore previous parameter snapshot with unlocked 14d evaluation."""

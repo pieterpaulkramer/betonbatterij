@@ -201,13 +201,10 @@ def _validate_hardware_limits(
     return {}
 
 
-def build_rotameter_options_schema(
+def build_hydraulics_options_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build Voluptuous schema for the 10 manifold rotameter flow rates [L/min].
-
-    Preserved for 100% Layer 1 backward compatibility.
-    """
+    """Build schema for the `hydraulics` submenu (10 manifold rotameters)."""
     options_map = current_options or {}
     schema_fields: dict[Any, Any] = {}
     for hydraulic_group in const.ALL_HYDRAULIC_GROUPS:
@@ -219,13 +216,6 @@ def build_rotameter_options_schema(
             const.FLOW_RATE_MIN_L_MIN, const.FLOW_RATE_MAX_L_MIN
         )
     return vol.Schema(schema_fields)
-
-
-def build_hydraulics_options_schema(
-    current_options: Mapping[str, Any] | None = None,
-) -> Any:
-    """Build schema for the `hydraulics` submenu (10 manifold rotameters)."""
-    return build_rotameter_options_schema(current_options)
 
 
 def build_zone_select_schema() -> Any:

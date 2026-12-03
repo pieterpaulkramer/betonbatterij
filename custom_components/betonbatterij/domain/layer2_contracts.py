@@ -71,7 +71,6 @@ class ForecastQuality(StrEnum):
     """Quality classification of the aligned 15-minute forecast horizon."""
 
     FULL = "full"
-    DEGRADED_SOLAR_OR_RH = "degraded_solar_or_rh"
     SHORT_HORIZON = "short_horizon"
     FALLBACK_BASIS = "fallback_basis"
 
@@ -572,7 +571,7 @@ class UserPlannerOptions:
 
 @dataclass(frozen=True, slots=True)
 class PlanRequest:
-    """Complete typed input for `BlockEvaluator.plan_horizon`."""
+    """Complete typed input for `BlockEvaluator.plan`."""
 
     horizon: HorizonForecast
     exog_wk: tuple[contracts.ExogenousStepInput, ...]

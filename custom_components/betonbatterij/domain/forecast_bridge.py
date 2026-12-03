@@ -1087,11 +1087,6 @@ def build_horizon_forecast(
         pv_tilt_deg=pv_tilt_deg,
         pv_azimuth_deg=pv_azimuth_deg,
     )
-    is_degraded = effective_resolution == "hour_expanded" or any(
-        weather_samples[slot_index].rh_source != "forecast"
-        or solar_source_series[slot_index] != "forecast_solar"
-        for slot_index in range(slot_count)
-    )
     forecast_slots = tuple(
         layer2_contracts.ForecastSlot(
             ts_utc=slot_ts_utc,
@@ -1108,8 +1103,6 @@ def build_horizon_forecast(
     )
     if slot_count < HORIZON_NOMINAL_MIN_SLOTS:
         forecast_quality = layer2_contracts.ForecastQuality.SHORT_HORIZON
-    elif is_degraded:
-        forecast_quality = layer2_contracts.ForecastQuality.DEGRADED_SOLAR_OR_RH
     else:
         forecast_quality = layer2_contracts.ForecastQuality.FULL
 

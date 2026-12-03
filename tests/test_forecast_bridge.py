@@ -680,7 +680,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     assert len(c_hr.epex_prices_eur_kwh) == 96
     hf_hr = forecast_bridge.build_horizon_forecast(c_hr, now_utc=t0)
     assert hf_hr.epex_resolution == "hour_expanded"
-    assert hf_hr.quality is l2.ForecastQuality.DEGRADED_SOLAR_OR_RH
+    assert hf_hr.quality is l2.ForecastQuality.FULL
     assert hf_hr.slots[5].p_kaal_eur_kwh == pytest.approx(0.09)
 
     # Retry schedule 13:05 / 13:30 / 14:05 / 15:05 + 3h normal refresh.

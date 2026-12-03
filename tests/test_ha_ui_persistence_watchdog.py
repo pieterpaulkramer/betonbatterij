@@ -2035,40 +2035,6 @@ def test_runtime_state_store_p1_9d_migration_allow_nan_and_roundtrip() -> None:
         with pytest.raises(ValueError, match="Out of range float values"):
             await store_wrap.store.async_save({"bad": float("nan")})
 
-        # P1-9d: Seed legacy v1 flat payload
-        # (incl. legacy dry_run=False -> active_control=True)
-        store_wrap.store.saved_version = 1
-        store_wrap.store.saved_minor_version = 1
-        store_wrap.store.saved_data = {
-            "dry_run": False,
-            "system_mode": "basis",
-            "comfort_value_ct_per_c2h": 40.0,
-            "guests_active": True,
-            "guests_until_utc": 1_770_500_000,
-            "saved_dhw_target_c": 52.0,
-            "last_z1_target_c": 29,
-            "hybrid_office_state": {
-                "mode": "ac_maintain",
-                "last_fan_mode": "low",
-                "manual_override_until_utc": 1_770_100_000,
-            },
-            "kpi_state": {"day_local": "2026-02-01", "starts_today": 4},
-        }
-        migrated = await store_wrap.async_load()
-        assert migrated.schema_version == const.RUNTIME_STORE_VERSION
-        assert migrated.active_control is True
-        assert migrated.mode.system_mode is l2.SystemMode.BASIS
-        assert migrated.mode.comfort_value_ct_per_c2h == pytest.approx(40.0)
-        assert migrated.mode.guests_active is True
-        assert migrated.mode.guests_until_utc == 1_770_500_000
-        assert migrated.dhw.saved_dhw_target_c == pytest.approx(52.0)
-        assert migrated.execution.last_z1_target_c == 29
-        assert migrated.overrides.hybrid_office_mode is l2.OfficeMode.AC_MAINTAIN
-        assert migrated.overrides.hybrid_last_fan_mode == "low"
-        assert migrated.overrides.mhi_override_until_utc == 1_770_100_000
-        assert migrated.kpi.today.starts_today == 4
-        assert store_wrap.store.saved_version == const.RUNTIME_STORE_VERSION
-
         # Full 5-part round-trip (plus NaN sanitized cleanly via to_jsonable)
         rich = l2.RuntimePersistenceState(
             schema_version=const.RUNTIME_STORE_VERSION,

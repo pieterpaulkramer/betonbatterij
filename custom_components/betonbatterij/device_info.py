@@ -26,7 +26,6 @@ _HUB_MODEL: str = "Digital Twin & EPEX-Regelaar (Laag 1 + 2a)"
 
 __all__ = [
     "async_register_hub_device",
-    "build_device_info",
     "build_dhw_device_info",
     "build_hub_device_info",
     "build_zone_device_info",
@@ -120,11 +119,6 @@ def build_hub_device_info(entry_id: str) -> DeviceInfo:
         model=_HUB_MODEL,
         sw_version=VERSION,
     )
-
-
-def build_device_info(entry_id: str) -> DeviceInfo:
-    """Backward-compatible Layer 1 alias for `build_hub_device_info`."""
-    return build_hub_device_info(entry_id)
 
 
 def build_dhw_device_info(

@@ -76,13 +76,6 @@ def to_dict(obj: Any) -> dict[str, Any]:
     return cast(dict[str, Any], time_utils.to_jsonable(obj))
 
 
-runtime_state_to_dict = to_dict
-forecast_cache_to_dict = to_dict
-user_planner_options_to_dict = to_dict
-zone_override_to_dict = to_dict
-mhi_ac_command_to_dict = to_dict
-
-
 @lru_cache(maxsize=32)
 def _cached_hints(cls: Any) -> Mapping[str, Any]:
     return get_type_hints(cls)
@@ -638,25 +631,19 @@ def hydrate_runtime_state[T](
     state = hydrate_dataclass(cls, raw)
     state_any = cast(Any, state)
     raw_active_control = raw.get("active_control")
-    raw_legacy_dry_run = raw.get("dry_run")
-    if isinstance(raw_active_control, bool):
-        active_control = raw_active_control
-    elif "active_control" not in raw and isinstance(raw_legacy_dry_run, bool):
-        active_control = not raw_legacy_dry_run
-    else:
-        active_control = False
+    active_control = (
+        raw_active_control if isinstance(raw_active_control, bool) else False
+    )
     if state_any.active_control is active_control:
         return state
     return cast(T, replace(state_any, active_control=active_control))
 
 
 __all__ = [
-    "forecast_cache_to_dict",
     "hydrate_dataclass",
     "hydrate_forecast_cache",
     "hydrate_runtime_state",
     "hydrate_user_planner_options",
-    "mhi_ac_command_to_dict",
     "parse_enum",
     "parse_hhmm",
     "parse_int",
@@ -667,8 +654,5 @@ __all__ = [
     "parse_weekly_schedule",
     "parse_zone_key",
     "parse_zone_override",
-    "runtime_state_to_dict",
     "to_dict",
-    "user_planner_options_to_dict",
-    "zone_override_to_dict",
 ]

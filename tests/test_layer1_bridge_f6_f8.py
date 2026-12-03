@@ -1394,24 +1394,7 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
         with pytest.raises(TypeError):
             default_valves["wk"] = ("switch.illegal",)  # type: ignore[index]
 
-        # 2. Single combined `valve_slaapkamer` override switches away from split.
-        single_cfg = tmp_path / "single_slaapkamer.json"
-        single_cfg.write_text(
-            json.dumps(
-                {
-                    "entities": {
-                        "valve_slaapkamer": "switch.vloerverwarming_slaapkamer_enkel"
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        ent_single, _ = house_config.load_house_config(single_cfg)
-        assert ent_single.zone_valves["slaapkamer"] == (
-            "switch.vloerverwarming_slaapkamer_enkel",
-        )
-
-        # 3. Custom split loop entity IDs override defaults cleanly.
+        # 2. Custom split loop entity IDs override defaults cleanly.
         split_cfg = tmp_path / "custom_split.json"
         split_cfg.write_text(
             json.dumps(
@@ -1430,14 +1413,13 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
             "switch.slpk_lus_2",
         )
 
-        # 4. Explicit JSON `zone_valves` overrides (entities.zone_valves +
+        # 3. Explicit JSON `zone_valves` overrides (entities.zone_valves +
         #    top-level zone_valves precedence, string & deduplicated list).
         override_cfg = tmp_path / "zone_valves_override.json"
         override_cfg.write_text(
             json.dumps(
                 {
                     "entities": {
-                        "valve_slaapkamer": "switch.ignored_by_override",
                         "zone_valves": {
                             "slaapkamer": ["switch.ent_a", "switch.ent_b"],
                             "kantoor": "switch.kantoor_ent",

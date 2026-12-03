@@ -148,7 +148,6 @@ def _build_baseline_states(
         e.dhw_bot_temp: (44.0, _temp_attrs("SWW Boiler Onder")),
         e.pump_secondary_switch: ("off", {"friendly_name": "Secundaire Pomp"}),
         e.valve_bg: ("off", {"friendly_name": "Klep BG"}),
-        e.valve_slaapkamer: ("off", {"friendly_name": "Klep Slaapkamer"}),
         e.valve_slaapkamer_voor: (
             "off",
             {"friendly_name": "Klep Slaapkamer Voor"},

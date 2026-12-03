@@ -893,61 +893,18 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
     )
     assert miss_wp_nan == [False, True]
 
-    # 2. Inject legacy `v0.1.0` hourly linearly interpolated LTS on Days 0..4
-    #    (including a flat sandwiched hour at hour 2) + `FLAG_LTS_BACKFILL` on Day 5,
-    #    with poisoned `p_prim_th_w` that would distort `K_hx` and `"heat"` fits.
+    # 2. Inject `FLAG_LTS_BACKFILL` on Days 0..5 (`0..1728`) with poisoned
+    #    `p_prim_th_w` that would distort `K_hx` and `"heat"` fits if not filtered.
     mixed_cols = {k: list(v) for k, v in raw_cols.items()}
-    lts_hours = 5 * 24  # 120 hours = 1440 steps (`0..1440`)
-    for h_idx in range(lts_hours):
-        k0 = h_idx * 12
-        for m in range(k0, k0 + 13):
-            mixed_cols["flags"][m] = (
-                const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-            )
-            mixed_cols["t_out_weather_c"][m] = math.nan
-            for vc in (
-                "u_eff_slaapkamer",
-                "u_eff_badkamer",
-                "u_eff_werkkamer_1e",
-                "u_eff_kamer_1e_midden",
-                "u_eff_kamer_1e_zuid",
-                "u_eff_badkamer_boven",
-                "u_eff_logeerkamer",
-            ):
-                mixed_cols[vc][m] = 0.0
-
-        for ch, base_v, amp_v in (
-            ("t_out_dak_c", 2.0, 1.4),
-            ("t_out_hm_c", 2.2, 1.4),
-            ("t_air_wk_c", 19.6, 0.35),
-            ("t_air_kantoor_c", 18.8, 0.25),
-            ("p_p1_net_w", 240.0, 90.0),
-        ):
-            if h_idx == 2:
-                # Flat sandwiched hour between hour 1 and hour 3
-                v_start = float(mixed_cols[ch][k0])
-                v_end = v_start
-            else:
-                v_start = (
-                    float(mixed_cols[ch][k0]) if h_idx > 0 else (base_v + 0.1 * h_idx)
-                )
-                v_end = base_v + amp_v * math.sin(0.37 * (h_idx + 1))
-            for j in range(13):
-                mixed_cols[ch][k0 + j] = v_start + (v_end - v_start) * (j / 12.0)
-
-    # Day 5 (`1440..1728`) flagged explicitly with `FLAG_LTS_BACKFILL`
-    for m in range(1440, 1728):
-        mixed_cols["flags"][m] = int(mixed_cols["flags"][m]) | const.FLAG_LTS_BACKFILL
-
-    # Poison heating steps inside `0..1728` with absurd `p_prim_th_w = 9500 W`
     for m in range(1728):
+        mixed_cols["flags"][m] = int(mixed_cols["flags"][m]) | const.FLAG_LTS_BACKFILL
         if float(mixed_cols["f_comp_hz"][m]) > 5.0:
             mixed_cols["p_prim_th_w"][m] = 9500.0
 
     is_lts_mix, miss_mix = preprocessing.detect_lts_and_missing_prim_rows(mixed_cols)
     assert all(is_lts_mix[:1728])
     assert all(miss_mix[:1728])
-    assert not any(is_lts_mix[1729:])
+    assert not any(is_lts_mix[1728:])
 
     # `calibrate_k_hx_robust` skips all LTS rows and recovers clean `222 W/K`
     khx_mix = calibration.calibrate_k_hx_robust(

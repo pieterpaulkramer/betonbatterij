@@ -2189,8 +2189,6 @@ class BlockEvaluator:
             infeasible_reason=infeasible_reason,
         )
 
-    plan_horizon = plan
-
     @staticmethod
     def _resolve_context(
         twin: contracts.ThermalTwinProtocol,

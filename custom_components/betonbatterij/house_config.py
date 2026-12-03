@@ -39,10 +39,6 @@ _LOGGER = logging.getLogger(__name__)
 
 LOCAL_CONFIG_FILENAME: str = "betonbatterij_local.json"
 
-_DEFAULT_VALVE_SLAAPKAMER: str = "switch.vloerverwarming_slaapkamer"
-_DEFAULT_VALVE_SLAAPKAMER_VOOR: str = "switch.vloerverwarming_slaapkamer_voor"
-_DEFAULT_VALVE_SLAAPKAMER_ACHTER: str = "switch.vloerverwarming_slaapkamer_achter"
-
 
 @dataclass(frozen=True, slots=True)
 class RoomSensorConfig:
@@ -104,9 +100,8 @@ class HouseEntityConfig:
 
     pump_secondary_switch: str = "switch.panasonic_heat_pump_gpio_relay_two"
     valve_bg: str = "switch.panasonic_heat_pump_gpio_relay_one"
-    valve_slaapkamer: str = _DEFAULT_VALVE_SLAAPKAMER
-    valve_slaapkamer_voor: str = _DEFAULT_VALVE_SLAAPKAMER_VOOR
-    valve_slaapkamer_achter: str = _DEFAULT_VALVE_SLAAPKAMER_ACHTER
+    valve_slaapkamer_voor: str = "switch.vloerverwarming_slaapkamer_voor"
+    valve_slaapkamer_achter: str = "switch.vloerverwarming_slaapkamer_achter"
     valve_badkamer: str = "switch.vloerverwarming_badkamer"
     valve_werkkamer_1e: str = "switch.vloerverwarming_werkkamer_1e"
     valve_kamer_1e_midden: str = "switch.vloerverwarming_kamer_1e_midden"
@@ -164,13 +159,11 @@ class HouseEntityConfig:
     def zone_valves(self) -> Mapping[str, tuple[str, ...]]:
         """Authoritative mapping from canonical zone key to valve entity IDs.
 
-        Built automatically from the `valve_*` fields (resolving `slaapkamer`
-        to `(valve_slaapkamer_voor, valve_slaapkamer_achter)` by default, or
-        `(valve_slaapkamer,)` when only the single combined valve is configured
-        or split loops are empty), with explicit `zone_valves_overrides` taking
-        precedence.
+        Built from the `valve_*` fields (with `slaapkamer` combining
+        `valve_slaapkamer_voor` and `valve_slaapkamer_achter`), with explicit
+        `zone_valves_overrides` taking precedence.
         """
-        slaapkamer_loops = tuple(
+        slaapkamer_valves = tuple(
             dict.fromkeys(
                 eid
                 for eid in (
@@ -180,18 +173,6 @@ class HouseEntityConfig:
                 if eid
             )
         )
-        single_slaapkamer_only = (
-            bool(self.valve_slaapkamer)
-            and self.valve_slaapkamer != _DEFAULT_VALVE_SLAAPKAMER
-            and self.valve_slaapkamer_voor == _DEFAULT_VALVE_SLAAPKAMER_VOOR
-            and self.valve_slaapkamer_achter == _DEFAULT_VALVE_SLAAPKAMER_ACHTER
-        )
-        if single_slaapkamer_only or not slaapkamer_loops:
-            slaapkamer_valves: tuple[str, ...] = (
-                (self.valve_slaapkamer,) if self.valve_slaapkamer else ()
-            )
-        else:
-            slaapkamer_valves = slaapkamer_loops
 
         resolved: dict[str, tuple[str, ...]] = {
             "wk": (self.valve_bg,) if self.valve_bg else (),

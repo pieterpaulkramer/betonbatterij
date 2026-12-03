@@ -19,7 +19,6 @@
     "dhw_bot_temp": "sensor.sww_boiler_onder_temperatuur",
     "pump_secondary_switch": "switch.panasonic_heat_pump_gpio_relay_two",
     "valve_bg": "switch.panasonic_heat_pump_gpio_relay_one",
-    "valve_slaapkamer": "switch.vloerverwarming_slaapkamer",
     "valve_slaapkamer_voor": "switch.vloerverwarming_slaapkamer_voor",
     "valve_slaapkamer_achter": "switch.vloerverwarming_slaapkamer_achter",
     "valve_badkamer": "switch.vloerverwarming_badkamer",

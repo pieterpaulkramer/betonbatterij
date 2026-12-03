@@ -288,12 +288,9 @@ def _resolve_tank_temps(
         top_fresh=dhw_live.top_fresh,
         ntc_fresh=dhw_live.ntc_fresh,
     )
-    if effective_tank_temp_c is not None:
-        model_tank_temp_c = effective_tank_temp_c
-    elif reference_tank_temp_c is not None:
-        model_tank_temp_c = reference_tank_temp_c
-    else:
-        model_tank_temp_c = default_c
+    model_tank_temp_c = (
+        effective_tank_temp_c if effective_tank_temp_c is not None else default_c
+    )
     return effective_tank_temp_c, reference_tank_temp_c, model_tank_temp_c
 
 
@@ -666,20 +663,25 @@ def plan_legionella(
     t0_utc = forecast.t0_utc if forecast.slots else now_utc - (now_utc % slot_dt_s)
     cutoff_temp_c = float(options.legionella_cutoff_c)
     last_60c_utc = dhw_rt.last_legionella_60c_utc
-    effective_tank_temp_c, reference_tank_temp_c, base_tank_temp_c = (
-        _resolve_tank_temps(dhw_live, 45.0)
+    effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
+    reference_tank_temp_c = sonoff_guard.resolve_dhw_ref_temp_c(
+        dhw_live.t_top_c,
+        dhw_live.t_ntc_c,
+        top_fresh=dhw_live.top_fresh,
+        ntc_fresh=dhw_live.ntc_fresh,
     )
     phase2_mutex_active = (
         dhw_live.threeway_valve == "Tank" or dhw_live.wp_internal_heater_on
     )
 
-    if reference_tank_temp_c is None:
+    if reference_tank_temp_c is None or effective_tank_temp_c is None:
         return _make_legionella_plan(
             "blocked_mutex",
             layer2_contracts.ReasonCode.SENSOR_STALE,
             cutoff_temp_c=cutoff_temp_c,
             last_60c_utc=last_60c_utc,
         )
+    base_tank_temp_c = effective_tank_temp_c
     if dhw_live.sonoff_heater_on and dhw_rt.legionella_owned_by_bb:
         return _plan_active_sonoff_legionella(
             dhw_rt,

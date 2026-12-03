@@ -48,18 +48,15 @@ async def _eval_reports(
     columns: Mapping[str, Sequence[float | int]],
     calibration_context: Mapping[str, Any] | None,
 ) -> tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]:
-    if hasattr(coordinator.engine, "compute_14d_evaluation_reports"):
-        eval_result = await _run_executor(
-            coordinator,
-            coordinator.engine.compute_14d_evaluation_reports,
-            columns,
-            calibration_context,
-        )
-        if isinstance(eval_result, Mapping):
-            return eval_result.get("wk"), eval_result.get("kt")
-        return eval_result
-    await _run_executor(coordinator, coordinator.engine.refresh_14d_evaluation, columns)
-    return None, None
+    eval_result = await _run_executor(
+        coordinator,
+        coordinator.engine.compute_14d_evaluation_reports,
+        columns,
+        calibration_context,
+    )
+    if isinstance(eval_result, Mapping):
+        return eval_result.get("wk"), eval_result.get("kt")
+    return eval_result
 
 
 def _export_from_snapshot_sync(
@@ -339,41 +336,22 @@ async def async_run_calibration_job(
                     "reason": "Empty ringbuffer.",
                 }
             columns = coordinator.ringbuffer.get_columns(RINGBUFFER_ROWS)
-            supports_three_phase = all(
-                hasattr(coordinator.engine, method_name)
-                for method_name in (
-                    "capture_calibration_context",
-                    "compute_calibration_plan",
-                    "apply_calibration_plan",
-                )
+            calibration_context: dict[str, Any] = (
+                coordinator.engine.capture_calibration_context()
             )
-            if supports_three_phase:
-                calibration_context: dict[str, Any] = (
-                    coordinator.engine.capture_calibration_context()
-                )
-            else:
-                calibration_context = {}
             epoch_before = int(getattr(coordinator.engine, "param_epoch", 0))
 
         start_perf_s = time.perf_counter()
         extra_kwargs: dict[str, Any] = {}
         if inhibit_reason is not None:
             extra_kwargs["inhibit_reason"] = inhibit_reason
-        if supports_three_phase:
-            calibration_job: Callable[[], Any] = functools.partial(
-                coordinator.engine.compute_calibration_plan,
-                columns,
-                calibration_context,
-                mode,
-                **extra_kwargs,
-            )
-        else:
-            calibration_job = functools.partial(
-                coordinator.engine.run_calibration,
-                columns,
-                mode=mode,
-                **extra_kwargs,
-            )
+        calibration_job: Callable[[], Any] = functools.partial(
+            coordinator.engine.compute_calibration_plan,
+            columns,
+            calibration_context,
+            mode,
+            **extra_kwargs,
+        )
         calibration_result: dict[str, Any] = await _run_executor(
             coordinator, calibration_job
         )
@@ -391,13 +369,10 @@ async def async_run_calibration_job(
                     "accepted_kt": False,
                     "reason": "Coordinator shut down.",
                 }
-            if supports_three_phase:
-                recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
-                outcome = coordinator.engine.apply_calibration_plan(
-                    calibration_result, recent_columns
-                )
-            else:
-                outcome = calibration_result
+            recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
+            outcome = coordinator.engine.apply_calibration_plan(
+                calibration_result, recent_columns
+            )
             raw_cop_diag = getattr(coordinator.engine, "cop_diagnostics", None)
             if isinstance(raw_cop_diag, Mapping):
                 cop_diag: dict[str, Any] | None = dict(raw_cop_diag)
@@ -433,48 +408,27 @@ async def _async_param_mutation(
             if coordinator._is_shut_down:
                 return False
             columns = coordinator.ringbuffer.get_columns(RINGBUFFER_ROWS)
-            supports_pure_eval = hasattr(
-                coordinator.engine, "compute_14d_evaluation_reports"
+            if operation == "rollback" and not coordinator.engine.rollback_parameters(
+                columns=None
+            ):
+                return False
+            if operation == "reset":
+                coordinator.engine.reset_parameters(columns=None)
+            recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
+            if recent_columns.get("ts_utc"):
+                coordinator.engine.replay_48h_from_columns(recent_columns)
+            calibration_context: Mapping[str, Any] = (
+                coordinator.engine.capture_calibration_context()
             )
-            if supports_pure_eval:
-                if (
-                    operation == "rollback"
-                    and not coordinator.engine.rollback_parameters(columns=None)
-                ):
-                    return False
-                if operation == "reset":
-                    coordinator.engine.reset_parameters(columns=None)
-                recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
-                if recent_columns.get("ts_utc") and hasattr(
-                    coordinator.engine, "replay_48h_from_columns"
-                ):
-                    coordinator.engine.replay_48h_from_columns(recent_columns)
-            if supports_pure_eval:
-                calibration_context: Mapping[str, Any] | None = (
-                    coordinator.engine.capture_calibration_context()
-                )
-            else:
-                calibration_context = None
             param_epoch = int(getattr(coordinator.engine, "param_epoch", 0))
 
-        if supports_pure_eval and columns.get("ts_utc"):
+        if columns.get("ts_utc"):
             report_wk, report_kt = await _eval_reports(
                 coordinator, columns, calibration_context
             )
         else:
             report_wk = None
             report_kt = None
-        if not supports_pure_eval:
-            if operation == "rollback":
-                rolled_back = await _run_executor(
-                    coordinator, coordinator.engine.rollback_parameters, columns
-                )
-                if not rolled_back:
-                    return False
-            if operation == "reset":
-                await _run_executor(
-                    coordinator, coordinator.engine.reset_parameters, columns
-                )
 
         async with coordinator._processing_lock:
             if coordinator._is_shut_down:
@@ -520,30 +474,22 @@ async def async_run_csv_export(
         flow_rates_l_min = dict(coordinator.flow_rates_l_min)
         lat_deg = float(getattr(coordinator.engine, "latitude_deg", 0.0))
         lon_deg = float(getattr(coordinator.engine, "longitude_deg", 0.0))
-        if isinstance(coordinator.engine, DigitalTwinEngine):
-            engine_state_snapshot: dict[str, Any] | None = {
-                key: value
-                for key, value in coordinator.engine.to_state_dict().items()
-                if key != "episode_bank"
-            }
-        else:
-            engine_state_snapshot = None
+        engine_state_snapshot: dict[str, Any] = {
+            key: value
+            for key, value in coordinator.engine.to_state_dict().items()
+            if key != "episode_bank"
+        }
 
-    if engine_state_snapshot is not None:
-        csv_path, json_path = await _run_executor(
-            coordinator,
-            _export_from_snapshot_sync,
-            export_dir,
-            columns,
-            engine_state_snapshot,
-            flow_rates_l_min,
-            lat_deg,
-            lon_deg,
-        )
-    else:
-        csv_path, json_path = await _run_executor(
-            coordinator, coordinator.engine.export_diagnostics, export_dir, columns
-        )
+    csv_path, json_path = await _run_executor(
+        coordinator,
+        _export_from_snapshot_sync,
+        export_dir,
+        columns,
+        engine_state_snapshot,
+        flow_rates_l_min,
+        lat_deg,
+        lon_deg,
+    )
     _LOGGER.info("Exported BetonBatterij diagnostics to %s and %s", csv_path, json_path)
     return csv_path, json_path
 

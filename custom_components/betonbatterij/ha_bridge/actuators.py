@@ -15,7 +15,7 @@ from typing import Any
 
 from ..domain import layer2_contracts as l2
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from ._ha_compat import HomeAssistant, HomeAssistantError
+from ._ha_compat import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
@@ -163,17 +163,8 @@ class ActuatorAdapter:
                 ac_command.swing_mode,
             )
             live_swing_mode = live_telemetry.ac_swing_mode
-            if not isinstance(live_swing_mode, str) or not live_swing_mode.strip():
-                attrs = getattr(self._state_obj(ac_entity_id), "attributes", None)
-                raw_swing_mode = (
-                    attrs.get("swing_mode") if isinstance(attrs, Mapping) else None
-                )
-                if isinstance(raw_swing_mode, str):
-                    live_swing_mode = raw_swing_mode
-                else:
-                    live_swing_mode = None
             if (
-                not live_swing_mode
+                not isinstance(live_swing_mode, str)
                 or not live_swing_mode.strip()
                 or _normalize_option(live_swing_mode) != _normalize_option(swing_option)
             ):
@@ -320,7 +311,7 @@ class ActuatorAdapter:
                     domain, service, payload, blocking=True
                 )
             return True
-        except (HomeAssistantError, TimeoutError, Exception) as err:
+        except Exception as err:
             _LOGGER.warning(
                 "Actuator %s.%s failed for %s: %s",
                 domain,

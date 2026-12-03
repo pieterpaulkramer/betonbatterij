@@ -45,31 +45,6 @@ HORIZON_6H_STEPS: int = 72  # 6.0 hours
 COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
 MEMORY_WEEKLY_GAMMA: float = 2.0 ** (-1.0 / 52.0)  # 52-week half-life (~0.9868)
 
-_LEGACY_LTS_ACCUM_FLAGS: int = (
-    const.FLAG_DHW_TANK
-    | const.FLAG_Z1_OFF_HARVEST
-    | const.FLAG_PV_FALLBACK
-    | const.FLAG_DEFROST_WP
-    | const.FLAG_DEFROST_AC
-    | const.FLAG_INTERNAL_HEATER
-)
-_LEGACY_LTS_UPSTAIRS_VALVE_COLS: tuple[str, ...] = (
-    "u_eff_slaapkamer",
-    "u_eff_badkamer",
-    "u_eff_werkkamer_1e",
-    "u_eff_kamer_1e_midden",
-    "u_eff_kamer_1e_zuid",
-    "u_eff_badkamer_boven",
-    "u_eff_logeerkamer",
-)
-_LEGACY_LTS_INDEP_CHANNELS: tuple[str, ...] = (
-    "t_out_dak_c",
-    "t_out_hm_c",
-    "t_air_wk_c",
-    "t_air_kantoor_c",
-    "p_p1_net_w",
-)
-
 
 # ============================================================================
 # Timezone, Zone Normalization, Number Parsing & Bayesian Memory Aging
@@ -589,150 +564,6 @@ class PreprocessedHistory:
     final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
 
 
-def _is_aligned_hourly_grid(ts_seq: Sequence[float | int], k0: int) -> bool:
-    """Returns True if `ts_seq[k0 : k0 + 13]` starts on an hour at 300s spacing."""
-    if int(ts_seq[k0]) % 3600 != 0:
-        return False
-    return all(
-        int(ts_seq[k0 + j]) - int(ts_seq[k0 + j - 1]) == 300 for j in range(1, 13)
-    )
-
-
-def _window_passes_legacy_lts_abc(
-    k0: int,
-    flags_seq: Sequence[float | int] | None,
-    wea_seq: Sequence[float | int] | None,
-    valve_seqs: Sequence[Sequence[float | int]],
-) -> bool:
-    """Checks legacy v0.1.0 LTS flag, weather-NaN, and zero-valve criteria."""
-    if flags_seq is not None:
-        for m in range(k0, k0 + 13):
-            if (
-                m < len(flags_seq)
-                and flags_seq[m] is not None
-                and (int(flags_seq[m]) & _LEGACY_LTS_ACCUM_FLAGS) != 0
-            ):
-                return False
-    if wea_seq is not None:
-        for m in range(k0, k0 + 13):
-            if (
-                m < len(wea_seq)
-                and wea_seq[m] is not None
-                and math.isfinite(float(wea_seq[m]))
-            ):
-                return False
-    for vseq in valve_seqs:
-        for m in range(k0, k0 + 13):
-            if m >= len(vseq) or vseq[m] is None:
-                return False
-            vf = float(vseq[m])
-            if not math.isfinite(vf) or abs(vf) > 1e-9:
-                return False
-    return True
-
-
-def _is_series_linear_13(yseq: Sequence[float | int], k0: int) -> bool:
-    """Checks whether 13 consecutive points in `yseq` are finite and linear."""
-    vals_13 = [0.0] * 13
-    for j in range(13):
-        vj_raw = yseq[k0 + j]
-        if vj_raw is None:
-            return False
-        vj = float(vj_raw)
-        if not math.isfinite(vj):
-            return False
-        vals_13[j] = vj
-    tol = max(1e-5, 4e-6 * max(1.0, abs(vals_13[0]), abs(vals_13[12])))
-    for j in range(1, 12):
-        sec_diff = abs(vals_13[j + 1] - 2.0 * vals_13[j] + vals_13[j - 1])
-        if sec_diff >= tol:
-            return False
-    return True
-
-
-def _classify_legacy_lts_linearity(
-    k0: int,
-    indep_seqs: Sequence[Sequence[float | int]],
-) -> tuple[int, bool]:
-    """Counts changing independent channels and verifies linear interpolation."""
-    n_changing = 0
-    for yseq in indep_seqs:
-        if k0 + 12 >= len(yseq):
-            continue
-        y0_raw = yseq[k0]
-        y12_raw = yseq[k0 + 12]
-        if y0_raw is None or y12_raw is None:
-            continue
-        y0 = float(y0_raw)
-        y12 = float(y12_raw)
-        if not (math.isfinite(y0) and math.isfinite(y12)):
-            continue
-        if abs(y12 - y0) > 1e-3:
-            n_changing += 1
-            if not _is_series_linear_13(yseq, k0):
-                return n_changing, False
-    return n_changing, True
-
-
-def _bridge_flat_lts_windows(
-    detected_k0: set[int],
-    flat_candidate_k0: set[int],
-) -> set[int]:
-    """Bridges flat candidate runs bounded on both ends by detected LTS hours."""
-    bridged_k0: set[int] = set()
-    visited_flat: set[int] = set()
-    for k0 in sorted(flat_candidate_k0):
-        if k0 in visited_flat:
-            continue
-        run: list[int] = []
-        cur = k0
-        while cur in flat_candidate_k0:
-            visited_flat.add(cur)
-            run.append(cur)
-            cur += 12
-        if (k0 - 12) in detected_k0 and cur in detected_k0:
-            bridged_k0.update(run)
-    return bridged_k0
-
-
-def _mark_legacy_v010_lts_rows(
-    columns: Mapping[str, Sequence[float | int]],
-    n: int,
-    is_lts_row: list[bool],
-) -> None:
-    """Marks legacy v0.1.0 hourly-interpolated LTS backfill windows in place."""
-    ts_seq = columns.get("ts_utc")
-    if ts_seq is None or n < 13:
-        return
-    flags_seq = columns.get("flags")
-    wea_seq = columns.get("t_out_weather_c")
-    valve_seqs = [columns[c] for c in _LEGACY_LTS_UPSTAIRS_VALVE_COLS if c in columns]
-    indep_seqs: list[Sequence[float | int]] = []
-    for ch_name in _LEGACY_LTS_INDEP_CHANNELS:
-        if ch_name in columns:
-            indep_seqs.append(columns[ch_name])
-        elif ch_name == "t_air_kantoor_c" and "t_air_kt_c" in columns:
-            indep_seqs.append(columns["t_air_kt_c"])
-
-    detected_k0: set[int] = set()
-    flat_candidate_k0: set[int] = set()
-    for k0 in range(n - 12):
-        if not _is_aligned_hourly_grid(ts_seq, k0):
-            continue
-        if not _window_passes_legacy_lts_abc(k0, flags_seq, wea_seq, valve_seqs):
-            continue
-        n_changing, all_changing_linear = _classify_legacy_lts_linearity(k0, indep_seqs)
-        if n_changing >= 2 and all_changing_linear:
-            detected_k0.add(k0)
-        elif all_changing_linear:
-            flat_candidate_k0.add(k0)
-
-    bridged_k0 = _bridge_flat_lts_windows(detected_k0, flat_candidate_k0)
-    for k0 in detected_k0 | bridged_k0:
-        for m in range(k0, k0 + 13):
-            is_lts_row[m] = True
-
-
 def _is_finite_entry(seq: Sequence[float | int] | None, k: int) -> bool:
     """Returns True when `seq[k]` exists, is not None, and is finite."""
     if seq is None or k >= len(seq):
@@ -798,7 +629,6 @@ def detect_lts_and_missing_prim_rows(
             if fv is not None and (int(fv) & const.FLAG_LTS_BACKFILL) != 0:
                 is_lts_row[k] = True
 
-    _mark_legacy_v010_lts_rows(columns, n, is_lts_row)
     missing_prim_th = _detect_missing_prim_th_rows(columns, n, is_lts_row)
     return is_lts_row, missing_prim_th
 

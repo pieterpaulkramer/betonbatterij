@@ -16,7 +16,6 @@ from .const import PLATFORMS as _CONST_PLATFORMS
 try:
     from .device_info import (
         async_register_hub_device,
-        build_device_info,
         build_dhw_device_info,
         build_hub_device_info,
         build_zone_device_info,
@@ -66,7 +65,6 @@ __all__ = [
     "async_register_hub_device",
     "async_setup_entry",
     "async_unload_entry",
-    "build_device_info",
     "build_dhw_device_info",
     "build_hub_device_info",
     "build_zone_device_info",

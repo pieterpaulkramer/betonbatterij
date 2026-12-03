@@ -343,14 +343,12 @@ def test_bug4_preprocess_and_recompute_use_midpoint_t_sup_sec() -> None:
     assert hist_recomp.t_sup_sec_c[0] == pytest.approx(30.0)
 
 
-def test_bug5a_cop_fit_sensor_fallback_matches_domain_cop_model() -> None:
-    """Bug 5a: COP sensor fallback must match `cop_model.predict_cop_cv`."""
+def test_bug5a_cop_fit_sensor_matches_domain_cop_model() -> None:
+    """Bug 5a: COP sensor delegates directly to `DigitalTwinEngine`."""
+    eng = engine.DigitalTwinEngine(cop_params=priors.DAY1_COP_PARAMS)
     coord_stub = SimpleNamespace(
         fit_sensor_generation=1,
-        engine=SimpleNamespace(
-            cop_params=priors.DAY1_COP_PARAMS,
-            cop_diagnostics={},
-        ),
+        engine=eng,
         last_raw_row={
             "t_out_dak_c": 1.0,
             "t_wp_out_c": 28.0,
@@ -361,7 +359,7 @@ def test_bug5a_cop_fit_sensor_fallback_matches_domain_cop_model() -> None:
         coordinator=coord_stub,  # type: ignore[arg-type]
         entry_id="test_entry",
     )
-    got = sensor._compute_live_expected_cop(priors.DAY1_COP_PARAMS.to_dict(), {})
+    got = sensor._compute_live_expected_cop()
     expected = cop_model.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
     assert got == pytest.approx(expected, abs=1e-9)
 

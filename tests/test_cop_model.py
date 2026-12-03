@@ -444,54 +444,24 @@ class TestP1FlankAndCopCalibration:
         assert diag_eval["rmse_cop_14d"] < diag_eval["prior_rmse_cop_14d"]
 
     def test_lts_rows_and_gap_bridged_skipped_in_cop_and_p1_bias(self) -> None:
-        """Both `FLAG_LTS_BACKFILL` & legacy `v0.1.0` LTS rows are skipped."""
+        """Both `FLAG_LTS_BACKFILL` and `FLAG_GAP_BRIDGED` rows are skipped."""
         t0 = _utc_ts(2026, 1, 12, 1, 0)  # Aligned to 3600s & nocturnal
-        n = 37  # 3 full hours (`0..12`, `12..24`, `24..36`)
+        n = 37  # 3 full hours
         ts_utc = [t0 + k * 300 for k in range(n)]
 
-        # Construct legacy v0.1.0 hourly interpolated LTS block:
-        # Hour 0 & Hour 2 change linearly in >=2 channels; Hour 1 is flat
-        # sandwiched between Hour 0 & Hour 2 with NaN weather & 0 upstairs.
-        def _lin_3h(v0: float, v1: float, v2: float, v3: float) -> list[float]:
-            arr = [0.0] * n
-            for j in range(13):
-                arr[j] = v0 + (v1 - v0) * (j / 12.0)
-            for j in range(13):
-                arr[12 + j] = v1 + (v2 - v1) * (j / 12.0)
-            for j in range(13):
-                arr[24 + j] = v2 + (v3 - v2) * (j / 12.0)
-            return arr
-
-        legacy_lts_cols: dict[str, list[float | int]] = {
+        explicit_cols: dict[str, list[float | int]] = {
             "ts_utc": ts_utc,
-            "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT] * n,
+            "flags": [const.FLAG_LTS_BACKFILL] * n,
             "f_comp_hz": [0.0] * 4 + [22.0] * 20 + [0.0] * 13,
             "p_wp_raw_el_w": [0.0] * 4 + [600.0] * 20 + [0.0] * 13,
             "p_prim_th_w": [0.0] * 4 + [3200.0] * 20 + [0.0] * 13,
             "t_wp_out_c": [29.0] * n,
-            "t_out_weather_c": [math.nan] * n,
-            "u_eff_slaapkamer": [0.0] * n,
-            "u_eff_badkamer": [0.0] * n,
-            "t_out_dak_c": _lin_3h(2.0, 2.6, 2.6, 3.2),
-            "t_out_hm_c": _lin_3h(2.2, 2.8, 2.8, 3.4),
-            "t_air_wk_c": _lin_3h(19.6, 19.4, 19.4, 19.2),
-            "p_p1_net_w": _lin_3h(200.0, 960.0, 960.0, 200.0),
+            "t_out_weather_c": [2.5] * n,
+            "t_out_dak_c": [2.5 + 0.03 * math.sin(k) for k in range(n)],
+            "t_out_hm_c": [2.7] * n,
+            "t_air_wk_c": [19.4] * n,
+            "p_p1_net_w": [150.0 + (760.0 if 4 <= k < 24 else 0.0) for k in range(n)],
         }
-
-        assert cop_model.calibrate_p1_power_bias(legacy_lts_cols) is None
-        _, _, diag_leg = cop_model.fit_cop_model(
-            legacy_lts_cols, priors.DAY1_COP_PARAMS
-        )
-        assert diag_leg["n_cv_runs"] == 0
-
-        # Explicit v0.1.1 `FLAG_LTS_BACKFILL` and `FLAG_GAP_BRIDGED`
-        explicit_cols = dict(
-            legacy_lts_cols,
-            t_out_weather_c=[2.5] * n,
-            t_out_dak_c=[2.5 + 0.03 * math.sin(k) for k in range(n)],
-            p_p1_net_w=[150.0 + (760.0 if 4 <= k < 24 else 0.0) for k in range(n)],
-            flags=[const.FLAG_LTS_BACKFILL] * n,
-        )
         assert cop_model.calibrate_p1_power_bias(explicit_cols) is None
         _, _, diag_exp = cop_model.fit_cop_model(explicit_cols, priors.DAY1_COP_PARAMS)
         assert diag_exp["n_cv_runs"] == 0

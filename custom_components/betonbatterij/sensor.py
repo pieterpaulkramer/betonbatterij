@@ -12,9 +12,8 @@ and `BetonBatterijHeartbeatSensor`, reading strictly from typed
 
 from __future__ import annotations
 
-import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -28,7 +27,6 @@ from . import (
 )
 from .domain import (
     contracts,
-    cop_model,
     layer2_contracts,
     priors,
     time_utils,
@@ -373,9 +371,6 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
             if self._zone == "wk":
                 return coordinator_snapshot.wk
             return coordinator_snapshot.kt
-        data = getattr(self.coordinator, "data", None)
-        if isinstance(data, Mapping) and self._zone in data:
-            return data[self._zone]
         return self.coordinator.engine.get_zone_snapshot(self._zone)
 
     def _read_raw_value(self) -> float | None:
@@ -470,19 +465,14 @@ class BetonBatterijZoneFitSensor(
         fit_summary = row_utils.to_plain_dict(
             self.coordinator.engine.get_zone_fit_summary(self._zone)
         )
-        rmse = fit_summary.get("rmse_6h_c", fit_summary.get("rmse_end_c"))
-        overall_6h = fit_summary.get("overall_6h")
-        if rmse is None and isinstance(overall_6h, Mapping):
-            rmse = overall_6h.get("rmse_end_c")
+        rmse = fit_summary.get("rmse_6h_c")
 
         attributes: dict[str, Any] = {
             section_key: dict(fit_summary.get(section_key) or {})
             for section_key in self._DICT_KEYS
         }
         attributes["fisher_1sigma_std"] = dict(
-            fit_summary.get("fisher_1sigma_std")
-            or fit_summary.get("posterior_std")
-            or {}
+            fit_summary.get("fisher_1sigma_std") or {}
         )
         attributes["collinearity_warnings"] = list(
             fit_summary.get("collinearity_warnings") or []
@@ -544,43 +534,11 @@ class BetonBatterijCopFitSensor(
     def _handle_coordinator_update(self) -> None:
         self._refresh_from_engine(force=False)
 
-    def _compute_live_expected_cop(
-        self, cop_dict: Mapping[str, Any], diag_dict: Mapping[str, Any]
-    ) -> float:
+    def _compute_live_expected_cop(self) -> float:
         """Delegate live space-heating COP prediction strictly to `domain/`."""
-        raw_row = self.coordinator.last_raw_row
-        engine = self.coordinator.engine
-        if hasattr(engine, "predict_live_expected_cop"):
-            try:
-                predicted_cop = float(engine.predict_live_expected_cop(raw_row))
-            except (TypeError, ValueError, ZeroDivisionError):
-                predicted_cop = float("nan")
-            if math.isfinite(predicted_cop) and predicted_cop > 0.0:
-                return predicted_cop
-
-        engine_cop_params = getattr(engine, "cop_params", None)
-        if cop_dict:
-            cop_params = contracts.CopParameters.from_dict(
-                cop_dict, priors.DAY1_COP_PARAMS
-            )
-        elif isinstance(engine_cop_params, contracts.CopParameters):
-            cop_params = engine_cop_params
-        else:
-            cop_params = priors.DAY1_COP_PARAMS
-
-        raw_buffer_offsets = getattr(engine, "buffer_offsets", None)
-        if isinstance(raw_buffer_offsets, contracts.BufferSensorOffsets):
-            buffer_offsets = raw_buffer_offsets
-        else:
-            buffer_offsets = contracts.BufferSensorOffsets.from_dict(
-                self._cached_buf_offsets, priors.DAY1_BUFFER_OFFSETS
-            )
         return float(
-            cop_model.predict_live_expected_cop_from_row(
-                cop_params,
-                raw_row,
-                cop_diagnostics=diag_dict,
-                buffer_offsets=buffer_offsets,
+            self.coordinator.engine.predict_live_expected_cop(
+                self.coordinator.last_raw_row
             )
         )
 
@@ -605,12 +563,7 @@ class BetonBatterijCopFitSensor(
             )
             self._last_fit_gen = fit_generation
 
-        live_cop = round(
-            self._compute_live_expected_cop(
-                self._cached_cop_params, self._cached_cop_diag
-            ),
-            2,
-        )
+        live_cop = round(self._compute_live_expected_cop(), 2)
         now_mono = time.monotonic()
         exceeded_deadband = self._last_published_cop is None or abs(
             live_cop - self._last_published_cop
