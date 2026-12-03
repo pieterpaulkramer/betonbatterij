@@ -209,6 +209,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     active_problem_codes: tuple[str, ...] = ()
     _last_plan: planning_pipeline.PlanningPipelineOutput | None = None
     _last_bundle: ha_state_reader.LiveTelemetryBundle | None = None
+    _start_unsub: Callable[[], None] | None = None
     _stop_unsub: Callable[[], None] | None = None
     _presence_unsub: Callable[[], None] | None = None
     _drain_followup_unsub: Callable[[], None] | None = None
@@ -697,6 +698,17 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._background_tasks.add(eval_task)
                 eval_task.add_done_callback(self._background_tasks.discard)
 
+    def _is_ha_running(self) -> bool:
+        """Return True once HA startup has finished (defaults True for stubs)."""
+        return bool(getattr(self.hass, "is_running", True))
+
+    @ha.callback
+    def _on_ha_started(self, _event: ha.Event) -> None:
+        self._start_unsub = None
+        if not self._is_shut_down:
+            _LOGGER.debug("Home Assistant started; scheduling initial planning tick")
+            self._schedule_debounced_plan_tick(delay_s=5.0, bypass_hysteresis=True)
+
     def _register_listeners_and_timers(self) -> None:
         self._unsubs.extend(
             (
@@ -741,7 +753,19 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             and not self._is_shut_down
             and getattr(self.hass, "states", None) is not None
         ):
-            self._schedule_debounced_plan_tick(delay_s=2.0, bypass_hysteresis=True)
+            if (
+                not self._is_ha_running()
+                and event_bus is not None
+                and hasattr(event_bus, "async_listen_once")
+            ):
+                _LOGGER.debug(
+                    "Deferring initial planning until Home Assistant has started"
+                )
+                self._start_unsub = event_bus.async_listen_once(
+                    ha.EVENT_HOMEASSISTANT_STARTED, self._on_ha_started
+                )
+            else:
+                self._schedule_debounced_plan_tick(delay_s=2.0, bypass_hysteresis=True)
 
     async def _async_setup(self) -> None:
         if self._is_setup_done:
@@ -1133,6 +1157,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     async def _async_on_1m_tick(self, now: datetime) -> None:
+        if not self._is_ha_running():
+            _LOGGER.debug("Skipping 1m execution tick while Home Assistant is starting")
+            return
         await self.async_run_execution_tick(now_utc=int(now.timestamp()))
 
     async def async_run_execution_tick(
@@ -1511,6 +1538,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     # --- Timescale 3: 15m Planning Tick (_planner_lock -> _processing_lock) ---
 
     async def _async_on_15m_tick(self, now: datetime) -> None:
+        if not self._is_ha_running():
+            _LOGGER.debug("Deferring 15m plan tick while Home Assistant is starting")
+            return
         await self.async_run_plan_tick(now_utc=int(now.timestamp()))
 
     async def async_run_plan_tick(
@@ -2357,6 +2387,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         while self._unsubs:
             self._unsubs.pop()()
         for attr in (
+            "_start_unsub",
             "_stop_unsub",
             "_presence_unsub",
             "_drain_followup_unsub",

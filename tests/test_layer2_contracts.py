@@ -1216,15 +1216,15 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
 
 
 def test_const_manifest_house_config_and_architectural_safety(tmp_path: Path) -> None:
-    """Verifies v0.2.1 manifest, v0.1.4 house_config compat, safety & AST."""
+    """Verifies v0.2.2 manifest, v0.1.4 house_config compat, safety & AST."""
     repo_root = Path(__file__).resolve().parents[1]
     manifest = json.loads(
         (repo_root / "custom_components" / "betonbatterij" / "manifest.json").read_text(
             encoding="utf-8"
         )
     )
-    assert const.VERSION == "0.2.1"
-    assert manifest["version"] == "0.2.1"
+    assert const.VERSION == "0.2.2"
+    assert manifest["version"] == "0.2.2"
     assert manifest["requirements"] == []
     assert manifest["domain"] == const.DOMAIN
     assert const.RUNTIME_STORE_KEY == "betonbatterij.runtime_state"

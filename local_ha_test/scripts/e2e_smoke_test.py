@@ -160,15 +160,24 @@ def _wait_for_entities(
 ) -> dict[str, dict[str, Any]]:
     """Wait until every entity in `entity_ids` is registered in HA."""
     deadline = time.monotonic() + timeout_s
-    missing: list[str] = []
+    missing: list[str] = list(entity_ids)
+    last_err: str | None = None
     while time.monotonic() < deadline:
-        by_id = {str(item["entity_id"]): item for item in client.get_states()}
+        try:
+            by_id = {str(item["entity_id"]): item for item in client.get_states()}
+        except ha_client.HomeAssistantAPIError as err:
+            last_err = str(err)
+            time.sleep(1.0)
+            continue
+        last_err = None
         missing = [eid for eid in entity_ids if eid not in by_id]
         if not missing:
             return {eid: by_id[eid] for eid in entity_ids}
         time.sleep(1.0)
+    err_detail = f" (last API error: {last_err})" if last_err else ""
     raise E2EAssertionError(
         f"Timed out waiting for BetonBatterij entities: {', '.join(missing)}"
+        f"{err_detail}"
     )
 
 
@@ -262,8 +271,15 @@ def _wait_for_diagnostics(
     """Poll diagnostics payload until `predicate(data)` succeeds or times out."""
     deadline = time.monotonic() + timeout_s
     last_data: dict[str, Any] = {}
+    last_err: str | None = None
     while time.monotonic() < deadline:
-        diag = client.get_diagnostics(entry_id)
+        try:
+            diag = client.get_diagnostics(entry_id)
+        except ha_client.HomeAssistantAPIError as err:
+            last_err = str(err)
+            time.sleep(poll_interval_s)
+            continue
+        last_err = None
         data = diag.get("data", diag)
         if isinstance(data, dict):
             last_data = data
@@ -271,9 +287,10 @@ def _wait_for_diagnostics(
                 return data
         time.sleep(poll_interval_s)
     detail = f" ({description})" if description else ""
+    err_detail = f"; last API error={last_err}" if last_err else ""
     raise E2EAssertionError(
         f"Timed out waiting for diagnostics{detail}; last keys="
-        f"{sorted(last_data.keys())}"
+        f"{sorted(last_data.keys())}{err_detail}"
     )
 
 
@@ -1226,22 +1243,15 @@ def _verify_real_5m_tick_and_csv(
     return post_rows, post_ts
 
 
-def _verify_container_restart_persistence(
-    client: ha_client.LocalHomeAssistantClient,
-    entry_id: str,
-    config_dir: pathlib.Path,
-    *,
-    expected_rows: int,
-    expected_ts: int,
-    compose_service: str,
-) -> None:
-    """Restart the Docker HA container and verify cold-boot state restoration."""
+_BOOT_DEFER_LOG_MARKER: str = (
+    "deferring initial planning until home assistant has started"
+)
+_BOOT_START_LOG_MARKER: str = "home assistant started; scheduling initial planning tick"
+
+
+def _restart_ha_container(compose_service: str) -> None:
+    """Restart the configured local Docker Compose Home Assistant service."""
     compose_file = _LOCAL_HA_DIR / "docker-compose.yml"
-    _LOGGER.info(
-        "[STEP] Restarting Docker service '%s' to verify cold-boot storage "
-        "restoration...",
-        compose_service,
-    )
     cmd = [
         "docker",
         "compose",
@@ -1263,6 +1273,262 @@ def _verify_container_restart_persistence(
         message=f"Docker restart failed (rc={result.returncode}): {result.stderr}",
     )
 
+
+def _wait_for_reauthenticated(
+    client: ha_client.LocalHomeAssistantClient,
+    *,
+    timeout_s: float = 30.0,
+) -> None:
+    """Retry `ensure_authenticated(auto_onboard=False)` across post-restart boot."""
+    deadline = time.monotonic() + timeout_s
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            client.ensure_authenticated(auto_onboard=False)
+            return
+        except ha_client.HomeAssistantAPIError as err:
+            if err.status_code in (401, 403):
+                raise
+            last_err = err
+            time.sleep(1.0)
+    raise E2EAssertionError(
+        f"Home Assistant API did not accept auth after restart: {last_err}"
+    )
+
+
+def _read_combined_ha_log(
+    client: ha_client.LocalHomeAssistantClient, config_dir: pathlib.Path
+) -> str:
+    """Return current Home Assistant log text from API and bind-mounted file."""
+    log_text = client.get_error_log()
+    log_file = config_dir / "home-assistant.log"
+    if log_file.is_file():
+        try:
+            file_log = log_file.read_text(encoding="utf-8", errors="replace")
+            log_text = f"{log_text}\n{file_log}"
+        except OSError as err:
+            _LOGGER.debug("Skipping direct log file read (%s): %s", log_file, err)
+    return log_text
+
+
+def _ensure_energyzero_entry(
+    client: ha_client.LocalHomeAssistantClient,
+) -> tuple[str | None, bool]:
+    """Ensure HA's built-in `energyzero` config entry exists."""
+    existing = client.list_config_entries(domain="energyzero")
+    if existing:
+        return str(existing[0]["entry_id"]), False
+
+    step1 = client.start_config_flow("energyzero")
+    step_type = step1.get("type")
+    if step_type == "form":
+        step2 = client.submit_config_flow(str(step1["flow_id"]), {})
+    elif step_type == "create_entry":
+        step2 = step1
+    elif step_type == "abort":
+        existing = client.list_config_entries(domain="energyzero")
+        return (str(existing[0]["entry_id"]), False) if existing else (None, False)
+    else:
+        raise E2EAssertionError(f"Unexpected EnergyZero ConfigFlow step 1: {step1}")
+
+    _assert(
+        condition=step2.get("type") == "create_entry",
+        message=f"EnergyZero ConfigFlow failed to create entry: {step2}",
+    )
+    entry_id = str((step2.get("result") or {}).get("entry_id") or "")
+    if not entry_id:
+        existing = client.list_config_entries(domain="energyzero")
+        entry_id = str(existing[0]["entry_id"]) if existing else ""
+    return (entry_id or None), True
+
+
+def _verify_energyzero_live_fetch(
+    client: ha_client.LocalHomeAssistantClient,
+    entry_id: str,
+    config_dir: pathlib.Path,
+    *,
+    require_online: bool = False,
+) -> bool:
+    """Verify real HA Core EnergyZero price fetch populates BetonBatterij cache.
+
+    Returns:
+        `True` when EnergyZero was online and valid future EPEX slots were
+        verified in `.storage/betonbatterij.runtime_state`; `False` when the
+        upstream EnergyZero API was unreachable and `require_online=False`.
+    """
+    _LOGGER.info(
+        "[STEP] Verifying live EnergyZero fetch via built-in HA integration..."
+    )
+    ez_entry_id, created_ez = _ensure_energyzero_entry(client)
+    _assert(
+        condition=bool(ez_entry_id),
+        message="Failed to obtain built-in EnergyZero config entry_id.",
+    )
+
+    deadline = time.monotonic() + 15.0
+    ez_state = ""
+    while time.monotonic() < deadline:
+        entries = client.list_config_entries(domain="energyzero")
+        match = next(
+            (item for item in entries if item.get("entry_id") == ez_entry_id), None
+        )
+        ez_state = str((match or {}).get("state", "")).lower()
+        if ez_state == "loaded":
+            break
+        time.sleep(0.5)
+
+    if ez_state != "loaded":
+        if created_ez and ez_entry_id is not None:
+            try:
+                client.delete_config_entry(ez_entry_id)
+            except ha_client.HomeAssistantAPIError as cleanup_err:
+                _LOGGER.warning(
+                    "Failed cleaning up unreachable EnergyZero entry: %s",
+                    cleanup_err,
+                )
+        msg = (
+            "Built-in EnergyZero config entry did not reach 'loaded' "
+            f"(state={ez_state!r}); upstream api.energyzero.nl may be unreachable."
+        )
+        if require_online:
+            raise E2EAssertionError(msg)
+        _LOGGER.warning("  SKIP: %s", msg)
+        return False
+
+    # Reload BetonBatterij so its startup plan tick executes with EnergyZero loaded.
+    client.reload_config_entry(entry_id)
+    _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=30.0)
+    _wait_for_diagnostics(
+        client,
+        entry_id,
+        lambda d: (d.get("layer2a") or {}).get("day_plan_summary") is not None,
+        timeout_s=30.0,
+        description="plan tick completed after EnergyZero loaded",
+    )
+
+    # Flush runtime_state atomically to disk via reload and inspect forecast_cache.
+    client.reload_config_entry(entry_id)
+    _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=30.0)
+    runtime_file = config_dir / ".storage" / const.RUNTIME_STORE_KEY
+    _assert(
+        condition=runtime_file.is_file(),
+        message=f"Expected persisted runtime store at {runtime_file}.",
+    )
+    persisted_rt = json.loads(runtime_file.read_text(encoding="utf-8"))
+    forecast_cache = (persisted_rt.get("data") or {}).get("forecast_cache") or {}
+    epex_fetched_utc = forecast_cache.get("epex_fetched_utc")
+    epex_resolution = forecast_cache.get("epex_resolution")
+    epex_prices = forecast_cache.get("epex_prices_eur_kwh") or {}
+
+    _assert(
+        condition=isinstance(epex_fetched_utc, int) and epex_fetched_utc > 0,
+        message=f"Expected valid epex_fetched_utc in runtime store: {forecast_cache}",
+    )
+    _assert(
+        condition=epex_resolution in ("quarter", "hour_expanded"),
+        message=f"Unexpected epex_resolution in runtime store: {epex_resolution!r}",
+    )
+    now_utc = int(time.time())
+    future_valid = [
+        float(val)
+        for ts_str, val in epex_prices.items()
+        if str(ts_str).isdigit()
+        and int(ts_str) >= now_utc - 900
+        and isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+    ]
+    _assert(
+        condition=len(future_valid) >= 8,
+        message=(
+            "Expected >= 8 valid future EPEX slots from EnergyZero, got "
+            f"{len(future_valid)} (total={len(epex_prices)}, "
+            f"resolution={epex_resolution!r})."
+        ),
+    )
+    _check_ha_logs(client, config_dir)
+    _LOGGER.info(
+        "  PASS: Live EnergyZero fetch stored %d future EPEX slots "
+        "(resolution=%s, fetched_utc=%d).",
+        len(future_valid),
+        epex_resolution,
+        epex_fetched_utc,
+    )
+    return True
+
+
+def _verify_cold_boot_startup_deferral(
+    client: ha_client.LocalHomeAssistantClient,
+    entry_id: str,
+    config_dir: pathlib.Path,
+    *,
+    compose_service: str,
+) -> None:
+    """Restart Docker HA and verify cold-boot deferral until HA has started."""
+    # Check pre-restart logs first because HA rotates home-assistant.log on boot.
+    _check_ha_logs(client, config_dir)
+    _LOGGER.info(
+        "[STEP] Restarting Docker service '%s' to verify cold-boot startup "
+        "deferral (EVENT_HOMEASSISTANT_STARTED)...",
+        compose_service,
+    )
+    _restart_ha_container(compose_service)
+
+    client.wait_until_ready(timeout_s=120.0)
+    _wait_for_reauthenticated(client, timeout_s=30.0)
+    _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=45.0)
+    mock_house.apply_scenario(client, "cv_heating", config_dir=config_dir)
+
+    _wait_for_diagnostics(
+        client,
+        entry_id,
+        lambda d: (d.get("layer2a") or {}).get("day_plan_summary") is not None,
+        timeout_s=45.0,
+        description="post-boot initial planning tick after EVENT_HOMEASSISTANT_STARTED",
+    )
+
+    deadline = time.monotonic() + 15.0
+    defer_seen = False
+    started_seen = False
+    while time.monotonic() < deadline:
+        boot_log_lower = _read_combined_ha_log(client, config_dir).lower()
+        defer_seen = _BOOT_DEFER_LOG_MARKER in boot_log_lower
+        started_seen = _BOOT_START_LOG_MARKER in boot_log_lower
+        if defer_seen and started_seen:
+            break
+        time.sleep(0.5)
+
+    _assert(
+        condition=defer_seen and started_seen,
+        message=(
+            "Expected cold-boot deferral debug markers in post-restart HA log "
+            f"(defer_seen={defer_seen}, started_seen={started_seen})."
+        ),
+    )
+    _check_ha_logs(client, config_dir)
+    _LOGGER.info(
+        "  PASS: Cold boot deferred initial planning until "
+        "EVENT_HOMEASSISTANT_STARTED with zero 'is not loaded' warnings."
+    )
+
+
+def _verify_container_restart_persistence(
+    client: ha_client.LocalHomeAssistantClient,
+    entry_id: str,
+    config_dir: pathlib.Path,
+    *,
+    expected_rows: int,
+    expected_ts: int,
+    compose_service: str,
+) -> None:
+    """Restart the Docker HA container and verify cold-boot state restoration."""
+    _LOGGER.info(
+        "[STEP] Restarting Docker service '%s' to verify cold-boot storage "
+        "restoration...",
+        compose_service,
+    )
+    _restart_ha_container(compose_service)
+
     storage_dir = config_dir / ".storage"
     ring_chunks = list(storage_dir.glob(f"{const.STORAGE_KEY_RING_PREFIX}*"))
     _assert(
@@ -1271,7 +1537,7 @@ def _verify_container_restart_persistence(
     )
 
     client.wait_until_ready(timeout_s=120.0)
-    client.ensure_authenticated(auto_onboard=False)
+    _wait_for_reauthenticated(client, timeout_s=30.0)
     _wait_for_entities(client, ALL_EXPECTED_ENTITIES, timeout_s=45.0)
 
     diag_after = client.get_diagnostics(entry_id).get("data", {})
@@ -1309,18 +1575,14 @@ def _check_ha_logs(
     client: ha_client.LocalHomeAssistantClient, config_dir: pathlib.Path
 ) -> None:
     _LOGGER.info("[STEP] Scanning Home Assistant logs for BetonBatterij issues...")
-    log_text = client.get_error_log()
-    log_file = config_dir / "home-assistant.log"
-    if log_file.is_file():
-        file_log = log_file.read_text(encoding="utf-8", errors="replace")
-        log_text = f"{log_text}\n{file_log}"
+    log_text = _read_combined_ha_log(client, config_dir)
 
     suspicious: list[str] = []
     for line in log_text.splitlines():
         lower = line.lower()
         if "betonbatterij" not in lower:
             continue
-        if any(
+        is_hard_marker = any(
             marker in lower
             for marker in (
                 " error ",
@@ -1329,7 +1591,15 @@ def _check_ha_logs(
                 "exception",
                 "deprecated",
             )
-        ):
+        )
+        is_regression_warning = " warning " in lower and any(
+            marker in lower
+            for marker in (
+                "is not loaded",
+                "no price data available",
+            )
+        )
+        if is_hard_marker or is_regression_warning:
             suspicious.append(line.strip())
 
     _assert(
@@ -1347,6 +1617,8 @@ def run_smoke_suite(
     share_dir: pathlib.Path,
     full: bool = False,
     skip_restart: bool = False,
+    skip_energyzero: bool = False,
+    require_energyzero: bool = False,
     compose_service: str = "homeassistant",
 ) -> None:
     """Run the end-to-end Docker Home Assistant test suite."""
@@ -1366,6 +1638,14 @@ def run_smoke_suite(
     _verify_diagnostics(client, entry_id)
     _exercise_scenarios(client, config_dir)
     _verify_reload_and_storage(client, entry_id, config_dir)
+    if not skip_energyzero:
+        _verify_energyzero_live_fetch(
+            client, entry_id, config_dir, require_online=require_energyzero
+        )
+    if not skip_restart:
+        _verify_cold_boot_startup_deferral(
+            client, entry_id, config_dir, compose_service=compose_service
+        )
 
     if full:
         created_temp_local = False
@@ -1426,13 +1706,26 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-restart",
         action="store_true",
-        help="In --full mode, skip the Docker container restart check.",
+        help=(
+            "Skip Docker container restart checks (both cold-boot startup "
+            "deferral and --full ringbuffer persistence)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-energyzero",
+        action="store_true",
+        help="Skip the live built-in EnergyZero fetch check (for offline runs).",
+    )
+    parser.add_argument(
+        "--require-energyzero",
+        action="store_true",
+        help="Fail instead of skipping if upstream EnergyZero API is unreachable.",
     )
     parser.add_argument(
         "--compose-service",
         default="homeassistant",
         choices=("homeassistant", "homeassistant-rpi4"),
-        help="Docker Compose service name to restart in --full mode.",
+        help="Docker Compose service name to restart for cold-boot/--full checks.",
     )
     return parser.parse_args()
 
@@ -1451,6 +1744,8 @@ def main() -> int:
             share_dir=_LOCAL_HA_DIR / "share",
             full=args.full,
             skip_restart=args.skip_restart,
+            skip_energyzero=args.skip_energyzero,
+            require_energyzero=args.require_energyzero,
             compose_service=args.compose_service,
         )
     except (E2EAssertionError, ha_client.HomeAssistantAPIError) as err:

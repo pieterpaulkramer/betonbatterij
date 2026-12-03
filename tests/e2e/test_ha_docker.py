@@ -99,6 +99,45 @@ def test_config_entry_reload_and_storage_persistence(
 
 
 @pytest.mark.e2e
+def test_energyzero_live_fetch_populates_epex_cache(
+    ha_client_session: ha_client.LocalHomeAssistantClient,
+    betonbatterij_entry_id: str,
+    ha_env: conftest.DockerHAEnv,
+) -> None:
+    """Built-in EnergyZero integration feeds valid future EPEX prices into cache."""
+    if ha_env.skip_energyzero:
+        pytest.skip("HA_SKIP_ENERGYZERO_E2E is set")
+    verified = e2e_smoke_test._verify_energyzero_live_fetch(
+        ha_client_session,
+        betonbatterij_entry_id,
+        ha_env.config_dir,
+        require_online=ha_env.require_energyzero,
+    )
+    if not verified:
+        pytest.skip(
+            "Built-in EnergyZero integration could not reach upstream API "
+            "(set HA_REQUIRE_ENERGYZERO_E2E=1 to fail instead of skip)."
+        )
+
+
+@pytest.mark.e2e
+def test_cold_boot_defers_planning_until_ha_started(
+    ha_client_session: ha_client.LocalHomeAssistantClient,
+    betonbatterij_entry_id: str,
+    ha_env: conftest.DockerHAEnv,
+) -> None:
+    """Cold container restart defers initial planning until HA startup completes."""
+    if ha_env.skip_restart:
+        pytest.skip("HA_SKIP_RESTART is set")
+    e2e_smoke_test._verify_cold_boot_startup_deferral(
+        ha_client_session,
+        betonbatterij_entry_id,
+        ha_env.config_dir,
+        compose_service=ha_env.compose_service,
+    )
+
+
+@pytest.mark.e2e
 def test_zero_errors_or_blocking_calls_in_ha_logs(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,

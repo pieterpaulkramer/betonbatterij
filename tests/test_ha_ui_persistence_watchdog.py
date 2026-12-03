@@ -42,10 +42,12 @@ from custom_components.betonbatterij import (
     datetime as dt_platform,
 )
 from custom_components.betonbatterij.domain import (
-    layer2_contracts as l2,
+    forecast_bridge,
+    planning_pipeline,
+    time_utils,
 )
 from custom_components.betonbatterij.domain import (
-    planning_pipeline,
+    layer2_contracts as l2,
 )
 from custom_components.betonbatterij.ha_bridge import (
     _ha_compat as ha,
@@ -4461,5 +4463,221 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
         assert kt_ent.extra_state_attributes["override_until"] is None
 
         await coord.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_forecast_fetcher_epex_end_date_capping_today_fallback_and_entry_state() -> (
+    None
+):
+    """Verify EPEX end-date cap (<= tomorrow 23:59:59), today fallback & entry state."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        # Regression check: "loaded" in "not_loaded" must NOT select NOT_LOADED entry!
+        hass.config_entries.add(
+            "energyzero",
+            SimpleNamespace(entry_id="ez_not_loaded", state="not_loaded"),
+        )
+        hass.config_entries.add(
+            "energyzero",
+            SimpleNamespace(entry_id="ez_loaded", state="loaded"),
+        )
+        fetcher = forecast_fetcher.ForecastFetcher(
+            hass,  # type: ignore[arg-type]
+            house_config.HOUSE_ENTITIES,
+            tz_name="Europe/Amsterdam",
+            monotonic=lambda: 1000.0,
+        )
+        assert fetcher._discover_config_entry_id("energyzero", None) == "ez_loaded"
+
+        # DST-safe local day end checks (spring 23h & autumn 25h).
+        spring_end = forecast_fetcher._local_day_end_utc(
+            datetime(2026, 3, 29, tzinfo=UTC).date(), "Europe/Amsterdam"
+        )
+        assert (
+            time_utils.utc_to_local_dt(spring_end, "Europe/Amsterdam").isoformat()
+            == "2026-03-29T23:59:59+02:00"
+        )
+        autumn_end = forecast_fetcher._local_day_end_utc(
+            datetime(2026, 10, 25, tzinfo=UTC).date(), "Europe/Amsterdam"
+        )
+        assert (
+            time_utils.utc_to_local_dt(autumn_end, "Europe/Amsterdam").isoformat()
+            == "2026-10-25T23:59:59+01:00"
+        )
+
+        # 1. Late evening (2026-12-02 23:15 CET): end capped at 2026-12-03 23:59:59
+        #    (NEVER spills into 2026-12-04 like now + 40h did).
+        t_eve = time_utils.local_wall_to_utc(2026, 12, 2, 23, 15, "Europe/Amsterdam")
+        eve_calls: list[dict[str, Any]] = []
+
+        def _ez_evening(payload: dict[str, Any]) -> dict[str, Any]:
+            eve_calls.append(dict(payload))
+            assert payload["config_entry"] == "ez_loaded"
+            assert payload["end"] == "2026-12-03T23:59:59+01:00"
+            return {
+                "prices": {str(t_eve + i * 900): 0.08 + 0.001 * i for i in range(99)}
+            }
+
+        hass.services.register("energyzero", "get_energy_prices", _ez_evening)
+        eve_res = await fetcher.async_fetch_epex(t_eve, force=True)
+        assert eve_res is not None
+        eve_prices, eve_kind = eve_res
+        assert eve_kind == "quarter"
+        assert len(eve_calls) == 1
+        assert forecast_bridge.epex_covers_tomorrow(
+            eve_prices, t_eve, tz_name="Europe/Amsterdam"
+        )
+
+        # 2. Morning (2026-12-03 06:30 CET) before tomorrow's prices are published:
+        #    end=2026-12-04 raises ServiceValidationError -> retries end=2026-12-03
+        #    and preserves native quarter resolution!
+        t_morn = time_utils.local_wall_to_utc(2026, 12, 3, 6, 30, "Europe/Amsterdam")
+        morn_calls: list[dict[str, Any]] = []
+
+        def _ez_morning(payload: dict[str, Any]) -> dict[str, Any]:
+            morn_calls.append(dict(payload))
+            if payload["end"].startswith("2026-12-04"):
+                raise ha.ServiceValidationError(
+                    "No price data available for 2026-12-04"
+                )
+            assert payload["end"] == "2026-12-03T23:59:59+01:00"
+            return {
+                "prices": {str(t_morn + i * 900): 0.12 + 0.002 * i for i in range(70)}
+            }
+
+        hass.services.register("energyzero", "get_energy_prices", _ez_morning)
+        morn_res = await fetcher.async_fetch_epex(t_morn, force=True)
+        assert morn_res is not None
+        morn_prices, morn_kind = morn_res
+        assert morn_kind == "quarter"
+        assert len(morn_prices) == 70
+        assert [c["interval"] for c in morn_calls] == ["quarter", "quarter"]
+        assert [c["end"] for c in morn_calls] == [
+            "2026-12-04T23:59:59+01:00",
+            "2026-12-03T23:59:59+01:00",
+        ]
+
+        # 3. Quarter unsupported + tomorrow unpublished -> hourly falls back to today.
+        t_morn_hour = (t_morn // 3600) * 3600
+        hr_calls: list[dict[str, Any]] = []
+
+        def _ez_hourly_today(payload: dict[str, Any]) -> dict[str, Any]:
+            hr_calls.append(dict(payload))
+            if payload["interval"] == "quarter":
+                raise RuntimeError("quarter unsupported")
+            if payload["end"].startswith("2026-12-04"):
+                raise ha.HomeAssistantError("No price data available for 2026-12-04")
+            return {
+                "prices": {
+                    str(t_morn_hour + h * 3600): 0.14 + 0.01 * h for h in range(12)
+                }
+            }
+
+        hass.services.register("energyzero", "get_energy_prices", _ez_hourly_today)
+        hr_res = await fetcher.async_fetch_epex(t_morn, force=True)
+        assert hr_res is not None
+        hr_prices, hr_kind = hr_res
+        assert hr_kind == "hour_expanded"
+        assert len(hr_prices) == 48
+        assert [c["interval"] for c in hr_calls] == ["quarter", "hour", "hour"]
+
+        # 4. Unrecoverable "not loaded" error aborts immediately (1 call, sets backoff).
+        nl_calls: list[dict[str, Any]] = []
+
+        def _ez_not_loaded(payload: dict[str, Any]) -> dict[str, Any]:
+            nl_calls.append(dict(payload))
+            raise ha.ServiceValidationError(
+                "Config entry EnergyZero for integration energyzero is not loaded"
+            )
+
+        hass.services.register("energyzero", "get_energy_prices", _ez_not_loaded)
+        assert await fetcher.async_fetch_epex(t_morn, force=True) is None
+        assert len(nl_calls) == 1
+        assert fetcher._epex_fail_count == 1
+        assert fetcher._epex_next_retry_utc == t_morn + 30
+
+    asyncio.run(_run())
+
+
+def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify boot-time setup defers initial plan & 1m/15m ticks until HA started."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        hass.is_running = False  # type: ignore[attr-defined]
+        entry = _make_entry("boot_race_entry")
+        coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
+
+        plan_calls: list[int | None] = []
+        exec_calls: list[int | None] = []
+
+        async def _spy_plan_tick(*, now_utc: int | None = None, **_kw: Any) -> None:
+            plan_calls.append(now_utc)
+
+        async def _spy_exec_tick(*, now_utc: int | None = None, **_kw: Any) -> None:
+            exec_calls.append(now_utc)
+
+        monkeypatch.setattr(coord, "async_run_plan_tick", _spy_plan_tick)
+        monkeypatch.setattr(coord, "async_run_execution_tick", _spy_exec_tick)
+
+        await coord.async_setup()
+
+        # During HA startup: NO initial plan debounce timer yet; listening for STARTED.
+        assert coord._plan_debounce_unsub is None
+        assert coord._start_unsub is not None
+        started_listeners = [
+            cb for ev, cb in hass.bus.listeners if ev == ha.EVENT_HOMEASSISTANT_STARTED
+        ]
+        assert len(started_listeners) == 1
+
+        # Scheduled 1m and 15m ticks during boot are safely skipped.
+        boot_dt = datetime(2026, 12, 2, 22, 15, 0, tzinfo=UTC)
+        await coord._async_on_1m_tick(boot_dt)
+        await coord._async_on_15m_tick(boot_dt)
+        assert exec_calls == []
+        assert plan_calls == []
+
+        # Once HA fires EVENT_HOMEASSISTANT_STARTED, initial plan timer is scheduled
+        # and regular ticks run normally.
+        hass.is_running = True  # type: ignore[attr-defined]
+        started_listeners[0](ha.Event(ha.EVENT_HOMEASSISTANT_STARTED))
+        assert coord._start_unsub is None
+        assert coord._plan_debounce_unsub is not None
+
+        await coord._async_on_1m_tick(boot_dt)
+        await coord._async_on_15m_tick(boot_dt)
+        assert exec_calls == [int(boot_dt.timestamp())]
+        assert plan_calls == [int(boot_dt.timestamp())]
+        await coord.async_shutdown()
+
+        # Shutdown before EVENT_HOMEASSISTANT_STARTED cleanly unsubscribes _start_unsub.
+        hass2 = _FakeHass()
+        hass2.is_running = False  # type: ignore[attr-defined]
+        coord2 = coord_mod.BetonBatterijCoordinator(
+            hass2,  # type: ignore[arg-type]
+            _make_entry("boot_shutdown_entry"),
+        )
+        await coord2.async_setup()
+        assert coord2._start_unsub is not None
+        unsubs_before = hass2.bus.unsub_calls
+        await coord2.async_shutdown()
+        assert coord2._start_unsub is None
+        assert hass2.bus.unsub_calls == unsubs_before + 2  # started + stop
+
+        # Live reload (hass.is_running=True) schedules initial plan immediately.
+        hass3 = _FakeHass()
+        hass3.is_running = True  # type: ignore[attr-defined]
+        coord3 = coord_mod.BetonBatterijCoordinator(
+            hass3,  # type: ignore[arg-type]
+            _make_entry("reload_running_entry"),
+        )
+        await coord3.async_setup()
+        assert coord3._start_unsub is None
+        assert coord3._plan_debounce_unsub is not None
+        await coord3.async_shutdown()
 
     asyncio.run(_run())

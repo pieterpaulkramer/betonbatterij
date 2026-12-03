@@ -18,7 +18,7 @@ import math
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any
 
@@ -34,7 +34,6 @@ WEATHER_MIN_POLL_S: int = 3000
 SCHEDULES_MIN_POLL_S: int = 3600
 EPEX_RETRY_BACKOFF_S: tuple[int, ...] = (30, 120, 300)
 DEFAULT_SERVICE_TIMEOUT_S: float = 15.0
-EPEX_QUERY_HORIZON_HOURS: int = 40
 SOLAR_QUERY_HORIZON_HOURS: int = 48
 _WIND_SCALE: Mapping[str, float] = {
     "m/s": 1.0,
@@ -52,6 +51,45 @@ __all__ = [
     "WEATHER_MIN_POLL_S",
     "ForecastFetcher",
 ]
+
+
+def _local_day_end_utc(local_date: date, tz_name: str) -> int:
+    """Return UTC epoch [s] for local `23:59:59` on `local_date` (DST-safe)."""
+    next_day = local_date + timedelta(days=1)
+    return (
+        time_utils.local_wall_to_utc(
+            next_day.year, next_day.month, next_day.day, 0, 0, tz_name
+        )
+        - 1
+    )
+
+
+def _is_missing_price_data_error(err: Exception) -> bool:
+    """Return True when EnergyZero rejects a query for unpublished future dates."""
+    msg = str(err).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "no price data",
+            "no prices",
+            "no data available",
+            "not available",
+        )
+    )
+
+
+def _is_unrecoverable_epex_error(err: Exception) -> bool:
+    """Return True for errors where an immediate hourly retry cannot succeed."""
+    if isinstance(err, TimeoutError):
+        return True
+    msg = str(err).lower()
+    return "not loaded" in msg or "timeout" in msg
+
+
+def _is_entry_loaded(entry: Any) -> bool:
+    """Return True when a HA config entry's state represents LOADED (not NOT_LOADED)."""
+    entry_state = str(getattr(entry, "state", "")).strip().lower()
+    return entry_state == "loaded" or entry_state.endswith(".loaded")
 
 
 def _parse_ts_utc(raw_value: Any) -> int | None:
@@ -360,11 +398,10 @@ class ForecastFetcher:
             return None
         for entry in entries:
             candidate_entry_id = getattr(entry, "entry_id", None)
-            entry_state = str(getattr(entry, "state", "")).lower()
             if (
                 isinstance(candidate_entry_id, str)
                 and candidate_entry_id
-                and "loaded" in entry_state
+                and _is_entry_loaded(entry)
             ):
                 return candidate_entry_id
         if not entries:
@@ -404,6 +441,63 @@ class ForecastFetcher:
         self._epex_fail_count += 1
         self._epex_next_retry_utc = int(now_utc) + EPEX_RETRY_BACKOFF_S[backoff_index]
 
+    async def _async_call_epex_interval(
+        self,
+        entry_id: str,
+        start_utc: int,
+        end_candidates_utc: Sequence[int],
+        *,
+        interval: str,
+    ) -> tuple[dict[int, float], Exception | None]:
+        """Query EnergyZero for one interval with end-of-today fallback."""
+        start_iso = time_utils.utc_to_local_dt(start_utc, self.tz_name).isoformat()
+        last_err: Exception | None = None
+        best_prices: dict[int, float] = {}
+        for idx, end_utc in enumerate(end_candidates_utc):
+            has_fallback = idx + 1 < len(end_candidates_utc)
+            payload: dict[str, Any] = {
+                "config_entry": entry_id,
+                "incl_vat": False,
+                "price_type": "market",
+                "interval": interval,
+                "start": start_iso,
+                "end": time_utils.utc_to_local_dt(end_utc, self.tz_name).isoformat(),
+            }
+            try:
+                response = await self._async_call_service(
+                    "energyzero", "get_energy_prices", payload
+                )
+            except Exception as err:
+                last_err = err
+                if has_fallback and _is_missing_price_data_error(err):
+                    _LOGGER.debug(
+                        "EnergyZero %s prices through tomorrow not yet available (%s); "
+                        "retrying through end of today",
+                        interval,
+                        err,
+                    )
+                    continue
+                return best_prices, err
+            parsed = _parse_epex_response(response)
+            if parsed:
+                best_prices = parsed
+            if interval == "quarter":
+                future_slots = sum(1 for ts_utc in parsed if ts_utc >= start_utc)
+            else:
+                expanded, _ = forecast_bridge.normalize_epex_prices(
+                    parsed, resolution="hour_expanded"
+                )
+                future_slots = sum(1 for ts_utc in expanded if ts_utc >= start_utc)
+            if future_slots >= l2.HORIZON_MIN_SLOTS or not has_fallback:
+                return best_prices, None
+            _LOGGER.debug(
+                "EnergyZero %s response through tomorrow returned only %d future "
+                "slot(s); retrying through end of today",
+                interval,
+                future_slots,
+            )
+        return best_prices, last_err
+
     async def async_fetch_epex(
         self,
         now_utc: int,
@@ -440,26 +534,16 @@ class ForecastFetcher:
             _LOGGER.warning("Skipping EnergyZero fetch: no config entry found")
             self._record_epex_failure(now_utc)
             return None
-        end_utc = start_utc + EPEX_QUERY_HORIZON_HOURS * 3600
-        base_service_data: dict[str, Any] = {
-            "config_entry": entry_id,
-            "incl_vat": False,
-            "price_type": "market",
-            "start": time_utils.utc_to_local_dt(start_utc, self.tz_name).isoformat(),
-            "end": time_utils.utc_to_local_dt(end_utc, self.tz_name).isoformat(),
-        }
-        quarter_prices: dict[int, float] = {}
-        try:
-            quarter_response = await self._async_call_service(
-                "energyzero",
-                "get_energy_prices",
-                {**base_service_data, "interval": "quarter"},
-            )
-            quarter_prices = _parse_epex_response(quarter_response)
-        except Exception as err:
-            _LOGGER.warning(
-                "EnergyZero quarter fetch failed (%s); falling back to hourly", err
-            )
+        local_today = time_utils.utc_to_local_dt(start_utc, self.tz_name).date()
+        end_tomorrow_utc = _local_day_end_utc(
+            local_today + timedelta(days=1), self.tz_name
+        )
+        end_today_utc = _local_day_end_utc(local_today, self.tz_name)
+        end_candidates = (end_tomorrow_utc, end_today_utc)
+
+        quarter_prices, quarter_err = await self._async_call_epex_interval(
+            entry_id, start_utc, end_candidates, interval="quarter"
+        )
         if (
             sum(1 for ts_utc in quarter_prices if ts_utc >= start_utc)
             >= l2.HORIZON_MIN_SLOTS
@@ -467,15 +551,21 @@ class ForecastFetcher:
             self._epex_fail_count = 0
             self._epex_next_retry_utc = None
             return quarter_prices, "quarter"
-        try:
-            hourly_response = await self._async_call_service(
-                "energyzero",
-                "get_energy_prices",
-                {**base_service_data, "interval": "hour"},
+        if quarter_err is not None:
+            if _is_unrecoverable_epex_error(quarter_err):
+                _LOGGER.warning("EnergyZero fetch failed: %s", quarter_err)
+                self._record_epex_failure(now_utc)
+                return None
+            _LOGGER.warning(
+                "EnergyZero quarter fetch failed (%s); falling back to hourly",
+                quarter_err,
             )
-            hourly_prices = _parse_epex_response(hourly_response)
-        except Exception as err:
-            _LOGGER.warning("EnergyZero hourly fallback fetch failed: %s", err)
+
+        hourly_prices, hourly_err = await self._async_call_epex_interval(
+            entry_id, start_utc, end_candidates, interval="hour"
+        )
+        if hourly_err is not None and not hourly_prices:
+            _LOGGER.warning("EnergyZero hourly fallback fetch failed: %s", hourly_err)
             self._record_epex_failure(now_utc)
             return None
         expanded_prices, effective_resolution = forecast_bridge.normalize_epex_prices(

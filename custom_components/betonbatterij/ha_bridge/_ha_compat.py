@@ -34,6 +34,7 @@ from homeassistant.components.sensor import (
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
     EVENT_HOMEASSISTANT_STOP,
     PERCENTAGE,
     EntityCategory,
@@ -67,6 +68,7 @@ from homeassistant.helpers.update_coordinator import (
 from homeassistant.util import dt as dt_util
 
 __all__ = [
+    "EVENT_HOMEASSISTANT_STARTED",
     "EVENT_HOMEASSISTANT_STOP",
     "PERCENTAGE",
     "AddConfigEntryEntitiesCallback",

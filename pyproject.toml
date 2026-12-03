@@ -1,6 +1,6 @@
 [project]
 name = "betonbatterij"
-version = "0.2.1"
+version = "0.2.2"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 

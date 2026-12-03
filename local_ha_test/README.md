@@ -1,19 +1,21 @@
-# Lokale Docker Home Assistant Testomgeving (BetonBatterij)
+# Docker Home Assistant E2E Testomgeving (BetonBatterij)
 
-Deze map bevat een volledig geïsoleerde, lokale Home Assistant Core
-testopstelling in Docker. De generieke configuratie en scripts staan in
-versiecontrole, terwijl alle gegenereerde runtime-bestanden (`.storage/`,
-SQLite-databases, tokens, logs, exports en `betonbatterij_local.json`) via een
-strikte allowlist in `.gitignore` buiten Git blijven.
+Deze map bevat een volledig geïsoleerde Home Assistant Core testopstelling in
+Docker die in **twee omgevingen** draait: **lokaal op Docker Desktop** (Windows
+/ macOS / Linux) en geautomatiseerd op **GitHub Actions CI** (`ubuntu-latest`).
+De generieke configuratie en scripts staan in versiecontrole, terwijl alle
+gegenereerde runtime-bestanden (`.storage/`, SQLite-databases, tokens, logs,
+exports en `betonbatterij_local.json`) via `.gitignore` buiten Git blijven.
 
-> **Pytest & IDE-integratie:** De E2E-tests staan als `@pytest.mark.e2e` en
+> **Pytest & CI-integratie:** De E2E-tests staan als `@pytest.mark.e2e` en
 > `@pytest.mark.e2e_full` in
-> [`tests/e2e/test_ha_docker.py`](../tests/e2e/test_ha_docker.py) en worden ook
-> automatisch gedraaid in GitHub Actions
-> ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
+> [`tests/e2e/test_ha_docker.py`](../tests/e2e/test_ha_docker.py).
 > `python -m pytest` draait standaard alleen de snelle offline unit tests;
 > gebruik `python -m pytest -m e2e -v` voor de Docker smoke-suite of
-> `python -m pytest -m "e2e or e2e_full" -v` voor de volledige suite.
+> `python -m pytest -m "e2e or e2e_full" -v` voor de volledige suite incl. echte
+> 5-minuten UTC-tick.
+
+______________________________________________________________________
 
 ## 1. Architectuur & Bestanden
 
@@ -28,7 +30,7 @@ local_ha_test/
 │       └── kantoor_schedule.yaml   # Voorbeeld-helper (`schedule.kantoor_werktijden`)
 ├── share/                          # Gemount als `/share` (CSV/JSON-export doelmap)
 ├── mosquitto/
-│   └── mosquitto.conf              # Lokale MQTT-broker voor toekomstige Laag 2 actuator-tests
+│   └── mosquitto.conf              # Lokale MQTT-broker voor Laag 2 actuator-tests
 └── scripts/
     ├── ha_client.py                # Zero-dependency HA REST client + automatische onboarding
     ├── mock_house.py               # Virtueel huis (62+ entiteiten & 9 fysieke scenario's)
@@ -42,21 +44,52 @@ Belangrijke ontwerpkeuzes:
   als `/config/custom_components/betonbatterij:ro` gemount met
   `PYTHONDONTWRITEBYTECODE=1`. Codewijzigingen in de workspace zijn direct
   beschikbaar na een integratie-reload of container-restart, zonder dat de
-  Linux-container `.pyc`-bestanden in Windows achterlaat.
+  Linux-container `.pyc`-bestanden in de werkmap achterlaat.
 - **Geen tweede MCP-server nodig:** Alle geautomatiseerde tests praten lokaal
   tegen `http://127.0.0.1:8123` via de HA REST API en lezen direct de gemounte
   `/config` en `/share` mappen uit. Daardoor is er nul risico op verwarring met
   de productie-HA MCP-server.
 - **Automatische eerste onboarding:** Op een verse container maakt
   `ha_client.py` automatisch een lokaal dev-account aan (`dev` /
-  `betonbatterij-dev-123`) via `/api/onboarding/*` en slaat de OAuth
+  `betonbatterij-dev-123`) via `/api/onboarding/*` en slaat het OAuth
   refresh-token op in `.ha_auth.json`. Je hoeft dus niet handmatig door de
   HA-wizard te klikken (al mag dat wel: zet in dat geval een Long-Lived Access
   Token in `local_ha_test/.ha_token`).
 
 ______________________________________________________________________
 
-## 2. Quickstart (als je terugkomt)
+## 2. De Twee Testomgevingen: Lokaal Docker vs. GitHub Actions CI
+
+Dezelfde `docker-compose.yml` en `tests/e2e/test_ha_docker.py` draaien in twee
+omgevingen met een paar belangrijke operationele verschillen:
+
+| Aspect                    | Lokaal op Docker Desktop                                                                                                                                                                                                             | GitHub Actions CI (`e2e-docker-ha`)                                                                                                                                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Runner / OS**           | Windows (PowerShell `run_test.ps1`), macOS of Linux                                                                                                                                                                                  | `ubuntu-latest` ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))                                                                                                                                                                                               |
+| **Container-levensduur**  | **Persistent** — `.storage/`, SQLite-DB en `.ha_auth.json` blijven bewaard tussen runs (gebruik `run_test.ps1 reset` voor een schone start)                                                                                          | **Ephemeral** — elke push, PR en wekelijkse maandag-cron (`04:00 UTC`) start een volledig schone container en ruimt die na afloop op (`docker compose down`)                                                                                                              |
+| **Bind-mount permissies** | Docker Desktop regelt Windows/macOS bestandstoegang automatisch                                                                                                                                                                      | Linux-runner voert vooraf `mkdir -p local_ha_test/share/betonbatterij_export && chmod -R 0777 local_ha_test/share` uit zodat zowel de container als pytest `/share` kunnen schrijven/lezen                                                                                |
+| **Welke tests draaien**   | Smoke (`-m e2e`, ~45–90 s) óf volledig (`-m "e2e or e2e_full"`, ~5 min incl. echte 5m UTC-tick + `betonbatterij_local.json` + ringbuffer-herstart)                                                                                   | Alleen smoke (`python -m pytest -m e2e -v`, incl. live EnergyZero-check en koude boot-race herstart); `e2e_full` draait bewust niet in CI wegens de 5m klokwachttijd                                                                                                      |
+| **HA Core image**         | Standaard `stable`, optioneel vast te pinnen via `local_ha_test/.env` (`HA_IMAGE=...`)                                                                                                                                               | Altijd `ghcr.io/home-assistant/home-assistant:stable` (vangt HA-deprecations direct op via de wekelijkse cron)                                                                                                                                                            |
+| **EnergyZero live test**  | Draait standaard mee tegen de ingebouwde HA Core `energyzero`-integratie (geen API-key nodig). Skipt netjes als de host offline is; zet `HA_REQUIRE_ENERGYZERO_E2E=1` voor hard falen of `HA_SKIP_ENERGYZERO_E2E=1` om over te slaan | Draait standaard mee; faalt hard als `energyzero` geladen is maar BetonBatterij geen geldige EPEX-prijzen ophaalt of `No price data available`-warnings logt. Skipt netjes als upstream `api.energyzero.nl` tijdelijk onbereikbaar is zodat releases niet flaky blokkeren |
+| **Cold-boot race test**   | Herstart de container via `docker compose restart` met zowel `betonbatterij` als `energyzero` in `.storage`, en verifieert dat initiële planning wacht op `EVENT_HOMEASSISTANT_STARTED` zonder `"is not loaded"`-warnings            | Identiek (`docker compose -f local_ha_test/docker-compose.yml restart homeassistant` binnen de CI-job)                                                                                                                                                                    |
+| **Release-impact**        | Alleen lokale verificatie                                                                                                                                                                                                            | **Release-gate:** `.github/workflows/release.yml` publiceert pas een GitHub Release als alle CI-jobs (incl. `e2e-docker-ha`) op `main` slagen                                                                                                                             |
+
+### Omgevingsvariabelen voor `pytest -m e2e`
+
+| Variabele                   | Standaard               | Doel                                                                                              |
+| --------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------- |
+| `HA_BASE_URL`               | `http://127.0.0.1:8123` | URL van de doel-HA container (bijv. `:8124` bij `-Rpi4`)                                          |
+| `HA_CONFIG_DIR`             | `local_ha_test/config`  | Pad naar de gemounte HA `/config`-map                                                             |
+| `HA_SHARE_DIR`              | `local_ha_test/share`   | Pad naar de gemounte HA `/share`-map                                                              |
+| `HA_COMPOSE_SERVICE`        | `homeassistant`         | Docker Compose servicenaam voor restart-tests (`homeassistant` of `homeassistant-rpi4`)           |
+| `HA_SKIP_RESTART`           | `0`                     | Zet op `1` om Docker container-herstarts over te slaan (zowel cold-boot als `e2e_full`)           |
+| `HA_SKIP_ENERGYZERO_E2E`    | `0`                     | Zet op `1` om de live EnergyZero-test over te slaan (bijv. volledig offline ontwikkelen)          |
+| `HA_REQUIRE_ENERGYZERO_E2E` | `0`                     | Zet op `1` om de EnergyZero-test hard te laten falen i.p.v. skippen bij onbereikbare upstream API |
+| `HA_TOKEN`                  | *(leeg)*                | Optioneel Long-Lived Access Token (overschrijft `.ha_token` en `.ha_auth.json`)                   |
+
+______________________________________________________________________
+
+## 3. Quickstart (Lokaal op Docker)
 
 Zorg dat **Docker Desktop** draait en voer vanuit de projectroot één commando
 uit:
@@ -73,22 +106,30 @@ Dit doet volledig automatisch:
 1. Injecteert alle virtuele huis-entiteiten (`cv_heating`-scenario).
 1. Doorloopt de 1-click **ConfigFlow** voor `betonbatterij` en controleert dat
    een tweede ConfigFlow netjes afbreekt (`single_config_entry`).
-1. Controleert dat alle **18 entiteiten** (13 sensoren, 1 switch, 4 knoppen)
-   geregistreerd zijn met kloppende eenheden en attributen.
-1. Test de **OptionsFlow** (zowel ongeldige waarde `99.0 L/min` als geldige
-   aanpassing `5.0 -> 6.5 -> 5.0 L/min` + verificatie in diagnostics).
-1. Schakelt `switch.betonbatterij_auto_kalibratie` (`off -> on`) en drukt op
-   `exporteer_csv`, `rollback_parameters` en `reset_parameters`.
-1. Controleert dat `/share/betonbatterij_export/telemetry_5m.csv` en
-   `fit_report.json` valide zijn aangemaakt in `local_ha_test/share/`.
-1. Haalt de geredacteerde **Diagnostics** JSON op en controleert de inhoud.
-1. Draait alle 9 scenario's door de echte HA event-bus (`cv_heating`,
-   `dhw_tank`, `defrost`, `buffer_harvest`, `ac_kantoor_heat`, `solar_day`,
-   `summer_cooling`, `sensor_stale`, `cv_heating`).
-1. Herlaadt de integratie en verifieert dat `.storage/betonbatterij.state`
-   netjes op schijf staat.
+1. Controleert dat alle **49 entiteiten over 8 platforms en 11 devices** (18
+   Laag 1 + 31 Laag 2a) geregistreerd zijn met kloppende defaults, eenheden en
+   attributen.
+1. Test het **4-menu OptionsFlow** (inclusief validatie op out-of-range waarden
+   en niet-destructieve merge tussen submenu's).
+1. Schakelt `switch.betonbatterij_auto_kalibratie` (`off -> on`), drukt op
+   `exporteer_csv`, `rollback_parameters` en `reset_parameters`, en controleert
+   `telemetry_5m.csv` + `fit_report.json` in `local_ha_test/share/`.
+1. Test Laag 2a bediening: `actieve_sturing` (fail-safe `off -> on -> off`),
+   kamer-override + `terug_op_slim`, `systeem_modus` en `comfort_waarde`.
+1. Haalt de geredacteerde **Diagnostics** JSON op en draait alle 9 scenario's
+   door de echte HA event-bus.
+1. Herlaadt de integratie en verifieert dat `.storage/betonbatterij.state` en
+   `.storage/betonbatterij.runtime_state` atomaire persistentie schrijven.
+1. Configureert de ingebouwde HA Core **`energyzero`**-integratie (zonder
+   API-key) en verifieert dat BetonBatterij geldige toekomstige EPEX-prijzen
+   ophaalt en opslaat in `forecast_cache` zonder `No price data available`-
+   waarschuwingen.
+1. Herstart de Docker-container koud (`docker compose restart`) en verifieert
+   dat initiële planning netjes wacht op `EVENT_HOMEASSISTANT_STARTED` zonder
+   `"is not loaded"`-warnings.
 1. Scant de Home Assistant logs en faalt bij elke `ERROR`, `Traceback`,
-   `Detected blocking call` of deprecation-waarschuwing rond `betonbatterij`.
+   `Detected blocking call`, deprecation of regressie-`WARNING`
+   (`is not loaded`, `no price data available`) rond `betonbatterij`.
 
 ### UI in je browser openen
 
@@ -99,19 +140,19 @@ Ga naar `http://127.0.0.1:8123` en log in met:
 
 ______________________________________________________________________
 
-## 3. Handige Dagelijkse Commando's
+## 4. Handige Dagelijkse Commando's
 
-| Commando                                               | Doel                                                                                                                               |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `.\local_ha_test\run_test.ps1 start`                   | Start de Docker HA container                                                                                                       |
-| `.\local_ha_test\run_test.ps1 test`                    | Start HA (indien nodig) en draai de snelle E2E smoke-suite (~15s)                                                                  |
-| `.\local_ha_test\run_test.ps1 test -Full`              | Uitgebreide E2E: ook `betonbatterij_local.json`, 1 echte 5m-tick + gevulde CSV-check & container-restart persistentie (max ~5 min) |
-| `.\local_ha_test\run_test.ps1 seed -Scenario dhw_tank` | Zet het virtuele huis in een specifiek scenario                                                                                    |
-| `.\local_ha_test\run_test.ps1 simulate -Seconds 600`   | Laat kamers en buffer live fluctueren (mooi in de UI)                                                                              |
-| `.\local_ha_test\run_test.ps1 logs -Follow`            | Volg `docker logs` live (incl. debug-logging)                                                                                      |
-| `.\local_ha_test\run_test.ps1 restart`                 | Herstart HA na Python-wijzigingen                                                                                                  |
-| `.\local_ha_test\run_test.ps1 stop`                    | Stop en verwijder de container (state blijft bewaard)                                                                              |
-| `.\local_ha_test\run_test.ps1 reset`                   | Schoon `.storage/`, DB, exports en auth-cache op voor een schone start                                                             |
+| Commando                                               | Doel                                                                                                                                    |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `.\local_ha_test\run_test.ps1 start`                   | Start de Docker HA container                                                                                                            |
+| `.\local_ha_test\run_test.ps1 test`                    | Start HA (indien nodig) en draai de E2E smoke-suite (`-m e2e`)                                                                          |
+| `.\local_ha_test\run_test.ps1 test -Full`              | Uitgebreide E2E (`e2e or e2e_full`): ook `betonbatterij_local.json`, 1 echte 5m-tick + gevulde CSV-check & ringbuffer-herstart (~5 min) |
+| `.\local_ha_test\run_test.ps1 seed -Scenario dhw_tank` | Zet het virtuele huis in een specifiek scenario                                                                                         |
+| `.\local_ha_test\run_test.ps1 simulate -Seconds 600`   | Laat kamers en buffer live fluctueren (mooi in de UI)                                                                                   |
+| `.\local_ha_test\run_test.ps1 logs -Follow`            | Volg `docker logs` live (incl. debug-logging)                                                                                           |
+| `.\local_ha_test\run_test.ps1 restart`                 | Herstart HA na Python-wijzigingen                                                                                                       |
+| `.\local_ha_test\run_test.ps1 stop`                    | Stop en verwijder de container (state blijft bewaard)                                                                                   |
+| `.\local_ha_test\run_test.ps1 reset`                   | Schoon `.storage/`, DB, exports en auth-cache op voor een schone start                                                                  |
 
 ### Beschikbare virtuele huis-scenario's (`mock_house.py`)
 
@@ -132,7 +173,7 @@ ______________________________________________________________________
 
 ______________________________________________________________________
 
-## 4. Testen met Echte Productie-Historie (Cold-Start Backfill & Kalibratie)
+## 5. Testen met Echte Productie-Historie (Cold-Start Backfill & Kalibratie)
 
 Wil je `backfill.py`, 14-daagse hindcast en MAP-kalibratie lokaal testen op je
 echte huisdata?
@@ -163,7 +204,7 @@ echte huisdata?
 
 ______________________________________________________________________
 
-## 5. Optionele Profielen: RPi 4-Begrenzing & Laag 2 MQTT
+## 6. Optionele Profielen: RPi 4-Begrenzing & Laag 2 MQTT
 
 - **HA-versie pinnen op productie:** Kopieer `local_ha_test/.env.example` naar
   `local_ha_test/.env` en zet bijv.

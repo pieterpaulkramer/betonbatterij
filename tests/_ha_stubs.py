@@ -120,6 +120,7 @@ def _register_const_stub() -> tuple[type[StrEnum], type[StrEnum]]:
         HOURS = "h"
         DAYS = "d"
 
+    const_mod.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"  # type: ignore[attr-defined]
     const_mod.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"  # type: ignore[attr-defined]
     const_mod.PERCENTAGE = "%"  # type: ignore[attr-defined]
     const_mod.STATE_ON = "on"  # type: ignore[attr-defined]

@@ -9,8 +9,12 @@ Environment overrides (all optional):
     (default: `local_ha_test/share`).
   - `HA_COMPOSE_SERVICE`: Docker Compose service name for restart checks
     (default: `homeassistant`).
-  - `HA_SKIP_RESTART`: Set to `1` to skip the Docker container restart check in
-    `e2e_full` tests.
+  - `HA_SKIP_RESTART`: Set to `1` to skip Docker container restart checks in
+    `e2e` (cold-boot startup deferral) and `e2e_full` (persistence) tests.
+  - `HA_SKIP_ENERGYZERO_E2E`: Set to `1` to skip the live built-in EnergyZero
+    fetch check (e.g. when running completely offline).
+  - `HA_REQUIRE_ENERGYZERO_E2E`: Set to `1` to fail (instead of skip) if the
+    upstream EnergyZero API is unreachable during the live EnergyZero check.
 """
 
 from __future__ import annotations
@@ -39,6 +43,12 @@ class DockerHAEnv:
     share_dir: pathlib.Path
     compose_service: str
     skip_restart: bool
+    skip_energyzero: bool
+    require_energyzero: bool
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
 
 
 @pytest.fixture(scope="session")
@@ -53,8 +63,9 @@ def ha_env() -> DockerHAEnv:
             os.environ.get("HA_SHARE_DIR", str(_LOCAL_HA_DIR / "share"))
         ),
         compose_service=os.environ.get("HA_COMPOSE_SERVICE", "homeassistant"),
-        skip_restart=os.environ.get("HA_SKIP_RESTART", "").strip().lower()
-        in ("1", "true", "yes"),
+        skip_restart=_env_flag("HA_SKIP_RESTART"),
+        skip_energyzero=_env_flag("HA_SKIP_ENERGYZERO_E2E"),
+        require_energyzero=_env_flag("HA_REQUIRE_ENERGYZERO_E2E"),
     )
 
 
