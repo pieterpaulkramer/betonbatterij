@@ -2293,6 +2293,21 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         """Export `telemetry_5m.csv` and `fit_report.json` off the event loop."""
         return await maintenance.async_run_csv_export(self, export_dir=export_dir)
 
+    async def async_get_telemetry_snapshot(
+        self,
+        *,
+        days: int | None = None,
+        include_lts: bool = True,
+        include_episode_bank: bool = True,
+    ) -> dict[str, Any]:
+        """Return a PII-free, compressed RingBuffer + engine snapshot off-loop."""
+        return await maintenance.async_build_telemetry_snapshot(
+            self,
+            days=days,
+            include_lts=include_lts,
+            include_episode_bank=include_episode_bank,
+        )
+
     async def async_update_flow_rates(
         self, flow_rates_l_min: Mapping[str, float]
     ) -> None:

@@ -145,6 +145,21 @@ def _register_exceptions_stub() -> type[Exception]:
     class HomeAssistantError(Exception):
         """Offline stub for `homeassistant.exceptions.HomeAssistantError`."""
 
+        def __init__(
+            self,
+            *args: object,
+            translation_domain: str | None = None,
+            translation_key: str | None = None,
+            translation_placeholders: dict[str, str] | None = None,
+        ) -> None:
+            self.translation_domain = translation_domain
+            self.translation_key = translation_key
+            self.translation_placeholders = translation_placeholders
+            if not args and translation_key is not None:
+                super().__init__(translation_key)
+            else:
+                super().__init__(*args)
+
     class ServiceValidationError(HomeAssistantError):
         """Offline stub for `ServiceValidationError`."""
 
@@ -154,10 +169,14 @@ def _register_exceptions_stub() -> type[Exception]:
     class ConfigEntryAuthFailed(HomeAssistantError):
         """Offline stub for `ConfigEntryAuthFailed`."""
 
+    class Unauthorized(HomeAssistantError):
+        """Offline stub for `homeassistant.exceptions.Unauthorized`."""
+
     exc_mod.HomeAssistantError = HomeAssistantError  # type: ignore[attr-defined]
     exc_mod.ServiceValidationError = ServiceValidationError  # type: ignore[attr-defined]
     exc_mod.ConfigEntryNotReady = ConfigEntryNotReady  # type: ignore[attr-defined]
     exc_mod.ConfigEntryAuthFailed = ConfigEntryAuthFailed  # type: ignore[attr-defined]
+    exc_mod.Unauthorized = Unauthorized  # type: ignore[attr-defined]
     return HomeAssistantError
 
 
@@ -215,6 +234,13 @@ def _register_core_stub() -> None:
             self.data: dict[str, Any] = dict(data or {})
             self.context = context or Context()
 
+    class SupportsResponse(StrEnum):
+        """Offline stub mirroring `homeassistant.core.SupportsResponse`."""
+
+        NONE = "none"
+        OPTIONAL = "optional"
+        ONLY = "only"
+
     class ServiceCall:
         """Offline stub mirroring `homeassistant.core.ServiceCall`."""
 
@@ -223,10 +249,15 @@ def _register_core_stub() -> None:
             domain: str = "",
             service: str = "",
             data: Mapping[str, Any] | None = None,
+            context: Context | None = None,
+            *,
+            return_response: bool = False,
         ) -> None:
             self.domain = domain
             self.service = service
             self.data: dict[str, Any] = dict(data or {})
+            self.context: Context = context or Context()
+            self.return_response: bool = bool(return_response)
 
     class HomeAssistant:
         """Lightweight offline stub class for `homeassistant.core.HomeAssistant`."""
@@ -240,7 +271,9 @@ def _register_core_stub() -> None:
     core_mod.Event = Event  # type: ignore[attr-defined]
     core_mod.HomeAssistant = HomeAssistant  # type: ignore[attr-defined]
     core_mod.ServiceCall = ServiceCall  # type: ignore[attr-defined]
+    core_mod.ServiceResponse = dict[str, Any] | None  # type: ignore[attr-defined]
     core_mod.State = State  # type: ignore[attr-defined]
+    core_mod.SupportsResponse = SupportsResponse  # type: ignore[attr-defined]
     core_mod.callback = callback  # type: ignore[attr-defined]
 
 
@@ -1385,6 +1418,94 @@ def _register_diagnostics_and_recorder_stubs() -> None:
     rec_mod.statistics = rec_stat_mod  # type: ignore[attr-defined]
 
 
+def _register_service_cv_and_typing_stubs() -> None:
+    """Register `config_validation`, `service`, and `typing` helper stubs."""
+    cv_mod = _register_module("homeassistant.helpers.config_validation")
+    svc_mod = _register_module("homeassistant.helpers.service")
+    typing_mod = _register_module("homeassistant.helpers.typing")
+
+    def _vol_invalid(msg: str) -> Exception:
+        vol_mod = sys.modules.get("voluptuous")
+        invalid_cls = getattr(vol_mod, "Invalid", ValueError)
+        return invalid_cls(msg)
+
+    def boolean(value: Any) -> bool:
+        """Validate and coerce a boolean value like HA `cv.boolean`."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("1", "true", "yes", "on", "enable"):
+                return True
+            if norm in ("0", "false", "no", "off", "disable"):
+                return False
+            raise _vol_invalid(f"invalid boolean value {value!r}")
+        if isinstance(value, (int, float)):
+            return bool(value)
+        raise _vol_invalid(f"invalid boolean value {value!r}")
+
+    def config_entry_only_config_schema(domain: str) -> Callable[[Any], Any]:
+        """Return a schema validator mirroring HA's config-entry-only schema."""
+
+        def _validate(config: Any) -> Any:
+            if isinstance(config, Mapping) and domain in config:
+                raise _vol_invalid(f"{domain} only supports config entries")
+            return config
+
+        _validate.__name__ = f"config_entry_only_{domain}"
+        return _validate
+
+    def async_register_admin_service(
+        hass: Any,
+        domain: str,
+        service: str,
+        service_func: Callable[..., Any],
+        schema: Any = None,
+        supports_response: Any = None,
+        *,
+        description_placeholders: Mapping[str, str] | None = None,
+    ) -> None:
+        """Register an admin-only service mirroring HA's helper."""
+        core_mod = sys.modules["homeassistant.core"]
+        exc_mod = sys.modules["homeassistant.exceptions"]
+        resolved_sr = (
+            supports_response
+            if supports_response is not None
+            else core_mod.SupportsResponse.NONE
+        )
+
+        async def _admin_wrapper(call: Any) -> Any:
+            ctx = getattr(call, "context", None)
+            user_id = getattr(ctx, "user_id", None)
+            auth = getattr(hass, "auth", None)
+            if user_id is not None and auth is not None:
+                user = await auth.async_get_user(user_id)
+                if user is None or not getattr(user, "is_admin", False):
+                    raise exc_mod.Unauthorized(
+                        f"Admin privileges required for {domain}.{service}"
+                    )
+            result = service_func(call)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        hass.services.async_register(
+            domain,
+            service,
+            _admin_wrapper,
+            schema=schema,
+            supports_response=resolved_sr,
+            description_placeholders=description_placeholders,
+        )
+
+    cv_mod.boolean = boolean  # type: ignore[attr-defined]
+    cv_mod.config_entry_only_config_schema = (  # type: ignore[attr-defined]
+        config_entry_only_config_schema
+    )
+    svc_mod.async_register_admin_service = async_register_admin_service  # type: ignore[attr-defined]
+    typing_mod.ConfigType = dict[str, Any]  # type: ignore[attr-defined]
+
+
 def _install_homeassistant_stubs() -> None:
     """Register minimal, behaviorally accurate Home Assistant stubs."""
     _register_module("homeassistant", is_package=True)
@@ -1403,6 +1524,7 @@ def _install_homeassistant_stubs() -> None:
     )
     _register_registry_stubs(device_info_cls)
     _register_selector_stub()
+    _register_service_cv_and_typing_stubs()
     _register_module("homeassistant.components", is_package=True)
     _register_sensor_switch_button_stubs(entity_cls, entity_desc_cls)
     _register_climate_number_select_stubs(entity_cls, entity_desc_cls, unit_temp_cls)
@@ -1506,8 +1628,10 @@ def _build_voluptuous_schema_cls(
             if not isinstance(data, Mapping):
                 raise invalid_cls("Expected mapping input")
             out: dict[str, Any] = {}
+            known_keys: set[str] = set()
             for marker, validator in self.schema.items():
                 key = marker.schema if isinstance(marker, marker_cls) else str(marker)
+                known_keys.add(key)
                 is_req = isinstance(marker, required_cls)
                 if key in data:
                     val = data[key]
@@ -1524,6 +1648,15 @@ def _build_voluptuous_schema_cls(
                 if callable(validator):
                     val = validator(val)
                 out[key] = val
+            extra_keys = [k for k in data if k not in known_keys]
+            if extra_keys:
+                if self.extra == 0:
+                    raise invalid_cls(
+                        f"extra keys not allowed @ data[{extra_keys[0]!r}]"
+                    )
+                if self.extra == 1:
+                    for key in extra_keys:
+                        out[key] = data[key]
             return out
 
     return Schema

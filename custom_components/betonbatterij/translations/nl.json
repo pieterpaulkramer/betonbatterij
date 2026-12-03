@@ -319,5 +319,30 @@
       "title": "EPEX- of weersvoorspelling al 24 uur niet beschikbaar",
       "description": "BetonBatterij draait al meer dan 24 uur in Basis-terugvalmodus omdat actuele EPEX-prijzen of weersvoorspellingen niet ververst konden worden. Controleer de EnergyZero- en weer-integraties."
     }
+  },
+  "services": {
+    "get_telemetry_snapshot": {
+      "name": "Telemetrie-snapshot ophalen",
+      "description": "Geeft een PII-vrije, gecomprimeerde snapshot terug van de 5-minuten RingBuffer-telemetrie, actieve engine-parameters, rotameter-debieten en optionele SeasonalEpisodeBank voor offline analyse.",
+      "fields": {
+        "days": {
+          "name": "Dagen",
+          "description": "Optioneel aantal meest recente dagen om op te nemen (1–90). Laat leeg voor de volledige RingBuffer."
+        },
+        "include_lts": {
+          "name": "Inclusief LTS-backfillrijen",
+          "description": "Neem historische uurlijkse Long-Term Statistics backfillrijen mee in de RingBuffer-payload."
+        },
+        "include_episode_bank": {
+          "name": "Inclusief episodebank",
+          "description": "Neem de met gzip gecomprimeerde 365-dagen SeasonalEpisodeBank op naast de engine-status."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "entry_not_loaded": {
+      "message": "De BetonBatterij-integratie is momenteel niet geladen."
+    }
   }
 }

@@ -1,0 +1,24 @@
+get_telemetry_snapshot:
+  fields:
+    days:
+      required: false
+      example: 14
+      selector:
+        number:
+          min: 1
+          max: 90
+          step: 1
+          mode: box
+          unit_of_measurement: days
+    include_lts:
+      required: false
+      default: true
+      example: true
+      selector:
+        boolean: {}
+    include_episode_bank:
+      required: false
+      default: true
+      example: true
+      selector:
+        boolean: {}

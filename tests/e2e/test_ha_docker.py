@@ -76,6 +76,16 @@ def test_diagnostics_payload_structure(
 
 
 @pytest.mark.e2e
+def test_telemetry_snapshot_action(
+    ha_client_session: ha_client.LocalHomeAssistantClient,
+    betonbatterij_entry_id: str,
+) -> None:
+    """`get_telemetry_snapshot` returns decodable SupportsResponse.ONLY data."""
+    del betonbatterij_entry_id  # Ensures integration is loaded first.
+    e2e_smoke_test._verify_telemetry_snapshot_action(ha_client_session)
+
+
+@pytest.mark.e2e
 def test_all_virtual_house_scenarios_ingested(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,

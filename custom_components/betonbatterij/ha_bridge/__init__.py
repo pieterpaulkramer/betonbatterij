@@ -28,12 +28,14 @@ from .ha_state_reader import (
     read_valve_states,
 )
 from .maintenance import (
+    async_build_telemetry_snapshot,
     async_refresh_14d_eval,
     async_run_calibration_job,
     async_run_cold_start_maintenance,
     async_run_csv_export,
     async_run_reset,
     async_run_rollback,
+    decode_telemetry_snapshot,
     format_calibration_activity_message,
 )
 from .persistence import BetonBatterijPersistence, RuntimeStateStore
@@ -81,12 +83,14 @@ __all__ = [
     "WindowCloseResult",
     "ZoneHealthStatus",
     "apply_engine_outputs_to_row",
+    "async_build_telemetry_snapshot",
     "async_refresh_14d_eval",
     "async_run_calibration_job",
     "async_run_cold_start_maintenance",
     "async_run_csv_export",
     "async_run_reset",
     "async_run_rollback",
+    "decode_telemetry_snapshot",
     "extract_flow_rates_from_entry",
     "format_calibration_activity_message",
     "format_day_plan_state",

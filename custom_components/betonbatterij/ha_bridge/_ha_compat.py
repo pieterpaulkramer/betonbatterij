@@ -42,9 +42,18 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import Context, Event, HomeAssistant, State, callback
+from homeassistant.core import (
+    Context,
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    State,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import device_registry, issue_registry
+from homeassistant.helpers import config_validation, device_registry, issue_registry
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import (
@@ -60,7 +69,9 @@ from homeassistant.helpers.issue_registry import (
     async_delete_issue,
 )
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -80,6 +91,7 @@ __all__ = [
     "ClimateEntity",
     "ClimateEntityFeature",
     "ConfigEntry",
+    "ConfigType",
     "Context",
     "CoordinatorEntity",
     "DataUpdateCoordinator",
@@ -100,9 +112,12 @@ __all__ = [
     "SensorEntity",
     "SensorEntityDescription",
     "SensorStateClass",
+    "ServiceCall",
+    "ServiceResponse",
     "ServiceValidationError",
     "State",
     "Store",
+    "SupportsResponse",
     "SwitchEntity",
     "UnitOfPower",
     "UnitOfTemperature",
@@ -110,11 +125,13 @@ __all__ = [
     "async_call_later",
     "async_create_issue",
     "async_delete_issue",
+    "async_register_admin_service",
     "async_track_state_change_event",
     "async_track_time_change",
     "async_track_time_interval",
     "async_track_utc_time_change",
     "callback",
+    "config_validation",
     "device_registry",
     "dt_util",
     "issue_registry",
