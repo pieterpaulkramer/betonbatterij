@@ -34,6 +34,7 @@ from ..domain import (
     mode_controller,
     planning_pipeline,
     priors,
+    solar_weather,
     sonoff_guard,
     time_utils,
     zone_arbiter,
@@ -1511,15 +1512,24 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
 
             raw_row = self._apply_closed_window(closed_window, step_dt_s)
             if raw_row is not None:
-                t_out_c: float | None = None
-                for column_name in ("t_out_dak_c", "t_out_weather_c", "t_out_hm_c"):
-                    candidate_temp_c = time_utils.parse_finite_float(
-                        raw_row.get(column_name)
+                t_dak_c = time_utils.parse_finite_float(raw_row.get("t_out_dak_c"))
+                t_weather_c = time_utils.parse_finite_float(
+                    raw_row.get("t_out_weather_c")
+                )
+                t_hm_c = time_utils.parse_finite_float(raw_row.get("t_out_hm_c"))
+                if t_dak_c is not None or t_weather_c is not None or t_hm_c is not None:
+                    t_out_c = solar_weather.select_outdoor_temp(
+                        ts_utc=ts_utc,
+                        t_dak_c=t_dak_c,
+                        t_weather_c=t_weather_c,
+                        t_hm_ema_c=t_hm_c,
+                        lat_deg=getattr(
+                            self.engine, "latitude_deg", priors.LATITUDE_DEG
+                        ),
+                        lon_deg=getattr(
+                            self.engine, "longitude_deg", priors.LONGITUDE_DEG
+                        ),
                     )
-                    if candidate_temp_c is not None:
-                        t_out_c = candidate_temp_c
-                        break
-                if t_out_c is not None:
                     current_quarter_utc = (ts_utc // const.DT_PLAN_S) * const.DT_PLAN_S
                     new_ring = mode_controller.update_t_out_72h_ring(
                         self.runtime_state.mode.t_out_72h_ring,

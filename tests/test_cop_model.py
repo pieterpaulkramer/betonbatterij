@@ -14,7 +14,12 @@ import math
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts, cop_model, priors
+from custom_components.betonbatterij.domain import (
+    contracts,
+    cop_model,
+    engine,
+    priors,
+)
 
 
 def _utc_ts(
@@ -566,6 +571,40 @@ class TestP1FlankAndCopCalibration:
         )
         assert cop_dhw_guard == pytest.approx(
             cop_model.predict_cop_cv(day1, 5.0, 27.5, 80.0), rel=1e-9
+        )
+
+    def test_live_expected_cop_applies_morning_sun_guard(self) -> None:
+        """Live expected COP clamps sun-heated roof sensor during low eastern sun."""
+        day1 = priors.DAY1_COP_PARAMS
+        ts_morning = _utc_ts(2026, 6, 21, 5, 15)
+        ts_noon = _utc_ts(2026, 6, 21, 11, 39)
+        morning_row = {
+            "ts_utc": ts_morning,
+            "t_out_dak_c": 24.0,
+            "t_out_weather_c": 15.0,
+            "t_out_hm_c": 14.0,
+            "f_comp_hz": 20.0,
+            "t_wp_out_c": 29.0,
+        }
+        expected_clamped = cop_model.predict_cop_cv(day1, 15.0, 29.0, 80.0)
+        assert cop_model.predict_live_expected_cop_from_row(
+            day1, morning_row
+        ) == pytest.approx(expected_clamped, rel=1e-9)
+
+        eng = engine.DigitalTwinEngine()
+        assert eng.predict_live_expected_cop(morning_row) == pytest.approx(
+            expected_clamped, rel=1e-9
+        )
+
+        # Outside the morning solar window, the roof reading is used directly.
+        noon_row = {**morning_row, "ts_utc": ts_noon}
+        assert cop_model.predict_live_expected_cop_from_row(
+            day1, noon_row
+        ) == pytest.approx(cop_model.predict_cop_cv(day1, 24.0, 29.0, 80.0), rel=1e-9)
+
+        # Missing outdoor columns still fall back to 7.0 °C (never 10.0 °C).
+        assert cop_model.predict_live_expected_cop_from_row(day1, {}) == pytest.approx(
+            cop_model.predict_cop_cv(day1, 7.0, 30.0, 80.0), rel=1e-9
         )
 
     def test_beta_defrost_upper_bound_recovers_heavy_frost_runs(self) -> None:

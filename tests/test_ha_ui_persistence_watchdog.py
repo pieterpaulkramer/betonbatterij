@@ -1621,6 +1621,162 @@ def test_ha_state_reader_zone_valves_p0_1_p0_4_p0_11_and_p1_8a() -> None:
     assert bundle.telemetry.dhw.sonoff_power_w == pytest.approx(2800.0)
 
 
+def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
+    """Missing/invalid timestamps fail closed; malformed last_reported falls back."""
+    now_utc = 1_770_000_000
+    hass = _FakeHass()
+    e = house_config.HOUSE_ENTITIES
+    _seed_healthy_house(hass, now_utc, entities=e)
+
+    # Undated states must fail closed (`False`), never fail open (`True`).
+    undated = SimpleNamespace(
+        state="52.0",
+        last_reported=None,
+        last_updated=None,
+        last_changed=None,
+    )
+    hass.states.set_raw(e.dhw_top_temp, undated)
+    hass.states.set_raw(e.wp_dhw_temp_ntc, SimpleNamespace(state="49.0"))
+    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False  # type: ignore[arg-type]
+    assert ha_state_reader.is_sensor_fresh(hass, e.wp_dhw_temp_ntc, now_utc) is False  # type: ignore[arg-type]
+
+    bundle = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=now_utc,
+        mono_now=100.0,
+    )
+    assert bundle.dhw_live.top_fresh is False
+    assert bundle.dhw_live.ntc_fresh is False
+
+    # Malformed `last_reported` falls through to valid `last_updated`.
+    ts_recent = datetime.fromtimestamp(now_utc - 120, tz=UTC)
+    st_bad_rep = SimpleNamespace(
+        state="51.0",
+        last_reported="not-a-timestamp",
+        last_updated=ts_recent,
+        last_changed=None,
+    )
+    assert ha_state_reader.state_timestamp_utc(st_bad_rep) == now_utc - 120
+    hass.states.set_raw(e.dhw_top_temp, st_bad_rep)
+    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is True  # type: ignore[arg-type]
+
+    # All three timestamp attributes malformed -> None -> fail closed.
+    st_all_bad = SimpleNamespace(
+        state="51.0",
+        last_reported="bad",
+        last_updated=float("nan"),
+        last_changed="also-bad",
+    )
+    assert ha_state_reader.state_timestamp_utc(st_all_bad) is None
+    hass.states.set_raw(e.dhw_top_temp, st_all_bad)
+    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False  # type: ignore[arg-type]
+
+
+def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
+    """Live bundle, last_raw_row fallback, and 5m ring apply morning sun-guard."""
+    dt_morning = datetime(2026, 6, 21, 5, 15, tzinfo=UTC)
+    ts_morning = int(dt_morning.timestamp())
+    dt_noon = datetime(2026, 6, 21, 11, 39, tzinfo=UTC)
+    ts_noon = int(dt_noon.timestamp())
+
+    hass = _FakeHass()
+    e = house_config.HOUSE_ENTITIES
+    _seed_healthy_house(hass, ts_morning, entities=e)
+    hass.states.set(e.outdoor_temp_dak, "24.0", last_reported=dt_morning)
+    hass.states.set(e.wp_outside_temp, "14.0", last_reported=dt_morning)
+    hass.states.set(
+        e.weather_entity, "sunny", {"temperature": 15.0}, last_reported=dt_morning
+    )
+
+    # 1. Morning sun clamps roof sensor to `t_hm + 1.0 = 15.0 °C`.
+    bundle_morning = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=ts_morning,
+        mono_now=100.0,
+    )
+    assert bundle_morning.t_out_live_c == pytest.approx(15.0)
+
+    # 2. With WP sensor offline, sun-guard clamps against `t_weather + 1.0 = 16.0 °C`.
+    hass.states.set(e.wp_outside_temp, "unavailable", last_reported=dt_morning)
+    bundle_weather_clamp = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=ts_morning,
+        mono_now=101.0,
+    )
+    assert bundle_weather_clamp.t_out_live_c == pytest.approx(16.0)
+
+    # 3. Outside the morning solar window (noon), roof sensor is kept unclamped.
+    hass.states.set(e.wp_outside_temp, "14.0", last_reported=dt_noon)
+    bundle_noon = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=ts_noon,
+        mono_now=102.0,
+    )
+    assert bundle_noon.t_out_live_c == pytest.approx(24.0)
+
+    # 4. Offline live outdoor sensors fall back to sun-guarded `last_raw_row`,
+    #    and return `None` (never fabricated 10.0) when all sources are absent.
+    hass.states.set(e.outdoor_temp_dak, "unavailable", last_reported=dt_morning)
+    hass.states.set(e.weather_entity, "unavailable", last_reported=dt_morning)
+    hass.states.set(e.wp_outside_temp, "unavailable", last_reported=dt_morning)
+    bundle_row_fb = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=ts_morning + 60,
+        mono_now=103.0,
+        last_raw_row={
+            "ts_utc": ts_morning,
+            "t_out_dak_c": 24.0,
+            "t_out_weather_c": 15.0,
+            "t_out_hm_c": 14.0,
+        },
+    )
+    assert bundle_row_fb.t_out_live_c == pytest.approx(15.0)
+    bundle_none = ha_state_reader.read_live_bundle(
+        hass,  # type: ignore[arg-type]
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=ts_morning + 60,
+        mono_now=104.0,
+        last_raw_row=None,
+    )
+    assert bundle_none.t_out_live_c is None
+
+    # 5. 5-minute coordinator tick also writes the sun-guarded temp into 72h ring.
+    async def _run_5m() -> None:
+        hass_5m = _FakeHass()
+        _seed_healthy_house(hass_5m, ts_morning, entities=e)
+        hass_5m.states.set(e.outdoor_temp_dak, "24.0", last_reported=dt_morning)
+        hass_5m.states.set(e.wp_outside_temp, "14.0", last_reported=dt_morning)
+        hass_5m.states.set(
+            e.weather_entity, "sunny", {"temperature": 15.0}, last_reported=dt_morning
+        )
+        entry = _make_entry("sun_guard_5m")
+        coord = coord_mod.BetonBatterijCoordinator(hass_5m, entry)  # type: ignore[arg-type]
+        await coord.async_setup()
+        await coord._async_on_5m_tick(dt_morning)
+        assert coord.runtime_state.mode.t_out_72h_ring
+        assert coord.runtime_state.mode.t_out_72h_ring[-1][1] == pytest.approx(15.0)
+        await coord.async_shutdown()
+
+    asyncio.run(_run_5m())
+
+
 # ============================================================================
 # 7. WatchdogManager (`ha_bridge/watchdog.py`) — P0-10 & P1-8b/d/e/f
 # ============================================================================

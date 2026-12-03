@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.2.3"
+VERSION: str = "0.2.4"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",

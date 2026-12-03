@@ -2610,6 +2610,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
             raw_row,
             self.cop_diagnostics,
             buffer_offsets=self._buffer_offsets,
+            lat_deg=self.latitude_deg,
+            lon_deg=self.longitude_deg,
         )
 
     def get_zone_fit_diagnostics(
