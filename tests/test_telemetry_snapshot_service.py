@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import dataclasses
 import json
@@ -347,6 +348,21 @@ def test_services_yaml_translations_and_offline_domain_import() -> None:
             "include_episode_bank",
         }
         assert data["exceptions"]["entry_not_loaded"]["message"]
+
+    # Hassfest config_schema rule: CONFIG_SCHEMA must be a top-level assignment.
+    init_tree = ast.parse((pkg_dir / "__init__.py").read_text(encoding="utf-8"))
+    top_level_assigned = {
+        target.id
+        for stmt in init_tree.body
+        if isinstance(stmt, ast.Assign)
+        for target in stmt.targets
+        if isinstance(target, ast.Name)
+    } | {
+        stmt.target.id
+        for stmt in init_tree.body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
+    assert "CONFIG_SCHEMA" in top_level_assigned
 
     # Pure-Python domain import without Home Assistant installed.
     script = (

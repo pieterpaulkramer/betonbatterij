@@ -3,7 +3,9 @@
 Excluded by default from `python -m pytest` (see `pyproject.toml`) so offline
 unit tests always run in seconds without Docker. Run explicitly with:
 
-  - Fast smoke suite (~15s):
+  - Official Hassfest validation only (~10-15s, no running HA container required):
+      `python -m pytest -m hassfest -v`
+  - Fast smoke suite (~15s, includes Hassfest unless `HA_SKIP_HASSFEST=1`):
       `python -m pytest -m e2e -v`
   - Full suite incl. 5-minute UTC tick, CSV telemetry & container restart:
       `python -m pytest -m "e2e or e2e_full" -v`
@@ -24,6 +26,15 @@ if str(_LOCAL_HA_DIR) not in sys.path:
 from scripts import e2e_smoke_test, ha_client  # noqa: E402
 
 from tests.e2e import conftest  # noqa: E402
+
+
+@pytest.mark.e2e
+@pytest.mark.hassfest
+def test_hassfest_validation(ha_env: conftest.DockerHAEnv) -> None:
+    """Official HA Hassfest reports 0 errors and 0 warnings for the integration."""
+    if ha_env.skip_hassfest:
+        pytest.skip("HA_SKIP_HASSFEST is set")
+    e2e_smoke_test._verify_hassfest()
 
 
 @pytest.mark.e2e

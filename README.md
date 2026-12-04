@@ -103,7 +103,10 @@ ______________________________________________________________________
 # Offline unit tests (standaard, zonder Docker of Home Assistant, ~20s)
 python -m pytest
 
-# Snelle E2E smoke-test tegen lokale Docker Home Assistant (~15s)
+# Officiële Home Assistant Hassfest-validatie in Docker (~10–15s, geen HA-container nodig)
+python -m pytest -m hassfest -v
+
+# Snelle E2E smoke-test tegen lokale Docker Home Assistant (incl. Hassfest, ~45s)
 docker compose -f local_ha_test/docker-compose.yml up -d homeassistant
 python -m pytest -m e2e -v
 

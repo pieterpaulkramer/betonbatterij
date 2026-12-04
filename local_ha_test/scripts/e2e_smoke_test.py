@@ -1,9 +1,10 @@
 """End-to-end smoke & integration test suite against live Docker Home Assistant.
 
-Exercises the real Home Assistant Core runtime (ConfigFlow, 4-menu OptionsFlow,
-all 49 registered entities across 8 platforms — 18 Layer 1 + 31 Layer 2a,
-Layer 2a Active Control, climate overrides & UI controls, switch/button services,
-CSV/JSON export to `/share`, redacted diagnostics, multi-scenario event
+Exercises the official Docker Hassfest validator and the real Home Assistant
+Core runtime (ConfigFlow, 4-menu OptionsFlow, all 49 registered entities across
+8 platforms — 18 Layer 1 + 31 Layer 2a, Layer 2a Active Control, climate
+overrides & UI controls, switch/button services, CSV/JSON export to `/share`,
+redacted diagnostics, `get_telemetry_snapshot` action, multi-scenario event
 ingestion, config-entry reload, `.storage` persistence, and HA log inspection
 for errors or blocking calls).
 """
@@ -17,6 +18,7 @@ import json
 import logging
 import math
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -35,6 +37,9 @@ from custom_components.betonbatterij.domain import reporting  # noqa: E402
 from scripts import ha_client, mock_house  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_HASSFEST_ISSUE_RE = re.compile(r"\[(WARNING|ERROR)\]")
+_HASSFEST_ZERO_INVALID_RE = re.compile(r"Invalid integrations:\s*0\b")
 
 # Layer 1 frozen entities (18 total: 13 sensors + 1 switch + 4 buttons).
 EXPECTED_SENSORS: tuple[str, ...] = (
@@ -1733,6 +1738,54 @@ def _check_ha_logs(
     _LOGGER.info("  PASS: Zero BetonBatterij errors, tracebacks, or blocking calls.")
 
 
+def _verify_hassfest() -> None:
+    """Run official Home Assistant Hassfest in Docker; fail on errors or warnings."""
+    _LOGGER.info("[STEP] Running official Home Assistant Hassfest in Docker...")
+    compose_file = _LOCAL_HA_DIR / "docker-compose.yml"
+    cmd = [
+        "docker",
+        "compose",
+        "-f",
+        str(compose_file),
+        "--profile",
+        "lint",
+        "run",
+        "--rm",
+        "-T",
+        "hassfest",
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    combined = "\n".join(
+        part.strip() for part in (result.stdout, result.stderr) if part.strip()
+    )
+    clean = _ANSI_ESCAPE_RE.sub("", combined)
+    _assert(
+        condition=result.returncode == 0,
+        message=f"Hassfest failed (rc={result.returncode}):\n{clean}",
+    )
+    issue_lines = [
+        line.strip() for line in clean.splitlines() if _HASSFEST_ISSUE_RE.search(line)
+    ]
+    _assert(
+        condition=not issue_lines,
+        message="Hassfest reported warnings/errors:\n" + "\n".join(issue_lines),
+    )
+    _assert(
+        condition=bool(_HASSFEST_ZERO_INVALID_RE.search(clean)),
+        message=(
+            f"Hassfest output did not confirm 'Invalid integrations: 0':\n{clean}"
+        ),
+    )
+    _LOGGER.info("  PASS: Hassfest OK (0 errors, 0 warnings).")
+
+
 def run_smoke_suite(
     base_url: str,
     *,
@@ -1742,9 +1795,12 @@ def run_smoke_suite(
     skip_restart: bool = False,
     skip_energyzero: bool = False,
     require_energyzero: bool = False,
+    skip_hassfest: bool = False,
     compose_service: str = "homeassistant",
 ) -> None:
     """Run the end-to-end Docker Home Assistant test suite."""
+    if not skip_hassfest:
+        _verify_hassfest()
     client = ha_client.LocalHomeAssistantClient(base_url)
     _LOGGER.info("[STEP] Waiting for Home Assistant at %s...", base_url)
     client.wait_until_ready(timeout_s=120.0)
@@ -1846,6 +1902,11 @@ def _parse_args() -> argparse.Namespace:
         help="Fail instead of skipping if upstream EnergyZero API is unreachable.",
     )
     parser.add_argument(
+        "--skip-hassfest",
+        action="store_true",
+        help="Skip the official Docker Hassfest validation check.",
+    )
+    parser.add_argument(
         "--compose-service",
         default="homeassistant",
         choices=("homeassistant", "homeassistant-rpi4"),
@@ -1870,6 +1931,7 @@ def main() -> int:
             skip_restart=args.skip_restart,
             skip_energyzero=args.skip_energyzero,
             require_energyzero=args.require_energyzero,
+            skip_hassfest=args.skip_hassfest,
             compose_service=args.compose_service,
         )
     except (E2EAssertionError, ha_client.HomeAssistantAPIError) as err:

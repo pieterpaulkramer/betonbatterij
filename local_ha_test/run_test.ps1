@@ -6,6 +6,7 @@
 .EXAMPLE
     .\local_ha_test\run_test.ps1 start
     .\local_ha_test\run_test.ps1 test
+    .\local_ha_test\run_test.ps1 hassfest
     .\local_ha_test\run_test.ps1 seed -Scenario dhw_tank
     .\local_ha_test\run_test.ps1 simulate -Seconds 600
     .\local_ha_test\run_test.ps1 logs
@@ -14,7 +15,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("start", "stop", "restart", "status", "logs", "seed", "simulate", "test", "reset")]
+    [ValidateSet("start", "stop", "restart", "status", "logs", "seed", "simulate", "test", "hassfest", "reset")]
     [string]$Action = "test",
 
     [string]$Scenario = "cv_heating",
@@ -101,6 +102,21 @@ switch ($Action) {
         $marker = if ($Full) { "e2e or e2e_full" } else { "e2e" }
         & python -m pytest -m $marker -v
         exit $LASTEXITCODE
+    }
+
+    "hassfest" {
+        $prevSkip = $env:HA_SKIP_HASSFEST
+        $rc = 0
+        try {
+            Remove-Item Env:HA_SKIP_HASSFEST -ErrorAction SilentlyContinue
+            & python -m pytest -m hassfest -v
+            $rc = $LASTEXITCODE
+        } finally {
+            if ($null -ne $prevSkip) {
+                $env:HA_SKIP_HASSFEST = $prevSkip
+            }
+        }
+        exit $rc
     }
 
     "reset" {

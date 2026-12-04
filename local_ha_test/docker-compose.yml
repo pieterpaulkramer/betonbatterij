@@ -8,6 +8,9 @@
 #
 # Optional Mosquitto MQTT broker for future Layer 2 virtual actuator tests:
 #   docker compose -f local_ha_test/docker-compose.yml --profile laag2 up -d
+#
+# Optional official Home Assistant Hassfest validator (no running HA required):
+#   docker compose -f local_ha_test/docker-compose.yml --profile lint run --rm -T hassfest
 
 services:
   homeassistant:
@@ -64,3 +67,12 @@ services:
       - "127.0.0.1:${MQTT_PORT:-1883}:1883"
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  hassfest:
+    image: ${HASSFEST_IMAGE:-ghcr.io/home-assistant/hassfest:latest}
+    profiles: ["lint"]
+    network_mode: none
+    environment:
+      GITHUB_WORKSPACE: /github/workspace
+    volumes:
+      - ..:/github/workspace:ro

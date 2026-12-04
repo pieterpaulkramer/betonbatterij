@@ -43,13 +43,14 @@ else:
 
 try:
     from homeassistant.helpers import config_validation as _cv
-
-    CONFIG_SCHEMA = _cv.config_entry_only_config_schema(DOMAIN)
 except ModuleNotFoundError as _err:
     if _err.name != "homeassistant" and not str(_err.name or "").startswith(
         "homeassistant."
     ):
         raise
+    _cv = None
+
+CONFIG_SCHEMA = _cv.config_entry_only_config_schema(DOMAIN) if _cv is not None else None
 
 try:
     from homeassistant.core import callback
