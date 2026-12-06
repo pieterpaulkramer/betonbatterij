@@ -1,9 +1,10 @@
 """End-to-end smoke & integration test suite against live Docker Home Assistant.
 
-Exercises the real Home Assistant Core runtime (ConfigFlow, 4-menu OptionsFlow,
-all 49 registered entities across 8 platforms — 18 Layer 1 + 31 Layer 2a,
-Layer 2a Active Control, climate overrides & UI controls, switch/button services,
-CSV/JSON export to `/share`, redacted diagnostics, multi-scenario event
+Exercises the official Docker Hassfest validator and the real Home Assistant
+Core runtime (ConfigFlow, 4-menu OptionsFlow, all 49 registered entities across
+8 platforms — 18 Layer 1 + 31 Layer 2a, Layer 2a Active Control, climate
+overrides & UI controls, switch/button services, CSV/JSON export to `/share`,
+redacted diagnostics, `get_telemetry_snapshot` action, multi-scenario event
 ingestion, config-entry reload, `.storage` persistence, and HA log inspection
 for errors or blocking calls).
 """
@@ -17,6 +18,7 @@ import json
 import logging
 import math
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -31,9 +33,13 @@ if str(_LOCAL_HA_DIR) not in sys.path:
     sys.path.insert(0, str(_LOCAL_HA_DIR))
 
 from custom_components.betonbatterij import const  # noqa: E402
+from custom_components.betonbatterij.domain import reporting  # noqa: E402
 from scripts import ha_client, mock_house  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_HASSFEST_ISSUE_RE = re.compile(r"\[(WARNING|ERROR)\]")
+_HASSFEST_ZERO_INVALID_RE = re.compile(r"Invalid integrations:\s*0\b")
 
 # Layer 1 frozen entities (18 total: 13 sensors + 1 switch + 4 buttons).
 EXPECTED_SENSORS: tuple[str, ...] = (
@@ -1001,6 +1007,128 @@ def _verify_diagnostics(
     )
 
 
+def _verify_telemetry_snapshot_action(
+    client: ha_client.LocalHomeAssistantClient,
+) -> None:
+    """Verify `betonbatterij.get_telemetry_snapshot` in live Home Assistant Core."""
+    _LOGGER.info("[STEP] Verifying betonbatterij.get_telemetry_snapshot action...")
+    all_services = client.list_services()
+    domain_entry = next(
+        (item for item in all_services if item.get("domain") == const.DOMAIN), None
+    )
+    _assert(
+        condition=domain_entry is not None,
+        message="Domain 'betonbatterij' missing from /api/services.",
+    )
+    svc_map = (domain_entry or {}).get("services", {})
+    action_meta = svc_map.get("get_telemetry_snapshot")
+    _assert(
+        condition=isinstance(action_meta, dict),
+        message=f"Service 'get_telemetry_snapshot' not registered: {svc_map}",
+    )
+    _assert(
+        condition=(action_meta or {}).get("response") == {"optional": False},
+        message=(
+            "Expected SupportsResponse.ONLY (response.optional=False), got: "
+            f"{(action_meta or {}).get('response')}"
+        ),
+    )
+    fields = (action_meta or {}).get("fields", {})
+    for field_name in ("days", "include_lts", "include_episode_bank"):
+        _assert(
+            condition=field_name in fields,
+            message=f"Missing field '{field_name}' in /api/services metadata: {fields}",
+        )
+
+    # 1. SupportsResponse.ONLY must reject calls without ?return_response (HTTP 400).
+    rejected_no_resp = False
+    try:
+        client.call_service(
+            const.DOMAIN, "get_telemetry_snapshot", {}, return_response=False
+        )
+    except ha_client.HomeAssistantAPIError as err:
+        rejected_no_resp = err.status_code == 400
+    _assert(
+        condition=rejected_no_resp,
+        message=(
+            "Expected HTTP 400 when calling get_telemetry_snapshot "
+            "without return_response."
+        ),
+    )
+
+    # 2. Voluptuous schema must reject out-of-range `days` (HTTP 400).
+    rejected_bad_days = False
+    try:
+        client.call_service(
+            const.DOMAIN,
+            "get_telemetry_snapshot",
+            {"days": 999},
+            return_response=True,
+        )
+    except ha_client.HomeAssistantAPIError as err:
+        rejected_bad_days = err.status_code == 400
+    _assert(
+        condition=rejected_bad_days,
+        message="Expected HTTP 400 when calling get_telemetry_snapshot with days=999.",
+    )
+
+    # 3. Default call returns a strict-JSON, decodable 60-column snapshot.
+    raw_resp = client.call_service(
+        const.DOMAIN, "get_telemetry_snapshot", {}, return_response=True
+    )
+    payload = (
+        raw_resp.get("service_response", raw_resp)
+        if isinstance(raw_resp, dict)
+        else raw_resp
+    )
+    _assert(
+        condition=isinstance(payload, dict),
+        message=f"Expected dict service_response, got: {type(payload).__name__}",
+    )
+    decoded = reporting.decode_telemetry_snapshot(payload)
+    _assert(
+        condition=decoded["integration_version"] == const.VERSION,
+        message=f"Unexpected integration_version: {decoded['integration_version']!r}",
+    )
+    _assert(
+        condition=set(decoded["columns"].keys()) == set(const.RINGBUFFER_ALL_COLS),
+        message="Decoded snapshot missing RingBuffer columns.",
+    )
+    _assert(
+        condition="wk" in decoded["flow_rates_l_min"]
+        and "params_wk" in decoded["engine_state"]
+        and isinstance(decoded["episode_bank"], dict),
+        message=(
+            "Decoded snapshot missing flow_rates_l_min, engine_state, or episode_bank."
+        ),
+    )
+
+    # 4. Filtered call omits episode_bank and propagates filters accurately.
+    raw_filtered = client.call_service(
+        const.DOMAIN,
+        "get_telemetry_snapshot",
+        {"days": 7, "include_lts": False, "include_episode_bank": False},
+        return_response=True,
+    )
+    filtered_payload = (
+        raw_filtered.get("service_response", raw_filtered)
+        if isinstance(raw_filtered, dict)
+        else raw_filtered
+    )
+    dec_filtered = reporting.decode_telemetry_snapshot(filtered_payload)
+    _assert(
+        condition=dec_filtered["episode_bank"] is None
+        and dec_filtered["filters"]
+        == {"days": 7, "include_lts": False, "include_episode_bank": False},
+        message=f"Unexpected filtered snapshot metadata: {dec_filtered['filters']}",
+    )
+    _LOGGER.info(
+        "  PASS: get_telemetry_snapshot action OK (rows=%d, compressed=%d B).",
+        decoded["ringbuffer_meta"]["row_count"],
+        decoded["ringbuffer_meta"]["compressed_nbytes"],
+    )
+
+
 def _exercise_scenarios(
     client: ha_client.LocalHomeAssistantClient, config_dir: pathlib.Path
 ) -> None:
@@ -1612,6 +1740,54 @@ def _check_ha_logs(
     _LOGGER.info("  PASS: Zero BetonBatterij errors, tracebacks, or blocking calls.")
 
 
+def _verify_hassfest() -> None:
+    """Run official Home Assistant Hassfest in Docker; fail on errors or warnings."""
+    _LOGGER.info("[STEP] Running official Home Assistant Hassfest in Docker...")
+    compose_file = _LOCAL_HA_DIR / "docker-compose.yml"
+    cmd = [
+        "docker",
+        "compose",
+        "-f",
+        str(compose_file),
+        "--profile",
+        "lint",
+        "run",
+        "--rm",
+        "-T",
+        "hassfest",
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    combined = "\n".join(
+        part.strip() for part in (result.stdout, result.stderr) if part.strip()
+    )
+    clean = _ANSI_ESCAPE_RE.sub("", combined)
+    _assert(
+        condition=result.returncode == 0,
+        message=f"Hassfest failed (rc={result.returncode}):\n{clean}",
+    )
+    issue_lines = [
+        line.strip() for line in clean.splitlines() if _HASSFEST_ISSUE_RE.search(line)
+    ]
+    _assert(
+        condition=not issue_lines,
+        message="Hassfest reported warnings/errors:\n" + "\n".join(issue_lines),
+    )
+    _assert(
+        condition=bool(_HASSFEST_ZERO_INVALID_RE.search(clean)),
+        message=(
+            f"Hassfest output did not confirm 'Invalid integrations: 0':\n{clean}"
+        ),
+    )
+    _LOGGER.info("  PASS: Hassfest OK (0 errors, 0 warnings).")
+
+
 def run_smoke_suite(
     base_url: str,
     *,
@@ -1621,9 +1797,12 @@ def run_smoke_suite(
     skip_restart: bool = False,
     skip_energyzero: bool = False,
     require_energyzero: bool = False,
+    skip_hassfest: bool = False,
     compose_service: str = "homeassistant",
 ) -> None:
     """Run the end-to-end Docker Home Assistant test suite."""
+    if not skip_hassfest:
+        _verify_hassfest()
     client = ha_client.LocalHomeAssistantClient(base_url)
     _LOGGER.info("[STEP] Waiting for Home Assistant at %s...", base_url)
     client.wait_until_ready(timeout_s=120.0)
@@ -1638,6 +1817,7 @@ def run_smoke_suite(
     _verify_switch_and_buttons(client, share_dir)
     _verify_layer2a_controls(client)
     _verify_diagnostics(client, entry_id)
+    _verify_telemetry_snapshot_action(client)
     _exercise_scenarios(client, config_dir)
     _verify_reload_and_storage(client, entry_id, config_dir)
     if not skip_energyzero:
@@ -1724,6 +1904,11 @@ def _parse_args() -> argparse.Namespace:
         help="Fail instead of skipping if upstream EnergyZero API is unreachable.",
     )
     parser.add_argument(
+        "--skip-hassfest",
+        action="store_true",
+        help="Skip the official Docker Hassfest validation check.",
+    )
+    parser.add_argument(
         "--compose-service",
         default="homeassistant",
         choices=("homeassistant", "homeassistant-rpi4"),
@@ -1748,6 +1933,7 @@ def main() -> int:
             skip_restart=args.skip_restart,
             skip_energyzero=args.skip_energyzero,
             require_energyzero=args.require_energyzero,
+            skip_hassfest=args.skip_hassfest,
             compose_service=args.compose_service,
         )
     except (E2EAssertionError, ha_client.HomeAssistantAPIError) as err:

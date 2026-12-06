@@ -1,8 +1,11 @@
-"""Real-time 1-minute Sonoff 2.8 kW safety guard, hardware mutex & DHW streaks.
+"""Real-time 1-minute Sonoff 2.8 kW mutex, target cutoff & DHW streak tracker.
 
-Single owner of 2-phase hardware mutex, `62 °C` session-latch + `2 K` hysteresis,
-`600 s` sensor fail-safe, and rising-edge `>= 60 °C` (15 min) / hot-hold (5 min)
-streaks. Pure Python (`"requirements": []`).
+Single owner of 2-phase WP/Sonoff hardware mutex (preventing concurrent WP
+Tank/backup heater and Sonoff operation), `62 °C` legionella target cutoff +
+`2 K` hysteresis, `600 s` stale-sensor deferral, and rising-edge `>= 60 °C`
+(15 min) / hot-hold (5 min) streaks. Overheating protection is handled natively
+by the immersion element's built-in ~70 °C hardware thermostat, not by this
+module. Pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -254,7 +257,7 @@ def step_sonoff_guard(
     dt_s: float = 60.0,
     tank_just_completed: bool = False,
 ) -> SonoffStepResult:
-    """Executes one deterministic 1-minute Sonoff safety, mutex & streak tick."""
+    """Executes one deterministic 1-minute Sonoff mutex, target-cutoff & streak tick."""
     step_s = max(0, round(dt_s))
     live_on = live_sonoff_on is True
     reference_tank_temp_c = resolve_dhw_ref_temp_c(

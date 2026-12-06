@@ -14,17 +14,28 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
-from ..const import DOMAIN, EXPORT_DIR_DEFAULT, RINGBUFFER_ROWS
+from ..const import DOMAIN, EXPORT_DIR_DEFAULT, RINGBUFFER_ROWS, STEPS_PER_DAY
 from ..domain.contracts import ZoneEvaluationReport
 from ..domain.engine import DigitalTwinEngine
 from ..domain.evaluation import SPINUP_48H_STEPS
-from ._ha_compat import dt_util
+from ..domain.reporting import (
+    TELEMETRY_EPISODE_BANK_ENCODING,
+    TELEMETRY_RINGBUFFER_ENCODING,
+    TELEMETRY_SNAPSHOT_GZIP_LEVEL,
+    TELEMETRY_SNAPSHOT_SCHEMA_VERSION,
+    TELEMETRY_TO_REDACT,
+    decode_telemetry_snapshot,
+    encode_telemetry_snapshot,
+)
+from ._ha_compat import ServiceValidationError, dt_util
 from .backfill import async_run_cold_start_backfill
+from .persistence import capture_engine_snapshot
 from .row_utils import apply_engine_outputs_to_row
 from .storage_ring import ColumnarRingBuffer
 
 _LOGGER = logging.getLogger(__name__)
 _PLAN_DEBOUNCE_S: float = 2.0
+_DAYS_LOOKBACK_EXTRA_STEPS: int = 12
 
 
 class _NoopRingStore:
@@ -494,7 +505,77 @@ async def async_run_csv_export(
     return csv_path, json_path
 
 
+async def async_build_telemetry_snapshot(
+    coordinator: Any,
+    *,
+    days: int | None = None,
+    include_lts: bool = True,
+    include_episode_bank: bool = True,
+) -> dict[str, Any]:
+    """Capture a PII-free, compressed RingBuffer + engine snapshot off-loop.
+
+    Copies RingBuffer columns and engine state briefly under
+    `_processing_lock`, then releases the lock before running LTS detection,
+    redaction, binary packing, and gzip compression in the executor.
+
+    Args:
+        coordinator: Active `BetonBatterijCoordinator` instance.
+        days: Optional trailing day window (`1..RINGBUFFER_DAYS`); `None`
+            exports up to the full `RINGBUFFER_ROWS` calibration window.
+        include_lts: Whether to keep historical LTS backfill rows.
+        include_episode_bank: Whether to include compressed `SeasonalEpisodeBank`.
+
+    Returns:
+        Strict JSON-serializable response dictionary for HA service responses.
+
+    Raises:
+        ServiceValidationError: If the coordinator is already shut down.
+    """
+    fetch_rows = (
+        RINGBUFFER_ROWS
+        if days is None
+        else min(
+            RINGBUFFER_ROWS, int(days) * STEPS_PER_DAY + _DAYS_LOOKBACK_EXTRA_STEPS
+        )
+    )
+    async with coordinator._processing_lock:
+        if getattr(coordinator, "_is_shut_down", False):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="entry_not_loaded",
+            )
+        total_ringbuffer_rows = int(coordinator.ringbuffer.row_count)
+        columns = coordinator.ringbuffer.get_columns(fetch_rows)
+        flow_rates_l_min = dict(coordinator.flow_rates_l_min)
+        engine_state, episode_bank = capture_engine_snapshot(coordinator.engine)
+        captured_at_utc = int(dt_util.utcnow().timestamp())
+
+    if not include_episode_bank:
+        episode_bank = None
+
+    encode_job = functools.partial(
+        encode_telemetry_snapshot,
+        columns=columns,
+        total_ringbuffer_rows=total_ringbuffer_rows,
+        flow_rates_l_min=flow_rates_l_min,
+        engine_state=engine_state,
+        episode_bank=episode_bank,
+        captured_at_utc=captured_at_utc,
+        days=days,
+        include_lts=include_lts,
+        include_episode_bank=include_episode_bank,
+    )
+    result: dict[str, Any] = await _run_executor(coordinator, encode_job)
+    return result
+
+
 __all__ = [
+    "TELEMETRY_EPISODE_BANK_ENCODING",
+    "TELEMETRY_RINGBUFFER_ENCODING",
+    "TELEMETRY_SNAPSHOT_GZIP_LEVEL",
+    "TELEMETRY_SNAPSHOT_SCHEMA_VERSION",
+    "TELEMETRY_TO_REDACT",
+    "async_build_telemetry_snapshot",
     "async_log_activity",
     "async_refresh_14d_eval",
     "async_run_calibration_job",
@@ -502,5 +583,6 @@ __all__ = [
     "async_run_csv_export",
     "async_run_reset",
     "async_run_rollback",
+    "decode_telemetry_snapshot",
     "format_calibration_activity_message",
 ]

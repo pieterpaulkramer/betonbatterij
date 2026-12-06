@@ -429,12 +429,21 @@ class LocalHomeAssistantClient:
         domain: str,
         service: str,
         service_data: Mapping[str, Any] | None = None,
+        *,
+        return_response: bool = False,
     ) -> Any:
-        """Invoke a Home Assistant service."""
+        """Invoke a Home Assistant service (optionally returning response data)."""
+        path = f"/api/services/{domain}/{service}"
+        if return_response:
+            path = f"{path}?return_response"
         return self.api_post(
-            f"/api/services/{domain}/{service}",
+            path,
             dict(service_data) if service_data is not None else {},
         )
+
+    def list_services(self) -> list[dict[str, Any]]:
+        """List all registered Home Assistant service domains and definitions."""
+        return list(self.api_get("/api/services"))
 
     def list_config_entries(self, domain: str | None = None) -> list[dict[str, Any]]:
         """List config entries, optionally filtered by integration domain."""

@@ -11,13 +11,19 @@ estimation (`zoh_kalman.py`), or Home Assistant storage adapters.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
 import dataclasses
 import datetime
+import gzip
 import json
 import math
 import os
 import pathlib
+import sys
+import zlib
+from array import array
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -27,6 +33,23 @@ from custom_components.betonbatterij.domain import (
     preprocessing,
     priors,
     zoh_kalman,
+)
+
+TELEMETRY_SNAPSHOT_SCHEMA_VERSION: int = 1
+TELEMETRY_RINGBUFFER_ENCODING: str = "columnar_le_u32_f32_gzip_b64"
+TELEMETRY_EPISODE_BANK_ENCODING: str = "json_gzip_b64"
+TELEMETRY_SNAPSHOT_GZIP_LEVEL: int = 6
+_TELEMETRY_REDACTED: str = "**REDACTED**"
+TELEMETRY_TO_REDACT: frozenset[str] = frozenset(
+    {
+        "latitude",
+        "longitude",
+        "latitude_deg",
+        "longitude_deg",
+        "unique_id",
+        "entity_id",
+        "schedule_entity_id",
+    }
 )
 
 CSV_EXPORT_COLUMNS: tuple[str, ...] = (
@@ -76,6 +99,8 @@ def sanitize_json_payload(obj: Any) -> Any:
         return {str(k): sanitize_json_payload(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [sanitize_json_payload(item) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [sanitize_json_payload(item) for item in sorted(obj, key=str)]
     return obj
 
 
@@ -261,3 +286,358 @@ def export_csv_and_report(
     os.replace(json_tmp, json_final)
 
     return str(csv_final), str(json_final)
+
+
+def _redact_sensitive_keys(
+    obj: Any,
+    to_redact: frozenset[str] = TELEMETRY_TO_REDACT,
+) -> Any:
+    """Recursively redacts sensitive keys without copying flat numeric lists."""
+    if isinstance(obj, Mapping):
+        return {
+            str(key): (
+                _TELEMETRY_REDACTED
+                if str(key) in to_redact
+                else _redact_sensitive_keys(val, to_redact)
+            )
+            for key, val in obj.items()
+        }
+    if isinstance(obj, list):
+        if not obj or all(
+            item is None or isinstance(item, (bool, int, float, str)) for item in obj
+        ):
+            return obj
+        return [_redact_sensitive_keys(item, to_redact) for item in obj]
+    return obj
+
+
+def _select_telemetry_row_indices(
+    columns: Mapping[str, Sequence[float | int]],
+    *,
+    days: int | None,
+    include_lts: bool,
+) -> tuple[list[int], int, int]:
+    """Returns `(selected_indices, lts_count, raw_count)` after snapshot filters."""
+    ts_seq = columns.get("ts_utc", ())
+    n_rows = len(ts_seq)
+    if n_rows == 0:
+        return [], 0, 0
+
+    is_lts_all, _ = preprocessing.detect_lts_and_missing_prim_rows(columns)
+    cutoff_ts: int | None = None
+    if days is not None:
+        cutoff_ts = int(ts_seq[-1]) - int(days) * 86_400
+
+    selected: list[int] = []
+    lts_count = 0
+    raw_count = 0
+    for idx in range(n_rows):
+        if cutoff_ts is not None and int(ts_seq[idx]) <= cutoff_ts:
+            continue
+        row_is_lts = bool(is_lts_all[idx])
+        if not include_lts and row_is_lts:
+            continue
+        selected.append(idx)
+        if row_is_lts:
+            lts_count += 1
+        else:
+            raw_count += 1
+    return selected, lts_count, raw_count
+
+
+def _encode_ringbuffer_binary_gzip_b64(
+    columns: Mapping[str, Sequence[float | int]],
+    selected_indices: Sequence[int],
+    *,
+    total_ringbuffer_rows: int,
+    lts_row_count: int,
+    raw_row_count: int,
+) -> dict[str, Any]:
+    """Packs selected 60-column RingBuffer rows as little-endian u32/f32 gzip+b64."""
+    ts_seq = columns.get("ts_utc", ())
+    n_source = len(ts_seq)
+    row_count = len(selected_indices)
+    take_all = row_count == n_source
+
+    parts: list[bytes] = []
+    for col in const.RINGBUFFER_INT_COLS:
+        seq = columns.get(col, ())
+        arr_i = array(
+            "I",
+            (int(v) & 0xFFFFFFFF for v in seq)
+            if take_all
+            else (int(seq[i]) & 0xFFFFFFFF for i in selected_indices),
+        )
+        if sys.byteorder != "little":
+            arr_i.byteswap()
+        parts.append(arr_i.tobytes())
+
+    for col in const.RINGBUFFER_FLOAT_COLS:
+        seq = columns.get(col, ())
+        arr_f = array(
+            "f",
+            (float(v) for v in seq)
+            if take_all
+            else (float(seq[i]) for i in selected_indices),
+        )
+        if sys.byteorder != "little":
+            arr_f.byteswap()
+        parts.append(arr_f.tobytes())
+
+    raw_bytes = b"".join(parts)
+    compressed = gzip.compress(raw_bytes, compresslevel=TELEMETRY_SNAPSHOT_GZIP_LEVEL)
+    crc32_val = zlib.crc32(compressed) & 0xFFFFFFFF
+    oldest_ts_utc = int(ts_seq[selected_indices[0]]) if row_count > 0 else 0
+    latest_ts_utc = int(ts_seq[selected_indices[-1]]) if row_count > 0 else 0
+
+    return {
+        "encoding": TELEMETRY_RINGBUFFER_ENCODING,
+        "int_columns": list(const.RINGBUFFER_INT_COLS),
+        "float_columns": list(const.RINGBUFFER_FLOAT_COLS),
+        "row_count": row_count,
+        "total_ringbuffer_rows": int(total_ringbuffer_rows),
+        "lts_row_count": int(lts_row_count),
+        "raw_row_count": int(raw_row_count),
+        "oldest_ts_utc": oldest_ts_utc,
+        "latest_ts_utc": latest_ts_utc,
+        "raw_nbytes": len(raw_bytes),
+        "compressed_nbytes": len(compressed),
+        "crc32": crc32_val,
+        "data_gzip_b64": base64.b64encode(compressed).decode("ascii"),
+    }
+
+
+def _encode_episode_bank_gzip_b64(episode_bank: Any) -> dict[str, Any]:
+    """Sanitizes, redacts, and gzip+base64-encodes a `SeasonalEpisodeBank` dict."""
+    cleaned = _redact_sensitive_keys(sanitize_json_payload(episode_bank))
+    raw_bytes = json.dumps(cleaned, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    compressed = gzip.compress(raw_bytes, compresslevel=TELEMETRY_SNAPSHOT_GZIP_LEVEL)
+    crc32_val = zlib.crc32(compressed) & 0xFFFFFFFF
+    return {
+        "encoding": TELEMETRY_EPISODE_BANK_ENCODING,
+        "raw_nbytes": len(raw_bytes),
+        "compressed_nbytes": len(compressed),
+        "crc32": crc32_val,
+        "data_gzip_b64": base64.b64encode(compressed).decode("ascii"),
+    }
+
+
+def encode_telemetry_snapshot(
+    *,
+    columns: Mapping[str, Sequence[float | int]],
+    total_ringbuffer_rows: int,
+    flow_rates_l_min: Mapping[str, float],
+    engine_state: Mapping[str, Any],
+    episode_bank: Any,
+    captured_at_utc: int,
+    days: int | None = None,
+    include_lts: bool = True,
+    include_episode_bank: bool = True,
+) -> dict[str, Any]:
+    """Builds a PII-free, compressed RingBuffer + engine telemetry snapshot.
+
+    Args:
+        columns: Chronological RingBuffer column dictionary.
+        total_ringbuffer_rows: Total valid rows stored in the RingBuffer.
+        flow_rates_l_min: Active manifold rotameter flow rates [L/min].
+        engine_state: `DigitalTwinEngine.to_state_dict()` without `episode_bank`.
+        episode_bank: Optional serialized `SeasonalEpisodeBank` dict.
+        captured_at_utc: Snapshot capture timestamp as UTC epoch [s].
+        days: Optional trailing day window (`1..RINGBUFFER_DAYS`).
+        include_lts: Whether to retain LTS backfill rows.
+        include_episode_bank: Whether to include compressed `episode_bank`.
+
+    Returns:
+        Strict JSON-serializable snapshot dictionary suitable for HA action
+        responses.
+    """
+    selected, lts_count, raw_count = _select_telemetry_row_indices(
+        columns, days=days, include_lts=include_lts
+    )
+    ringbuffer_payload = _encode_ringbuffer_binary_gzip_b64(
+        columns,
+        selected,
+        total_ringbuffer_rows=total_ringbuffer_rows,
+        lts_row_count=lts_count,
+        raw_row_count=raw_count,
+    )
+    clean_flows = {
+        str(group): float(rate)
+        for group, rate in flow_rates_l_min.items()
+        if not isinstance(rate, bool) and math.isfinite(float(rate))
+    }
+    clean_engine_state = _redact_sensitive_keys(sanitize_json_payload(engine_state))
+    episode_bank_payload = (
+        _encode_episode_bank_gzip_b64(episode_bank)
+        if include_episode_bank and episode_bank is not None
+        else None
+    )
+    return {
+        "schema_version": TELEMETRY_SNAPSHOT_SCHEMA_VERSION,
+        "integration_version": const.VERSION,
+        "captured_at_utc": int(captured_at_utc),
+        "filters": {
+            "days": days,
+            "include_lts": bool(include_lts),
+            "include_episode_bank": bool(include_episode_bank),
+        },
+        "ringbuffer": ringbuffer_payload,
+        "flow_rates_l_min": clean_flows,
+        "engine_state": clean_engine_state,
+        "episode_bank": episode_bank_payload,
+    }
+
+
+def _decode_gzip_b64_blob(
+    section: Mapping[str, Any],
+    *,
+    expected_encoding: str,
+    label: str,
+) -> tuple[bytes, int]:
+    """Validates and decompresses a gzip+base64 payload section."""
+    if section.get("encoding") != expected_encoding:
+        raise ValueError(
+            f"Unsupported {label} encoding: {section.get('encoding')!r} "
+            f"(expected {expected_encoding!r})"
+        )
+    b64_str = section.get("data_gzip_b64")
+    if not isinstance(b64_str, str):
+        raise ValueError(f"{label}.data_gzip_b64 must be an ASCII string")
+    try:
+        compressed = base64.b64decode(b64_str.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as err:
+        raise ValueError(f"Invalid base64 in {label}.data_gzip_b64") from err
+
+    expected_crc = int(section["crc32"]) & 0xFFFFFFFF
+    actual_crc = zlib.crc32(compressed) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise ValueError(
+            f"CRC32 mismatch on {label}: "
+            f"expected {expected_crc:#010x}, got {actual_crc:#010x}"
+        )
+    try:
+        raw_bytes = gzip.decompress(compressed)
+    except (OSError, EOFError, zlib.error) as err:
+        raise ValueError(f"Corrupt gzip stream in {label}") from err
+
+    expected_raw_nbytes = int(section["raw_nbytes"])
+    if len(raw_bytes) != expected_raw_nbytes:
+        raise ValueError(
+            f"Decompressed byte length mismatch on {label}: "
+            f"expected {expected_raw_nbytes}, got {len(raw_bytes)}"
+        )
+    return raw_bytes, len(compressed)
+
+
+def decode_telemetry_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Decodes a `betonbatterij.get_telemetry_snapshot` response to Python data.
+
+    Restores bit-exact 60-column `RingBuffer` lists (`uint32` + IEEE-754
+    `float32`, preserving `NaN`) and optional `SeasonalEpisodeBank` dict ready
+    to pass directly into `DigitalTwinEngine.load_state_dict(...)` and
+    `DigitalTwinEngine.run_calibration(...)`.
+
+    Args:
+        snapshot: Response mapping returned by
+            `betonbatterij.get_telemetry_snapshot`.
+
+    Returns:
+        Decoded dictionary containing `columns`, `flow_rates_l_min`,
+        `engine_state`, `episode_bank`, `ringbuffer_meta`, and metadata.
+
+    Raises:
+        ValueError: If schema version, encoding, CRC32, or byte sizes fail.
+    """
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("Telemetry snapshot payload must be a mapping")
+    if snapshot.get("schema_version") != TELEMETRY_SNAPSHOT_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported telemetry snapshot schema_version: "
+            f"{snapshot.get('schema_version')!r}"
+        )
+
+    rb_section = snapshot.get("ringbuffer")
+    if not isinstance(rb_section, Mapping):
+        raise ValueError("Missing 'ringbuffer' section in telemetry snapshot")
+
+    raw_bytes, compressed_nbytes = _decode_gzip_b64_blob(
+        rb_section,
+        expected_encoding=TELEMETRY_RINGBUFFER_ENCODING,
+        label="ringbuffer",
+    )
+    int_cols = [str(c) for c in rb_section["int_columns"]]
+    float_cols = [str(c) for c in rb_section["float_columns"]]
+    row_count = int(rb_section["row_count"])
+    if row_count < 0:
+        raise ValueError(f"Invalid negative row_count: {row_count}")
+
+    bytes_per_col = row_count * 4
+    expected_total = (len(int_cols) + len(float_cols)) * bytes_per_col
+    if len(raw_bytes) != expected_total:
+        raise ValueError(
+            f"Ringbuffer byte size mismatch: expected {expected_total}, "
+            f"got {len(raw_bytes)}"
+        )
+
+    columns: dict[str, list[float | int]] = {}
+    offset = 0
+    for col in int_cols:
+        arr_i = array("I")
+        arr_i.frombytes(raw_bytes[offset : offset + bytes_per_col])
+        if sys.byteorder != "little":
+            arr_i.byteswap()
+        out_i: list[float | int] = list(arr_i)
+        columns[col] = out_i
+        offset += bytes_per_col
+
+    for col in float_cols:
+        arr_f = array("f")
+        arr_f.frombytes(raw_bytes[offset : offset + bytes_per_col])
+        if sys.byteorder != "little":
+            arr_f.byteswap()
+        out_f: list[float | int] = list(arr_f)
+        columns[col] = out_f
+        offset += bytes_per_col
+
+    ep_section = snapshot.get("episode_bank")
+    decoded_episode_bank: dict[str, Any] | None = None
+    if ep_section is not None:
+        if not isinstance(ep_section, Mapping):
+            raise ValueError("Invalid 'episode_bank' section in telemetry snapshot")
+        ep_raw, _ = _decode_gzip_b64_blob(
+            ep_section,
+            expected_encoding=TELEMETRY_EPISODE_BANK_ENCODING,
+            label="episode_bank",
+        )
+        try:
+            decoded_ep = json.loads(ep_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise ValueError("Corrupt JSON in episode_bank payload") from err
+        if not isinstance(decoded_ep, dict):
+            raise ValueError("Decoded episode_bank payload must be a JSON object")
+        decoded_episode_bank = decoded_ep
+
+    return {
+        "schema_version": TELEMETRY_SNAPSHOT_SCHEMA_VERSION,
+        "integration_version": str(snapshot.get("integration_version", "")),
+        "captured_at_utc": int(snapshot.get("captured_at_utc", 0)),
+        "filters": dict(snapshot.get("filters") or {}),
+        "ringbuffer_meta": {
+            "row_count": row_count,
+            "total_ringbuffer_rows": int(
+                rb_section.get("total_ringbuffer_rows", row_count)
+            ),
+            "lts_row_count": int(rb_section.get("lts_row_count", 0)),
+            "raw_row_count": int(rb_section.get("raw_row_count", 0)),
+            "oldest_ts_utc": int(rb_section.get("oldest_ts_utc", 0)),
+            "latest_ts_utc": int(rb_section.get("latest_ts_utc", 0)),
+            "raw_nbytes": len(raw_bytes),
+            "compressed_nbytes": compressed_nbytes,
+        },
+        "columns": columns,
+        "flow_rates_l_min": dict(snapshot.get("flow_rates_l_min") or {}),
+        "engine_state": dict(snapshot.get("engine_state") or {}),
+        "episode_bank": decoded_episode_bank,
+    }

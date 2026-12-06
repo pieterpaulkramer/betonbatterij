@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..domain import contracts, time_utils
+from ..domain import contracts, priors, solar_weather, time_utils
 from ..domain import layer2_contracts as l2
 from ..house_config import HouseEntityConfig, RoomSensorConfig
 from ._ha_compat import HomeAssistant
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from .watchdog import WatchdogCheckResult
 
 _INVALID_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
-_DHW_SENSOR_FRESH_MAX_AGE_S: int = 600  # 10 min max age for DHW safety sensors
+_DHW_SENSOR_FRESH_MAX_AGE_S: int = 600  # 10 min max age for DHW tank temp sensors
 DHW_SENSOR_FRESH_MAX_AGE_S: int = _DHW_SENSOR_FRESH_MAX_AGE_S
 
 
@@ -80,7 +80,7 @@ def state_timestamp_utc(state_obj: Any) -> int | None:
             return math.floor(dt_utc.timestamp())
         parsed_value = time_utils.parse_finite_float(timestamp_value)
         if parsed_value is None:
-            return None
+            continue
         return math.floor(parsed_value)
     return None
 
@@ -159,13 +159,16 @@ def is_sensor_fresh(
     now_utc: int,
     max_age_s: int = _DHW_SENSOR_FRESH_MAX_AGE_S,
 ) -> bool:
-    """Return True if `entity_id` holds a finite reading within `max_age_s`."""
+    """Return True if `entity_id` holds a finite reading dated within `max_age_s`.
+
+    Fail-closed: returns `False` when no valid state timestamp is present.
+    """
     ha_state = get_state(hass, entity_id)
     if parse_state_float(ha_state) is None:
         return False
     ts_utc = state_timestamp_utc(ha_state)
     if ts_utc is None:
-        return True
+        return False
     return (int(now_utc) - ts_utc) <= max_age_s
 
 
@@ -224,23 +227,34 @@ def _read_t_out_live_c(
     hass: HomeAssistant,
     entities: HouseEntityConfig,
     last_raw_row: Mapping[str, float | int] | None,
+    *,
+    now_utc: int,
+    lat_deg: float = priors.LATITUDE_DEG,
+    lon_deg: float = priors.LONGITUDE_DEG,
 ) -> float | None:
-    live_candidates = (
-        read_float_state(hass, entities.outdoor_temp_dak),
-        read_attr_float(hass, entities.weather_entity, "temperature"),
-        read_float_state(hass, entities.wp_outside_temp),
+    t_dak_c = read_float_state(hass, entities.outdoor_temp_dak)
+    t_weather_c = read_attr_float(hass, entities.weather_entity, "temperature")
+    t_hm_c = read_float_state(hass, entities.wp_outside_temp)
+    ts_utc = now_utc
+    if t_dak_c is None and t_weather_c is None and t_hm_c is None:
+        if last_raw_row is None:
+            return None
+        t_dak_c = time_utils.parse_finite_float(last_raw_row.get("t_out_dak_c"))
+        t_weather_c = time_utils.parse_finite_float(last_raw_row.get("t_out_weather_c"))
+        t_hm_c = time_utils.parse_finite_float(last_raw_row.get("t_out_hm_c"))
+        if t_dak_c is None and t_weather_c is None and t_hm_c is None:
+            return None
+        row_ts = time_utils.parse_finite_float(last_raw_row.get("ts_utc"))
+        if row_ts is not None and row_ts > 0.0:
+            ts_utc = int(row_ts)
+    return solar_weather.select_outdoor_temp(
+        ts_utc=ts_utc,
+        t_dak_c=t_dak_c,
+        t_weather_c=t_weather_c,
+        t_hm_ema_c=t_hm_c,
+        lat_deg=lat_deg,
+        lon_deg=lon_deg,
     )
-    for candidate_temp_c in live_candidates:
-        if candidate_temp_c is not None:
-            return candidate_temp_c
-    if last_raw_row is not None:
-        for column_name in ("t_out_dak_c", "t_out_weather_c", "t_out_hm_c"):
-            candidate_temp_c = time_utils.parse_finite_float(
-                last_raw_row.get(column_name)
-            )
-            if candidate_temp_c is not None:
-                return candidate_temp_c
-    return None
 
 
 def _active_off_zones(
@@ -444,11 +458,27 @@ def read_live_bundle(
         + (desk_power_w if desk_power_w is not None else 0.0),
     )
 
+    lat_deg = (
+        time_utils.parse_finite_float(getattr(twin_snapshot, "latitude_deg", None))
+        or priors.LATITUDE_DEG
+    )
+    lon_deg = (
+        time_utils.parse_finite_float(getattr(twin_snapshot, "longitude_deg", None))
+        or priors.LONGITUDE_DEG
+    )
+
     return LiveTelemetryBundle(
         telemetry=telemetry,
         live_zones=live_zones,
         dhw_live=dhw_live,
-        t_out_live_c=_read_t_out_live_c(hass, entities, last_raw_row),
+        t_out_live_c=_read_t_out_live_c(
+            hass,
+            entities,
+            last_raw_row,
+            now_utc=now_utc_int,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+        ),
         wp_ops_counter=wp_ops_counter,
         wp_power_raw_w=read_power_w(hass, entities.wp_power_consumption),
         ac_power_w=read_power_w(hass, entities.ac_kantoor_power_w),

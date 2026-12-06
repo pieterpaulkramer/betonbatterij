@@ -190,6 +190,9 @@ def predict_live_expected_cop_from_row(
     raw_row: Mapping[str, Any],
     cop_diagnostics: Mapping[str, Any] | None = None,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    *,
+    lat_deg: float = priors.LATITUDE_DEG,
+    lon_deg: float = priors.LONGITUDE_DEG,
 ) -> float:
     """Computes authoritative live expected CV-COP from a raw telemetry row.
 
@@ -208,18 +211,39 @@ def predict_live_expected_cop_from_row(
         cop_diagnostics: Optional diagnostic mapping (retained for signature
             uniformity; `predict_cop_cv` is always authoritative).
         buffer_offsets: Active 1-Wire buffer tank sensor offsets.
+        lat_deg: Observer latitude in degrees North for solar sun-guard.
+        lon_deg: Observer longitude in degrees East for solar sun-guard.
 
     Returns:
         Expected live space-heating COP (`>= 1.0`).
     """
     del cop_diagnostics  # `predict_cop_cv` is the single authoritative formula.
 
-    t_out = 7.0
-    for col in ("t_out_dak_c", "t_out_weather_c", "t_out_hm_c"):
-        cand = raw_row.get(col)
-        if _is_finite(cand):
-            t_out = float(cand)
-            break
+    t_dak = float(v) if _is_finite(v := raw_row.get("t_out_dak_c")) else None
+    t_wea = float(v) if _is_finite(v := raw_row.get("t_out_weather_c")) else None
+    t_hm = float(v) if _is_finite(v := raw_row.get("t_out_hm_c")) else None
+    raw_ts = raw_row.get("ts_utc")
+    if (
+        (t_dak is not None or t_wea is not None or t_hm is not None)
+        and _is_finite(raw_ts)
+        and float(raw_ts) > 0.0
+    ):
+        t_out = solar_weather.select_outdoor_temp(
+            ts_utc=int(raw_ts),
+            t_dak_c=t_dak,
+            t_weather_c=t_wea,
+            t_hm_ema_c=t_hm,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+        )
+    elif t_dak is not None:
+        t_out = t_dak
+    elif t_wea is not None:
+        t_out = t_wea
+    elif t_hm is not None:
+        t_out = t_hm
+    else:
+        t_out = 7.0
 
     raw_flags = raw_row.get("flags", 0)
     flags_val = int(raw_flags) if _is_finite(raw_flags) else 0

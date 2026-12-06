@@ -15,6 +15,8 @@ Environment overrides (all optional):
     fetch check (e.g. when running completely offline).
   - `HA_REQUIRE_ENERGYZERO_E2E`: Set to `1` to fail (instead of skip) if the
     upstream EnergyZero API is unreachable during the live EnergyZero check.
+  - `HA_SKIP_HASSFEST`: Set to `1` to skip the Docker Hassfest validation check
+    (used in CI `e2e-docker-ha` because the dedicated `hassfest` job runs it).
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ class DockerHAEnv:
     skip_restart: bool
     skip_energyzero: bool
     require_energyzero: bool
+    skip_hassfest: bool
 
 
 def _env_flag(name: str) -> bool:
@@ -66,6 +69,7 @@ def ha_env() -> DockerHAEnv:
         skip_restart=_env_flag("HA_SKIP_RESTART"),
         skip_energyzero=_env_flag("HA_SKIP_ENERGYZERO_E2E"),
         require_energyzero=_env_flag("HA_REQUIRE_ENERGYZERO_E2E"),
+        skip_hassfest=_env_flag("HA_SKIP_HASSFEST"),
     )
 
 

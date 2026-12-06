@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.const import Platform
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.typing import ConfigType
 
     from .domain.engine import DigitalTwinEngine
     from .ha_bridge.coordinator import BetonBatterijCoordinator
@@ -39,6 +40,17 @@ if TYPE_CHECKING:
     type BetonBatterijConfigEntry = ConfigEntry[BetonBatterijCoordinator]
 else:
     type BetonBatterijConfigEntry = Any
+
+try:
+    from homeassistant.helpers import config_validation as _cv
+except ModuleNotFoundError as _err:
+    if _err.name != "homeassistant" and not str(_err.name or "").startswith(
+        "homeassistant."
+    ):
+        raise
+    _cv = None
+
+CONFIG_SCHEMA = _cv.config_entry_only_config_schema(DOMAIN) if _cv is not None else None
 
 try:
     from homeassistant.core import callback
@@ -63,6 +75,7 @@ __all__ = [
     "BetonBatterijConfigEntry",
     "async_get_engine",
     "async_register_hub_device",
+    "async_setup",
     "async_setup_entry",
     "async_unload_entry",
     "build_dhw_device_info",
@@ -71,6 +84,15 @@ __all__ = [
     "canonical_zone_key",
     "resolve_hub_device_id",
 ]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up BetonBatterij integration-level service actions."""
+    del config
+    from .services import async_setup_services
+
+    async_setup_services(hass)
+    return True
 
 
 @callback

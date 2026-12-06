@@ -11,8 +11,9 @@ markers = [
     "concurrency: Deterministic asyncio.Event concurrency and lock-interleaving tests",
     "e2e: End-to-end smoke tests against a running Docker Home Assistant instance (~15s)",
     "e2e_full: Full E2E tests waiting for a real 5-minute UTC tick and Docker restart (up to ~5m)",
+    "hassfest: Official Home Assistant Hassfest validation in Docker (fails on errors and warnings)",
 ]
-addopts = "-m 'not e2e and not e2e_full'"
+addopts = "-m 'not e2e and not e2e_full and not hassfest'"
 
 [tool.ruff]
 target-version = "py312"

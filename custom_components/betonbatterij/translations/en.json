@@ -326,5 +326,30 @@
       "title": "EPEX or weather forecast unavailable for 24 hours",
       "description": "BetonBatterij has been running on fallback forecast data for more than 24 hours because valid EPEX prices or weather forecasts could not be refreshed. Check your EnergyZero and weather integrations."
     }
+  },
+  "services": {
+    "get_telemetry_snapshot": {
+      "name": "Get telemetry snapshot",
+      "description": "Return a PII-free, compressed snapshot of the 5-minute RingBuffer telemetry, active engine parameters, flow rates, and optional SeasonalEpisodeBank for offline analysis.",
+      "fields": {
+        "days": {
+          "name": "Days",
+          "description": "Optional number of most recent days to include (1–90). Omit to export the full RingBuffer."
+        },
+        "include_lts": {
+          "name": "Include LTS backfill rows",
+          "description": "Include historical hourly Long-Term Statistics backfill rows in the RingBuffer payload."
+        },
+        "include_episode_bank": {
+          "name": "Include episode bank",
+          "description": "Include the gzip-compressed 365-day SeasonalEpisodeBank payload alongside engine state."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "entry_not_loaded": {
+      "message": "BetonBatterij integration is not currently loaded."
+    }
   }
 }
