@@ -13,12 +13,16 @@ import math
 import statistics
 from collections.abc import Sequence
 
-from custom_components.betonbatterij.domain import contracts, layer2_contracts
+from custom_components.betonbatterij.domain import (
+    contracts,
+    layer2_contracts,
+    primitives,
+)
 
 DT_PLAN_H: float = float(layer2_contracts.DT_PLAN_S) / 3600.0
 P_CAP_NEG_EUR_KWH: float = 0.15
 COP_REF_CV: float = 4.0
-COP_REF_DHW: float = 2.0
+COP_REF_DHW: float = primitives.DHW_COP_REF
 EPS_COP_CT_KWH_EL: float = 1.5
 P_AUX_EC_PUMP_W: float = 15.0
 W_WARM_RATIO: float = 0.20
@@ -26,7 +30,7 @@ WARM_FREE_MARGIN_C: float = 0.3
 MAX_AIR_OVERSHOOT_C: float = 1.5
 T_AIR_ABS_MAX_C: float = 25.5
 BASELINE_RELAX_TOL_C: float = 0.02
-FLAT_REF_PRICE_EUR_KWH: float = 0.10
+FLAT_REF_PRICE_EUR_KWH: float = primitives.FLAT_REF_PRICE_EUR_KWH
 LAMBDA_TERM_ETA_OPS: float = 0.85
 LAMBDA_TERM_MAX_CT_KWH: float = 12.0
 LAMBDA_TERM_REF_T_SUP_C: float = 28.0

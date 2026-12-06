@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.components.sensor import (
@@ -32,24 +32,18 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from . import (
-    BetonBatterijConfigEntry,
-    const,
-)
-from . import (
-    device_info as device_info_builder,
-)
+from . import BetonBatterijConfigEntry, const
 from .domain import (
     contracts,
     layer2_contracts,
+    primitives,
     priors,
     time_utils,
 )
+from .entity import BetonBatterijEntity, epoch_to_utc_datetime
 from .ha_bridge import row_utils, status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -62,7 +56,7 @@ HEARTBEAT_THROTTLE_S: float = 300.0
 
 def _round_finite(value: Any, ndigits: int = 2) -> float | None:
     """Round finite numeric values, returning `None` for missing/non-finite."""
-    if not time_utils.is_finite_float(value):
+    if not primitives.is_finite_float(value):
         return None
     return round(float(value), ndigits)
 
@@ -72,23 +66,6 @@ def _round_to_precision(value: float, precision: int) -> int | float:
     if precision <= 0:
         return round(value)
     return round(value, precision)
-
-
-def _epoch_to_utc_datetime(ts_utc: int | None) -> datetime | None:
-    """Convert UTC epoch seconds to a timezone-aware UTC `datetime`."""
-    if ts_utc is None or isinstance(ts_utc, bool):
-        return None
-    return datetime.fromtimestamp(int(ts_utc), tz=UTC)
-
-
-def _get_coordinator_snapshot(
-    coordinator: BetonBatterijCoordinator,
-) -> CoordinatorSnapshot | None:
-    """Return the typed `CoordinatorSnapshot` if currently populated."""
-    data = getattr(coordinator, "data", None)
-    if isinstance(data, CoordinatorSnapshot):
-        return data
-    return None
 
 
 def _forecast_quality(snapshot: CoordinatorSnapshot) -> str | None:
@@ -106,23 +83,20 @@ def _serialize_plan_slots(
         return []
     serialized_slots: list[dict[str, Any]] = []
     for slot in day_plan.slots:
-        if time_utils.is_finite_float(slot.p_kaal_eur_kwh):
-            epex_ct_kwh = _round_finite(float(slot.p_kaal_eur_kwh) * 100.0, 2)
-        else:
-            epex_ct_kwh = None
-        if slot.t_sup_c is not None:
-            supply_temp_c: int | None = int(slot.t_sup_c)
-        else:
-            supply_temp_c = None
+        epex_ct_kwh = (
+            _round_finite(slot.p_kaal_eur_kwh * 100.0, 2)
+            if primitives.is_finite_float(slot.p_kaal_eur_kwh)
+            else None
+        )
         serialized_slots.append(
             {
-                "ts_ms": int(slot.ts_utc) * 1000,
+                "ts_ms": slot.ts_utc * 1000,
                 "epex_ct": epex_ct_kwh,
                 "eff_heat_ct": _round_finite(slot.eff_heat_ct_kwh, 2),
-                "cv_active": int(bool(slot.wp_active and not slot.dhw_reserved)),
-                "t_sup_c": supply_temp_c,
-                "dhw_active": int(bool(slot.dhw_reserved)),
-                "legionella_active": int(bool(slot.legionella_planned)),
+                "cv_active": int(slot.wp_active and not slot.dhw_reserved),
+                "t_sup_c": slot.t_sup_c,
+                "dhw_active": int(slot.dhw_reserved),
+                "legionella_active": int(slot.legionella_planned),
             }
         )
     return serialized_slots
@@ -133,10 +107,8 @@ def _serialize_plan_slots(
 # ---------------------------------------------------------------------------
 
 
-class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity):
+class SmartThrottledSensor(BetonBatterijEntity, SensorEntity):
     """Base sensor with deadband and heartbeat Recorder throttling."""
-
-    _attr_has_entity_name = True
 
     def __init__(
         self,
@@ -152,39 +124,34 @@ class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], Sensor
         zero_clamp_threshold: float = 0.0,
         zero_transition_immediate: bool = False,
         unique_id: str | None = None,
-        device_info: DeviceInfo | None = None,
+        device_scope: Literal["hub", "dhw", "zone"] = "hub",
+        zone_key: str | None = None,
         unavailable_on_none: bool = True,
     ) -> None:
         """Initialize the smart-throttled sensor."""
-        super().__init__(coordinator)
-        self.entity_id = f"sensor.{object_id}"
-        if unique_id is not None:
-            self._attr_unique_id = unique_id
-        else:
-            self._attr_unique_id = f"{const.DOMAIN}_{object_id}"
-        self._attr_translation_key = translation_key
-        if device_info is not None:
-            self._attr_device_info = device_info
-        else:
-            self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"sensor.{object_id}",
+            unique_id=(
+                unique_id if unique_id is not None else f"{const.DOMAIN}_{object_id}"
+            ),
+            translation_key=translation_key,
+            device_scope=device_scope,
+            zone_key=zone_key,
+        )
         self._attr_suggested_display_precision = precision
-        self.deadband = float(deadband)
-        self.max_interval_s = float(max_interval_s)
-        if idle_zero_max_interval_s is not None:
-            self.idle_zero_max_interval_s: float | None = float(
-                idle_zero_max_interval_s
-            )
-        else:
-            self.idle_zero_max_interval_s = None
-        self.zero_clamp_threshold = float(zero_clamp_threshold)
-        self.zero_transition_immediate = bool(zero_transition_immediate)
-        self.precision = int(precision)
-        self._unavailable_on_none = bool(unavailable_on_none)
+        self.deadband = deadband
+        self.max_interval_s = max_interval_s
+        self.idle_zero_max_interval_s = idle_zero_max_interval_s
+        self.zero_clamp_threshold = zero_clamp_threshold
+        self.zero_transition_immediate = zero_transition_immediate
+        self.precision = precision
+        self._unavailable_on_none = unavailable_on_none
         self._has_published = False
         self._is_value_available = True
         self._last_published_raw: float | None = None
         self._last_publish_mono = 0.0
-        self.write_count = 0
 
     @property
     def available(self) -> bool:
@@ -193,7 +160,7 @@ class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], Sensor
 
     def preprocess_value(self, raw_value: float | None) -> float | None:
         """Normalize non-finite values to `None` and apply zero-clamping."""
-        if raw_value is None or not time_utils.is_finite_float(raw_value):
+        if raw_value is None or not primitives.is_finite_float(raw_value):
             return None
         numeric_value = float(raw_value)
         if (
@@ -243,8 +210,7 @@ class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], Sensor
 
         self._has_published = True
         self._last_published_raw = candidate_value
-        self._last_publish_mono = float(t_mono)
-        self.write_count += 1
+        self._last_publish_mono = t_mono
         if candidate_value is None:
             self._is_value_available = not self._unavailable_on_none
             self._attr_native_value = None
@@ -297,10 +263,7 @@ class ZoneMetricSpec:
     zero_clamp_threshold: float = 0.0
     zero_transition_immediate: bool = False
     unavailable_on_none: bool = True
-    attr_builder: (
-        Callable[[contracts.ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
-        | None
-    ) = None
+    attr_builder: Callable[[contracts.ZoneSnapshot], dict[str, Any]] | None = None
 
 
 class ZoneMetricThrottledSensor(SmartThrottledSensor):
@@ -332,15 +295,9 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         zero_clamp_threshold: float = 0.0,
         zero_transition_immediate: bool = False,
         unavailable_on_none: bool = True,
-        attr_builder: (
-            Callable[[contracts.ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
-            | None
-        ) = None,
+        attr_builder: Callable[[contracts.ZoneSnapshot], dict[str, Any]] | None = None,
     ) -> None:
         """Initialize the Layer 1 zone telemetry sensor with frozen `unique_id`."""
-        hub_device_id = device_info_builder.resolve_coordinator_hub_device_id(
-            coordinator, entry_id
-        )
         super().__init__(
             coordinator,
             entry_id,
@@ -354,9 +311,8 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
             zero_transition_immediate=zero_transition_immediate,
             unavailable_on_none=unavailable_on_none,
             unique_id=f"{const.DOMAIN}_{object_id}",
-            device_info=device_info_builder.build_zone_device_info(
-                entry_id, zone, via_device_id=hub_device_id
-            ),
+            device_scope="zone",
+            zone_key=zone,
         )
         self._zone = zone
         self._extractor = extractor
@@ -392,7 +348,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         )
 
     def _get_snapshot(self) -> contracts.ZoneSnapshot | None:
-        coordinator_snapshot = _get_coordinator_snapshot(self.coordinator)
+        coordinator_snapshot = self.snapshot
         if coordinator_snapshot is not None:
             if self._zone == "wk":
                 return coordinator_snapshot.wk
@@ -411,15 +367,12 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         zone_snapshot = self._get_snapshot()
         if zone_snapshot is None:
             return None
-        return self._attr_builder(zone_snapshot, self.coordinator)
+        return self._attr_builder(zone_snapshot)
 
 
-class BetonBatterijZoneFitSensor(
-    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
-):
+class BetonBatterijZoneFitSensor(BetonBatterijEntity, SensorEntity):
     """Diagnostic 14-day 6h-hindcast RMSE sensor (`4x/day` + on button)."""
 
-    _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -451,17 +404,15 @@ class BetonBatterijZoneFitSensor(
         translation_key: str,
     ) -> None:
         """Initialize the diagnostic zone hindcast-fit sensor."""
-        super().__init__(coordinator)
         self._zone = zone
-        self.entity_id = f"sensor.{object_id}"
-        self._attr_unique_id = f"{const.DOMAIN}_{object_id}"
-        self._attr_translation_key = translation_key
-        self._attr_device_info = device_info_builder.build_zone_device_info(
+        super().__init__(
+            coordinator,
             entry_id,
-            zone,
-            via_device_id=device_info_builder.resolve_coordinator_hub_device_id(
-                coordinator, entry_id
-            ),
+            entity_id=f"sensor.{object_id}",
+            unique_id=f"{const.DOMAIN}_{object_id}",
+            translation_key=translation_key,
+            device_scope="zone",
+            zone_key=zone,
         )
         self._last_fit_gen: int | None = None
 
@@ -475,11 +426,12 @@ class BetonBatterijZoneFitSensor(
         self._refresh_from_engine(force=False, write_state=True)
 
     def _refresh_from_engine(self, *, force: bool, write_state: bool = True) -> None:
-        coordinator_snapshot = _get_coordinator_snapshot(self.coordinator)
-        if coordinator_snapshot is not None:
-            fit_generation = coordinator_snapshot.fit_sensor_generation
-        else:
-            fit_generation = self.coordinator.fit_sensor_generation
+        coordinator_snapshot = self.snapshot
+        fit_generation = (
+            coordinator_snapshot.fit_sensor_generation
+            if coordinator_snapshot is not None
+            else self.coordinator.fit_sensor_generation
+        )
         if (
             not force
             and self._last_fit_gen is not None
@@ -504,23 +456,21 @@ class BetonBatterijZoneFitSensor(
             fit_summary.get("collinearity_warnings") or []
         )
         attributes["bound_warnings"] = list(fit_summary.get("bound_warnings") or [])
-        if coordinator_snapshot is not None:
-            attributes["ringbuffer_rows"] = coordinator_snapshot.ringbuffer_rows
-        else:
-            attributes["ringbuffer_rows"] = self.coordinator.ringbuffer.row_count
+        attributes["ringbuffer_rows"] = (
+            coordinator_snapshot.ringbuffer_rows
+            if coordinator_snapshot is not None
+            else self.coordinator.ringbuffer.row_count
+        )
 
-        self._attr_extra_state_attributes = time_utils.to_jsonable(attributes)
+        self._attr_extra_state_attributes = primitives.to_jsonable(attributes)
         self._attr_native_value = _round_finite(rmse, 2)
         if write_state:
             self.async_write_ha_state()
 
 
-class BetonBatterijCopFitSensor(
-    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
-):
+class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
     """Diagnostic Panasonic 9 kW T-CAP COP curve sensor on the Hub device."""
 
-    _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = "COP"
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -539,12 +489,14 @@ class BetonBatterijCopFitSensor(
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
         """Initialize the diagnostic heat-pump COP fit sensor."""
-        super().__init__(coordinator)
         object_id = "betonbatterij_fit_warmtepomp_cop"
-        self.entity_id = f"sensor.{object_id}"
-        self._attr_unique_id = f"{const.DOMAIN}_{object_id}"
-        self._attr_translation_key = "fit_warmtepomp_cop"
-        self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"sensor.{object_id}",
+            unique_id=f"{const.DOMAIN}_{object_id}",
+            translation_key="fit_warmtepomp_cop",
+        )
         self._last_fit_gen: int | None = None
         self._cached_cop_params: dict[str, Any] = {}
         self._cached_cop_diag: dict[str, Any] = {}
@@ -563,31 +515,24 @@ class BetonBatterijCopFitSensor(
 
     def _compute_live_expected_cop(self) -> float:
         """Delegate live space-heating COP prediction strictly to `domain/`."""
-        return float(
-            self.coordinator.engine.predict_live_expected_cop(
-                self.coordinator.last_raw_row
-            )
+        return self.coordinator.engine.predict_live_expected_cop(
+            self.coordinator.last_raw_row
         )
 
     def _refresh_from_engine(self, *, force: bool, write_state: bool = True) -> None:
-        coordinator_snapshot = _get_coordinator_snapshot(self.coordinator)
-        if coordinator_snapshot is not None:
-            fit_generation = coordinator_snapshot.fit_sensor_generation
-        else:
-            fit_generation = self.coordinator.fit_sensor_generation
+        coordinator_snapshot = self.snapshot
+        fit_generation = (
+            coordinator_snapshot.fit_sensor_generation
+            if coordinator_snapshot is not None
+            else self.coordinator.fit_sensor_generation
+        )
 
         gen_changed = self._last_fit_gen is None or fit_generation != self._last_fit_gen
         if force or gen_changed:
             engine = self.coordinator.engine
-            self._cached_cop_params = row_utils.to_plain_dict(
-                getattr(engine, "cop_params", priors.DAY1_COP_PARAMS)
-            )
-            self._cached_cop_diag = row_utils.to_plain_dict(
-                getattr(engine, "cop_diagnostics", None)
-            )
-            self._cached_buf_offsets = row_utils.to_plain_dict(
-                getattr(engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS)
-            )
+            self._cached_cop_params = row_utils.to_plain_dict(engine.cop_params)
+            self._cached_cop_diag = row_utils.to_plain_dict(engine.cop_diagnostics)
+            self._cached_buf_offsets = row_utils.to_plain_dict(engine.buffer_offsets)
             self._last_fit_gen = fit_generation
 
         live_cop = round(self._compute_live_expected_cop(), 2)
@@ -607,7 +552,7 @@ class BetonBatterijCopFitSensor(
         self._last_published_cop = live_cop
         self._last_write_mono = now_mono
         self._attr_native_value = live_cop
-        self._attr_extra_state_attributes = time_utils.to_jsonable(
+        self._attr_extra_state_attributes = primitives.to_jsonable(
             {
                 "eta_carnot_cv": _round_finite(
                     cached_params.get("eta_carnot_cv", default_params.eta_carnot_cv),
@@ -642,9 +587,8 @@ class BetonBatterijCopFitSensor(
 
 
 def _status_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> str:
-    del coordinator
     summary = snapshot.status_summary_nl or "Initialiseren..."
     return summary.strip()[:255]
 
@@ -655,10 +599,10 @@ def _status_attrs(
     step_plan = snapshot.step_plan
     if step_plan is not None:
         fsm_state = str(step_plan.fsm_state)
-        eeprom_writes_24h = int(step_plan.eeprom_writes_24h)
-        eeprom_budget_warning = bool(step_plan.eeprom_warning)
-        eeprom_budget_exhausted = bool(step_plan.eeprom_cap_hit)
-        heating_mode_mismatch = bool(step_plan.heating_mode_mismatch)
+        eeprom_writes_24h = step_plan.eeprom_writes_24h
+        eeprom_budget_warning = step_plan.eeprom_warning
+        eeprom_budget_exhausted = step_plan.eeprom_cap_hit
+        heating_mode_mismatch = step_plan.heating_mode_mismatch
         secondary_harvest_active = (
             step_plan.fsm_state is layer2_contracts.ExecutionState.BUFFER_HARVEST
         )
@@ -672,10 +616,11 @@ def _status_attrs(
         secondary_harvest_active = False
         reasons = []
 
-    if snapshot.control_intent is not None:
-        zone_intents = snapshot.control_intent.zone_intents
-    else:
-        zone_intents = {}
+    zone_intents = (
+        snapshot.control_intent.zone_intents
+        if snapshot.control_intent is not None
+        else {}
+    )
 
     zone_summary: dict[str, dict[str, Any]] = {}
     for zone_key in layer2_contracts.CANONICAL_ZONE_KEYS:
@@ -684,20 +629,20 @@ def _status_attrs(
 
         if zone_live is not None:
             t_air_c = _round_finite(zone_live.t_air_c, 2)
-            sensor_stale = bool(zone_live.sensor_stale)
+            sensor_stale = zone_live.sensor_stale
         else:
             t_air_c = None
             sensor_stale = False
 
         if zone_intent is not None:
             t_set_c = _round_finite(zone_intent.t_set_display_c, 1)
-            valve_open = bool(zone_intent.valve_open)
+            valve_open = zone_intent.valve_open
             valve_intent = str(zone_intent.kind)
             hvac_action = str(zone_intent.hvac_action)
             reason_code = str(zone_intent.reason)
         else:
             t_set_c = None
-            valve_open = bool(zone_live.valve_open) if zone_live is not None else False
+            valve_open = zone_live.valve_open if zone_live is not None else False
             valve_intent = str(layer2_contracts.ValveIntentKind.OFF)
             hvac_action = "idle"
             reason_code = ""
@@ -716,15 +661,15 @@ def _status_attrs(
         "fsm_details": {
             "fsm_state": fsm_state,
             "system_mode": str(snapshot.mode.effective_mode),
-            "active_control": bool(snapshot.active_control),
+            "active_control": snapshot.active_control,
             "eeprom_writes_24h": eeprom_writes_24h,
-            "eeprom_daily_cap": int(coordinator.planner_options.eeprom_daily_cap),
+            "eeprom_daily_cap": coordinator.planner_options.eeprom_daily_cap,
             "eeprom_budget_warning": eeprom_budget_warning,
             "eeprom_budget_exhausted": eeprom_budget_exhausted,
             "heating_mode_mismatch": heating_mode_mismatch,
-            "cooling_passthrough": bool(snapshot.mode.cooling_active),
+            "cooling_passthrough": snapshot.mode.cooling_active,
             "secondary_harvest_active": secondary_harvest_active,
-            "ac_override_active": bool(snapshot.mhi_override_active),
+            "ac_override_active": snapshot.mhi_override_active,
             "reasons": reasons,
         },
         "fsm_state": fsm_state,
@@ -735,9 +680,8 @@ def _status_attrs(
 
 
 def _dagplan_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> str:
-    del coordinator
     return status_formatting.format_day_plan_state(snapshot.day_plan, snapshot.mode)
 
 
@@ -748,21 +692,18 @@ def _dagplan_attrs(
     dhw_plan = snapshot.dhw_plan
     legionella_plan = snapshot.legionella_plan
 
-    if snapshot.control_intent is not None:
-        buffer_harvesting_allowed = bool(
-            snapshot.control_intent.buffer_harvesting_allowed
-        )
-    else:
-        buffer_harvesting_allowed = True
+    buffer_harvesting_allowed = (
+        snapshot.control_intent.buffer_harvesting_allowed
+        if snapshot.control_intent is not None
+        else True
+    )
 
     if dhw_plan is not None:
         dhw_block = dhw_plan.block
-        if dhw_block is not None:
-            dhw_start_utc: int | None = dhw_block.start_utc
-            dhw_end_utc: int | None = dhw_block.end_utc
-        else:
-            dhw_start_utc = None
-            dhw_end_utc = None
+        dhw_start_utc: int | None = (
+            dhw_block.start_utc if dhw_block is not None else None
+        )
+        dhw_end_utc: int | None = dhw_block.end_utc if dhw_block is not None else None
         dhw_plan_attrs: dict[str, Any] = {
             "action": dhw_plan.action,
             "planned_start_utc": dhw_start_utc,
@@ -770,7 +711,7 @@ def _dagplan_attrs(
             "target_temp_c": _round_finite(dhw_plan.target_temp_c, 1),
             "estimated_cop": _round_finite(dhw_plan.estimated_cop, 2),
             "estimated_cost_eur": _round_finite(dhw_plan.estimated_cost_eur, 3),
-            "max_interval_forced": bool(dhw_plan.max_interval_forced),
+            "max_interval_forced": dhw_plan.max_interval_forced,
             "buffer_harvesting_allowed": buffer_harvesting_allowed,
             "reason": str(dhw_plan.reason),
         }
@@ -779,12 +720,12 @@ def _dagplan_attrs(
 
     if legionella_plan is not None:
         legionella_block = legionella_plan.block
-        if legionella_block is not None:
-            legionella_start_utc: int | None = legionella_block.start_utc
-            legionella_end_utc: int | None = legionella_block.end_utc
-        else:
-            legionella_start_utc = None
-            legionella_end_utc = None
+        legionella_start_utc: int | None = (
+            legionella_block.start_utc if legionella_block is not None else None
+        )
+        legionella_end_utc: int | None = (
+            legionella_block.end_utc if legionella_block is not None else None
+        )
         legionella_plan_attrs: dict[str, Any] = {
             "action": legionella_plan.action,
             "planned_start_utc": legionella_start_utc,
@@ -809,7 +750,7 @@ def _dagplan_attrs(
     total_est_eur: float | None = None
 
     if day_plan is not None:
-        objective_payload = time_utils.to_jsonable(day_plan.objective)
+        objective_payload = primitives.to_jsonable(day_plan.objective)
         eff_heat_now_ct_kwh = _round_finite(day_plan.eff_heat_now_ct_kwh, 2)
         best_block_eff_heat_ct_kwh = _round_finite(
             day_plan.best_block_eff_heat_ct_kwh, 2
@@ -821,9 +762,9 @@ def _dagplan_attrs(
             )
             best_block_start_local = f"{local_start_dt:%H:%M}"
         if day_plan.slots:
-            horizon_start_utc = int(day_plan.slots[0].ts_utc)
-            horizon_end_utc = int(day_plan.slots[-1].ts_utc) + const.DT_PLAN_S
-        param_epoch = int(day_plan.param_epoch)
+            horizon_start_utc = day_plan.slots[0].ts_utc
+            horizon_end_utc = day_plan.slots[-1].ts_utc + const.DT_PLAN_S
+        param_epoch = day_plan.param_epoch
         total_est_eur = _round_finite(day_plan.objective.energy_ct / 100.0, 2)
 
     return {
@@ -844,18 +785,16 @@ def _dagplan_attrs(
 
 
 def _kpi_epex_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> float | None:
-    del coordinator
     if snapshot.kpi is None:
         return None
     return snapshot.kpi.epex_weighted_ct_kwh
 
 
 def _kpi_epex_attrs(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> dict[str, Any] | None:
-    del coordinator
     kpi_snapshot = snapshot.kpi
     if kpi_snapshot is None:
         return None
@@ -874,36 +813,30 @@ def _kpi_epex_attrs(
 
 
 def _kpi_starts_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> int:
-    del coordinator
-    if snapshot.kpi is None:
-        return 0
-    return int(snapshot.kpi.starts_today)
+    return snapshot.kpi.starts_today if snapshot.kpi is not None else 0
 
 
 def _kpi_starts_attrs(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> dict[str, Any]:
-    del coordinator
     if snapshot.kpi is None:
         return {"rolling_7d_avg_starts": None}
     return {"rolling_7d_avg_starts": _round_finite(snapshot.kpi.starts_7d_avg, 2)}
 
 
 def _kpi_comfort_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> float | None:
-    del coordinator
     if snapshot.kpi is None:
         return None
     return snapshot.kpi.comfort_active_pct
 
 
 def _kpi_comfort_attrs(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> dict[str, Any] | None:
-    del coordinator
     kpi_snapshot = snapshot.kpi
     if kpi_snapshot is None:
         return None
@@ -919,7 +852,7 @@ def _kpi_comfort_attrs(
             kpi_snapshot.comfort_active_7d_pct, 1
         ),
         "per_zone_pct": per_zone_pct,
-        "measured_quarters": int(kpi_snapshot.comfort_measured_quarters),
+        "measured_quarters": kpi_snapshot.comfort_measured_quarters,
     }
 
 
@@ -990,12 +923,11 @@ def _sww_status_attrs(
         action = None
         target_temp_c = _round_finite(coordinator.planner_options.dhw_base_target_c, 1)
 
-    if snapshot.control_intent is not None:
-        buffer_harvesting_allowed = bool(
-            snapshot.control_intent.buffer_harvesting_allowed
-        )
-    else:
-        buffer_harvesting_allowed = True
+    buffer_harvesting_allowed = (
+        snapshot.control_intent.buffer_harvesting_allowed
+        if snapshot.control_intent is not None
+        else True
+    )
 
     if telemetry is not None:
         raw_t_dhw_top_c: float | None = telemetry.dhw.t_top_c
@@ -1008,9 +940,7 @@ def _sww_status_attrs(
         raw_t_dhw_bot_c = None
 
     if snapshot.heartbeat_utc is not None and last_completed_utc is not None:
-        elapsed_hours = max(
-            0.0, (int(snapshot.heartbeat_utc) - int(last_completed_utc)) / 3600.0
-        )
+        elapsed_hours = max(0.0, (snapshot.heartbeat_utc - last_completed_utc) / 3600.0)
         hours_since_last_run: float | None = round(elapsed_hours, 1)
     else:
         hours_since_last_run = None
@@ -1026,31 +956,30 @@ def _sww_status_attrs(
 
 
 def _sww_slot_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> datetime | None:
-    del coordinator
     dhw_plan = snapshot.dhw_plan
     if dhw_plan is None or dhw_plan.block is None:
         return None
-    return _epoch_to_utc_datetime(dhw_plan.block.start_utc)
+    return epoch_to_utc_datetime(dhw_plan.block.start_utc)
 
 
 def _sww_slot_attrs(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> dict[str, Any]:
-    del coordinator
     dhw_plan = snapshot.dhw_plan
-    if dhw_plan is not None and dhw_plan.block is not None:
-        end_dt = _epoch_to_utc_datetime(dhw_plan.block.end_utc)
-    else:
-        end_dt = None
+    end_dt = (
+        epoch_to_utc_datetime(dhw_plan.block.end_utc)
+        if dhw_plan is not None and dhw_plan.block is not None
+        else None
+    )
 
     est_epex_ct_kwh: float | None = None
     if (
         dhw_plan is not None
-        and time_utils.is_finite_float(dhw_plan.estimated_energy_th_kwh)
-        and time_utils.is_finite_float(dhw_plan.estimated_cop)
-        and time_utils.is_finite_float(dhw_plan.estimated_cost_eur)
+        and primitives.is_finite_float(dhw_plan.estimated_energy_th_kwh)
+        and primitives.is_finite_float(dhw_plan.estimated_cop)
+        and primitives.is_finite_float(dhw_plan.estimated_cost_eur)
         and dhw_plan.estimated_energy_th_kwh > 0.0
         and dhw_plan.estimated_cop > 0.0
     ):
@@ -1066,13 +995,8 @@ def _sww_slot_attrs(
         target_c = None
         reason_nl = ""
 
-    if end_dt is not None:
-        end_utc_iso: str | None = end_dt.isoformat()
-    else:
-        end_utc_iso = None
-
     return {
-        "end_utc": end_utc_iso,
+        "end_utc": end_dt.isoformat() if end_dt is not None else None,
         "est_epex_ct_kwh": est_epex_ct_kwh,
         "target_c": target_c,
         "reason_nl": reason_nl,
@@ -1080,44 +1004,35 @@ def _sww_slot_attrs(
 
 
 def _legionella_last_60c_value(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> datetime | None:
-    del coordinator
-    return _epoch_to_utc_datetime(snapshot.last_legionella_60c_utc)
+    return epoch_to_utc_datetime(snapshot.last_legionella_60c_utc)
 
 
 def _legionella_attrs(
-    snapshot: CoordinatorSnapshot, coordinator: BetonBatterijCoordinator
+    snapshot: CoordinatorSnapshot, _coordinator: BetonBatterijCoordinator
 ) -> dict[str, Any]:
-    del coordinator
     legionella_plan = snapshot.legionella_plan
     last_60c_utc = snapshot.last_legionella_60c_utc
-
-    if snapshot.heartbeat_utc is not None:
-        now_utc = snapshot.heartbeat_utc
-    else:
-        now_utc = int(dt_util.utcnow().timestamp())
-
-    if legionella_plan is not None and legionella_plan.block is not None:
-        next_planned_utc: int | None = legionella_plan.block.start_utc
-    else:
-        next_planned_utc = None
-
-    if last_60c_utc is not None:
-        elapsed_days = max(0.0, (int(now_utc) - int(last_60c_utc)) / 86400.0)
-        days_since_60c: float | None = round(elapsed_days, 2)
-    else:
-        days_since_60c = None
-
-    if legionella_plan is not None:
-        action: str | None = legionella_plan.action
-    else:
-        action = None
-
+    now_utc = (
+        snapshot.heartbeat_utc
+        if snapshot.heartbeat_utc is not None
+        else int(dt_util.utcnow().timestamp())
+    )
+    next_planned_utc: int | None = (
+        legionella_plan.block.start_utc
+        if legionella_plan is not None and legionella_plan.block is not None
+        else None
+    )
+    days_since_60c: float | None = (
+        round(max(0.0, (now_utc - last_60c_utc) / 86400.0), 2)
+        if last_60c_utc is not None
+        else None
+    )
     return {
         "next_planned_utc": next_planned_utc,
         "days_since_60c": days_since_60c,
-        "action": action,
+        "action": legionella_plan.action if legionella_plan is not None else None,
     }
 
 
@@ -1126,8 +1041,8 @@ class BetonBatterijL2SensorDescription(SensorEntityDescription):
     """Declarative specification for a Layer 2a Hub or DHW sensor."""
 
     object_id: str
-    device_scope: Literal["hub", "dhw"] = "hub"
     value_fn: Callable[[CoordinatorSnapshot, BetonBatterijCoordinator], Any]
+    device_scope: Literal["hub", "dhw"] = "hub"
     attrs_fn: (
         Callable[[CoordinatorSnapshot, BetonBatterijCoordinator], dict[str, Any] | None]
         | None
@@ -1291,12 +1206,9 @@ _ALL_L2_UNRECORDED: frozenset[str] = frozenset().union(
 )
 
 
-class BetonBatterijL2Sensor(
-    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
-):
+class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
     """Declarative Layer 2a sensor backed strictly by `CoordinatorSnapshot`."""
 
-    _attr_has_entity_name = True
     _unrecorded_attributes = _ALL_L2_UNRECORDED
     entity_description: BetonBatterijL2SensorDescription
 
@@ -1307,20 +1219,15 @@ class BetonBatterijL2Sensor(
         description: BetonBatterijL2SensorDescription,
     ) -> None:
         """Initialize the declarative Layer 2a Hub or DHW sensor."""
-        super().__init__(coordinator)
         self.entity_description = description
-        self.entity_id = f"sensor.{description.object_id}"
-        self._attr_unique_id = f"{entry_id}_{description.key}"
-        self._attr_translation_key = description.translation_key or description.key
-        if description.device_scope == "dhw":
-            self._attr_device_info = device_info_builder.build_dhw_device_info(
-                entry_id,
-                via_device_id=device_info_builder.resolve_coordinator_hub_device_id(
-                    coordinator, entry_id
-                ),
-            )
-        else:
-            self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"sensor.{description.object_id}",
+            unique_id=f"{entry_id}_{description.key}",
+            translation_key=description.translation_key or description.key,
+            device_scope=description.device_scope,
+        )
         self._has_published = False
         self._last_mono = 0.0
         self._last_sig: Any = None
@@ -1336,18 +1243,19 @@ class BetonBatterijL2Sensor(
         self._refresh_state(force=False, write_state=True)
 
     def _refresh_state(self, *, force: bool, write_state: bool = True) -> None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         if snapshot is None:
             return
         description = self.entity_description
         raw_value = description.value_fn(snapshot, self.coordinator)
-        if description.attrs_fn is not None:
-            attributes = description.attrs_fn(snapshot, self.coordinator)
-        else:
-            attributes = None
+        attributes = (
+            description.attrs_fn(snapshot, self.coordinator)
+            if description.attrs_fn is not None
+            else None
+        )
 
         if description.deadband is not None:
-            if raw_value is not None and time_utils.is_finite_float(raw_value):
+            if raw_value is not None and primitives.is_finite_float(raw_value):
                 candidate_value: float | None = float(raw_value)
             else:
                 candidate_value = None
@@ -1427,21 +1335,20 @@ class BetonBatterijLadingSensor(SmartThrottledSensor):
             max_interval_s=3600.0,
             precision=0,
             unique_id=f"{entry_id}_lading",
-            device_info=device_info_builder.build_hub_device_info(entry_id),
             unavailable_on_none=False,
         )
 
     def _read_raw_value(self) -> float | None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         if snapshot is None or snapshot.battery_charge is None:
             return None
         battery = snapshot.battery_charge
-        if not time_utils.is_finite_float(battery.soc_pct):
+        if not primitives.is_finite_float(battery.soc_pct):
             return None
-        return max(0.0, min(100.0, float(battery.soc_pct)))
+        return max(0.0, min(100.0, battery.soc_pct))
 
     def _build_attributes(self) -> dict[str, Any] | None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         if snapshot is None or snapshot.battery_charge is None:
             return None
         battery = snapshot.battery_charge
@@ -1476,36 +1383,32 @@ class BetonBatterijAutonomieSensor(SmartThrottledSensor):
             max_interval_s=3600.0,
             precision=1,
             unique_id=f"{entry_id}_autonomie",
-            device_info=device_info_builder.build_hub_device_info(entry_id),
             unavailable_on_none=False,
         )
 
     def _read_raw_value(self) -> float | None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         if snapshot is None or snapshot.battery_charge is None:
             return None
         battery = snapshot.battery_charge
-        if not time_utils.is_finite_float(battery.coast_hours):
+        if not primitives.is_finite_float(battery.coast_hours):
             return None
-        return max(0.0, float(battery.coast_hours))
+        return max(0.0, battery.coast_hours)
 
     def _build_attributes(self) -> dict[str, Any] | None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         if snapshot is None or snapshot.battery_charge is None:
             return None
         battery = snapshot.battery_charge
         return {
-            "coast_horizon_capped": bool(battery.coast_horizon_capped),
+            "coast_horizon_capped": battery.coast_horizon_capped,
             "peak_coast_t_air_c": _round_finite(battery.peak_coast_t_air_c, 2),
         }
 
 
-class BetonBatterijHeartbeatSensor(
-    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
-):
+class BetonBatterijHeartbeatSensor(BetonBatterijEntity, SensorEntity):
     """Diagnostic UTC heartbeat sensor (`300 s` throttle = `288` rows/day)."""
 
-    _attr_has_entity_name = True
     _attr_translation_key = "heartbeat"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -1519,12 +1422,13 @@ class BetonBatterijHeartbeatSensor(
         throttle_s: float = HEARTBEAT_THROTTLE_S,
     ) -> None:
         """Initialize the 5-minute throttled heartbeat timestamp sensor."""
-        super().__init__(coordinator)
-        self.entity_id = "sensor.betonbatterij_heartbeat"
-        self._attr_unique_id = f"{entry_id}_heartbeat"
-        self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id="sensor.betonbatterij_heartbeat",
+            unique_id=f"{entry_id}_heartbeat",
+        )
         self.throttle_s = max(1.0, float(throttle_s))
-        self.write_count = 0
         self._last_published_utc: int | None = None
         self._last_write_mono: float | None = None
 
@@ -1532,25 +1436,21 @@ class BetonBatterijHeartbeatSensor(
         """Decide whether a new UTC heartbeat timestamp should be published."""
         if ts_utc is None or isinstance(ts_utc, bool):
             return False
-        heartbeat_utc = int(ts_utc)
         if self._last_published_utc is None or self._last_write_mono is None:
             should_write = True
         else:
-            elapsed_utc_s = heartbeat_utc - self._last_published_utc
-            elapsed_mono_s = float(t_mono) - self._last_write_mono
+            elapsed_utc_s = ts_utc - self._last_published_utc
+            elapsed_mono_s = t_mono - self._last_write_mono
             mono_interval_met = elapsed_mono_s >= (self.throttle_s - 1e-6)
-            should_write = (
-                elapsed_utc_s >= int(self.throttle_s)
-                or (elapsed_utc_s < 0 and mono_interval_met)
-                or (heartbeat_utc != self._last_published_utc and mono_interval_met)
+            should_write = elapsed_utc_s >= int(self.throttle_s) or (
+                ts_utc != self._last_published_utc and mono_interval_met
             )
         if not should_write:
             return False
 
-        self._last_published_utc = heartbeat_utc
-        self._last_write_mono = float(t_mono)
-        self.write_count += 1
-        self._attr_native_value = _epoch_to_utc_datetime(heartbeat_utc)
+        self._last_published_utc = ts_utc
+        self._last_write_mono = t_mono
+        self._attr_native_value = epoch_to_utc_datetime(ts_utc)
         return True
 
     async def async_added_to_hass(self) -> None:
@@ -1563,7 +1463,7 @@ class BetonBatterijHeartbeatSensor(
         self._sync_heartbeat(write_state=True)
 
     def _sync_heartbeat(self, *, write_state: bool) -> None:
-        snapshot = _get_coordinator_snapshot(self.coordinator)
+        snapshot = self.snapshot
         heartbeat_utc = snapshot.heartbeat_utc if snapshot is not None else None
         if self.evaluate_heartbeat(heartbeat_utc, time.monotonic()) and write_state:
             self.async_write_ha_state()
@@ -1574,11 +1474,7 @@ class BetonBatterijHeartbeatSensor(
 # ---------------------------------------------------------------------------
 
 
-def _floor_temp_attrs(
-    zone_snapshot: contracts.ZoneSnapshot,
-    coordinator: BetonBatterijCoordinator,
-) -> dict[str, Any]:
-    del coordinator
+def _floor_temp_attrs(zone_snapshot: contracts.ZoneSnapshot) -> dict[str, Any]:
     return {
         "t_surface_c": _round_finite(zone_snapshot.t_surface_est_c, 2),
         "t_floor_std_c": _round_finite(zone_snapshot.t_floor_std_c, 3),
@@ -1589,21 +1485,16 @@ def _floor_temp_attrs(
 
 def _unplanned_heat_load_attrs(
     zone_snapshot: contracts.ZoneSnapshot,
-    coordinator: BetonBatterijCoordinator,
 ) -> dict[str, Any]:
-    del coordinator
     return {"open_window_active": zone_snapshot.open_window_active}
 
 
-def _hindcast_6h_attrs(
-    zone_snapshot: contracts.ZoneSnapshot,
-    coordinator: BetonBatterijCoordinator,
-) -> dict[str, Any]:
-    del coordinator
-    if zone_snapshot.t_hindcast_6h_c is not None:
-        warmup_remaining_min = 0
-    else:
-        warmup_remaining_min = int(getattr(zone_snapshot, "warmup_remaining_min", 0))
+def _hindcast_6h_attrs(zone_snapshot: contracts.ZoneSnapshot) -> dict[str, Any]:
+    warmup_remaining_min = (
+        0
+        if zone_snapshot.t_hindcast_6h_c is not None
+        else zone_snapshot.warmup_remaining_min
+    )
     return {"warmup_remaining_min": warmup_remaining_min}
 
 
@@ -1683,12 +1574,11 @@ ZONE_METRIC_SPECS: tuple[ZoneMetricSpec, ...] = (
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
+    hass: HomeAssistant,  # noqa: ARG001
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 13 Layer 1 + 11 Layer 2a BetonBatterij sensor entities."""
-    del hass
     coordinator = entry.runtime_data
     entry_id = entry.entry_id
     async_add_entities(

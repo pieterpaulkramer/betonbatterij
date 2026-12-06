@@ -17,8 +17,8 @@ from typing import Literal
 from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
+    primitives,
     priors,
-    time_utils,
     zones,
 )
 
@@ -31,7 +31,7 @@ PUMP_STOP_DRAIN_S: float = 5.0
 PUMP_STOP_DRAIN_MAX_WAIT_S: float = 10.0
 PUMP_STOP_DRAIN_RETRY_S: float = 2.0
 DEFROST_RECOVERY_S: float = 300.0
-BUFFER_HARVEST_MARGIN_C: float = 1.5
+BUFFER_HARVEST_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
 BUFFER_HARVEST_MAX_S: float = 1800.0
 PVC_IMMEDIATE_DELTA_C: float = 0.1
 SUMMER_EXERCISE_INTERVAL_S: int = 604_800
@@ -83,17 +83,17 @@ def compute_buffer_floor_ref_c(
         (zones.ZoneKey.KANTOOR, telemetry.t_floor_kt_c),
     )
     for zone_key, floor_temp_c in modeled_floor_temps:
-        if zone_key in open_zones and time_utils.is_finite_float(floor_temp_c):
+        if zone_key in open_zones and primitives.is_finite_float(floor_temp_c):
             return float(floor_temp_c)
 
     flow_map = flow_rates_l_min or {}
     weighted_floor_proxies: list[tuple[float, float]] = []
     for zone_key in open_zones:
         floor_proxy_c = telemetry.t_floor_proxies_c.get(str(zone_key))
-        if not time_utils.is_finite_float(floor_proxy_c):
+        if not primitives.is_finite_float(floor_proxy_c):
             continue
         raw_flow_l_min = flow_map.get(str(zone_key), 1.0)
-        if time_utils.is_finite_float(raw_flow_l_min) and float(raw_flow_l_min) > 0.0:
+        if primitives.is_finite_float(raw_flow_l_min) and float(raw_flow_l_min) > 0.0:
             flow_weight = float(raw_flow_l_min)
         else:
             flow_weight = 1.0
@@ -112,7 +112,7 @@ def compute_buffer_floor_ref_c(
     valid_air_temps_c: list[float] = []
     for zone_key in open_zones:
         air_temp_c = telemetry.t_air_by_zone.get(zone_key)
-        if time_utils.is_finite_float(air_temp_c):
+        if primitives.is_finite_float(air_temp_c):
             valid_air_temps_c.append(float(air_temp_c))
     if not valid_air_temps_c:
         return None
@@ -237,13 +237,10 @@ class HpExecutionFSM:
     def __init__(
         self,
         options: layer2_contracts.UserPlannerOptions | None = None,
-        *,
-        tz_name: str = time_utils.DEFAULT_TZ_NAME,
     ) -> None:
         self.options: layer2_contracts.UserPlannerOptions = (
             options or layer2_contracts.UserPlannerOptions()
         )
-        self._tz_name: str = tz_name
         self._state: layer2_contracts.ExecutionState = (
             layer2_contracts.ExecutionState.IDLE_OFF
         )
@@ -478,7 +475,7 @@ class HpExecutionFSM:
         mono_now: float,
     ) -> layer2_contracts.ExecutionState:
         """Infers non-defrost FSM state from persisted state + live telemetry."""
-        if time_utils.is_finite_float(telemetry.wp_compressor_freq_hz):
+        if primitives.is_finite_float(telemetry.wp_compressor_freq_hz):
             compressor_freq_hz = float(telemetry.wp_compressor_freq_hz)
         else:
             compressor_freq_hz = 0.0
@@ -655,8 +652,7 @@ class HpExecutionFSM:
             return self._finalize_plan(step_ctx)
 
         if self._state is layer2_contracts.ExecutionState.MIN_OFF_COOLDOWN:
-            self._step_min_off(step_ctx)
-            if self._state is layer2_contracts.ExecutionState.IDLE_OFF:
+            if self._step_min_off(step_ctx):
                 self._step_idle_off(step_ctx)
         elif self._state is layer2_contracts.ExecutionState.PUMP_STOP_DRAIN:
             if self._drain_done(step_ctx, secondary=False):
@@ -673,7 +669,7 @@ class HpExecutionFSM:
             intent.dhw_target_temp_c is not None
             and telemetry.dhw.threeway_valve != "Tank"
         ):
-            if time_utils.is_finite_float(telemetry.dhw.heishamon_dhw_target_c):
+            if primitives.is_finite_float(telemetry.dhw.heishamon_dhw_target_c):
                 current_dhw_target_c: int | None = round(
                     telemetry.dhw.heishamon_dhw_target_c
                 )
@@ -727,13 +723,13 @@ class HpExecutionFSM:
         surface_temp_wk_c = telemetry.t_surface_wk_c
         max_surface_temp_c = self.options.max_surface_temp_c
         if (
-            time_utils.is_finite_float(surface_temp_wk_c)
+            primitives.is_finite_float(surface_temp_wk_c)
             and surface_temp_wk_c > max_surface_temp_c
         ):
             self._pvc_ticks += 1
         else:
             self._pvc_ticks = 0
-        step_ctx.pvc_overtemp_trip = time_utils.is_finite_float(surface_temp_wk_c) and (
+        step_ctx.pvc_overtemp_trip = primitives.is_finite_float(surface_temp_wk_c) and (
             surface_temp_wk_c >= max_surface_temp_c + PVC_IMMEDIATE_DELTA_C - 1e-9
             or self._pvc_ticks >= 2
         )
@@ -769,8 +765,8 @@ class HpExecutionFSM:
             air_temp_c = telemetry.t_air_by_zone.get(zone_key)
             zone_intent = intent.zone_intents.get(zone_key)
             air_below_emergency = (
-                time_utils.is_finite_float(air_temp_c)
-                and air_temp_c < zones.EMERGENCY_MIN_AIR_C
+                primitives.is_finite_float(air_temp_c)
+                and air_temp_c < primitives.EMERGENCY_MIN_AIR_C
             )
             intent_is_frost = (
                 zone_intent is not None
@@ -783,7 +779,7 @@ class HpExecutionFSM:
         if step_ctx.frost_guard_active:
             step_ctx.reasons[layer2_contracts.ReasonCode.FROST_GUARD] = None
 
-        if time_utils.is_finite_float(telemetry.wp_compressor_freq_hz):
+        if primitives.is_finite_float(telemetry.wp_compressor_freq_hz):
             step_ctx.compressor_freq_hz = float(telemetry.wp_compressor_freq_hz)
         else:
             step_ctx.compressor_freq_hz = 0.0
@@ -828,26 +824,28 @@ class HpExecutionFSM:
         self._defrost_started_mono = None
         return False
 
-    def _step_min_off(self, step_ctx: _StepContext) -> None:
+    def _step_min_off(self, step_ctx: _StepContext) -> bool:
         if step_ctx.telemetry.dhw.threeway_valve == "Tank":
             self._enter_dhw(step_ctx, allow_sec_harvest=False)
-        elif self._cooldown_ok(
+            return False
+        if self._cooldown_ok(
             step_ctx.monotonic_s, frost_active=step_ctx.frost_guard_active
         ):
             self._state = layer2_contracts.ExecutionState.IDLE_OFF
+            return True
+        if step_ctx.telemetry.ec_pump_on is not True:
+            zones_to_close: Sequence[zones.ZoneKey] = step_ctx.open_online_zones
         else:
-            if step_ctx.telemetry.ec_pump_on is not True:
-                zones_to_close: Sequence[zones.ZoneKey] = step_ctx.open_online_zones
-            else:
-                zones_to_close = ()
-            self._set_outputs(
-                step_ctx,
-                z1_mode="off",
-                pump=False,
-                close_zones=zones_to_close,
-            )
-            if step_ctx.intent.cv_run_requested or step_ctx.intent.dhw_run_requested:
-                step_ctx.reasons[layer2_contracts.ReasonCode.MIN_OFF_COOLDOWN] = None
+            zones_to_close = ()
+        self._set_outputs(
+            step_ctx,
+            z1_mode="off",
+            pump=False,
+            close_zones=zones_to_close,
+        )
+        if step_ctx.intent.cv_run_requested or step_ctx.intent.dhw_run_requested:
+            step_ctx.reasons[layer2_contracts.ReasonCode.MIN_OFF_COOLDOWN] = None
+        return False
 
     def _step_idle_off(self, step_ctx: _StepContext) -> None:
         if step_ctx.telemetry.dhw.threeway_valve == "Tank" or (
@@ -1097,7 +1095,7 @@ class HpExecutionFSM:
             or (step_ctx.monotonic_s - self._step_down_mono) >= 300.0 - 1e-9
         )
         if (
-            time_utils.is_finite_float(step_ctx.telemetry.wp_outlet_temp_c)
+            primitives.is_finite_float(step_ctx.telemetry.wp_outlet_temp_c)
             and step_ctx.telemetry.wp_outlet_temp_c <= applied_target_c + 0.50 + 1e-9
             and step_down_ready
         ):
@@ -1336,11 +1334,11 @@ class HpExecutionFSM:
             return False
 
         target_supply_c = self._resolve_goal_c(step_ctx.intent)
-        if time_utils.is_finite_float(step_ctx.telemetry.wp_inlet_temp_c):
+        if primitives.is_finite_float(step_ctx.telemetry.wp_inlet_temp_c):
             inlet_temp_c: float | None = float(step_ctx.telemetry.wp_inlet_temp_c)
-        elif time_utils.is_finite_float(
+        elif primitives.is_finite_float(
             step_ctx.telemetry.t_buf_bot_raw_c
-        ) and time_utils.is_finite_float(step_ctx.buffer_offsets.buf_bot_offset_c):
+        ) and primitives.is_finite_float(step_ctx.buffer_offsets.buf_bot_offset_c):
             inlet_temp_c = float(step_ctx.telemetry.t_buf_bot_raw_c) + float(
                 step_ctx.buffer_offsets.buf_bot_offset_c
             )
@@ -1632,7 +1630,7 @@ class HpExecutionFSM:
             if (
                 check_pvc
                 and zone_key is zones.ZoneKey.WK
-                and time_utils.is_finite_float(step_ctx.telemetry.t_surface_wk_c)
+                and primitives.is_finite_float(step_ctx.telemetry.t_surface_wk_c)
                 and step_ctx.telemetry.t_surface_wk_c > self.options.max_surface_temp_c
             ):
                 return False
@@ -1645,7 +1643,7 @@ class HpExecutionFSM:
                 reference_setpoints_c.append(zone_intent.t_set_display_c)
             air_temp_c = step_ctx.telemetry.t_air_by_zone.get(zone_key)
             return not (
-                time_utils.is_finite_float(air_temp_c)
+                primitives.is_finite_float(air_temp_c)
                 and reference_setpoints_c
                 and air_temp_c >= max(reference_setpoints_c) + 1.5
             )
@@ -1678,8 +1676,8 @@ class HpExecutionFSM:
         if not (
             step_ctx.intent.buffer_harvesting_allowed
             and harvest_zones
-            and time_utils.is_finite_float(step_ctx.telemetry.t_buf_top_raw_c)
-            and time_utils.is_finite_float(step_ctx.buffer_offsets.buf_top_offset_c)
+            and primitives.is_finite_float(step_ctx.telemetry.t_buf_top_raw_c)
+            and primitives.is_finite_float(step_ctx.buffer_offsets.buf_top_offset_c)
         ):
             return False
         floor_ref_temp_c = compute_buffer_floor_ref_c(
@@ -1723,33 +1721,10 @@ class HpExecutionFSM:
         telemetry = step_ctx.telemetry
         eeprom_writes_24h = len(self._eeprom_ts)
         eeprom_daily_cap = self.options.eeprom_daily_cap
-        if step_ctx.z1_hvac_mode is not None:
-            desired_z1_mode: Literal["heat", "off"] | None = step_ctx.z1_hvac_mode
-        elif telemetry.wp_z1_hvac_mode == "heat":
-            desired_z1_mode = "heat"
-        elif telemetry.wp_z1_hvac_mode == "off":
-            desired_z1_mode = "off"
-        else:
-            desired_z1_mode = None
-
         if step_ctx.z1_target_c is not None:
             desired_z1_target_c: int | None = step_ctx.z1_target_c
         else:
             desired_z1_target_c = telemetry.wp_z1_target_temp_c
-
-        if step_ctx.operating_mode is not None:
-            desired_operating_mode: layer2_contracts.DhwOperatingModeIntent | None = (
-                step_ctx.operating_mode
-            )
-        else:
-            desired_operating_mode = normalize_operating_mode(
-                telemetry.wp_operating_mode
-            )
-
-        if step_ctx.dhw_target_c is not None:
-            desired_dhw_target_c: float | None = float(step_ctx.dhw_target_c)
-        else:
-            desired_dhw_target_c = telemetry.dhw.heishamon_dhw_target_c
 
         if step_ctx.ec_pump_on is not None:
             desired_ec_pump_on = step_ctx.ec_pump_on
@@ -1757,21 +1732,9 @@ class HpExecutionFSM:
             desired_ec_pump_on = bool(telemetry.ec_pump_on)
 
         desired = layer2_contracts.DesiredActuatorState(
-            wp_z1_mode=desired_z1_mode,
             wp_z1_target_c=desired_z1_target_c,
-            wp_operating_mode=desired_operating_mode,
-            wp_force_dhw=step_ctx.force_dhw_pulse,
-            wp_dhw_target_c=desired_dhw_target_c,
             ec_pump_on=desired_ec_pump_on,
-            valve_open_by_zone={
-                zone_key: step_ctx.valve_commands.get(
-                    zone_key,
-                    bool(telemetry.valve_open_by_zone.get(zone_key, False)),
-                )
-                for zone_key in zones.CANONICAL_ZONE_KEYS
-            },
             sonoff_heater_on=bool(telemetry.dhw.sonoff_heater_on),
-            mhi_ac=None,
         )
         warning_threshold = max(1, int(eeprom_daily_cap * EEPROM_WARNING_RATIO))
         return layer2_contracts.ActuatorStepPlan(

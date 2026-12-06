@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from ..domain import layer2_contracts as l2
-from ..domain import time_utils
+from ..domain import primitives, time_utils
 from ..domain.layer2_contracts import ExecutionState, ReasonCode, SystemMode
 
 MAX_HA_STATE_LEN: int = 255
@@ -56,7 +56,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.LEGIONELLA_PLANNED: "Legionellacyclus gepland",
         ReasonCode.LEGIONELLA_SKIPPED_7D: "Boiler afgelopen 7 dagen al ≥ 60 °C",
         ReasonCode.ON_TARGET: "Op temperatuur",
-        ReasonCode.COASTING: "Uitdrijven op opgeslagen vloerwarmte",
         ReasonCode.SAFE_HOLD: "Veilige pauze — wacht op herstel",
         ReasonCode.DEFROST_ACTIVE: "Warmtepomp ontdooit — wacht op herstel",
         ReasonCode.START_KICK: "Warmtepomp start op (start-kick)",
@@ -255,7 +254,7 @@ def format_day_plan_state(
             for current_slot in day_plan.slots
             if current_slot.wp_active
             and not current_slot.dhw_reserved
-            and time_utils.is_finite_float(current_slot.p_kaal_eur_kwh)
+            and primitives.is_finite_float(current_slot.p_kaal_eur_kwh)
         ]
         if prices_ct:
             avg_price_nl = f"{sum(prices_ct) / len(prices_ct):.1f}".replace(".", ",")

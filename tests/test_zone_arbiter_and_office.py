@@ -56,7 +56,7 @@ _OM = l2.OfficeMode
 class _SpyTwin:
     """Read-only `ThermalTwinProtocol` spy wrapping a frozen planning snapshot."""
 
-    def __init__(self, inner: contracts.TwinPlanningSnapshot) -> None:
+    def __init__(self, inner: engine.TwinPlanningSnapshot) -> None:
         self._inner = inner
         self.sink_calls: list[tuple[float, list[str], float | None]] = []
         self.tcap_min_calls: list[tuple[float, float]] = []
@@ -479,8 +479,11 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
     assert twin.sink_calls[-1][2] == zone_arbiter.DEFAULT_V_PRIM_L_MIN
     assert "bg" in twin.sink_calls[-1][1]
 
-    # Piggyback hysteresis: slaapkamer at 18.10 (< 18.0 + 0.15) holds if prev open.
-    dem_h, live_h = _default_9(air={_ZK.WK: 19.0, _ZK.SLAAPKAMER: 18.10})
+    # Piggyback hysteresis: slaapkamer at 18.10 (< 18.0 + 0.15) holds if valve open.
+    dem_h, live_h = _default_9(
+        air={_ZK.WK: 19.0, _ZK.SLAAPKAMER: 18.10},
+        live={_ZK.SLAAPKAMER: _live(_ZK.SLAAPKAMER, t_air_c=18.10, valve_open=True)},
+    )
     res_hold = arbiter.arbitrate(
         demands=dem_h,
         live_zones=live_h,
@@ -490,7 +493,6 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
         wp_cv_planned=True,
         planned_t_sup_c=28,
         t_out_c=5.0,
-        prev_valve_open={_ZK.SLAAPKAMER: True},
     )
     assert res_hold.zone_intents[_ZK.SLAAPKAMER].valve_open is True
     assert res_hold.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
@@ -981,7 +983,7 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
         contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
         for _ in range(12)
     ]
-    lead = hybrid_office.estimate_office_ac_preheat_lead_time_min(
+    lead = l2.estimate_office_ac_preheat_lead_time_min(
         twin=twin, t_air_c=16.0, target_temp_c=20.0, exog_kt=exog_kt
     )
     assert 10 <= lead <= 60
@@ -994,13 +996,13 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
 
     # Fallback heuristic without twin/exog and 0 min when already warm.
     assert (
-        hybrid_office.estimate_office_ac_preheat_lead_time_min(
+        l2.estimate_office_ac_preheat_lead_time_min(
             twin=None, t_air_c=18.0, target_temp_c=20.0
         )
         == 35
     )
     assert (
-        hybrid_office.estimate_office_ac_preheat_lead_time_min(
+        l2.estimate_office_ac_preheat_lead_time_min(
             twin=twin, t_air_c=20.5, target_temp_c=20.0, exog_kt=exog_kt
         )
         == 0
@@ -1278,25 +1280,20 @@ def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
         t_out_72h_ring=warm_ring,
     )
 
-    st_slim, exit_ts = mode_controller.apply_manual_mode_selection(
-        st_zomer, _MODE.SLIM, t0
-    )
-    assert exit_ts == t0
+    st_slim = mode_controller.apply_manual_mode_selection(st_zomer, _MODE.SLIM, t0)
     assert st_slim.manual_summer_exit_utc == t0
 
-    st_away, away_exit_ts = mode_controller.apply_manual_mode_selection(
+    st_away = mode_controller.apply_manual_mode_selection(
         st_slim, _MODE.AFWEZIG, t0 + 600
     )
     assert st_away.system_mode is _MODE.AFWEZIG
     assert st_away.manual_summer_exit_utc == t0
-    assert away_exit_ts == t0
 
-    st_back, back_exit_ts = mode_controller.apply_manual_mode_selection(
+    st_back = mode_controller.apply_manual_mode_selection(
         st_away, _MODE.SLIM, t0 + 1200
     )
     assert st_back.system_mode is _MODE.SLIM
     assert st_back.manual_summer_exit_utc == t0
-    assert back_exit_ts == t0
 
     # Evaluating on warm 72h ring stays in SLIM due to preserved 24h cooldown.
     t_check = t0 + 3600
@@ -1310,7 +1307,7 @@ def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
         now_utc=t_check,
     )
     assert step_res.mode_state.system_mode is _MODE.SLIM
-    assert step_res.manual_summer_exit_utc == t0
+    assert step_res.mode_state.manual_summer_exit_utc == t0
     assert step_res.reason == "manual_exit_cooldown"
 
 

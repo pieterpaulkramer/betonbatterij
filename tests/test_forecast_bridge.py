@@ -51,6 +51,7 @@ import pytest
 from custom_components.betonbatterij.domain import (
     contracts,
     forecast_bridge,
+    layer2_codec,
     mode_controller,
     planner_objective,
     priors,
@@ -209,11 +210,11 @@ def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None
     assert r_enter.reason == "t_out_72h_above_enter"
 
     # P1-8c: User manually exits ZOMER -> SLIM while T_out_72h is still 17.5 °C.
-    st_after_exit, exit_ts = mode_controller.apply_manual_mode_selection(
+    st_after_exit = mode_controller.apply_manual_mode_selection(
         r_enter.mode_state, l2.SystemMode.SLIM, t0 + 10
     )
     assert st_after_exit.system_mode is l2.SystemMode.SLIM
-    assert exit_ts == t0 + 10
+    assert st_after_exit.manual_summer_exit_utc == t0 + 10
 
     # 60 seconds later (and 12 hours later): MUST stay in SLIM, NOT bounce to ZOMER!
     for delta_s in (60, 3600, 12 * 3600):
@@ -226,10 +227,9 @@ def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None
             t_air_wk_c=20.0,
             t_set_wk_c=19.5,
             now_utc=t_check,
-            manual_summer_exit_utc=exit_ts,
         )
         assert res.mode_state.system_mode is l2.SystemMode.SLIM
-        assert res.manual_summer_exit_utc == exit_ts
+        assert res.mode_state.manual_summer_exit_utc == t0 + 10
         assert res.reason == "manual_exit_cooldown"
 
     # After 24h cooldown expires while still > 16 °C -> auto-Zomer may re-engage.
@@ -242,7 +242,6 @@ def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None
         t_air_wk_c=20.0,
         t_set_wk_c=19.5,
         now_utc=t_after_24h,
-        manual_summer_exit_utc=exit_ts,
     )
     assert res_24h.mode_state.system_mode is l2.SystemMode.ZOMER
     assert res_24h.reason == "t_out_72h_above_enter"
@@ -279,7 +278,7 @@ def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None
     assert r_def.mode_state.system_mode is l2.SystemMode.SLIM
     assert r_def.mode_state.previous_non_away_mode is l2.SystemMode.SLIM
     assert r_def.reason == "wk_deficit_30m"
-    assert r_def.manual_summer_exit_utc == t0
+    assert r_def.mode_state.manual_summer_exit_utc == t0
 
     # Rolling mean < 14.0 °C exits auto-Zomer cleanly back to SLIM.
     r_cool = mode_controller.evaluate_mode_step(
@@ -320,7 +319,7 @@ def test_mode_controller_wp_cooling_direct_and_manual_lock_emergency_unlock() ->
     assert eff_cool.reason is l2.ReasonCode.WP_COOLING
 
     # Manual ZOMER selection sets `manual_summer_lock=True`, resisting < 14 °C exit.
-    st_locked, _ = mode_controller.apply_manual_mode_selection(
+    st_locked = mode_controller.apply_manual_mode_selection(
         st_slim, l2.SystemMode.ZOMER, t0
     )
     assert st_locked.manual_summer_lock is True
@@ -349,10 +348,10 @@ def test_mode_controller_wp_cooling_direct_and_manual_lock_emergency_unlock() ->
     assert r_emerg.mode_state.system_mode is l2.SystemMode.SLIM
     assert r_emerg.mode_state.manual_summer_lock is False
     assert r_emerg.reason == "wk_emergency_unlock"
-    assert r_emerg.manual_summer_exit_utc == t0 + 120
+    assert r_emerg.mode_state.manual_summer_exit_utc == t0 + 120
 
     # AFWEZIG is unaffected by summer logic; resolve_effective_mode maps all 3 modes.
-    st_away, _ = mode_controller.apply_manual_mode_selection(
+    st_away = mode_controller.apply_manual_mode_selection(
         st_slim, l2.SystemMode.AFWEZIG, t0
     )
     assert st_away.away_started_utc == t0
@@ -390,19 +389,18 @@ def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None
         t_out_72h_ring=warm_ring,
     )
 
-    st_exited, exit_utc = mode_controller.apply_manual_mode_selection(
+    st_exited = mode_controller.apply_manual_mode_selection(
         st_zomer, l2.SystemMode.SLIM, t0
     )
-    assert exit_utc == t0
     assert st_exited.manual_summer_exit_utc == t0
 
     # Round-trip through RuntimePersistenceState JSON (simulating HA restart).
     rt_before = l2.RuntimePersistenceState(active_control=True, mode=st_exited)
     payload = json.loads(json.dumps(rt_before.to_dict(), allow_nan=False))
-    rt_after = l2.RuntimePersistenceState.from_dict(payload)
+    rt_after = layer2_codec.decode_runtime_state(payload)
     assert rt_after.mode.manual_summer_exit_utc == t0
 
-    # Evaluate WITHOUT `manual_summer_exit_utc` kwarg (relies on persisted ModeState).
+    # Evaluate relying on persisted ModeState.
     t_check = t0 + 3600
     ring_later = mode_controller.update_t_out_72h_ring(
         rt_after.mode.t_out_72h_ring, t_check, 18.0
@@ -417,7 +415,6 @@ def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None
     )
     assert res_hold.mode_state.system_mode is l2.SystemMode.SLIM
     assert res_hold.mode_state.manual_summer_exit_utc == t0
-    assert res_hold.manual_summer_exit_utc == t0
     assert res_hold.reason == "manual_exit_cooldown"
 
     # After 24 h cooldown expires, persisted guard clears and auto-summer engages.
@@ -1027,7 +1024,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
     opts = l2.UserPlannerOptions()
     day = datetime.date(2026, 2, 10)  # Workday Tuesday
     t_now = _local_utc(day, 14, 0)
-    t_exp = schedule_projection.compute_override_expiry_utc(t_now)
+    t_exp = time_utils.compute_next_2300_local_utc(t_now)
     assert t_exp == _local_utc(day, 23, 0)
 
     def _ctx(

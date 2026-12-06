@@ -23,6 +23,7 @@ from custom_components.betonbatterij.domain import (
     mhi_ac_guard,
     mode_controller,
     planner_objective,
+    primitives,
     priors,
     schedule_projection,
     sonoff_guard,
@@ -334,7 +335,7 @@ def run_planning_pipeline(
 
     if horizon.slots:
         outdoor_temp_now_c = float(horizon.slots[0].t_out_c)
-    elif time_utils.is_finite_float(inp.t_out_live_c):
+    elif primitives.is_finite_float(inp.t_out_live_c):
         outdoor_temp_now_c = float(inp.t_out_live_c)
     else:
         outdoor_temp_now_c = forecast_bridge.FALLBACK_OUTDOOR_TEMP_C
@@ -418,15 +419,8 @@ def run_planning_pipeline(
         max_surface_temp_c=effective_options.max_surface_temp_c,
     )
 
-    # 9-10. Resolve guest DHW target and assemble Room XOR Tank ControlIntent.
-    guests_dhw_resolution = dhw_planner.resolve_guests_dhw_target(
-        inp.dhw_live,
-        guests_active=mode_state.guests_active,
-        guests_until_utc=mode_state.guests_until_utc,
-        saved_dhw_target_c=inp.runtime.dhw.saved_dhw_target_c,
-        options=effective_options,
-        now_utc=inp.now_utc,
-    )
+    # 9-10. Assemble Room XOR Tank ControlIntent (reusing DHW guest resolution).
+    guests_dhw_resolution = combined_plan.guests_resolution
     zone_intents = dict(arbitration.zone_intents)
     office_zone_intent = zone_intents.get(layer2_contracts.ZoneKey.KANTOOR)
     if (
@@ -534,11 +528,11 @@ def step_domain_execution(
         fsm.update_options(options)
 
     dhw_telemetry = telemetry.dhw
-    if time_utils.is_finite_float(dhw_target_c):
+    if primitives.is_finite_float(dhw_target_c):
         effective_dhw_target_c = float(dhw_target_c)
     elif intent.dhw_target_temp_c is not None:
         effective_dhw_target_c = float(intent.dhw_target_temp_c)
-    elif time_utils.is_finite_float(dhw_telemetry.heishamon_dhw_target_c):
+    elif primitives.is_finite_float(dhw_telemetry.heishamon_dhw_target_c):
         effective_dhw_target_c = float(dhw_telemetry.heishamon_dhw_target_c)
     else:
         effective_dhw_target_c = float(options.dhw_base_target_c)
@@ -593,7 +587,6 @@ def step_domain_execution(
         desired=replace(
             heat_pump_plan.desired,
             sonoff_heater_on=sonoff_result.desired_sonoff_on,
-            mhi_ac=mhi_result.desired,
         ),
         sonoff_cmd=sonoff_result.sonoff_cmd,
         mhi_ac_cmd=mhi_result.command,

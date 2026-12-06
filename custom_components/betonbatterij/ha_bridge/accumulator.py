@@ -34,6 +34,7 @@ from ..const import (
     FLAG_VALID_WK,
     FLAG_Z1_OFF_HARVEST,
 )
+from ..domain.forecast_bridge import convert_wind_speed_to_ms
 from ..domain.priors import (
     WATER_POWER_FACTOR_W_PER_LMIN_K,
     WAX_VALVE_CLOSE_TIME_S,
@@ -45,12 +46,10 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .row_utils import make_empty_raw_row
+from .row_utils import OFFLINE_HA_STATES, make_empty_raw_row, parse_threeway_valve
 
 if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant, State
-
-_INVALID_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
 
 ZHA_STALE_THRESHOLD_S: float = 7200.0
 
@@ -63,8 +62,8 @@ __all__ = [
     "WaxValveTracker",
     "WindowAccumulatorCore",
     "WindowCloseResult",
+    "collect_watched_entity_ids",
     "convert_power_to_w",
-    "convert_wind_speed_to_ms",
     "encode_ac_mode",
 ]
 
@@ -78,7 +77,7 @@ def _parse_float(raw: Any) -> float | None:
         return val if math.isfinite(val) else None
     if isinstance(raw, str):
         stripped = raw.strip()
-        if stripped.lower() in _INVALID_HA_STATES:
+        if stripped.lower() in OFFLINE_HA_STATES:
             return None
         try:
             val = float(stripped)
@@ -111,39 +110,12 @@ def convert_power_to_w(
     return value * 1000.0 if default_unit.lower() == "kw" else value
 
 
-def convert_wind_speed_to_ms(
-    value: float, unit: str | None, default_unit: str = "km/h"
-) -> float:
-    """Convert wind speed from Home Assistant weather units into [m/s].
-
-    Args:
-        value: Raw numeric wind speed.
-        unit: Reported `wind_speed_unit` (`"km/h"`, `"mph"`, `"kn"`, `"m/s"`).
-        default_unit: Fallback unit when `unit` is omitted (metric HA uses km/h).
-
-    Returns:
-        Wind speed in meters per second [m/s].
-    """
-    effective_unit = (unit or default_unit).strip().lower()
-    if effective_unit in ("km/h", "kmh", "kph"):
-        return value / 3.6
-    if effective_unit in ("mph", "mi/h"):
-        return value * 0.44704
-    if effective_unit in ("kn", "kt", "knots"):
-        return value * 0.514444
-    if effective_unit == "ft/s":
-        return value * 0.3048
-    if effective_unit == "m/s":
-        return value
-    return value / 3.6 if default_unit.lower() == "km/h" else value
-
-
 def encode_ac_mode(state_str: str | None) -> float:
     """Map a Home Assistant climate state string to RingBuffer `ac_mode_code`."""
     if state_str is None:
         return AC_MODE_OFF
     norm = state_str.strip().lower()
-    if norm in ("off", "unavailable", "unknown", "none", ""):
+    if norm == "off" or norm in OFFLINE_HA_STATES:
         return AC_MODE_OFF
     if norm == "heat":
         return AC_MODE_HEAT
@@ -492,14 +464,10 @@ class HydraulicPowerAccumulator:
     def update_threeway_valve(self, valve_state: str | None, t_mono: float) -> None:
         """Update 3-way valve routing (`"Room"` vs `"Tank"`) at `t_mono`."""
         self._advance_to(t_mono)
-        if valve_state is None:
-            return
-        norm = valve_state.strip().lower()
-        if norm in _INVALID_HA_STATES:
-            return
-        if "tank" in norm or "dhw" in norm:
+        parsed = parse_threeway_valve(valve_state)
+        if parsed == "Tank":
             self.is_room_mode = False
-        elif "room" in norm or "heat" in norm or norm == "0":
+        elif parsed == "Room":
             self.is_room_mode = True
 
     def update_buffer_top(self, temp_c: float | None, *, is_valid: bool = True) -> None:
@@ -666,6 +634,78 @@ def is_wp_floor_cooling_active(
     )
 
 
+def collect_watched_entity_ids(
+    entities: HouseEntityConfig = HOUSE_ENTITIES,
+    room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
+) -> list[str]:
+    """Return deduplicated list of all Home Assistant entity IDs tracked."""
+    e = entities
+    valve_ids = [
+        eid
+        for zone_key, _ in _ZONE_TO_U_EFF_COL
+        for eid in e.zone_valves.get(zone_key, ())
+        if eid
+    ]
+    ids: list[str] = [
+        e.presence_boolean,
+        e.wp_z1_climate,
+        e.wp_z1_cooling_climate,
+        e.wp_operating_mode,
+        e.wp_threeway_valve,
+        e.wp_defrosting,
+        e.wp_internal_heater,
+        e.wp_pump_flow,
+        e.wp_outlet_temp,
+        e.wp_inlet_temp,
+        e.wp_compressor_freq,
+        e.wp_power_consumption,
+        e.wp_outside_temp,
+        e.buf_top_temp,
+        e.buf_bot_temp,
+        e.dhw_top_temp,
+        e.dhw_bot_temp,
+        e.pump_secondary_switch,
+        *valve_ids,
+        e.outdoor_temp_dak,
+        e.outdoor_humidity_dak,
+        e.weather_entity,
+        e.pv_power_w,
+        e.pv_forecast_now_w,
+        e.epex_price_eur_kwh,
+        e.screen_small_cover,
+        e.screen_large_cover,
+        e.p1_power_consumed_kw,
+        e.p1_power_produced_kw,
+        e.ac_kantoor_climate,
+        e.ac_kantoor_power_w,
+        e.ac_kantoor_defrosting,
+        e.ac_kantoor_occupancy,
+        e.growlights_kantoor_power_w,
+    ]
+    for opt_id in (
+        e.desk_kantoor_power_w,
+        e.bg_manifold_supply_temp,
+        e.bg_manifold_return_temp,
+        e.floor_surface_sensor_wk,
+    ):
+        if opt_id:
+            ids.append(opt_id)
+    for cfg in room_sensors.values():
+        ids.append(cfg.temp_entity_id)
+        if cfg.humidity_entity_id:
+            ids.append(cfg.humidity_entity_id)
+        if cfg.pre_swap_temp_entity_id:
+            ids.append(cfg.pre_swap_temp_entity_id)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for eid in ids:
+        if eid and eid not in seen:
+            seen.add(eid)
+            unique.append(eid)
+    return unique
+
+
 class WindowAccumulatorCore:
     """Pure-Python sub-5m event accumulator for all BetonBatterij input signals."""
 
@@ -808,65 +848,7 @@ class WindowAccumulatorCore:
 
     def watched_entity_ids(self) -> list[str]:
         """Return deduplicated list of all Home Assistant entity IDs tracked."""
-        e = self.entities
-        ids: list[str] = [
-            e.presence_boolean,
-            e.wp_z1_climate,
-            e.wp_z1_cooling_climate,
-            e.wp_operating_mode,
-            e.wp_threeway_valve,
-            e.wp_defrosting,
-            e.wp_internal_heater,
-            e.wp_pump_flow,
-            e.wp_outlet_temp,
-            e.wp_inlet_temp,
-            e.wp_compressor_freq,
-            e.wp_power_consumption,
-            e.wp_outside_temp,
-            e.buf_top_temp,
-            e.buf_bot_temp,
-            e.dhw_top_temp,
-            e.dhw_bot_temp,
-            e.pump_secondary_switch,
-            *self._valves.keys(),
-            e.outdoor_temp_dak,
-            e.outdoor_humidity_dak,
-            e.weather_entity,
-            e.pv_power_w,
-            e.pv_forecast_now_w,
-            e.epex_price_eur_kwh,
-            e.screen_small_cover,
-            e.screen_large_cover,
-            e.p1_power_consumed_kw,
-            e.p1_power_produced_kw,
-            e.ac_kantoor_climate,
-            e.ac_kantoor_power_w,
-            e.ac_kantoor_defrosting,
-            e.ac_kantoor_occupancy,
-            e.growlights_kantoor_power_w,
-        ]
-        for opt_id in (
-            e.desk_kantoor_power_w,
-            e.bg_manifold_supply_temp,
-            e.bg_manifold_return_temp,
-            e.floor_surface_sensor_wk,
-        ):
-            if opt_id:
-                ids.append(opt_id)
-        for cfg in self.room_sensors.values():
-            ids.append(cfg.temp_entity_id)
-            if cfg.humidity_entity_id:
-                ids.append(cfg.humidity_entity_id)
-            if cfg.pre_swap_temp_entity_id:
-                ids.append(cfg.pre_swap_temp_entity_id)
-
-        seen: set[str] = set()
-        unique: list[str] = []
-        for eid in ids:
-            if eid and eid not in seen:
-                seen.add(eid)
-                unique.append(eid)
-        return unique
+        return collect_watched_entity_ids(self.entities, self.room_sensors)
 
     def ingest_state(
         self,
@@ -883,7 +865,7 @@ class WindowAccumulatorCore:
         """Process a single entity state change at monotonic timestamp `t_mono`."""
         attrs = attributes or {}
         norm_state = (state_str or "").strip().lower()
-        is_avail = norm_state not in _INVALID_HA_STATES
+        is_avail = norm_state not in OFFLINE_HA_STATES
 
         if self._ingest_room_signal(
             entity_id,
@@ -1064,7 +1046,12 @@ class WindowAccumulatorCore:
         w_wind_raw = _parse_float(attrs.get("wind_speed"))
         w_wind_unit = attrs.get("wind_speed_unit")
         w_wind_ms = (
-            convert_wind_speed_to_ms(w_wind_raw, w_wind_unit, "km/h")
+            convert_wind_speed_to_ms(
+                w_wind_raw,
+                w_wind_unit
+                if isinstance(w_wind_unit, str) and w_wind_unit.strip()
+                else "km/h",
+            )
             if w_wind_raw is not None
             else None
         )
@@ -1710,10 +1697,8 @@ class HAWindowAccumulator:
     def _ingest_ha_state(
         self, state: State, t_mono: float, *, is_initial_seed: bool
     ) -> None:
-        last_changed = _dt_to_utc_ts(getattr(state, "last_changed", None))
-        last_reported = (
-            _dt_to_utc_ts(getattr(state, "last_reported", None)) or last_changed
-        )
+        last_changed = _dt_to_utc_ts(state.last_changed)
+        last_reported = _dt_to_utc_ts(state.last_reported) or last_changed
         self.core.ingest_state(
             entity_id=state.entity_id,
             state_str=state.state,

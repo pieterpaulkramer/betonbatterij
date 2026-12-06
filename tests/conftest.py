@@ -53,9 +53,9 @@ def utc_ts(
 
 def cancel_debounce(coord: Any) -> None:
     """Cancel any pending debounced planning timer on `coord`."""
-    if coord._plan_debounce_unsub is not None:
-        coord._plan_debounce_unsub()
-        coord._plan_debounce_unsub = None
+    unsub = coord._named_unsubs.pop("plan_debounce", None)
+    if unsub is not None:
+        unsub()
 
 
 class FakeStates:
@@ -214,6 +214,7 @@ class FakeHass:
         self.services = FakeServices()
         self.config_entries = FakeConfigEntries()
         self.bus = FakeBus()
+        self.is_running: bool = True
         self._use_thread_executor = use_thread_executor
         self._gated_executor = gated_executor
         self.job_started = threading.Event()

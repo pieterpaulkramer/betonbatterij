@@ -10,13 +10,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from custom_components.betonbatterij.domain import layer2_contracts, time_utils
+from custom_components.betonbatterij.domain import layer2_contracts, primitives
 
 SUMMER_RING_WINDOW_S: int = 72 * 3600
 SUMMER_RING_MAX_SAMPLES: int = 288  # 72 h * 4 quarters/h
 SUMMER_RING_MIN_SAMPLES: int = 192  # 48 h minimum history for auto-summer
 SUMMER_EXIT_WK_DEFICIT_DURATION_S: int = 1800  # 30 min continuous deficit
-SUMMER_EMERGENCY_UNLOCK_WK_C: float = layer2_contracts.EMERGENCY_MIN_AIR_C
+SUMMER_EMERGENCY_UNLOCK_WK_C: float = primitives.EMERGENCY_MIN_AIR_C
 MANUAL_SUMMER_EXIT_COOLDOWN_S: int = 24 * 3600  # 24 h manual exit guard
 
 
@@ -26,9 +26,6 @@ class ModeTransitionResult:
 
     mode_state: layer2_contracts.ModeState
     wk_cold_streak_s: int
-    manual_summer_exit_utc: int | None
-    t_out_72h_avg_c: float | None
-    t_out_72h_samples: int
     reason: str
 
 
@@ -71,11 +68,11 @@ def update_t_out_72h_ring(
         sample_ts_utc = int(sample_ts)
         if not (window_cutoff_utc <= sample_ts_utc <= now_ts_utc):
             continue
-        parsed_temp_c = time_utils.parse_finite_float(sample_temp)
+        parsed_temp_c = primitives.parse_finite_float(sample_temp)
         if parsed_temp_c is not None:
             samples_by_ts[sample_ts_utc] = parsed_temp_c
 
-    current_temp_c = time_utils.parse_finite_float(t_out_c)
+    current_temp_c = primitives.parse_finite_float(t_out_c)
     if current_temp_c is not None:
         samples_by_ts[now_ts_utc] = current_temp_c
 
@@ -98,7 +95,7 @@ def compute_t_out_72h_average(
         sample_ts_utc = int(sample_ts)
         if not (window_cutoff_utc <= sample_ts_utc <= now_ts_utc):
             continue
-        parsed_temp_c = time_utils.parse_finite_float(sample_temp)
+        parsed_temp_c = primitives.parse_finite_float(sample_temp)
         if parsed_temp_c is not None:
             valid_temps_c.append(parsed_temp_c)
 
@@ -115,8 +112,8 @@ def apply_manual_mode_selection(
     mode_state: layer2_contracts.ModeState,
     selected_mode: layer2_contracts.SystemMode,
     now_utc: int,
-) -> tuple[layer2_contracts.ModeState, int | None]:
-    """Applies a user mode selection and returns `(new_state, summer_exit_utc)`.
+) -> layer2_contracts.ModeState:
+    """Applies a user mode selection and returns the updated `ModeState`.
 
     Persists `manual_summer_exit_utc` directly inside the returned `ModeState`
     so the 24-hour summer re-entry guard survives restarts.
@@ -125,7 +122,7 @@ def apply_manual_mode_selection(
     current_mode = mode_state.system_mode
 
     if selected_mode is layer2_contracts.SystemMode.ZOMER:
-        next_mode_state = replace(
+        return replace(
             mode_state,
             system_mode=layer2_contracts.SystemMode.ZOMER,
             previous_non_away_mode=layer2_contracts.SystemMode.ZOMER,
@@ -134,20 +131,18 @@ def apply_manual_mode_selection(
             away_started_utc=None,
             vacation_return_utc=None,
         )
-        return next_mode_state, None
 
     if selected_mode is layer2_contracts.SystemMode.AFWEZIG:
         if current_mode is layer2_contracts.SystemMode.AFWEZIG:
             previous_non_away_mode = mode_state.previous_non_away_mode
         else:
             previous_non_away_mode = current_mode
-        next_mode_state = replace(
+        return replace(
             mode_state,
             system_mode=layer2_contracts.SystemMode.AFWEZIG,
             previous_non_away_mode=previous_non_away_mode,
             away_started_utc=mode_state.away_started_utc or now_ts_utc,
         )
-        return next_mode_state, next_mode_state.manual_summer_exit_utc
 
     # Record manual summer exit timestamp so auto-summer cannot bounce back.
     if current_mode is layer2_contracts.SystemMode.ZOMER:
@@ -155,7 +150,7 @@ def apply_manual_mode_selection(
     else:
         manual_exit_utc = mode_state.manual_summer_exit_utc
 
-    next_mode_state = replace(
+    return replace(
         mode_state,
         system_mode=layer2_contracts.SystemMode.SLIM,
         previous_non_away_mode=layer2_contracts.SystemMode.SLIM,
@@ -164,7 +159,6 @@ def apply_manual_mode_selection(
         away_started_utc=None,
         vacation_return_utc=None,
     )
-    return next_mode_state, next_mode_state.manual_summer_exit_utc
 
 
 def evaluate_mode_step(
@@ -177,32 +171,23 @@ def evaluate_mode_step(
     now_utc: int,
     wk_cold_streak_s: int = 0,
     dt_s: int = 60,
-    manual_summer_exit_utc: int | None = None,
     min_samples: int = SUMMER_RING_MIN_SAMPLES,
 ) -> ModeTransitionResult:
     """Evaluates automatic 72-hour summer transitions with exit cooldown guard."""
     now_ts_utc = int(now_utc)
     current_mode = mode_state.system_mode
-    avg_outdoor_temp_c, sample_count = compute_t_out_72h_average(
+    avg_outdoor_temp_c, _ = compute_t_out_72h_average(
         mode_state.t_out_72h_ring,
         now_ts_utc,
         min_samples=min_samples,
     )
-    living_room_temp_c = time_utils.parse_finite_float(t_air_wk_c)
-    living_room_target_c = time_utils.parse_finite_float(t_set_wk_c)
-    if manual_summer_exit_utc is not None:
-        incoming_exit_guard_utc: int | None = manual_summer_exit_utc
-    else:
-        incoming_exit_guard_utc = mode_state.manual_summer_exit_utc
+    living_room_temp_c = primitives.parse_finite_float(t_air_wk_c)
+    living_room_target_c = primitives.parse_finite_float(t_set_wk_c)
 
     if current_mode is layer2_contracts.SystemMode.AFWEZIG:
-        next_mode_state = _with_manual_exit_guard(mode_state, incoming_exit_guard_utc)
         return ModeTransitionResult(
-            mode_state=next_mode_state,
+            mode_state=mode_state,
             wk_cold_streak_s=0,
-            manual_summer_exit_utc=incoming_exit_guard_utc,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason="away",
         )
 
@@ -216,14 +201,11 @@ def evaluate_mode_step(
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=0,
-            manual_summer_exit_utc=None,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason="wp_cooling",
         )
 
     if current_mode is layer2_contracts.SystemMode.SLIM:
-        manual_exit_guard_utc = incoming_exit_guard_utc
+        manual_exit_guard_utc = mode_state.manual_summer_exit_utc
         if manual_exit_guard_utc is not None:
             cooldown_expired = (
                 now_ts_utc - manual_exit_guard_utc
@@ -250,9 +232,6 @@ def evaluate_mode_step(
             return ModeTransitionResult(
                 mode_state=next_mode_state,
                 wk_cold_streak_s=0,
-                manual_summer_exit_utc=None,
-                t_out_72h_avg_c=avg_outdoor_temp_c,
-                t_out_72h_samples=sample_count,
                 reason="t_out_72h_above_enter",
             )
 
@@ -264,9 +243,6 @@ def evaluate_mode_step(
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=0,
-            manual_summer_exit_utc=manual_exit_guard_utc,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason=transition_reason,
         )
 
@@ -292,18 +268,12 @@ def evaluate_mode_step(
             return ModeTransitionResult(
                 mode_state=next_mode_state,
                 wk_cold_streak_s=0,
-                manual_summer_exit_utc=now_ts_utc,
-                t_out_72h_avg_c=avg_outdoor_temp_c,
-                t_out_72h_samples=sample_count,
                 reason="wk_emergency_unlock",
             )
         next_mode_state = _with_manual_exit_guard(mode_state, None)
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=updated_cold_streak_s,
-            manual_summer_exit_utc=None,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason="manual_summer_lock",
         )
 
@@ -318,9 +288,6 @@ def evaluate_mode_step(
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=0,
-            manual_summer_exit_utc=None,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason="t_out_72h_below_exit",
         )
 
@@ -332,9 +299,6 @@ def evaluate_mode_step(
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=0,
-            manual_summer_exit_utc=now_ts_utc,
-            t_out_72h_avg_c=avg_outdoor_temp_c,
-            t_out_72h_samples=sample_count,
             reason="wk_deficit_30m",
         )
 
@@ -342,39 +306,8 @@ def evaluate_mode_step(
     return ModeTransitionResult(
         mode_state=next_mode_state,
         wk_cold_streak_s=updated_cold_streak_s,
-        manual_summer_exit_utc=None,
-        t_out_72h_avg_c=avg_outdoor_temp_c,
-        t_out_72h_samples=sample_count,
         reason="summer_hold",
     )
-
-
-def evaluate_mode_transition(
-    mode_state: layer2_contracts.ModeState,
-    options: layer2_contracts.UserPlannerOptions,
-    *,
-    wp_cooling_active: bool,
-    t_air_wk_c: float | None,
-    t_set_wk_c: float,
-    now_utc: int,
-    wk_cold_streak_s: int = 0,
-    dt_s: int = 60,
-    manual_summer_exit_utc: int | None = None,
-    min_samples: int = SUMMER_RING_MIN_SAMPLES,
-) -> layer2_contracts.ModeState:
-    """Returns the next persisted `ModeState` after evaluating summer rules."""
-    return evaluate_mode_step(
-        mode_state,
-        options,
-        wp_cooling_active=wp_cooling_active,
-        t_air_wk_c=t_air_wk_c,
-        t_set_wk_c=t_set_wk_c,
-        now_utc=now_utc,
-        wk_cold_streak_s=wk_cold_streak_s,
-        dt_s=dt_s,
-        manual_summer_exit_utc=manual_summer_exit_utc,
-        min_samples=min_samples,
-    ).mode_state
 
 
 def resolve_effective_mode(
@@ -429,7 +362,6 @@ __all__ = [
     "apply_manual_mode_selection",
     "compute_t_out_72h_average",
     "evaluate_mode_step",
-    "evaluate_mode_transition",
     "resolve_effective_mode",
     "update_t_out_72h_ring",
 ]

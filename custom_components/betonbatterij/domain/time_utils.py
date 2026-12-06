@@ -1,4 +1,4 @@
-"""Shared timezone/EU-DST, numeric parsing, and JSON codec utilities.
+"""Shared timezone, UTC, and EU-DST utilities.
 
 Pure leaf module with zero intra-domain imports and zero external dependencies
 (`"requirements": []`, zero `homeassistant.*`, `numpy`, or `scipy` imports).
@@ -6,13 +6,8 @@ Pure leaf module with zero intra-domain imports and zero external dependencies
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from enum import StrEnum
 from functools import lru_cache
-from typing import Any, TypeGuard
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ_NAME: str = "Europe/Amsterdam"
@@ -22,11 +17,9 @@ __all__ = [
     "compute_next_2300_local_utc",
     "eu_dst_bounds_utc",
     "get_zoneinfo",
-    "is_finite_float",
+    "local_hour_minute",
     "local_midnight_utc",
     "local_wall_to_utc",
-    "parse_finite_float",
-    "to_jsonable",
     "utc_to_local_dt",
 ]
 
@@ -89,6 +82,12 @@ def local_wall_to_utc(
     return cand_cest if in_cest else cand_cet
 
 
+def local_hour_minute(ts_utc: int, tz_name: str = DEFAULT_TZ_NAME) -> tuple[int, int]:
+    """Converts a UTC epoch [s] to local wall-clock `(hour, minute)`."""
+    local_dt = utc_to_local_dt(ts_utc, tz_name)
+    return local_dt.hour, local_dt.minute
+
+
 def local_midnight_utc(ts_utc: int, tz_name: str = DEFAULT_TZ_NAME) -> int:
     """Returns the UTC epoch [s] of local `00:00` on `ts_utc`'s calendar day."""
     local_dt = utc_to_local_dt(ts_utc, tz_name)
@@ -100,50 +99,3 @@ def compute_next_2300_local_utc(now_utc: int, tz_name: str = DEFAULT_TZ_NAME) ->
     local_now = utc_to_local_dt(now_utc, tz_name)
     target = local_now.date() + timedelta(days=1 if local_now.hour >= 23 else 0)
     return local_wall_to_utc(target.year, target.month, target.day, 23, 0, tz_name)
-
-
-def is_finite_float(val: Any) -> TypeGuard[int | float]:
-    """Returns True when `val` is a finite, non-boolean `int` or `float`."""
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
-
-
-def parse_finite_float(val: Any) -> float | None:
-    """Parses `val` into a finite non-boolean `float`, or returns `None`."""
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        fval = float(val)
-    except (TypeError, ValueError):
-        return None
-    return fval if math.isfinite(fval) else None
-
-
-def to_jsonable(obj: Any) -> Any:
-    """Recursively converts dataclasses, enums, and containers to JSON primitives.
-
-    Sanitizes `NaN`/`±Inf` to `None`, `StrEnum` to plain `str`, `tuple`/`set`/
-    `frozenset` to `list`, and `Mapping`/`@dataclass` to `dict`.
-    """
-    if obj is None or isinstance(obj, bool):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, int):
-        return obj
-    if isinstance(obj, StrEnum):
-        return str(obj)
-    if isinstance(obj, str):
-        return obj
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: to_jsonable(getattr(obj, f.name)) for f in fields(obj)}
-    if isinstance(obj, Mapping):
-        return {str(k): to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (tuple, list)):
-        return [to_jsonable(item) for item in obj]
-    if isinstance(obj, (set, frozenset)):
-        return [to_jsonable(item) for item in sorted(obj, key=str)]
-    return obj

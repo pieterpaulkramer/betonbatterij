@@ -50,40 +50,25 @@ class BetonBatterijServiceArgument(StrEnum):
     INCLUDE_EPISODE_BANK = "include_episode_bank"
 
 
-def _validate_days(value: Any) -> int:
-    """Validate optional `days` argument as a whole number in `1..RINGBUFFER_DAYS`."""
-    if isinstance(value, bool):
-        raise vol.Invalid("days must be an integer, not a boolean")
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            raise vol.Invalid("days must be a whole number")
-        days = int(value)
-    elif isinstance(value, int):
-        days = value
-    elif isinstance(value, str):
-        stripped = value.strip()
-        try:
-            parsed: int | float = float(stripped) if "." in stripped else int(stripped)
-        except ValueError as err:
-            raise vol.Invalid("days must be an integer") from err
-        if isinstance(parsed, float):
-            if not math.isfinite(parsed) or not parsed.is_integer():
-                raise vol.Invalid("days must be a whole number")
-            days = int(parsed)
-        else:
-            days = parsed
-    else:
-        raise vol.Invalid("days must be an integer")
-
-    if not 1 <= days <= RINGBUFFER_DAYS:
-        raise vol.Invalid(f"days must be between 1 and {RINGBUFFER_DAYS}")
-    return days
+def _reject_non_whole_or_bool(value: Any) -> Any:
+    """Reject booleans and fractional/non-finite floats before `cv.positive_int`."""
+    if isinstance(value, bool) or (
+        isinstance(value, float)
+        and (not math.isfinite(value) or not value.is_integer())
+    ):
+        raise vol.Invalid("days must be a whole number")
+    return value
 
 
 GET_TELEMETRY_SNAPSHOT_SCHEMA = vol.Schema(
     {
         vol.Optional(BetonBatterijServiceArgument.DAYS.value): vol.Any(
-            None, _validate_days
+            None,
+            vol.All(
+                _reject_non_whole_or_bool,
+                config_validation.positive_int,
+                vol.Range(min=1, max=RINGBUFFER_DAYS),
+            ),
         ),
         vol.Optional(
             BetonBatterijServiceArgument.INCLUDE_LTS.value, default=True
@@ -104,9 +89,7 @@ def _resolve_loaded_coordinator(hass: HomeAssistant) -> BetonBatterijCoordinator
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
-    coordinator: BetonBatterijCoordinator | None = getattr(
-        loaded[0], "runtime_data", None
-    )
+    coordinator: BetonBatterijCoordinator | None = loaded[0].runtime_data
     if coordinator is None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,

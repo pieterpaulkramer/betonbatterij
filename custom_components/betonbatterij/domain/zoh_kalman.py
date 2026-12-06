@@ -23,10 +23,15 @@ import dataclasses
 import functools
 import math
 from collections.abc import Mapping
-from typing import Any, TypeGuard
+from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts, preprocessing, priors
+from custom_components.betonbatterij.domain import (
+    contracts,
+    primitives,
+    priors,
+    time_utils,
+)
 
 # Physical continuous-time process noise spectral densities.
 Q_AIR_BASE_K2_S: float = 2.5e-7
@@ -60,11 +65,6 @@ type Mat3x7 = tuple[
     tuple[float, ...],
     tuple[float, ...],
 ]
-
-
-def _is_finite(val: float | int | None) -> TypeGuard[float | int]:
-    """Checks whether `val` is a finite non-boolean `float` or `int`."""
-    return val is not None and not isinstance(val, bool) and math.isfinite(val)
 
 
 def surface_temp_divider_gamma(
@@ -227,28 +227,17 @@ def _sym3(m: Mat3) -> Mat3:
     )
 
 
-def _effective_wind_excess(
-    params: contracts.ZoneParameters,
-    v_wind_ms: float,
-) -> float:
-    """Buckets wind speeds `<= 3.0 m/s` (or `c_wind == 0`) onto `0.0`."""
-    if params.c_wind == 0.0 or v_wind_ms <= 3.0:
-        return 0.0
-    return float(v_wind_ms) - 3.0
-
-
 @functools.lru_cache(maxsize=512)
 def discretize_ab_cached(
     params: contracts.ZoneParameters,
     dt_s: float,
-    v_wind_excess_ms: float,
 ) -> tuple[Mat3, Mat3x7, Mat3, int, float]:
     """Computes cached deterministic ZOH `(A_d, B_d, A_tilde_c, s, h)`."""
     c_air = 3600.0 * params.c_air_wh_k
     c_floor = 3600.0 * params.c_floor_wh_k
     h_fh = 1000.0 / params.r_fh_k_kw
     tau_d = 3600.0 * params.tau_d_h
-    h_oa = params.h_loss_w_k * (1.0 + params.c_wind * v_wind_excess_ms)
+    h_oa = params.h_loss_w_k
     h_up = params.h_up_w_k
     h_down = params.h_down_w_k
 
@@ -349,18 +338,8 @@ def _lyapunov_van_loan_3x3(
         c_term = _sym_lyapunov_step(a_tilde_c, c_term, h / (p + 1))
         q_h = _add3(q_h, c_term)
 
-    if s_steps > 0:
-        if a_h_init is not None:
-            a_h = a_h_init
-        else:
-            m_h = _scale3(a_tilde_c, h)
-            ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-            a_h = ident
-            term: Mat3 = ident
-            for k in range(1, 13):
-                term = _scale3(_matmul3(m_h, term), 1.0 / k)
-                a_h = _add3(a_h, term)
-
+    if s_steps > 0 and a_h_init is not None:
+        a_h = a_h_init
         for _ in range(s_steps):
             aq = _matmul3(a_h, q_h)
             q_next = _sym3(_add3(q_h, _matmul3_bt(aq, a_h)))
@@ -381,10 +360,9 @@ def _lyapunov_van_loan_3x3(
 def discretize_qd_basis_cached(
     params: contracts.ZoneParameters,
     dt_s: float,
-    v_wind_excess_ms: float,
 ) -> tuple[Mat3, Mat3, Mat3]:
     """Computes cached unit-basis discrete covariance matrices `(G_0, G_1, G_2)`."""
-    _, _, a_tilde_c, s_steps, h = discretize_ab_cached(params, dt_s, v_wind_excess_ms)
+    _, _, a_tilde_c, s_steps, h = discretize_ab_cached(params, dt_s)
     a_h_base: Mat3 | None = None
     if s_steps > 0:
         m_h = _scale3(a_tilde_c, h)
@@ -426,7 +404,6 @@ def _combine_qd_from_basis(
 def discretize_zoh_3x3(
     params: contracts.ZoneParameters,
     dt_s: float = float(const.DT_STEP_S),
-    v_wind_ms: float = 0.0,
     sigma_d_w: float = 110.0,
     u_pump: float = 0.0,
     q_fh_w: float = 0.0,
@@ -440,7 +417,6 @@ def discretize_zoh_3x3(
     Args:
         params: Physical `ZoneParameters` for `wk` or `kt`.
         dt_s: Integration step in seconds (`> 0`).
-        v_wind_ms: Outdoor wind speed [m/s].
         sigma_d_w: Ornstein-Uhlenbeck stationary disturbance std-dev [W].
         u_pump: Secondary floor circulation pump duty `[0..1]`.
         q_fh_w: Active floor thermal power [W] (scales hydraulic uncertainty).
@@ -453,9 +429,8 @@ def discretize_zoh_3x3(
     dt_clean = float(dt_s)
     if dt_clean <= 0.0:
         raise ValueError(f"Expected positive dt_s, got {dt_s=}")
-    v_excess = _effective_wind_excess(params, float(v_wind_ms))
-    a_d, b_d, _, _, _ = discretize_ab_cached(params, dt_clean, v_excess)
-    g0, g1, g2 = discretize_qd_basis_cached(params, dt_clean, v_excess)
+    a_d, b_d, _, _, _ = discretize_ab_cached(params, dt_clean)
+    g0, g1, g2 = discretize_qd_basis_cached(params, dt_clean)
 
     c_floor = 3600.0 * params.c_floor_wh_k
     tau_d = 3600.0 * params.tau_d_h
@@ -471,68 +446,6 @@ def discretize_zoh_3x3(
     qc22 = (2.0 * sd * sd) / tau_d
     q_d = _combine_qd_from_basis(g0, g1, g2, qc00, qc11, qc22)
     return a_d, b_d, q_d
-
-
-def export_2r2c_solver_model(
-    zone: contracts.ZoneId,
-    params: contracts.ZoneParameters,
-    dt_s: float = 1800.0,
-) -> contracts.LinearizedDiscreteModel:
-    """Exports linearized 2x2 ZOH matrices and slow coasting time constant.
-
-    Computes exact 2x2 ZOH state-transition and actuator input matrices at
-    nominal `3.0 m/s` wind, steady-state total thermal loss conductance, and
-    the dominant slow-eigenvalue passive coasting time constant `tau_coast_h`.
-
-    Args:
-        zone: Zone identifier (`"wk"` or `"kt"`).
-        params: Active physical `ZoneParameters`.
-        dt_s: Solver time step in seconds (default `1800.0` = 30 min).
-
-    Returns:
-        `LinearizedDiscreteModel` suitable for external MILP/MPC solvers.
-    """
-    a_d, b_d, _ = discretize_zoh_3x3(
-        params=params,
-        dt_s=dt_s,
-        v_wind_ms=3.0,
-    )
-    phi_2x2 = (
-        (float(a_d[0][0]), float(a_d[0][1])),
-        (float(a_d[1][0]), float(a_d[1][1])),
-    )
-    gamma_fh = (float(b_d[0][4]), float(b_d[1][4]))
-    gamma_ac = (
-        params.eta_ac * float(b_d[0][6]),
-        params.eta_ac * float(b_d[1][6]),
-    )
-
-    h_fh = 1000.0 / params.r_fh_k_kw
-    h_down = params.h_down_w_k
-    series_down = (h_fh * h_down) / (h_fh + h_down) if (h_fh + h_down) > 1e-9 else 0.0
-    steady_loss = params.h_loss_w_k + params.h_up_w_k + series_down
-
-    c_air_j = 3600.0 * params.c_air_wh_k
-    c_floor_j = 3600.0 * params.c_floor_wh_k
-    a00 = -(h_fh + params.h_loss_w_k + params.h_up_w_k) / c_air_j
-    a01 = h_fh / c_air_j
-    a10 = h_fh / c_floor_j
-    a11 = -(h_fh + h_down) / c_floor_j
-    tr = a00 + a11
-    det = a00 * a11 - a01 * a10
-    disc = max(0.0, tr * tr - 4.0 * det)
-    lambda_slow = 0.5 * (tr + math.sqrt(disc))
-    tau_coast_h = -1.0 / (min(-1e-9, lambda_slow) * 3600.0)
-
-    return contracts.LinearizedDiscreteModel(
-        zone=zone,
-        dt_s=float(dt_s),
-        phi_2x2=phi_2x2,
-        gamma_fh=gamma_fh,
-        gamma_ac_el_ref=gamma_ac,
-        steady_loss_total_w_k=steady_loss,
-        effective_tau_coast_h=tau_coast_h,
-    )
 
 
 def propagate_open_loop_step(
@@ -558,8 +471,7 @@ def propagate_open_loop_step(
     Returns:
         Updated `ThermalState` at `t + dt_s`.
     """
-    v_excess = _effective_wind_excess(params, exog.v_wind_ms)
-    a_d, b_d, _, _, _ = discretize_ab_cached(params, float(dt_s), v_excess)
+    a_d, b_d, _, _, _ = discretize_ab_cached(params, float(dt_s))
 
     u0 = exog.t_out_c
     u1 = exog.t_up_c
@@ -643,11 +555,6 @@ class ResolutionDetector:
             self.last_distinct_value = val
         return self.is_fine_resolution
 
-    def reset(self) -> None:
-        """Clears the stored resolution history."""
-        self.flags.clear()
-        self.last_distinct_value = None
-
     def to_dict(self) -> dict[str, Any]:
         """Serializes detector state to a JSON-compatible dictionary."""
         return {
@@ -664,7 +571,7 @@ class ResolutionDetector:
             for fl in raw_flags[-12:]:
                 det.flags.append(bool(fl))
         ldv = data.get("last_distinct_value")
-        if _is_finite(ldv):
+        if primitives.is_finite_float(ldv):
             det.last_distinct_value = float(ldv)
         return det
 
@@ -836,7 +743,7 @@ class ZoneKalmanEstimator:
 
     def _select_sigma_d_w(self, ts_utc: int, *, aanwezig: bool) -> float:
         """Selects context-adaptive disturbance scale `sigma_d(t)` [W]."""
-        hr, mn = preprocessing.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
+        hr, mn = time_utils.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
         mins = hr * 60 + mn
         if not aanwezig or 30 <= mins < 390:  # 00:30..06:30 local time.
             return 20.0
@@ -866,8 +773,7 @@ class ZoneKalmanEstimator:
         """
         t_air = float(t_air_c)
         h_fh = 1000.0 / self.params.r_fh_k_kw
-        v_excess = _effective_wind_excess(self.params, exog.v_wind_ms)
-        h_oa = self.params.h_loss_w_k * (1.0 + self.params.c_wind * v_excess)
+        h_oa = self.params.h_loss_w_k
         h_up = self.params.h_up_w_k
         h_down = self.params.h_down_w_k
 
@@ -895,7 +801,7 @@ class ZoneKalmanEstimator:
             q_sol_floor = (
                 (1.0 - self.params.alpha_sol) * self.params.a_sol_m2 * exog.i_sol_wm2
             )
-            if _is_finite(t_buf_top_c):
+            if primitives.is_finite_float(t_buf_top_c):
                 k_hx = self.params.k_hx_w_k * min(1.0, float(u_pump))
                 t_floor_pipe = (
                     k_hx * float(t_buf_top_c)
@@ -1013,7 +919,7 @@ class ZoneKalmanEstimator:
         step_s = max(1.0, float(dt_s))
 
         if not self.initialized:
-            if not sensor_stale and _is_finite(t_air_meas_c):
+            if not sensor_stale and primitives.is_finite_float(t_air_meas_c):
                 t_init = float(t_air_meas_c)
             else:
                 t_init = self.state.t_air_c
@@ -1053,7 +959,6 @@ class ZoneKalmanEstimator:
         a_d, b_d, q_d = discretize_zoh_3x3(
             params=eff_params,
             dt_s=step_s,
-            v_wind_ms=exog.v_wind_ms,
             sigma_d_w=sigma_d,
             u_pump=u_pump,
             q_fh_w=q_fh_w,
@@ -1062,10 +967,7 @@ class ZoneKalmanEstimator:
 
         # 1. Prior state and covariance prediction.
         if use_fast_vent_decay:
-            v_excess = _effective_wind_excess(self.params, exog.v_wind_ms)
-            a_d_nom, b_d_nom, _, _, _ = discretize_ab_cached(
-                self.params, step_s, v_excess
-            )
+            a_d_nom, b_d_nom, _, _, _ = discretize_ab_cached(self.params, step_s)
             a_d_floor_row = a_d_nom[1]
             b_d_floor_row = b_d_nom[1]
         else:
@@ -1126,7 +1028,7 @@ class ZoneKalmanEstimator:
         x_plus = x_minus
         p_plus = p_minus
 
-        if not sensor_stale and _is_finite(t_air_meas_c):
+        if not sensor_stale and primitives.is_finite_float(t_air_meas_c):
             y_meas = float(t_air_meas_c)
             if temp_changed:
                 self._time_since_temp_change_s = 0.0
@@ -1198,7 +1100,7 @@ class ZoneKalmanEstimator:
             self._time_since_temp_change_s += step_s
 
         # 3. Optional 2nd sequential Joseph update for PVC surface sensor.
-        if _is_finite(t_surf_meas_c):
+        if primitives.is_finite_float(t_surf_meas_c):
             y_surf = float(t_surf_meas_c)
             gamma_surf = surface_temp_divider_gamma(self.zone, self.params.r_fh_k_kw)
             h_surf = (1.0 - gamma_surf, gamma_surf, 0.0)
@@ -1214,157 +1116,6 @@ class ZoneKalmanEstimator:
 
         if self._cold_start_cap_rem_s > 0.0:
             self._cold_start_cap_rem_s = max(0.0, self._cold_start_cap_rem_s - step_s)
-
-        self.state = contracts.ThermalState(
-            t_air_c=x_plus[0], t_floor_c=x_plus[1], d_est_w=x_plus[2]
-        )
-        self.cov_p = p_plus
-        return self.state
-
-    def bridge_restart_gap(
-        self,
-        ts_utc: int,
-        dt_gap_s: float,
-        exog_saved: contracts.ExogenousStepInput,
-        exog_now: contracts.ExogenousStepInput,
-        q_fh_saved_w: float,
-        q_fh_now_w: float,
-        q_ac_saved_w: float,
-        q_ac_now_w: float,
-        u_pump_avg: float,
-        t_air_meas_c: float | None,
-    ) -> contracts.ThermalState:
-        """Bridges a Home Assistant restart gap (`<= 3 h`) via variable-dt ZOH.
-
-        Uses trapezoidal averages of saved and current exogenous/actuator inputs
-        for gaps up to `const.MAX_RESTART_BRIDGE_GAP_S` (`10800 s`), and falls
-        back to `cold_start()` on longer outages.
-
-        Args:
-            ts_utc: Current Unix timestamp in seconds (UTC).
-            dt_gap_s: Elapsed outage duration in seconds.
-            exog_saved: Exogenous inputs saved prior to shutdown.
-            exog_now: Exogenous inputs measured upon startup.
-            q_fh_saved_w: Waterside floor power prior to shutdown [W].
-            q_fh_now_w: Waterside floor power upon startup [W].
-            q_ac_saved_w: Split-AC thermal power prior to shutdown [W].
-            q_ac_now_w: Split-AC thermal power upon startup [W].
-            u_pump_avg: Estimated average pump duty across the gap `[0..1]`.
-            t_air_meas_c: Current room air temperature reading [°C], or `None`.
-
-        Returns:
-            Updated posterior `ThermalState` after bridging the gap.
-        """
-        gap_s = float(dt_gap_s)
-        if gap_s <= 0.0:
-            return self.state
-
-        if not self.initialized or gap_s > const.MAX_RESTART_BRIDGE_GAP_S:
-            t_init = (
-                float(t_air_meas_c) if _is_finite(t_air_meas_c) else self.state.t_air_c
-            )
-            self.cold_start(
-                t_air_c=t_init,
-                exog=exog_now,
-                q_fh_w=q_fh_now_w,
-                q_ac_w=q_ac_now_w,
-                u_pump=u_pump_avg,
-            )
-            return self.state
-
-        exog_mid = contracts.ExogenousStepInput(
-            t_out_c=0.5 * (exog_saved.t_out_c + exog_now.t_out_c),
-            v_wind_ms=0.5 * (exog_saved.v_wind_ms + exog_now.v_wind_ms),
-            i_sol_wm2=0.5 * (exog_saved.i_sol_wm2 + exog_now.i_sol_wm2),
-            t_down_c=0.5 * (exog_saved.t_down_c + exog_now.t_down_c),
-            q_int_known_w=0.5 * (exog_saved.q_int_known_w + exog_now.q_int_known_w),
-            t_up_c=0.5 * (exog_saved.t_up_c + exog_now.t_up_c),
-        )
-        q_fh_mid = 0.5 * (float(q_fh_saved_w) + float(q_fh_now_w))
-        q_ac_mid = 0.5 * (float(q_ac_saved_w) + float(q_ac_now_w))
-
-        sigma_d = self._select_sigma_d_w(ts_utc, aanwezig=True)
-        a_d, b_d, q_d = discretize_zoh_3x3(
-            params=self.params,
-            dt_s=gap_s,
-            v_wind_ms=exog_mid.v_wind_ms,
-            sigma_d_w=sigma_d,
-            u_pump=u_pump_avg,
-            q_fh_w=q_fh_mid,
-            q_air_vent=0.0,
-        )
-
-        u0 = exog_mid.t_out_c
-        u1 = exog_mid.t_up_c
-        u2 = exog_mid.t_down_c
-        u3 = exog_mid.i_sol_wm2
-        u4 = q_fh_mid
-        u5 = exog_mid.q_int_known_w
-        u6 = q_ac_mid
-        b0 = b_d[0]
-        b1 = b_d[1]
-        x0_old = self.state.t_air_c
-        x1_old = self.state.t_floor_c
-        x2_old = self.state.d_est_w
-        x_minus = (
-            a_d[0][0] * x0_old
-            + a_d[0][1] * x1_old
-            + a_d[0][2] * x2_old
-            + b0[0] * u0
-            + b0[1] * u1
-            + b0[2] * u2
-            + b0[3] * u3
-            + b0[4] * u4
-            + b0[5] * u5
-            + b0[6] * u6,
-            a_d[1][0] * x0_old
-            + a_d[1][1] * x1_old
-            + a_d[1][2] * x2_old
-            + b1[0] * u0
-            + b1[1] * u1
-            + b1[2] * u2
-            + b1[3] * u3
-            + b1[4] * u4
-            + b1[5] * u5
-            + b1[6] * u6,
-            a_d[2][2] * x2_old,
-        )
-
-        p_tup: Mat3 = (
-            (self.cov_p[0][0], self.cov_p[0][1], self.cov_p[0][2]),
-            (self.cov_p[1][0], self.cov_p[1][1], self.cov_p[1][2]),
-            (self.cov_p[2][0], self.cov_p[2][1], self.cov_p[2][2]),
-        )
-        p_minus_tup = _sym3(_add3(_matmul3_bt(_matmul3(a_d, p_tup), a_d), q_d))
-        p_minus = [
-            list(p_minus_tup[0]),
-            list(p_minus_tup[1]),
-            list(p_minus_tup[2]),
-        ]
-
-        self._open_window_hold_rem_s = max(0.0, self._open_window_hold_rem_s - gap_s)
-        self.open_window_active = self._open_window_hold_rem_s > 0.0
-        self._cold_start_cap_rem_s = max(0.0, self._cold_start_cap_rem_s - gap_s)
-        self._air_obs_history.clear()
-
-        if _is_finite(t_air_meas_c):
-            y_meas = float(t_air_meas_c)
-            self.resolution_detector.observe(y_meas)
-            r_v = self.resolution_detector.r_meas_k2
-            e_k = y_meas - x_minus[0]
-            x_plus, p_plus = joseph_scalar_update(
-                x_minus,
-                p_minus,
-                h_row=(1.0, 0.0, 0.0),
-                innovation=e_k,
-                r_v=r_v,
-            )
-            self._last_meas_temp_c = y_meas
-            self._time_since_temp_change_s = 0.0
-            self._air_obs_history.append((ts_utc, y_meas))
-        else:
-            x_plus, p_plus = x_minus, p_minus
-            self._time_since_temp_change_s += gap_s
 
         self.state = contracts.ThermalState(
             t_air_c=x_plus[0], t_floor_c=x_plus[1], d_est_w=x_plus[2]
@@ -1437,7 +1188,7 @@ class ZoneKalmanEstimator:
         est._time_since_temp_change_s = float(data.get("time_since_temp_change_s", 0.0))
 
         last_m = data.get("last_meas_temp_c")
-        if _is_finite(last_m):
+        if primitives.is_finite_float(last_m):
             est._last_meas_temp_c = float(last_m)
 
         hist_raw = data.get("air_obs_history")

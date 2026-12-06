@@ -39,18 +39,22 @@ from custom_components.betonbatterij.const import (
     RINGBUFFER_NUM_CHUNKS,
     RINGBUFFER_ROWS,
 )
+from custom_components.betonbatterij.domain import cop_model
 from custom_components.betonbatterij.domain.engine import DigitalTwinEngine
+from custom_components.betonbatterij.domain.forecast_bridge import (
+    convert_wind_speed_to_ms,
+)
 from custom_components.betonbatterij.domain.priors import (
     LATITUDE_DEG,
     LONGITUDE_DEG,
 )
+from custom_components.betonbatterij.ha_bridge import maintenance
 from custom_components.betonbatterij.ha_bridge.accumulator import (
     HydraulicPowerAccumulator,
     StepSignalAccumulator,
     WaxValveTracker,
     WindowAccumulatorCore,
     convert_power_to_w,
-    convert_wind_speed_to_ms,
 )
 from custom_components.betonbatterij.ha_bridge.backfill import (
     HistoricalStateEvent,
@@ -402,10 +406,12 @@ def test_ringbuffer_14_week_rotation_and_90d_chronological_slice() -> None:
     total_rows = 15 * RINGBUFFER_CHUNK_ROWS
     for i in range(total_rows):
         ts = base_ts + i * DT_STEP_S
-        slot = rb.append_row(_sample_row(ts, i))
+        row = _sample_row(ts, i)
+        if i == total_rows - 1:
+            row["t_floor_wk_c"] = 21.25
+            row["q_fh_wk_w"] = 1850.0
+        slot = rb.append_row(row)
         assert 0 <= slot < RINGBUFFER_NUM_CHUNKS
-
-    rb.update_last_row_outputs({"t_floor_wk_c": 21.25, "q_fh_wk_w": 1850.0})
 
     assert rb.row_count == rb.capacity
     expected_latest_ts = base_ts + (total_rows - 1) * DT_STEP_S
@@ -488,6 +494,9 @@ class _StubEngine:
         del cols  # Unused.
         self.eval_refreshed = True
         return {}
+
+    def get_zone_snapshot(self, _zone: str) -> Any:
+        return SimpleNamespace(open_window_active=False)
 
 
 def test_backfill_swap_timestamp_utc_and_300s_alignment() -> None:
@@ -716,6 +725,9 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
         fit_sensor_generation = 1
         engine = eng_occ
         ringbuffer = ColumnarRingBuffer()
+        hub_device_id = None
+        hass = None
+        data = None
 
     fit_sensor = BetonBatterijZoneFitSensor(
         coordinator=_StubCoord(),  # type: ignore[arg-type]
@@ -824,6 +836,9 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             self.fit_sensor_generation = 1
             self.engine = eng
             self.last_raw_row = raw_row
+            self.hub_device_id = None
+            self.hass = None
+            self.data = None
 
     def _eval_cop(raw_row: dict[str, float | int]) -> tuple[float, float]:
         coord = _CopCoordStub(raw_row)
@@ -847,7 +862,9 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.0,
         }
     )
-    assert math.isclose(cop_cv, eng.predict_cop_cv(7.0, 29.0, 80.0), rel_tol=1e-9)
+    assert math.isclose(
+        cop_cv, cop_model.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0), rel_tol=1e-9
+    )
 
     # 2. Active DHW/Tank-run: ignores 58.5 °C boiler water, uses 28.5 °C buffer.
     cop_dhw_buf, _ = _eval_cop(
@@ -860,8 +877,12 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.5,
         }
     )
-    cop_at_boiler_58_5 = eng.predict_cop_cv(7.0, 58.5, 80.0)
-    assert math.isclose(cop_dhw_buf, eng.predict_cop_cv(7.0, 28.5, 80.0), rel_tol=1e-9)
+    cop_at_boiler_58_5 = cop_model.predict_cop_cv(eng.cop_params, 7.0, 58.5, 80.0)
+    assert math.isclose(
+        cop_dhw_buf,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.5, 80.0),
+        rel_tol=1e-9,
+    )
     assert cop_dhw_buf > cop_at_boiler_58_5 + 1.5
 
     # 3. Active DHW/Tank-run with NaN buffer sensors: falls back to 30.0 °C.
@@ -876,7 +897,11 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_start_c": float("nan"),
         }
     )
-    assert math.isclose(cop_dhw_nan, eng.predict_cop_cv(7.0, 30.0, 80.0), rel_tol=1e-9)
+    assert math.isclose(
+        cop_dhw_nan,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        rel_tol=1e-9,
+    )
     assert not math.isclose(cop_dhw_nan, cop_at_boiler_58_5, abs_tol=0.5)
 
     # 4. Post-DHW stationary WP (f_comp_hz <= 0.5, hot t_wp_out_c > 40.0):
@@ -891,7 +916,11 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.0,
         }
     )
-    assert math.isclose(cop_post_dhw, eng.predict_cop_cv(7.0, 28.0, 80.0), rel_tol=1e-9)
+    assert math.isclose(
+        cop_post_dhw,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0),
+        rel_tol=1e-9,
+    )
 
     # 5. Post-DHW stationary WP with NaN buffer sensors: falls back to 30.0 °C
     #    and never leaks hot 52.0 °C outlet temperature into CV COP.
@@ -907,9 +936,14 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
         }
     )
     assert math.isclose(
-        cop_post_dhw_nan, eng.predict_cop_cv(7.0, 30.0, 80.0), rel_tol=1e-9
+        cop_post_dhw_nan,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        rel_tol=1e-9,
     )
-    assert cop_post_dhw_nan > eng.predict_cop_cv(7.0, 52.0, 80.0) + 1.0
+    assert (
+        cop_post_dhw_nan
+        > cop_model.predict_cop_cv(eng.cop_params, 7.0, 52.0, 80.0) + 1.0
+    )
 
     # 6. Running compressor (22 Hz) right after DHW with residual t_wp_out_c =
     #    45.0 °C (> 40.0 °C): still uses buffer top (or 30.0 °C fallback).
@@ -924,7 +958,9 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
         }
     )
     assert math.isclose(
-        cop_hot_running_buf, eng.predict_cop_cv(7.0, 29.0, 80.0), rel_tol=1e-9
+        cop_hot_running_buf,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0),
+        rel_tol=1e-9,
     )
 
     cop_hot_running_nan, _ = _eval_cop(
@@ -939,7 +975,9 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
         }
     )
     assert math.isclose(
-        cop_hot_running_nan, eng.predict_cop_cv(7.0, 30.0, 80.0), rel_tol=1e-9
+        cop_hot_running_nan,
+        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        rel_tol=1e-9,
     )
 
 
@@ -956,6 +994,9 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
         def __init__(self) -> None:
             self.fit_sensor_generation = 1
             self.engine = eng
+            self.hub_device_id = None
+            self.hass = None
+            self.data = None
             self.last_raw_row: dict[str, float | int] = {
                 "flags": FLAG_VALID_WK,
                 "t_out_dak_c": 7.0,
@@ -995,7 +1036,7 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
         "f_comp_hz": 24.0,
         "t_wp_out_c": 29.0,
     }
-    small_cop = round(eng.predict_cop_cv(7.1, 29.0, 80.0), 2)
+    small_cop = round(cop_model.predict_cop_cv(eng.cop_params, 7.1, 29.0, 80.0), 2)
     assert abs(small_cop - initial_cop) < 0.05
     sensor._refresh_from_engine(force=False)
     assert len(writes) == 1
@@ -1009,7 +1050,9 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
         "f_comp_hz": 24.0,
         "t_wp_out_c": 29.0,
     }
-    expected_drop_cop = round(eng.predict_cop_cv(4.0, 29.0, 80.0), 2)
+    expected_drop_cop = round(
+        cop_model.predict_cop_cv(eng.cop_params, 4.0, 29.0, 80.0), 2
+    )
     assert abs(expected_drop_cop - initial_cop) >= 0.05
     sensor._refresh_from_engine(force=False)
     assert len(writes) == 2
@@ -1061,6 +1104,9 @@ def test_zone_fit_sensor_exposes_bound_warnings() -> None:
         fit_sensor_generation = 1
         engine = _BoundWarnEngine()
         ringbuffer = ColumnarRingBuffer()
+        hub_device_id = None
+        hass = None
+        data = None
 
     sensor = BetonBatterijZoneFitSensor(
         coordinator=_StubCoord(),  # type: ignore[arg-type]
@@ -1251,6 +1297,8 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
 
     class _DelayedThreePhaseEngine:
         def __init__(self) -> None:
+            self.param_epoch = 0
+            self.cop_diagnostics: dict[str, Any] = {}
             self.solver_started = threading.Event()
             self.allow_solver_finish = threading.Event()
             self.context_calls = 0
@@ -1414,7 +1462,7 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         coord.engine = stub_eng  # type: ignore[assignment]
         coord.ringbuffer.append_row(_sample_row(1_763_670_000, 0))
 
-        await coord._async_refresh_14d_eval(flush=False)
+        await maintenance.async_refresh_14d_eval(coord, flush=False)
 
         assert stub_eng.captured_ctx is not None
         assert math.isclose(
@@ -1433,10 +1481,6 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
 
 def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     """Verify calibration start & outcome summaries emit `logbook.log` calls."""
-    from custom_components.betonbatterij.ha_bridge.coordinator import (
-        _format_calibration_activity_message,
-    )
-
     wk_out = SimpleNamespace(
         accepted=False,
         reason="Regime 'heating_and_coast' |bias_end| degraded",
@@ -1449,7 +1493,7 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         holdout_before=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.58)),
         holdout_after=SimpleNamespace(overall_6h=SimpleNamespace(j_eval_c=0.37)),
     )
-    msg = _format_calibration_activity_message(
+    msg = maintenance.format_calibration_activity_message(
         "manual",
         37.2,
         {
@@ -1470,6 +1514,7 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
 
     class _CalEngineStub:
         def __init__(self) -> None:
+            self.param_epoch = 0
             self.cop_diagnostics = {
                 "n_cv_runs": 10,
                 "n_dhw_runs": 8,
@@ -1597,6 +1642,9 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
             self.engine = _NanFitEngine()
             self.ringbuffer = ColumnarRingBuffer()
             self.last_raw_row: dict[str, float | int] = {}
+            self.hub_device_id = None
+            self.hass = None
+            self.data = None
 
     stub_coord = _StubCoord()
     zone_fit = BetonBatterijZoneFitSensor(

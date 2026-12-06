@@ -18,10 +18,10 @@ import collections
 import dataclasses
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, TypeGuard
+from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import contracts, priors
+from custom_components.betonbatterij.domain import contracts, primitives, priors
 
 GAMMA_CAL_MIN: float = 0.75
 GAMMA_CAL_MAX: float = 1.25
@@ -105,15 +105,6 @@ def scale_k_hx_eps_ntu(
     eps_old = min(0.95, max(1e-4, k_hx_old / max(1e-3, c_old)))
     ua_pipe = -c_old * math.log(1.0 - eps_old)
     return c_new * (1.0 - math.exp(-ua_pipe / max(1e-3, c_new)))
-
-
-def _is_valid_num(val: float | int | None) -> TypeGuard[float | int]:
-    """Checks whether `val` is a finite non-boolean `float` or `int`."""
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
 
 
 def _trimmed_mean(
@@ -212,7 +203,7 @@ def calibrate_buffer_sensor_offsets(
         if flags_seq is not None:
             raw_fl = flags_seq[k]
             if (
-                not _is_valid_num(raw_fl)
+                not primitives.is_finite_float(raw_fl)
                 or (int(raw_fl) & _SNIFFING_EXCLUDE_FLAGS) != 0
             ):
                 consec_ok = 0
@@ -224,11 +215,11 @@ def calibrate_buffer_sensor_offsets(
         raw_wpo = wp_out_seq[k]
         raw_wpi = wp_in_seq[k]
         if not (
-            _is_valid_num(raw_hz)
-            and _is_valid_num(raw_up)
-            and _is_valid_num(raw_vp)
-            and _is_valid_num(raw_wpo)
-            and _is_valid_num(raw_wpi)
+            primitives.is_finite_float(raw_hz)
+            and primitives.is_finite_float(raw_up)
+            and primitives.is_finite_float(raw_vp)
+            and primitives.is_finite_float(raw_wpo)
+            and primitives.is_finite_float(raw_wpi)
         ):
             consec_ok = 0
             continue
@@ -258,10 +249,10 @@ def calibrate_buffer_sensor_offsets(
         raw_bs = bot_s_seq[k]
         raw_be = bot_e_seq[k]
         if not (
-            _is_valid_num(raw_ts)
-            and _is_valid_num(raw_te)
-            and _is_valid_num(raw_bs)
-            and _is_valid_num(raw_be)
+            primitives.is_finite_float(raw_ts)
+            and primitives.is_finite_float(raw_te)
+            and primitives.is_finite_float(raw_bs)
+            and primitives.is_finite_float(raw_be)
         ):
             continue
 
@@ -300,70 +291,29 @@ def calibrate_buffer_sensor_offsets(
     )
 
 
-def zone_flow_l_min(
-    zone_key: str,
-    flow_rates_l_min: Mapping[str, float] | None = None,
-) -> float:
-    """Returns total secondary manifold flow [L/min] for a zone or group key.
-
-    Encapsulates Layer-1 hydraulic plumbing topology: `"wk"` and `"bg"` map to
-    `flow["wk"] + flow["gang"]` (shared ground-floor valve relay), and `"kt"`
-    maps to `flow["kantoor"]`.
-
-    Args:
-        zone_key: Canonical zone or hydraulic group identifier.
-        flow_rates_l_min: Optional active rotameter flow rates [L/min]
-            (defaults to `const.DEFAULT_FLOW_RATES_L_MIN`).
-
-    Returns:
-        Non-negative secondary manifold flow rate [L/min].
-    """
-    flows = (
-        flow_rates_l_min
-        if flow_rates_l_min is not None
-        else const.DEFAULT_FLOW_RATES_L_MIN
-    )
-
-    def _group_flow(group: str) -> float:
-        raw = flows.get(group, const.DEFAULT_FLOW_RATES_L_MIN.get(group, 0.0))
-        return max(0.0, float(raw)) if _is_valid_num(raw) else 0.0
-
-    if zone_key in ("wk", "bg"):
-        return _group_flow("wk") + _group_flow("gang")
-    if zone_key == "kt":
-        return _group_flow("kantoor")
-    return _group_flow(zone_key)
-
-
 def _normalize_open_zone_weights(
     open_zones: Iterable[str] | Mapping[str, float],
 ) -> dict[str, float]:
     """Expands zone/group aliases (`bg`, `kt`) into `[0..1]` group weights."""
     weights: dict[str, float] = {}
-    if isinstance(open_zones, Mapping):
-        for z, raw_u in open_zones.items():
-            if not _is_valid_num(raw_u):
-                continue
-            u_val = max(0.0, min(1.0, float(raw_u)))
-            if u_val <= 0.0:
-                continue
-            if z == "bg":
-                weights["wk"] = max(weights.get("wk", 0.0), u_val)
-                weights["gang"] = max(weights.get("gang", 0.0), u_val)
-            elif z == "kt":
-                weights["kantoor"] = max(weights.get("kantoor", 0.0), u_val)
-            elif z in const.ALL_HYDRAULIC_GROUPS:
-                weights[z] = max(weights.get(z, 0.0), u_val)
-        return weights
-
-    for z in open_zones:
+    items = (
+        open_zones.items()
+        if isinstance(open_zones, Mapping)
+        else ((z, 1.0) for z in open_zones)
+    )
+    for z, raw_u in items:
+        if not primitives.is_finite_float(raw_u):
+            continue
+        u_val = max(0.0, min(1.0, float(raw_u)))
+        if u_val <= 0.0:
+            continue
         if z == "bg":
-            weights["wk"] = 1.0
-            weights["gang"] = 1.0
-        elif z == "kt":
-            weights["kantoor"] = 1.0
-        elif z in const.ALL_HYDRAULIC_GROUPS:
-            weights[z] = 1.0
+            weights["wk"] = max(weights.get("wk", 0.0), u_val)
+            weights["gang"] = max(weights.get("gang", 0.0), u_val)
+        else:
+            canon = primitives.zone_to_hydraulic_group(z)
+            if canon in const.ALL_HYDRAULIC_GROUPS:
+                weights[canon] = max(weights.get(canon, 0.0), u_val)
     return weights
 
 
@@ -395,7 +345,7 @@ def _resolve_regime2_supply_temp(
     """Computes effective secondary supply temp [°C] under Regime-2 bypass mixing."""
     eff_v_prim = (
         max(0.0, float(v_prim_l_min))
-        if (v_prim_l_min is not None and _is_valid_num(v_prim_l_min))
+        if (v_prim_l_min is not None and primitives.is_finite_float(v_prim_l_min))
         else DEFAULT_V_PRIM_20HZ_L_MIN
     )
     flows = (
@@ -468,7 +418,7 @@ def estimate_sink_capacity_w(
     Returns:
         Estimated total instantaneous secondary sink uptake [W] (`>= 0.0`).
     """
-    if not _is_valid_num(t_supply_sec_c):
+    if not primitives.is_finite_float(t_supply_sec_c):
         return 0.0
 
     weights = _normalize_open_zone_weights(open_zones)
@@ -556,9 +506,13 @@ class HydraulicModel:
         """Resolves a group value from `mapping`, accepting `kt` for `kantoor`."""
         if mapping is None:
             return None
-        if group in mapping and _is_valid_num(mapping[group]):
+        if group in mapping and primitives.is_finite_float(mapping[group]):
             return float(mapping[group])
-        if group == "kantoor" and "kt" in mapping and _is_valid_num(mapping["kt"]):
+        if (
+            group == "kantoor"
+            and "kt" in mapping
+            and primitives.is_finite_float(mapping["kt"])
+        ):
             return float(mapping["kt"])
         return None
 
@@ -622,6 +576,15 @@ class HydraulicModel:
         self._cal_window: collections.deque[tuple[float, float, float, float]] = (
             collections.deque(maxlen=TELESCOPE_STEPS)
         )
+
+    @property
+    def proxy_initialized(self) -> frozenset[str]:
+        """Returns the set of unmodeled floor groups whose proxy state is seeded."""
+        return frozenset(self._proxy_initialized)
+
+    def mark_proxy_initialized(self, group: str) -> None:
+        """Marks an unmodeled floor group's proxy temperature as initialized."""
+        self._proxy_initialized.add(group)
 
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates rotameter flow rates [L/min] and scales `k_hx` via eps-NTU.
@@ -694,11 +657,13 @@ class HydraulicModel:
         t_top_cal_c = float(t_buf_top_c) + self.buffer_offsets.buf_top_offset_c
         t_bot_cal_c = float(t_buf_bot_raw_c) + self.buffer_offsets.buf_bot_offset_c
         v_prim = (
-            0.0 if not _is_valid_num(v_prim_l_min) else max(0.0, float(v_prim_l_min))
+            0.0
+            if not primitives.is_finite_float(v_prim_l_min)
+            else max(0.0, float(v_prim_l_min))
         )
         v_sec = (
             0.0
-            if not _is_valid_num(v_sec_total_l_min)
+            if not primitives.is_finite_float(v_sec_total_l_min)
             else max(0.0, float(v_sec_total_l_min))
         )
 
@@ -715,7 +680,7 @@ class HydraulicModel:
         bg_fallback = u_valves.get("bg", u_valves.get("u_eff_bg", 0.0))
         bg_val = (
             0.0
-            if not _is_valid_num(bg_fallback)
+            if not primitives.is_finite_float(bg_fallback)
             else max(0.0, min(1.0, float(bg_fallback)))
         )
 
@@ -726,7 +691,7 @@ class HydraulicModel:
                 raw = u_valves.get("kt")
             if raw is None:
                 raw = u_valves.get(f"u_eff_{g}")
-            if _is_valid_num(raw):
+            if primitives.is_finite_float(raw):
                 u_eff[g] = max(0.0, min(1.0, float(raw)))
             elif g in ("wk", "gang"):
                 u_eff[g] = bg_val
@@ -792,7 +757,7 @@ class HydraulicModel:
                 r_val = room_temps_c.get(g)
                 if r_val is None:
                     r_val = room_temps_c.get(alt_key)
-                if _is_valid_num(r_val):
+                if primitives.is_finite_float(r_val):
                     proxies[g] = float(r_val)
                     inited.add(g)
 
@@ -852,10 +817,16 @@ class HydraulicModel:
     ) -> None:
         """Applies optional direct BG manifold clamp-on 1-Wire override (wk + gang)."""
         if not (
-            u_pump > 0.01 and _is_valid_num(t_bg_sup_c) and _is_valid_num(t_bg_ret_c)
+            u_pump > 0.01
+            and primitives.is_finite_float(t_bg_sup_c)
+            and primitives.is_finite_float(t_bg_ret_c)
         ):
             return
-        ret_off = 0.0 if not _is_valid_num(bg_ret_offset_c) else float(bg_ret_offset_c)
+        ret_off = (
+            0.0
+            if not primitives.is_finite_float(bg_ret_offset_c)
+            else float(bg_ret_offset_c)
+        )
         t_bg_ret_cal = float(t_bg_ret_c) + ret_off
         v_wk = u_pump * u_eff["wk"] * self.flow_rates_l_min["wk"]
         v_gang = u_pump * u_eff["gang"] * self.flow_rates_l_min["gang"]
@@ -886,7 +857,7 @@ class HydraulicModel:
             if r_air is None:
                 r_air = room_temps_c.get(alt_key)
             t_cur = proxies[g]
-            t_air_g = float(r_air) if _is_valid_num(r_air) else t_cur
+            t_air_g = float(r_air) if primitives.is_finite_float(r_air) else t_cur
             t_eq_g = t_air_g + share_over_h * q_fh_by_group_w[g]
             if is_300:
                 proxies[g] = a300 * t_cur + oma300 * t_eq_g
@@ -946,7 +917,7 @@ class HydraulicModel:
         step_s = max(1.0, float(dt_s))
         u_pump = (
             0.0
-            if not _is_valid_num(u_pump_sec)
+            if not primitives.is_finite_float(u_pump_sec)
             else max(0.0, min(1.0, float(u_pump_sec)))
         )
 
@@ -991,7 +962,9 @@ class HydraulicModel:
             (float(t_buf_top_end_c) + top_off) + (float(t_buf_bot_end_c) + bot_off)
         )
         d_e_buf_w = priors.C_BUF_J_K * (t_buf_mean_end - t_buf_mean_start) / step_s
-        p_prim_clean = 0.0 if not _is_valid_num(p_prim_th_w) else float(p_prim_th_w)
+        p_prim_clean = (
+            0.0 if not primitives.is_finite_float(p_prim_th_w) else float(p_prim_th_w)
+        )
         p_prim_into_buf_w = p_prim_clean if threeway_room else 0.0
         q_sec_calorimetric_w = (p_prim_into_buf_w - d_e_buf_w) if u_pump > 0.01 else 0.0
 
@@ -1008,7 +981,7 @@ class HydraulicModel:
         }
 
         sum_q_c2_w = sum(q_c2_by_group.values())
-        f_hz = 0.0 if not _is_valid_num(f_comp_hz) else float(f_comp_hz)
+        f_hz = 0.0 if not primitives.is_finite_float(f_comp_hz) else float(f_comp_hz)
         self._update_telescoped_gamma_cal(
             threeway_room=threeway_room,
             wp_defrost=wp_defrost,
@@ -1053,10 +1026,6 @@ class HydraulicModel:
         """Returns gamma-calibrated effective pipe conductances [W/K]."""
         gamma = float(self.gamma_cal)
         return {g: float(k) * gamma for g, k in self.k_hx_by_group_w_k.items()}
-
-    def zone_flow_l_min(self, zone_key: str) -> float:
-        """Returns total secondary manifold flow [L/min] for `zone_key`."""
-        return zone_flow_l_min(zone_key, self.flow_rates_l_min)
 
     def estimate_total_sink_capacity_w(
         self,
@@ -1162,7 +1131,7 @@ class HydraulicModel:
         saved_proxies = data.get("t_floor_proxy_c")
         if isinstance(saved_proxies, Mapping):
             for g in priors.UNMODELED_GROUP_THERMAL_PROPS:
-                if g in saved_proxies and _is_valid_num(saved_proxies[g]):
+                if g in saved_proxies and primitives.is_finite_float(saved_proxies[g]):
                     model.t_floor_proxy_c[g] = float(saved_proxies[g])
                     if init_list is None:
                         model._proxy_initialized.add(g)
@@ -1173,7 +1142,7 @@ class HydraulicModel:
                     model._proxy_initialized.add(str(g))
 
         gamma = data.get("gamma_cal")
-        if _is_valid_num(gamma):
+        if primitives.is_finite_float(gamma):
             model.gamma_cal = max(GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, float(gamma)))
 
         return model

@@ -1,16 +1,15 @@
-"""Telemetry ETL, time/zone normalization, and RingBuffer preprocessing.
+"""Telemetry ETL and RingBuffer preprocessing.
 
 Owns all pure-Python preprocessing steps shared across Kalman estimation,
 hindcast evaluation, COP calibration, and batch parameter identification:
-- Local wall-clock conversion (`local_hour_minute`) with DST fallback,
-- Canonical zone-to-hydraulic-group normalization (`zone_to_hydraulic_group`),
-- Strict finite-number and raw 5-minute step parsing (`parse_raw_step`),
+- Raw 5-minute step parsing (`parse_raw_step`),
 - LTS backfill detection (`detect_lts_and_missing_prim_rows`),
 - Chronological raw-aware train/holdout splitting (`compute_train_holdout_split`),
-- Shared 52-week Bayesian precision aging (`age_precision_memory`), and
 - Full/incremental columnar history preprocessing (`PreprocessedHistory`,
   `preprocess_history_columns`, `recompute_history_for_khx`,
-  `build_zone_exog_list`).
+  `build_zone_exog_list`), and
+- Single-source waterside `Q_fh` scaling/harvest (`compute_khx_scaling`,
+  `compute_step_q_fh_w`, `step_q_fh_for_params`).
 
 Does not own Kalman filter recursion (`zoh_kalman.py`, `kalman_tape.py`),
 hindcast scoring (`evaluation.py`), or file/JSON I/O (`reporting.py`).
@@ -22,17 +21,15 @@ in W, wind speeds in m/s, irradiance in W/m².
 from __future__ import annotations
 
 import dataclasses
-import datetime
-import functools
 import math
-import zoneinfo
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
     contracts,
     hydraulics,
+    primitives,
     priors,
     solar_weather,
 )
@@ -43,103 +40,6 @@ if TYPE_CHECKING:
 EVAL_14D_STEPS: int = 14 * const.STEPS_PER_DAY  # 4,032 steps
 HORIZON_6H_STEPS: int = 72  # 6.0 hours
 COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
-MEMORY_WEEKLY_GAMMA: float = 2.0 ** (-1.0 / 52.0)  # 52-week half-life (~0.9868)
-
-
-# ============================================================================
-# Timezone, Zone Normalization, Number Parsing & Bayesian Memory Aging
-# ============================================================================
-@functools.lru_cache(maxsize=8)
-def _get_zoneinfo(tz_name: str) -> zoneinfo.ZoneInfo | None:
-    """Returns a cached `ZoneInfo` instance, or `None` if unavailable."""
-    try:
-        return zoneinfo.ZoneInfo(tz_name)
-    except (zoneinfo.ZoneInfoNotFoundError, KeyError, ValueError):
-        return None
-
-
-@functools.lru_cache(maxsize=16)
-def _eu_dst_bounds_utc(year: int) -> tuple[int, int]:
-    """Computes EU CEST start and end Unix UTC timestamps for `year`."""
-    utc = datetime.UTC
-    mar31_wd = datetime.datetime(year, 3, 31, tzinfo=utc).weekday()
-    last_sun_mar = 31 - ((mar31_wd + 1) % 7)
-    dst_start = int(
-        datetime.datetime(year, 3, last_sun_mar, 1, 0, tzinfo=utc).timestamp()
-    )
-    oct31_wd = datetime.datetime(year, 10, 31, tzinfo=utc).weekday()
-    last_sun_oct = 31 - ((oct31_wd + 1) % 7)
-    dst_end = int(
-        datetime.datetime(year, 10, last_sun_oct, 1, 0, tzinfo=utc).timestamp()
-    )
-    return dst_start, dst_end
-
-
-def local_hour_minute(
-    ts_utc: int,
-    tz_name: str = priors.TIMEZONE_NAME,
-) -> tuple[int, int]:
-    """Converts a Unix UTC timestamp to local `(hour, minute)`.
-
-    Uses cached `zoneinfo.ZoneInfo` when OS timezone data is available and falls
-    back to exact European Union CET/CEST transition rules on bare Windows
-    installs without the external `tzdata` package.
-
-    Args:
-        ts_utc: Unix timestamp in seconds (UTC).
-        tz_name: IANA timezone identifier (defaults to `Europe/Amsterdam`).
-
-    Returns:
-        A tuple `(hour, minute)` in local wall-clock time (`0..23`, `0..59`).
-    """
-    tz_obj = _get_zoneinfo(tz_name)
-    if tz_obj is not None:
-        dt_local = datetime.datetime.fromtimestamp(ts_utc, tz=tz_obj)
-        return dt_local.hour, dt_local.minute
-
-    utc = datetime.UTC
-    dt_utc = datetime.datetime.fromtimestamp(ts_utc, tz=utc)
-    dst_start, dst_end = _eu_dst_bounds_utc(dt_utc.year)
-    offset_s = 7200 if dst_start <= ts_utc < dst_end else 3600
-    sec_of_day = math.floor(ts_utc + offset_s) % 86400
-    return sec_of_day // 3600, (sec_of_day % 3600) // 60
-
-
-def zone_to_hydraulic_group(zone: str) -> str:
-    """Maps a zone or group identifier to its canonical hydraulic group key."""
-    return "kantoor" if zone == "kt" else zone
-
-
-def is_finite_number(val: Any) -> TypeGuard[float | int]:
-    """Returns True if `val` is a finite non-boolean `int` or `float`."""
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
-
-
-def opt_float(val: Any, min_valid: float = -100.0) -> float | None:
-    """Returns `float(val)` if finite, non-boolean, and `>= min_valid`."""
-    if not is_finite_number(val):
-        return None
-    fval = float(val)
-    return fval if fval >= min_valid else None
-
-
-def opt_nonneg_float(val: Any) -> float | None:
-    """Returns `float(val)` if finite, non-boolean, and `>= 0.0`, else None."""
-    return opt_float(val, min_valid=0.0)
-
-
-def opt_temp_c(val: Any, min_valid: float = -100.0) -> float | None:
-    """Returns a finite temperature reading [°C] (`>= min_valid`), else None."""
-    return opt_float(val, min_valid=min_valid)
-
-
-def safe_float(val: Any, default: float = 0.0) -> float:
-    """Returns `float(val)` if finite and non-boolean, else `default`."""
-    return float(val) if is_finite_number(val) else default
 
 
 def row_float(
@@ -152,54 +52,7 @@ def row_float(
     val = raw_row.get(key)
     if val is None and alt_key is not None:
         val = raw_row.get(alt_key)
-    return safe_float(val, default)
-
-
-def age_precision_memory(
-    old_memory: contracts.ParameterPosteriorMemory | None,
-    bounds: Mapping[str, contracts.ParameterBounds],
-    gamma: float = MEMORY_WEEKLY_GAMMA,
-) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
-    """Ages Bayesian precision-weighted posterior memory toward Day-1 priors.
-
-    Args:
-        old_memory: Previously persisted seasonal posterior memory, or `None`.
-        bounds: Parameter box bounds and Day-1 Gaussian priors per parameter.
-        gamma: Weekly precision retention factor (`2**(-1/52)` for 52w
-            half-life).
-
-    Returns:
-        Tuple `(aged_mean, aged_precision, day1_precision)` keyed by parameter
-        name.
-    """
-    prior_mean: dict[str, float] = {}
-    prior_prec: dict[str, float] = {}
-    day1_prec: dict[str, float] = {}
-
-    for name, bnd in bounds.items():
-        tau_0 = 1.0 / max(1e-12, bnd.prior_std * bnd.prior_std)
-        day1_prec[name] = tau_0
-        if (
-            old_memory is not None
-            and name in old_memory.mean
-            and name in old_memory.precision
-        ):
-            tau_mem = min(
-                100.0 * tau_0,
-                max(0.1 * tau_0, float(old_memory.precision[name])),
-            )
-            mu_mem = float(old_memory.mean[name])
-            tau_w = (1.0 - gamma) * tau_0 + gamma * tau_mem
-            mu_w = (
-                (1.0 - gamma) * tau_0 * bnd.prior_mean + gamma * tau_mem * mu_mem
-            ) / tau_w
-            prior_mean[name] = min(bnd.upper, max(bnd.lower, mu_w))
-            prior_prec[name] = tau_w
-        else:
-            prior_mean[name] = bnd.prior_mean
-            prior_prec[name] = tau_0
-
-    return prior_mean, prior_prec, day1_prec
+    return float(val) if primitives.is_finite_float(val) else default
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -247,8 +100,6 @@ class RawStepParsed:
         p_growlights_kt_w: Office grow-light electrical power [W].
         ac_defrost: True when split-AC defrost is active.
         t_surf_meas_wk_c: Optional PVC floor surface sensor reading in `wk` [°C].
-        q_fh_wk_override_w: Optional explicit `q_fh_wk_w` column value [W].
-        q_fh_kt_override_w: Optional explicit `q_fh_kt_w` column value [W].
     """
 
     ts_utc: int
@@ -290,8 +141,6 @@ class RawStepParsed:
     p_growlights_kt_w: float
     ac_defrost: bool
     t_surf_meas_wk_c: float | None
-    q_fh_wk_override_w: float
-    q_fh_kt_override_w: float
 
 
 def parse_raw_step(
@@ -303,9 +152,9 @@ def parse_raw_step(
 ) -> RawStepParsed:
     """Parses one raw 5-minute row with unified bounds and glitch rejection.
 
-    Applies `opt_nonneg_float` to `p_desk_kt_w` so negative smart-plug glitches
-    are rejected consistently with `preprocess_history_columns`, triggering PIR
-    fallback cleanly.
+    Applies `primitives.opt_float(..., min_valid=0.0)` to `p_desk_kt_w` so
+    negative smart-plug glitches trigger PIR fallback consistently with
+    `preprocess_history_columns`.
 
     Args:
         raw_row: Raw 5-minute accumulator or RingBuffer row mapping.
@@ -326,11 +175,11 @@ def parse_raw_step(
         else bool(raw_row.get("aanwezig", True))
     )
 
-    t_dak = opt_temp_c(raw_row.get("t_out_dak_c"))
-    t_wea = opt_temp_c(raw_row.get("t_out_weather_c"))
-    t_hm = opt_temp_c(raw_row.get("t_out_hm_c"))
+    t_dak = primitives.opt_float(raw_row.get("t_out_dak_c"))
+    t_wea = primitives.opt_float(raw_row.get("t_out_weather_c"))
+    t_hm = primitives.opt_float(raw_row.get("t_out_hm_c"))
     if t_dak is None and t_wea is None and t_hm is None:
-        t_dak = opt_temp_c(raw_row.get("t_out_c"))
+        t_dak = primitives.opt_float(raw_row.get("t_out_c"))
 
     v_wind = max(0.0, row_float(raw_row, "v_wind_ms", 3.0))
 
@@ -357,14 +206,14 @@ def parse_raw_step(
     room_temps: dict[str, float | None] = {
         "wk": t_wk,
         "gang": t_wk - 0.8,
-        "slaapkamer": opt_temp_c(raw_row.get("t_air_slaapkamer_c")),
-        "badkamer": opt_temp_c(raw_row.get("t_air_badkamer_c")),
-        "werkkamer_1e": opt_temp_c(raw_row.get("t_air_werkkamer_1e_c")),
-        "kamer_1e_midden": opt_temp_c(raw_row.get("t_air_kamer_1e_midden_c")),
-        "kamer_1e_zuid": opt_temp_c(raw_row.get("t_air_kamer_1e_zuid_c")),
+        "slaapkamer": primitives.opt_float(raw_row.get("t_air_slaapkamer_c")),
+        "badkamer": primitives.opt_float(raw_row.get("t_air_badkamer_c")),
+        "werkkamer_1e": primitives.opt_float(raw_row.get("t_air_werkkamer_1e_c")),
+        "kamer_1e_midden": primitives.opt_float(raw_row.get("t_air_kamer_1e_midden_c")),
+        "kamer_1e_zuid": primitives.opt_float(raw_row.get("t_air_kamer_1e_zuid_c")),
         "kantoor": t_kt,
-        "badkamer_boven": opt_temp_c(raw_row.get("t_air_badkamer_boven_c")),
-        "logeerkamer": opt_temp_c(raw_row.get("t_air_logeerkamer_c")),
+        "badkamer_boven": primitives.opt_float(raw_row.get("t_air_badkamer_boven_c")),
+        "logeerkamer": primitives.opt_float(raw_row.get("t_air_logeerkamer_c")),
     }
 
     u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0, "u_eff_wk")))
@@ -434,17 +283,15 @@ def parse_raw_step(
         t_buf_top_end_c=t_top_e,
         t_buf_bot_start_c=t_bot_s,
         t_buf_bot_end_c=t_bot_e,
-        t_bg_sup_c=opt_temp_c(raw_row.get("t_bg_sup_c")),
-        t_bg_ret_c=opt_temp_c(raw_row.get("t_bg_ret_c")),
+        t_bg_sup_c=primitives.opt_float(raw_row.get("t_bg_sup_c")),
+        t_bg_ret_c=primitives.opt_float(raw_row.get("t_bg_ret_c")),
         p_el_ac_kt_w=max(0.0, row_float(raw_row, "p_el_ac_kt_w", 0.0)),
         ac_mode_code=row_float(raw_row, "ac_mode_code", 0.0),
-        p_desk_kt_w=opt_nonneg_float(raw_row.get("p_desk_kt_w")),
+        p_desk_kt_w=primitives.opt_float(raw_row.get("p_desk_kt_w"), min_valid=0.0),
         pir_occ_kt=row_float(raw_row, "pir_occ_kt", 0.0),
         p_growlights_kt_w=max(0.0, row_float(raw_row, "p_growlights_kt_w", 0.0)),
         ac_defrost=bool(fl & const.FLAG_DEFROST_AC),
-        t_surf_meas_wk_c=opt_temp_c(raw_row.get("t_floor_surf_meas_wk_c")),
-        q_fh_wk_override_w=row_float(raw_row, "q_fh_wk_w", 0.0),
-        q_fh_kt_override_w=row_float(raw_row, "q_fh_kt_w", 0.0),
+        t_surf_meas_wk_c=primitives.opt_float(raw_row.get("t_floor_surf_meas_wk_c")),
     )
 
 
@@ -584,11 +431,8 @@ def _advance_slab_temp_zoh(
 
 
 def _is_finite_entry(seq: Sequence[float | int] | None, k: int) -> bool:
-    """Returns True when `seq[k]` exists, is not None, and is finite."""
-    if seq is None or k >= len(seq):
-        return False
-    val = seq[k]
-    return val is not None and math.isfinite(float(val))
+    """Returns True when `seq[k]` exists and is a finite non-boolean number."""
+    return seq is not None and k < len(seq) and primitives.is_finite_float(seq[k])
 
 
 def _detect_missing_prim_th_rows(
@@ -796,17 +640,9 @@ def _prep_opt_temp_col(
     seq = columns.get(key)
     if seq is None:
         return [None] * n
-    m_len = len(seq)
-    pos_inf = math.inf
-    neg_inf = -math.inf
     out: list[float | None] = [None] * n
-    lim = min(n, m_len)
-    for i in range(lim):
-        v = seq[i]
-        if v is not None and not isinstance(v, bool):
-            fv = float(v)
-            if fv == fv and fv != pos_inf and fv != neg_inf and fv >= min_valid:
-                out[i] = fv
+    for i in range(min(n, len(seq))):
+        out[i] = primitives.opt_float(seq[i], min_valid=min_valid)
     return out
 
 
@@ -823,17 +659,11 @@ def _prep_float_col(
         seq = columns.get(alt_key)
     if seq is None:
         return [default] * n
-    m_len = len(seq)
-    pos_inf = math.inf
-    neg_inf = -math.inf
     out = [default] * n
-    lim = min(n, m_len)
-    for i in range(lim):
+    for i in range(min(n, len(seq))):
         v = seq[i]
-        if v is not None:
-            fv = float(v)
-            if fv == fv and fv != pos_inf and fv != neg_inf:
-                out[i] = fv
+        if primitives.is_finite_float(v):
+            out[i] = float(v)
     return out
 
 
@@ -852,18 +682,12 @@ def _prep_float_col_fallback(
     if seq is None:
         return list(fb_arr) if offset == 0.0 else [v + offset for v in fb_arr]
     m_len = len(seq)
-    pos_inf = math.inf
-    neg_inf = -math.inf
     out = [0.0] * n
     for i in range(n):
-        if i < m_len:
-            v = seq[i]
-            if v is not None:
-                fv = float(v)
-                if fv == fv and fv != pos_inf and fv != neg_inf:
-                    out[i] = fv
-                    continue
-        out[i] = fb_arr[i] + offset
+        if i < m_len and primitives.is_finite_float(seq[i]):
+            out[i] = float(seq[i])
+        else:
+            out[i] = fb_arr[i] + offset
     return out
 
 
@@ -905,7 +729,7 @@ def preprocess_history_columns(
     k_hx_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
     if k_hx_by_group is not None:
         for group_name, val in k_hx_by_group.items():
-            k_hx_map[zone_to_hydraulic_group(group_name)] = float(val)
+            k_hx_map[primitives.zone_to_hydraulic_group(group_name)] = float(val)
 
     hyd = hydraulics.HydraulicModel(
         flow_rates_l_min=flows,
@@ -1017,15 +841,6 @@ def preprocess_history_columns(
     f_comp_raw = _prep_float_col(columns, n, "f_comp_hz", 0.0)
     p_wp_raw_in = _prep_float_col(columns, n, "p_wp_raw_el_w", 0.0)
 
-    has_q_fh_wk_col = "q_fh_wk_w" in columns
-    has_q_fh_kt_col = "q_fh_kt_w" in columns
-    q_fh_wk_in = (
-        _prep_float_col(columns, n, "q_fh_wk_w", 0.0) if has_q_fh_wk_col else []
-    )
-    q_fh_kt_in = (
-        _prep_float_col(columns, n, "q_fh_kt_w", 0.0) if has_q_fh_kt_col else []
-    )
-
     t_top_e_col = _prep_float_col(columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c")
     t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
     t_bot_e_col = _prep_float_col_fallback(
@@ -1093,17 +908,17 @@ def preprocess_history_columns(
                 dt_s[k] = max(1.0, diff)
 
         t_dak = (
-            opt_float(t_dak_seq[k])
+            primitives.opt_float(t_dak_seq[k])
             if t_dak_seq is not None and k < len(t_dak_seq)
             else None
         )
         t_wea = (
-            opt_float(t_wea_seq[k])
+            primitives.opt_float(t_wea_seq[k])
             if t_wea_seq is not None and k < len(t_wea_seq)
             else None
         )
         t_hm = (
-            opt_float(t_hm_seq[k])
+            primitives.opt_float(t_hm_seq[k])
             if t_hm_seq is not None and k < len(t_hm_seq)
             else None
         )
@@ -1114,11 +929,8 @@ def preprocess_history_columns(
             and t_out_direct_seq is not None
             and k < len(t_out_direct_seq)
         ):
-            t_dak = opt_float(t_out_direct_seq[k])
-        if t_hm is not None:
-            hm_ema_c = (
-                t_hm if hm_ema_c is None else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema_c
-            )
+            t_dak = primitives.opt_float(t_out_direct_seq[k])
+        hm_ema_c = primitives.update_hm_ema(hm_ema_c, t_hm)
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
             t_dak_c=t_dak,
@@ -1215,12 +1027,12 @@ def preprocess_history_columns(
         tf_kt_in = t_floor_kt_running
 
         t_bg_sup = (
-            opt_float(bg_sup_seq[k], 5.0)
+            primitives.opt_float(bg_sup_seq[k], 5.0)
             if bg_sup_seq is not None and k < len(bg_sup_seq)
             else None
         )
         t_bg_ret = (
-            opt_float(bg_ret_seq[k], 5.0)
+            primitives.opt_float(bg_ret_seq[k], 5.0)
             if bg_ret_seq is not None and k < len(bg_ret_seq)
             else None
         )
@@ -1251,11 +1063,6 @@ def preprocess_history_columns(
         q_kt = hyd_res.q_fh_kt_w
         q_tot = sum(hyd_res.q_fh_by_group_w.values())
 
-        if has_q_fh_wk_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_wk_in[k] > 0.0:
-            q_wk = q_fh_wk_in[k]
-        if has_q_fh_kt_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_kt_in[k] > 0.0:
-            q_kt = q_fh_kt_in[k]
-
         q_fh_wk_hyd_w[k] = q_wk
         q_fh_kt_hyd_w[k] = q_kt
         q_sec_tot_w[k] = q_tot
@@ -1283,7 +1090,7 @@ def preprocess_history_columns(
         p_ac = max(0.0, p_ac_raw[k])
         ac_mode = ac_mode_code[k]
         p_desk_opt = (
-            opt_nonneg_float(desk_seq[k])
+            primitives.opt_float(desk_seq[k], min_valid=0.0)
             if desk_seq is not None and k < len(desk_seq)
             else None
         )
@@ -1310,7 +1117,7 @@ def preprocess_history_columns(
         q_ac_base_kt_w[k] = q_ac_k
 
         if surf_seq is not None and k < len(surf_seq):
-            t_surf_meas_wk_c[k] = opt_float(surf_seq[k], 5.0)
+            t_surf_meas_wk_c[k] = primitives.opt_float(surf_seq[k], 5.0)
 
         cooling_raw[k] = bool(fl_k & cool_flags_mask) or (
             round(ac_mode) in ac_cool_modes
@@ -1377,7 +1184,7 @@ def preprocess_history_columns(
         buf_bot_offset_c=buf_bot_off,
         final_gamma_cal=hyd.gamma_cal,
         final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
-        final_proxy_initialized=frozenset(hyd._proxy_initialized),
+        final_proxy_initialized=hyd.proxy_initialized,
     )
 
 
@@ -1397,7 +1204,7 @@ def recompute_history_for_khx(
     k_hx_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
     if k_hx_by_group is not None:
         for group_name, val in k_hx_by_group.items():
-            k_hx_map[zone_to_hydraulic_group(group_name)] = float(val)
+            k_hx_map[primitives.zone_to_hydraulic_group(group_name)] = float(val)
 
     eff_offsets = (
         buffer_offsets
@@ -1439,14 +1246,6 @@ def recompute_history_for_khx(
     u_logeer_col = _prep_float_col(columns, n, "u_eff_logeerkamer", 0.0)
 
     v_prim_raw = _prep_float_col(columns, n, "v_prim_l_min", 0.0)
-    has_q_fh_wk_col = "q_fh_wk_w" in columns
-    has_q_fh_kt_col = "q_fh_kt_w" in columns
-    q_fh_wk_in = (
-        _prep_float_col(columns, n, "q_fh_wk_w", 0.0) if has_q_fh_wk_col else []
-    )
-    q_fh_kt_in = (
-        _prep_float_col(columns, n, "q_fh_kt_w", 0.0) if has_q_fh_kt_col else []
-    )
 
     if "t_buf_top_end_c" in columns or "t_buf_top_c" in columns:
         t_top_e_col = _prep_float_col(
@@ -1545,12 +1344,12 @@ def recompute_history_for_khx(
         tf_kt_in = t_floor_kt_running
 
         t_bg_sup = (
-            opt_float(bg_sup_seq[k], 5.0)
+            primitives.opt_float(bg_sup_seq[k], 5.0)
             if bg_sup_seq is not None and k < len(bg_sup_seq)
             else None
         )
         t_bg_ret = (
-            opt_float(bg_ret_seq[k], 5.0)
+            primitives.opt_float(bg_ret_seq[k], 5.0)
             if bg_ret_seq is not None and k < len(bg_ret_seq)
             else None
         )
@@ -1579,10 +1378,6 @@ def recompute_history_for_khx(
         gamma_cal[k] = hyd_res.gamma_cal
         q_wk = hyd_res.q_fh_wk_w
         q_kt = hyd_res.q_fh_kt_w
-        if has_q_fh_wk_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_wk_in[k] > 0.0:
-            q_wk = q_fh_wk_in[k]
-        if has_q_fh_kt_col and v_prim == 0.0 and u_pump == 0.0 and q_fh_kt_in[k] > 0.0:
-            q_kt = q_fh_kt_in[k]
 
         q_fh_wk_hyd_w[k] = q_wk
         q_fh_kt_hyd_w[k] = q_kt
@@ -1678,7 +1473,7 @@ def recompute_history_for_khx(
         buf_bot_offset_c=buf_bot_off,
         final_gamma_cal=hyd.gamma_cal,
         final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
-        final_proxy_initialized=frozenset(hyd._proxy_initialized),
+        final_proxy_initialized=hyd.proxy_initialized,
     )
 
 
@@ -1713,6 +1508,36 @@ def build_zone_exog_list(
     ]
 
 
+def compute_khx_scaling(k_hx_w_k: float, hyd_k_hx: float) -> tuple[float, float]:
+    """Computes `(khx_ratio, khx_scale_act)` relative to hydraulic `hyd_k_hx`."""
+    if hyd_k_hx <= 1e-6:
+        return 1.0, 1.0
+    ratio = k_hx_w_k / hyd_k_hx
+    act = ratio if abs(k_hx_w_k - hyd_k_hx) > 1e-6 else 1.0
+    return ratio, act
+
+
+def compute_step_q_fh_w(
+    *,
+    u_prod: float,
+    q_fh_hyd_w: float,
+    gamma_cal: float,
+    k_hx_w_k: float,
+    t_buf_top_c: float,
+    t_floor_prev_c: float,
+    khx_ratio: float,
+    khx_scale_act: float,
+    is_harvest: bool,
+) -> float:
+    """Single SSOT for waterside floor thermal power `Q_fh` [W] for one step."""
+    if u_prod <= 0.0:
+        return (q_fh_hyd_w * khx_ratio) if q_fh_hyd_w > 0.0 else 0.0
+    if is_harvest:
+        q_fh_w = (gamma_cal * u_prod) * k_hx_w_k * (t_buf_top_c - t_floor_prev_c)
+        return 0.0 if q_fh_w < 0.0 else q_fh_w
+    return q_fh_hyd_w * khx_scale_act
+
+
 def step_q_fh_for_params(
     hist: PreprocessedHistory,
     zone: contracts.ZoneId,
@@ -1726,28 +1551,24 @@ def step_q_fh_for_params(
     u_eff = hist.u_eff_wk[k] if zone == "wk" else hist.u_eff_kt[k]
     q_hyd = hist.q_fh_wk_hyd_w[k] if zone == "wk" else hist.q_fh_kt_hyd_w[k]
     base_khx = hist.hyd_k_hx_wk if zone == "wk" else hist.hyd_k_hx_kt
-
-    if u_pump <= 1e-4 or u_eff <= 1e-4:
-        if q_hyd > 0.0:
-            scale = (params.k_hx_w_k / base_khx) if base_khx > 1e-6 else 1.0
-            return q_hyd * scale
-        return 0.0
-
-    is_harvest = bool(fl_k & (const.FLAG_DHW_TANK | const.FLAG_Z1_OFF_HARVEST)) or (
-        hist.f_comp_hz[k] <= 0.5 and hist.p_prim_th_w[k] <= 50.0
+    khx_ratio, khx_scale_act = compute_khx_scaling(params.k_hx_w_k, base_khx)
+    u_prod = (u_pump * u_eff) if (u_pump > 1e-4 and u_eff > 1e-4) else 0.0
+    is_harvest = u_prod > 0.0 and (
+        bool(fl_k & (const.FLAG_DHW_TANK | const.FLAG_Z1_OFF_HARVEST))
+        or (hist.f_comp_hz[k] <= 0.5 and hist.p_prim_th_w[k] <= 50.0)
     )
-    if is_harvest:
-        gamma_k = hist.gamma_cal[k] if k < len(hist.gamma_cal) else 1.0
-        return max(
-            0.0,
-            (gamma_k * (u_pump * u_eff))
-            * params.k_hx_w_k
-            * (hist.t_buf_top_c[k] - t_floor_prev_c),
-        )
-
-    if base_khx > 1e-6 and abs(params.k_hx_w_k - base_khx) > 1e-6:
-        return q_hyd * (params.k_hx_w_k / base_khx)
-    return q_hyd
+    gamma_k = hist.gamma_cal[k] if k < len(hist.gamma_cal) else 1.0
+    return compute_step_q_fh_w(
+        u_prod=u_prod,
+        q_fh_hyd_w=q_hyd,
+        gamma_cal=gamma_k,
+        k_hx_w_k=params.k_hx_w_k,
+        t_buf_top_c=hist.t_buf_top_c[k],
+        t_floor_prev_c=t_floor_prev_c,
+        khx_ratio=khx_ratio,
+        khx_scale_act=khx_scale_act,
+        is_harvest=is_harvest,
+    )
 
 
 def step_q_ac_for_params(

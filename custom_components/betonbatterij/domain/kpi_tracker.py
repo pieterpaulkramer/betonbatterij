@@ -9,7 +9,6 @@ Pure Python (`"requirements": []`) with zero `homeassistant.*`, `numpy`,
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -17,6 +16,7 @@ from custom_components.betonbatterij.domain import (
     contracts,
     cop_model,
     layer2_contracts,
+    primitives,
     time_utils,
 )
 
@@ -46,9 +46,7 @@ def compute_wp_electrical_power_w(
 
 
 def _nonneg_finite(value: float | None) -> float:
-    if value is not None and not isinstance(value, bool) and math.isfinite(value):
-        return max(0.0, float(value))
-    return 0.0
+    return max(0.0, float(value)) if primitives.is_finite_float(value) else 0.0
 
 
 def _percentage(hits: int, total_samples: int) -> float | None:
@@ -96,10 +94,6 @@ def _rollover_day_if_needed(
 
 def _update_comfort(
     today: layer2_contracts.KpiDayRecord,
-    t_air_wk_c: float | None,
-    t_set_wk_c: float | None,
-    *,
-    wk_active_hour: bool,
     active_zone_in_band: Mapping[layer2_contracts.ZoneKey, bool],
 ) -> tuple[
     dict[layer2_contracts.ZoneKey, int],
@@ -109,22 +103,6 @@ def _update_comfort(
     comfort_hits_by_zone = dict(today.comfort_hits_by_zone)
     comfort_totals_by_zone = dict(today.comfort_total_by_zone)
     recorded_any = False
-    if (
-        layer2_contracts.ZoneKey.WK not in active_zone_in_band
-        and wk_active_hour
-        and t_air_wk_c is not None
-        and t_set_wk_c is not None
-        and math.isfinite(t_air_wk_c)
-        and math.isfinite(t_set_wk_c)
-    ):
-        wk_key = layer2_contracts.ZoneKey.WK
-        comfort_totals_by_zone[wk_key] = comfort_totals_by_zone.get(wk_key, 0) + 1
-        lower_bound_c = t_set_wk_c - COMFORT_LOWER_TOL_C - 1e-9
-        upper_bound_c = t_set_wk_c + COMFORT_UPPER_TOL_C + 1e-9
-        if lower_bound_c <= t_air_wk_c <= upper_bound_c:
-            comfort_hits_by_zone[wk_key] = comfort_hits_by_zone.get(wk_key, 0) + 1
-        recorded_any = True
-
     for zone_key, is_in_band in active_zone_in_band.items():
         comfort_totals_by_zone[zone_key] = comfort_totals_by_zone.get(zone_key, 0) + 1
         if is_in_band:
@@ -143,9 +121,6 @@ def update_kpi_state(
     ac_power_el_w: float,
     sonoff_power_w: float,
     wp_ops_counter: int | None,
-    t_air_wk_c: float | None = None,
-    t_set_wk_c: float | None = None,
-    wk_active_hour: bool = False,
     active_zone_in_band: Mapping[layer2_contracts.ZoneKey, bool] | None = None,
     is_heating_mode: bool = True,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
@@ -172,11 +147,7 @@ def update_kpi_state(
     last_valid_weighted_ct = kpi_state.last_valid_epex_weighted_ct_kwh
     last_epex_quarter_utc = kpi_state.last_epex_quarter_utc
 
-    if (
-        p_kaal_eur_kwh is not None
-        and not isinstance(p_kaal_eur_kwh, bool)
-        and math.isfinite(p_kaal_eur_kwh)
-    ):
+    if primitives.is_finite_float(p_kaal_eur_kwh):
         bare_price_ct_kwh = 100.0 * float(p_kaal_eur_kwh)
         weighted_cost_sum += tick_energy_kwh * bare_price_ct_kwh
         energy_sum_kwh += tick_energy_kwh
@@ -206,10 +177,7 @@ def update_kpi_state(
     if is_heating_mode and last_comfort_quarter_utc != current_quarter_utc:
         comfort_hits_by_zone, comfort_totals_by_zone, recorded_any = _update_comfort(
             today,
-            t_air_wk_c,
-            t_set_wk_c,
-            wk_active_hour=wk_active_hour,
-            active_zone_in_band=active_zone_in_band or {},
+            active_zone_in_band or {},
         )
         if recorded_any:
             last_comfort_quarter_utc = current_quarter_utc

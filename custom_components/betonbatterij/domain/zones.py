@@ -16,10 +16,6 @@ from custom_components.betonbatterij.domain import contracts
 
 ManifoldNodeId = Literal["bg_heishamon", "verdeler_1e", "verdeler_2e"]
 
-# Single source of truth for the house-wide minimum / frost-guard air floor [°C]
-# across active, inactive, and Away rooms (never applied to ManualOff).
-EMERGENCY_MIN_AIR_C: float = 15.0
-
 
 class ZoneArchetype(StrEnum):
     """Four thermal and comfort archetypes across the 9 canonical zones."""
@@ -194,7 +190,6 @@ CANONICAL_ZONE_KEYS: tuple[ZoneKey, ...] = tuple(ZoneKey)
 
 __all__ = [
     "CANONICAL_ZONE_KEYS",
-    "EMERGENCY_MIN_AIR_C",
     "ZONE_REGISTRY",
     "ManifoldNodeId",
     "ZoneArchetype",

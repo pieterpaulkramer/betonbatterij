@@ -49,7 +49,7 @@ from custom_components.betonbatterij import (
 from custom_components.betonbatterij import (
     datetime as dt_platform,
 )
-from custom_components.betonbatterij.device_info import async_register_hub_device
+from custom_components.betonbatterij.device_info import register_hub_device
 from custom_components.betonbatterij.domain import (
     forecast_bridge,
     planning_pipeline,
@@ -268,15 +268,9 @@ def _make_telemetry(
 def _make_desired(**overrides: Any) -> l2.DesiredActuatorState:
     """Build a default `DesiredActuatorState` with targeted overrides."""
     base: dict[str, Any] = {
-        "wp_z1_mode": "off",
         "wp_z1_target_c": 27,
-        "wp_operating_mode": "heat_only",
-        "wp_force_dhw": False,
-        "wp_dhw_target_c": 52.0,
         "ec_pump_on": False,
-        "valve_open_by_zone": {zk: False for zk in l2.CANONICAL_ZONE_KEYS},
         "sonoff_heater_on": False,
-        "mhi_ac": l2.MhiAcCommand(hvac_mode="off"),
     }
     base.update(overrides)
     return l2.DesiredActuatorState(**base)
@@ -420,12 +414,8 @@ def _make_populated_snapshot(
     step_plan = l2.ActuatorStepPlan(
         fsm_state=l2.ExecutionState.CV_RUNNING,
         desired=_make_desired(
-            wp_z1_mode="heat",
             wp_z1_target_c=29,
             ec_pump_on=True,
-            valve_open_by_zone={
-                zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
-            },
         ),
         eeprom_writes_24h=6,
     )
@@ -564,7 +554,7 @@ def test_entity_inventory_frozen_l1_ids_11_devices_and_snapshot_rendering() -> N
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         entry.runtime_data = coord
         coord.async_set_updated_data(coord._build_snapshot())
-        hub_device_id = await async_register_hub_device(hass, entry)
+        hub_device_id = register_hub_device(hass, entry)
         assert isinstance(hub_device_id, str)
         assert hub_device_id
         coord.hub_device_id = hub_device_id
@@ -681,7 +671,7 @@ def test_entity_inventory_frozen_l1_ids_11_devices_and_snapshot_rendering() -> N
         assert hb_fresh.evaluate_heartbeat(now_utc, 1000.0) is True
         assert hb_fresh.evaluate_heartbeat(now_utc + 60, 1060.0) is False
         assert hb_fresh.evaluate_heartbeat(now_utc + 300, 1300.0) is True
-        assert hb_fresh.write_count == 2
+        assert hb_fresh.native_value == datetime.fromtimestamp(now_utc + 300, tz=UTC)
         assert "slots" in by_eid["sensor.betonbatterij_dagplan"]._unrecorded_attributes
         assert hb.native_value == datetime.fromtimestamp(now_utc, tz=UTC)
 
@@ -862,13 +852,20 @@ def test_controls_actieve_sturing_logees_p1_7b_vakantie_p1_7c_and_buttons() -> N
         coord.async_set_updated_data(coord._build_snapshot())
 
         # Active Control switch: never RestoreEntity, defaults fail-safe OFF
-        assert not issubclass(switch.BetonBatterijActieveSturingSwitch, RestoreEntity)
-        sw_none = switch.BetonBatterijActieveSturingSwitch(
+        assert not issubclass(switch.BetonBatterijControlSwitch, RestoreEntity)
+        active_desc = next(
+            d for d in switch.L2_SWITCH_DESCRIPTIONS if d.key == "actieve_sturing"
+        )
+        guests_desc = next(
+            d for d in switch.L2_SWITCH_DESCRIPTIONS if d.key == "logees"
+        )
+        sw_none = switch.BetonBatterijControlSwitch(
             SimpleNamespace(data=None),  # type: ignore[arg-type]
             "ctrl_entry",
+            active_desc,
         )
         assert sw_none.is_on is False
-        sw_active = switch.BetonBatterijActieveSturingSwitch(coord, "ctrl_entry")
+        sw_active = switch.BetonBatterijControlSwitch(coord, "ctrl_entry", active_desc)
         assert sw_active.entity_id == "switch.betonbatterij_actieve_sturing"
         assert sw_active.unique_id == "ctrl_entry_actieve_sturing"
         assert sw_active.is_on is False
@@ -880,7 +877,7 @@ def test_controls_actieve_sturing_logees_p1_7b_vakantie_p1_7c_and_buttons() -> N
         assert coord.runtime_state.active_control is False
 
         # P1-7b: switch.logees preserves guests_until_utc when turning ON
-        sw_guests = switch.BetonBatterijLogeesSwitch(coord, "ctrl_entry")
+        sw_guests = switch.BetonBatterijControlSwitch(coord, "ctrl_entry", guests_desc)
         dt_guests = dt_platform.BetonBatterijLogeesTotDateTime(coord, "ctrl_entry")
         future_dt = datetime.now(UTC).replace(microsecond=0) + timedelta(days=3)
         await dt_guests.async_set_value(future_dt)
@@ -952,7 +949,10 @@ def test_controls_actieve_sturing_logees_p1_7b_vakantie_p1_7c_and_buttons() -> N
 
         await coord.async_set_zone_override(l2.ZoneKey.WK, 21.5)
         assert len(coord.runtime_state.overrides.zone_overrides) == 1
-        btn_reset = button.BetonBatterijTerugOpSlimButton(coord, "ctrl_entry")
+        terug_desc = next(
+            d for d in button.BUTTON_DESCRIPTIONS if d.key == "terug_op_slim"
+        )
+        btn_reset = button.BetonBatterijActionButton(coord, "ctrl_entry", terug_desc)
         await btn_reset.async_press()
         assert coord.runtime_state.overrides.zone_overrides == ()
         await coord.async_shutdown()
@@ -981,7 +981,8 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
 
         # 4-menu OptionsFlow init
         entry = _make_entry("opt_entry", options=res_created["options"])
-        oflow = config_flow.BetonBatterijOptionsFlow(entry)
+        oflow = config_flow.BetonBatterijOptionsFlow()
+        oflow.config_entry = entry
         menu = await oflow.async_step_init()
         assert menu["type"] == "menu"
         assert menu["menu_options"] == [
@@ -1047,7 +1048,7 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         )
         # Fix P1-7a + Strategy A only: no dual-SoT or dead Strategy-B fields
         for forbidden in (
-            const.CONF_COMFORT_VALUE_CT_H,
+            "comfort_value_ct_per_c2h",
             "comfort_waarde",
             "auto_calibrate",
             "auto_calibrate_enabled",
@@ -1138,8 +1139,9 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         assert ok_hw["type"] == "create_entry"
         merged = ok_hw["data"]
         # Sibling options from hydraulics, zones & comfort_and_seasons preserved intact
-        assert merged[const.CONF_ZONE_SETTINGS]["wk"]["comfort_temp_c"] == 21.0
-        assert merged[const.OPT_FLOW_WK_L_MIN] == pytest.approx(5.0)
+        assert merged[const.CONF_ZONE_PROFILES]["wk"]["comfort_temp_c"] == 21.0
+        assert "zone_settings" not in merged
+        assert merged[const.FLOW_OPTION_KEYS["wk"]] == pytest.approx(5.0)
         assert merged[const.CONF_OPTIMIZATION_GOAL] == "kwh"
         assert merged[const.CONF_DHW_GUEST_TARGET_C] == pytest.approx(58.0)
 
@@ -1184,12 +1186,7 @@ def test_actuator_adapter_active_control_gate_and_strategy_a_dispatch() -> None:
         )
         plan_dhw = l2.ActuatorStepPlan(
             fsm_state=l2.ExecutionState.DHW_RUNNING,
-            desired=_make_desired(
-                wp_operating_mode="heat_dhw",
-                wp_force_dhw=True,
-                wp_dhw_target_c=56.0,
-                sonoff_heater_on=False,
-            ),
+            desired=_make_desired(sonoff_heater_on=False),
             wp_operating_mode_cmd="heat_dhw",
             wp_force_dhw_cmd=True,
             wp_dhw_target_cmd=56,
@@ -1240,7 +1237,7 @@ def test_actuator_adapter_active_control_gate_and_strategy_a_dispatch() -> None:
         hass.services.calls.clear()
         plan_leg = l2.ActuatorStepPlan(
             fsm_state=l2.ExecutionState.IDLE_OFF,
-            desired=_make_desired(wp_operating_mode="heat_only", sonoff_heater_on=True),
+            desired=_make_desired(sonoff_heater_on=True),
             wp_operating_mode_cmd="heat_only",
             sonoff_cmd=True,
         )
@@ -1285,7 +1282,7 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         failed1 = await ad1.async_apply(
             l2.ActuatorStepPlan(
                 fsm_state=l2.ExecutionState.DHW_RUNNING,
-                desired=_make_desired(wp_operating_mode="heat_dhw", wp_force_dhw=True),
+                desired=_make_desired(),
                 sonoff_cmd=False,
                 wp_operating_mode_cmd="heat_dhw",
                 wp_force_dhw_cmd=True,
@@ -1344,12 +1341,7 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         ad3 = actuators.ActuatorAdapter(hass3, e)  # type: ignore[arg-type]
         plan_cv = l2.ActuatorStepPlan(
             fsm_state=l2.ExecutionState.CV_RUNNING,
-            desired=_make_desired(
-                ec_pump_on=True,
-                valve_open_by_zone={
-                    zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
-                },
-            ),
+            desired=_make_desired(ec_pump_on=True),
             valve_cmds={l2.ZoneKey.WK: True},
             ec_pump_cmd=True,
         )
@@ -1398,9 +1390,7 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         failed4 = await ad4.async_apply(
             l2.ActuatorStepPlan(
                 fsm_state=l2.ExecutionState.IDLE_OFF,
-                desired=_make_desired(
-                    wp_operating_mode="heat_only", sonoff_heater_on=True
-                ),
+                desired=_make_desired(sonoff_heater_on=True),
                 wp_operating_mode_cmd="heat_only",
                 sonoff_cmd=True,
             ),
@@ -1479,7 +1469,6 @@ def test_ha_state_reader_zone_valves_p0_1_p0_4_p0_11_and_p1_8a() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=now_utc,
-        mono_now=100.0,
     )
     assert bundle.telemetry.ac_defrosting is True
     assert bundle.telemetry.dhw.top_fresh is True
@@ -1514,7 +1503,6 @@ def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=now_utc,
-        mono_now=100.0,
     )
     assert bundle.dhw_live.top_fresh is False
     assert bundle.dhw_live.ntc_fresh is False
@@ -1566,7 +1554,6 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=ts_morning,
-        mono_now=100.0,
     )
     assert bundle_morning.t_out_live_c == pytest.approx(15.0)
 
@@ -1578,7 +1565,6 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=ts_morning,
-        mono_now=101.0,
     )
     assert bundle_weather_clamp.t_out_live_c == pytest.approx(16.0)
 
@@ -1590,7 +1576,6 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=ts_noon,
-        mono_now=102.0,
     )
     assert bundle_noon.t_out_live_c == pytest.approx(24.0)
 
@@ -1605,7 +1590,6 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=ts_morning + 60,
-        mono_now=103.0,
         last_raw_row={
             "ts_utc": ts_morning,
             "t_out_dak_c": 24.0,
@@ -1620,7 +1604,6 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         house_config.ROOM_SENSORS,
         None,
         now_utc=ts_morning + 60,
-        mono_now=104.0,
         last_raw_row=None,
     )
     assert bundle_none.t_out_live_c is None
@@ -1636,7 +1619,7 @@ def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         )
         entry = _make_entry("sun_guard_5m")
         coord = coord_mod.BetonBatterijCoordinator(hass_5m, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord._async_on_5m_tick(dt_morning)
         assert coord.runtime_state.mode.t_out_72h_ring
         assert coord.runtime_state.mode.t_out_72h_ring[-1][1] == pytest.approx(15.0)
@@ -1733,7 +1716,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         hass.states.set(house_config.ROOM_SENSORS["wk"].temp_entity_id, "unavailable")
         wd.check_1m(now_utc, 1000.0)
         wd.check_1m(now_utc + 72 * 3600, 1060.0)
-        codes_jump = await wd.async_reconcile_repairs(
+        codes_jump = wd.reconcile_repairs(
             watchdog.RepairSignals(monotonic_s=1060.0, is_heating_season=True)
         )
         assert f"{const.REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}wk" not in codes_jump
@@ -1743,14 +1726,14 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         assert ("other_domain", "keep_me") in reg.issues
 
         # P1-8d: 25 h offline -> NOT raised in Zomer/idle, IS raised in heating season
-        codes_idle_25h = await wd.async_reconcile_repairs(
+        codes_idle_25h = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=1000.0 + 25 * 3600.0, is_heating_season=False
             )
         )
         assert f"{const.REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}wk" not in codes_idle_25h
 
-        codes_idle_48h = await wd.async_reconcile_repairs(
+        codes_idle_48h = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=1000.0 + 48 * 3600.0, is_heating_season=False
             )
@@ -1762,7 +1745,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
             house_config.ROOM_SENSORS["badkamer"].temp_entity_id, "unavailable"
         )
         wd.check_1m(now_utc + 100, 200_000.0)
-        codes_heat_24h = await wd.async_reconcile_repairs(
+        codes_heat_24h = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=200_000.0 + 24 * 3600.0, is_heating_season=True
             )
@@ -1773,14 +1756,14 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         hass.states.set(e.wp_outlet_temp, "unavailable")
         wd.check_1m(now_utc + 100, 300_000.0)
         wd.check_1m(now_utc + 300, 300_200.0)  # HeishaMon past 180 s grace
-        await wd.async_reconcile_repairs(
+        wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=300_200.0,
                 wp_heating_mode="compensation",
                 forecast_quality=l2.ForecastQuality.FALLBACK,
             )
         )
-        codes_all = await wd.async_reconcile_repairs(
+        codes_all = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=300_200.0 + 24 * 3600.0,
                 eeprom_writes_24h=40,
@@ -1799,7 +1782,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         # Paused control (active_control=False) suppresses eeprom_daily_cap
         # and heating_mode_mismatch (resetting mismatch timer),
         # while the 3 passive Repairs stay active!
-        codes_paused = await wd.async_reconcile_repairs(
+        codes_paused = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=300_200.0 + 24 * 3600.0 + 60.0,
                 eeprom_writes_24h=40,
@@ -1818,7 +1801,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
 
         # Zomer mode (is_summer=True) suppresses heating_mode_mismatch in live mode.
         t_zomer = 300_200.0 + 25 * 3600.0
-        await wd.async_reconcile_repairs(
+        wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=t_zomer,
                 wp_heating_mode="compensation",
@@ -1827,7 +1810,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 is_summer=True,
             )
         )
-        codes_zomer = await wd.async_reconcile_repairs(
+        codes_zomer = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=t_zomer + 600.0,
                 wp_heating_mode="compensation",
@@ -1841,7 +1824,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         # Live Afwezig mode (is_heating_season=False, is_summer=False,
         # active_control=True) still raises heating_mode_mismatch after 300 s hold.
         t_away = t_zomer + 1000.0
-        await wd.async_reconcile_repairs(
+        wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=t_away,
                 wp_heating_mode="compensation",
@@ -1850,7 +1833,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 is_summer=False,
             )
         )
-        codes_away = await wd.async_reconcile_repairs(
+        codes_away = wd.reconcile_repairs(
             watchdog.RepairSignals(
                 monotonic_s=t_away + 300.0,
                 wp_heating_mode="compensation",
@@ -1862,7 +1845,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
         assert const.REPAIR_ISSUE_HEATING_MODE_MISMATCH in codes_away
 
         # P1-8e explicit stale repair cleanup clears all DOMAIN issues
-        cleared = await wd.async_clear_stale_repairs()
+        cleared = wd.clear_stale_repairs()
         assert cleared >= 3
         assert wd.active_problem_codes == ()
         assert ("other_domain", "keep_me") in reg.issues
@@ -2015,9 +1998,7 @@ def test_forecast_fetcher_p1_10a_solar_ratelimit_p1_10b_period_and_parsers() -> 
         assert anchors[1].v_wind_ms == pytest.approx(4.0)
 
         # WeeklySchedule parsing
-        scheds = await fetcher.async_fetch_schedules(
-            ["schedule.woonkamer"], now_utc, force=True
-        )
+        scheds = await fetcher.async_fetch_schedules(["schedule.woonkamer"], force=True)
         assert scheds is not None
         wk_sched = scheds["schedule.woonkamer"]
         assert isinstance(wk_sched, l2.WeeklySchedule)
@@ -2076,7 +2057,6 @@ def test_runtime_state_store_allow_nan_roundtrip_and_failsafe() -> None:
                     ),
                 ),
                 mhi_override_until_utc=1_770_040_000,
-                hybrid_office_mode=l2.OfficeMode.AC_PREHEAT,
                 hybrid_last_fan_mode="medium",
             ),
             dhw=l2.DhwRuntimeState(
@@ -2167,8 +2147,8 @@ def test_coordinator_setup_and_p1_9a_stale_plan_version_guard(
         assert isinstance(coord.data, snapshot.CoordinatorSnapshot)
         assert coord.data.active_control is False
         assert len(coord._unsubs) == 5
-        assert coord._presence_unsub is not None
-        assert coord._stop_unsub is not None
+        assert coord._named_unsubs.get("presence") is not None
+        assert coord._named_unsubs.get("stop") is not None
 
         # Run one clean plan tick first
         intent1 = await coord.async_run_plan_tick(
@@ -2205,7 +2185,7 @@ def test_coordinator_setup_and_p1_9a_stale_plan_version_guard(
 
         assert stale_result is None
         assert coord.last_day_plan is prev_plan
-        assert coord._plan_debounce_unsub is not None
+        assert coord._named_unsubs.get("plan_debounce") is not None
         await coord.async_shutdown()
 
     asyncio.run(_run())
@@ -2221,7 +2201,7 @@ def test_coordinator_execution_p0_10_ac_stop_p0_11_guests_dhw_paused_and_p2() ->
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("exec_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         # Cancel initial boot plan timer for deterministic execution ticks
         cancel_debounce(coord)
 
@@ -2369,7 +2349,7 @@ def test_coordinator_presence_sync_and_p1_9b_clean_shutdown() -> None:
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("shut_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
 
         # While active_control=False, switching AFWEZIG <-> SLIM leaves
         # input_boolean untouched.
@@ -2431,16 +2411,14 @@ def test_coordinator_presence_sync_and_p1_9b_clean_shutdown() -> None:
                 raise
 
         coord._spawn_background_task(_sleeper(), "test_sleeper")
-        coord._schedule_timer("_drain_followup_unsub", 60.0, lambda: None)
+        coord._schedule_timer("drain_followup", 60.0, lambda: None)
         await asyncio.sleep(0)
 
         await asyncio.wait_for(coord.async_shutdown(), timeout=2.0)
         assert coord._is_shut_down is True
         assert bg_cancelled is True
         assert coord._unsubs == []
-        assert coord._drain_followup_unsub is None
-        assert coord._plan_debounce_unsub is None
-        assert coord._stop_unsub is None
+        assert coord._named_unsubs == {}
         assert hass.bus.unsub_calls == 1
 
     asyncio.run(_run())
@@ -2464,7 +2442,7 @@ def test_diagnostics_p0_12_redaction_and_json_strictness() -> None:
                 "longitude": 5.5,
                 "entity_id": "sensor.private_room",
                 "unique_id": "secret_uid_123",
-                const.CONF_ZONE_SETTINGS: {
+                const.CONF_ZONE_PROFILES: {
                     "kantoor": {
                         "comfort_temp_c": 20.5,
                         "schedule_entity_id": "schedule.private_work_hours",
@@ -2487,7 +2465,7 @@ def test_diagnostics_p0_12_redaction_and_json_strictness() -> None:
         assert "secret_uid_123" not in serialized
 
         assert (
-            diag["entry_options"][const.CONF_ZONE_SETTINGS]["kantoor"][
+            diag["entry_options"][const.CONF_ZONE_PROFILES]["kantoor"][
                 "schedule_entity_id"
             ]
             == "**REDACTED**"
@@ -2761,7 +2739,7 @@ def test_option_a_paused_15m_tick_live_wp_run_compensation_guard_and_dhw_backup(
 
         entry = _make_entry("opt_a_paused_15m")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         cancel_debounce(coord)
 
         # Seed paused state with guests_active=True (would save 52 °C if active)
@@ -2848,7 +2826,7 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("opt_a_transitions")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         cancel_debounce(coord)
 
         # Put coordinator in active control with CV_RUNNING, EEPROM history,
@@ -2883,13 +2861,13 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
             nonlocal drain_cancelled
             drain_cancelled = True
 
-        coord._drain_followup_unsub = _cancel_drain
+        coord._named_unsubs["drain_followup"] = _cancel_drain
 
         # 1. Pause transition (True -> False): cancels drain timer, clears transient
         #    fields, sanitizes CV_RUNNING -> IDLE_OFF while preserving EEPROM & stop ts!
         await coord.async_set_active_control(enabled=False)
         assert drain_cancelled is True
-        assert coord._drain_followup_unsub is None
+        assert coord._named_unsubs.get("drain_followup") is None
         assert coord.last_step_plan is None
         assert coord._pending_clear_ac_override is False
         assert coord.runtime_state.active_control is False
@@ -3003,7 +2981,7 @@ def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> No
         def _cancel_debounce() -> None:
             cancel_debounce(coord)
 
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         _cancel_debounce()
         coord.last_horizon = l2.HorizonForecast(
             t0_utc=now_utc,
@@ -3102,7 +3080,7 @@ def test_wave3_p1_5_kantoor_stale_ac_stop_overrides_active_mhi_ir_override() -> 
 
         entry = _make_entry("w3_p1_5_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
@@ -3219,12 +3197,7 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         failed_ok = await ad_b2.async_apply(
             l2.ActuatorStepPlan(
                 fsm_state=l2.ExecutionState.CV_RUNNING,
-                desired=_make_desired(
-                    ec_pump_on=True,
-                    valve_open_by_zone={
-                        zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
-                    },
-                ),
+                desired=_make_desired(ec_pump_on=True),
                 ec_pump_cmd=None,
                 valve_cmds={l2.ZoneKey.BADKAMER: False},
             ),
@@ -3258,7 +3231,7 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
             ad_ht = actuators.ActuatorAdapter(hass_ht, e)  # type: ignore[arg-type]
             plan_ht = l2.ActuatorStepPlan(
                 fsm_state=l2.ExecutionState.DHW_RUNNING,
-                desired=_make_desired(wp_operating_mode="heat_dhw"),
+                desired=_make_desired(),
                 wp_operating_mode_cmd="heat_dhw",
             )
             failed_ht = await ad_ht.async_apply(
@@ -3282,7 +3255,7 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         _seed_healthy_house(hass_c, now_utc, entities=e)
         entry_c = _make_entry("w3_rollback_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass_c, entry_c)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
@@ -3584,7 +3557,7 @@ def test_wave3_p1_1c_monotonic_dt_exec_and_persisted_summer_exit_mhi_cmd() -> No
 
         entry = _make_entry("w3_p1_1c_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         cancel_debounce(coord)
 
         coord.runtime_state = replace(
@@ -3664,7 +3637,7 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("pause_mhi_clear_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
@@ -3724,7 +3697,6 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
             overrides=replace(
                 coord.runtime_state.overrides,
                 zone_overrides=(wk_ov,),
-                hybrid_office_mode=l2.OfficeMode.AC_PREHEAT,
                 hybrid_last_fan_mode="medium",
             ),
         )
@@ -3734,9 +3706,6 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         cancel_debounce(coord)
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
         assert coord.runtime_state.overrides.zone_overrides == (wk_ov,)
-        assert (
-            coord.runtime_state.overrides.hybrid_office_mode is l2.OfficeMode.AC_PREHEAT
-        )
         assert coord.runtime_state.overrides.hybrid_last_fan_mode == "medium"
 
         # 3. Live AC turns `"off"` while paused; user resumes -> first live tick
@@ -3829,7 +3798,7 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("pause_run_started_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
@@ -3934,7 +3903,6 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         )
         assert step_next is not None
         assert step_next.fsm_state is l2.ExecutionState.CV_RUNNING
-        assert step_next.desired.wp_z1_mode == "heat"
         assert step_next.wp_z1_mode_cmd is None
         assert not any(
             dom == "climate"
@@ -3967,7 +3935,7 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
 
         entry = _make_entry("cutover_export_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         cancel_debounce(coord)
 
         captured: list[planning_pipeline.PlanningPipelineInput] = []
@@ -4007,7 +3975,7 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
         ver_before = coord._planning_input_version
         await coord.async_set_active_control(enabled=False)
         assert coord._planning_input_version == ver_before + 1
-        assert coord._plan_debounce_unsub is not None
+        assert coord._named_unsubs.get("plan_debounce") is not None
         await coord.async_shutdown()
 
         # 3. Boot `_async_setup()` with `active_control=True` and live heating WP
@@ -4036,7 +4004,7 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
             _make_entry("boot_export_entry"),
         )
         coord2.runtime_store = store2
-        await coord2.async_setup()
+        await coord2.async_config_entry_first_refresh()
         assert coord2.runtime_state.execution.fsm_state is l2.ExecutionState.CV_RUNNING
         assert coord2.runtime_state.execution.wp_currently_running is True
         assert coord2.runtime_state.execution.run_started_utc is not None
@@ -4059,7 +4027,7 @@ def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves() -> None:
 
         entry = _make_entry("warm_dhw_save_amp_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         cancel_debounce(coord)
         assert coord.runtime_state.active_control is False
 
@@ -4109,7 +4077,7 @@ def test_h1_summer_cooling_mhi_ac_untouched_while_heating_stopped() -> None:
         _seed_healthy_house(hass, now_utc, entities=e)
         entry = _make_entry("h1_summer_ac_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         await coord.async_set_system_mode(l2.SystemMode.ZOMER)
         cancel_debounce(coord)
@@ -4176,12 +4144,7 @@ def test_h2_actuator_service_call_timeout_fails_cleanly(
         adapter = actuators.ActuatorAdapter(hass, e)  # type: ignore[arg-type]
         plan = l2.ActuatorStepPlan(
             fsm_state=l2.ExecutionState.CV_RUNNING,
-            desired=_make_desired(
-                ec_pump_on=True,
-                valve_open_by_zone={
-                    zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
-                },
-            ),
+            desired=_make_desired(ec_pump_on=True),
             valve_cmds={l2.ZoneKey.WK: True},
             ec_pump_cmd=True,
         )
@@ -4300,7 +4263,7 @@ def test_async_setup_entry_shuts_down_coordinator_on_platform_setup_error() -> N
         assert coord is not None
         assert coord._is_shut_down is True
         assert coord._unsubs == []
-        assert coord._stop_unsub is None
+        assert coord._named_unsubs.get("stop") is None
 
     asyncio.run(_run())
 
@@ -4330,7 +4293,12 @@ def test_h23_datetime_localizes_naive_and_past_logees_clears_guests() -> None:
 
         # Past timestamp on logees_tot must NOT force guests_active=True!
         dt_guests = dt_platform.BetonBatterijLogeesTotDateTime(coord, "h23_dt_entry")
-        sw_guests = switch.BetonBatterijLogeesSwitch(coord, "h23_dt_entry")
+        guests_desc = next(
+            d for d in switch.L2_SWITCH_DESCRIPTIONS if d.key == "logees"
+        )
+        sw_guests = switch.BetonBatterijControlSwitch(
+            coord, "h23_dt_entry", guests_desc
+        )
         future_dt = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
         await dt_guests.async_set_value(future_dt)
         assert sw_guests.is_on is True
@@ -4640,11 +4608,11 @@ def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
         monkeypatch.setattr(coord, "async_run_plan_tick", _spy_plan_tick)
         monkeypatch.setattr(coord, "async_run_execution_tick", _spy_exec_tick)
 
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
 
         # During HA startup: NO initial plan debounce timer yet; listening for STARTED.
-        assert coord._plan_debounce_unsub is None
-        assert coord._start_unsub is not None
+        assert coord._named_unsubs.get("plan_debounce") is None
+        assert coord._named_unsubs.get("start") is not None
         started_listeners = [
             cb for ev, cb in hass.bus.listeners if ev == EVENT_HOMEASSISTANT_STARTED
         ]
@@ -4661,8 +4629,8 @@ def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
         # and regular ticks run normally.
         hass.is_running = True  # type: ignore[attr-defined]
         started_listeners[0](Event(EVENT_HOMEASSISTANT_STARTED))
-        assert coord._start_unsub is None
-        assert coord._plan_debounce_unsub is not None
+        assert coord._named_unsubs.get("start") is None
+        assert coord._named_unsubs.get("plan_debounce") is not None
 
         await coord._async_on_1m_tick(boot_dt)
         await coord._async_on_15m_tick(boot_dt)
@@ -4670,18 +4638,18 @@ def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
         assert plan_calls == [int(boot_dt.timestamp())]
         await coord.async_shutdown()
 
-        # Shutdown before EVENT_HOMEASSISTANT_STARTED cleanly unsubscribes _start_unsub.
+        # Shutdown before EVENT_HOMEASSISTANT_STARTED cleanly unsubscribes start timer.
         hass2 = _FakeHass()
         hass2.is_running = False  # type: ignore[attr-defined]
         coord2 = coord_mod.BetonBatterijCoordinator(
             hass2,  # type: ignore[arg-type]
             _make_entry("boot_shutdown_entry"),
         )
-        await coord2.async_setup()
-        assert coord2._start_unsub is not None
+        await coord2.async_config_entry_first_refresh()
+        assert coord2._named_unsubs.get("start") is not None
         unsubs_before = hass2.bus.unsub_calls
         await coord2.async_shutdown()
-        assert coord2._start_unsub is None
+        assert coord2._named_unsubs.get("start") is None
         assert hass2.bus.unsub_calls == unsubs_before + 2  # started + stop
 
         # Live reload (hass.is_running=True) schedules initial plan immediately.
@@ -4691,9 +4659,9 @@ def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
             hass3,  # type: ignore[arg-type]
             _make_entry("reload_running_entry"),
         )
-        await coord3.async_setup()
-        assert coord3._start_unsub is None
-        assert coord3._plan_debounce_unsub is not None
+        await coord3.async_config_entry_first_refresh()
+        assert coord3._named_unsubs.get("start") is None
+        assert coord3._named_unsubs.get("plan_debounce") is not None
         await coord3.async_shutdown()
 
     asyncio.run(_run())
@@ -4896,7 +4864,8 @@ async def test_options_flow_zone_edit_placeholder_respects_hass_language() -> No
     """Zone edit placeholder follows `hass.config.language` (`en` vs `nl`)."""
     hass = _FakeHass(language="en")
     entry = _make_entry("i18n_opt_entry")
-    flow = config_flow.BetonBatterijOptionsFlow(entry)
+    flow = config_flow.BetonBatterijOptionsFlow()
+    flow.config_entry = entry
     flow.hass = hass
     flow._selected_zone = "wk"
 

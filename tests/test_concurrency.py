@@ -165,7 +165,7 @@ async def _setup_live_coord(
     _seed_house(hass, now_utc)
     entry = ConfigEntry(entry_id="conc_entry", options={})
     coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-    await coord.async_setup()
+    await coord.async_config_entry_first_refresh()
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
     coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
@@ -218,9 +218,10 @@ def test_r1_layer1_saves_serialized_and_atomic_snapshot() -> None:
         # Mutate Layer 1 state while first flush is awaiting ring chunks.
         coord.clock_guard.record_bridged_utc(ts2, 400.0)
         coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
-        coord.auto_calibrate_enabled = False
 
-        save2_task = asyncio.create_task(coord.async_save_state_only())
+        save2_task = asyncio.create_task(
+            coord.async_set_auto_calibrate(enabled=False, persist=True)
+        )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert save2_task.done() is False
@@ -262,7 +263,7 @@ def test_r1_shutdown_waits_for_inflight_execution_rollback() -> None:
 
         entry = ConfigEntry(entry_id="r1_shut_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
+        await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
         coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
@@ -585,15 +586,9 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
     plan = l2.ActuatorStepPlan(
         fsm_state=l2.ExecutionState.CV_RUNNING,
         desired=l2.DesiredActuatorState(
-            wp_z1_mode="heat",
             wp_z1_target_c=29,
-            wp_operating_mode="heat_only",
-            wp_force_dhw=False,
-            wp_dhw_target_c=None,
             ec_pump_on=True,
-            valve_open_by_zone=all_open,
             sonoff_heater_on=False,
-            mhi_ac=None,
         ),
         wp_z1_mode_cmd="heat",
         wp_z1_target_cmd=29,

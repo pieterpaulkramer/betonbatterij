@@ -8,7 +8,7 @@ dependencies.
 
 from __future__ import annotations
 
-from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain import contracts, primitives
 
 LATITUDE_DEG: float = 51.4
 LONGITUDE_DEG: float = 5.5
@@ -34,8 +34,7 @@ BASELOAD_WK_W: float = 50.0
 
 WATER_POWER_FACTOR_W_PER_LMIN_K: float = 69.73  # rho * c_p / 60 [W/(L/min*K)]
 BUFFER_VOLUME_L: float = 200.0
-C_BUF_WH_K: float = 232.44  # 200 L * 1.1622 Wh/(L*K)
-C_BUF_J_K: float = C_BUF_WH_K * 3600.0  # 836,784 J/K
+C_BUF_J_K: float = primitives.C_BUF_WH_K * 3600.0  # 836,784 J/K
 BUF_TOP_SENSOR_OFFSET_C: float = 0.0  # Day-1 prior before 0 Hz sniffing cal
 BUF_BOT_SENSOR_OFFSET_C: float = -0.33  # Raw bottom reads +0.33 deg C high
 BUF_SENSOR_OFFSET_MIN_C: float = -3.0
@@ -113,8 +112,6 @@ PARAM_BOUNDS_KT: dict[str, contracts.ParameterBounds] = {
         lower=20.0, upper=75.0, prior_mean=40.0, prior_std=12.0
     ),
 }
-
-FIT_INTERFLOOR_CONDUCTANCE: bool = False
 
 DAY1_K_HX_BY_GROUP_W_K: dict[str, float] = {
     "wk": 245.0,

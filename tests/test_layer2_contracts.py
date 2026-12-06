@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from dataclasses import FrozenInstanceError, fields, is_dataclass
+from dataclasses import MISSING, FrozenInstanceError, fields, is_dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, get_args
@@ -36,7 +36,13 @@ from typing import Any, get_args
 import pytest
 
 from custom_components.betonbatterij import const, house_config
-from custom_components.betonbatterij.domain import contracts, priors, time_utils
+from custom_components.betonbatterij.domain import (
+    contracts,
+    layer2_codec,
+    primitives,
+    priors,
+    time_utils,
+)
 from custom_components.betonbatterij.domain import layer2_contracts as l2
 from custom_components.betonbatterij.ha_bridge import snapshot as bridge_snapshot
 
@@ -345,15 +351,9 @@ def _sample_all_dataclasses() -> list[Any]:
         hvac_mode="heat", target_temp_c=20.0, fan_mode="quiet", swing_mode="lowest"
     )
     desired = l2.DesiredActuatorState(
-        wp_z1_mode="heat",
         wp_z1_target_c=30,
-        wp_operating_mode="heat_only",
-        wp_force_dhw=False,
-        wp_dhw_target_c=52.0,
         ec_pump_on=True,
-        valve_open_by_zone={l2.ZoneKey.WK: True},
         sonoff_heater_on=False,
-        mhi_ac=mhi_cmd,
     )
     step_plan = l2.ActuatorStepPlan(
         fsm_state=l2.ExecutionState.CV_RUNNING,
@@ -378,8 +378,6 @@ def _sample_all_dataclasses() -> list[Any]:
         zone_overrides=(ov_temp, ov_boost, ov_off),
         mhi_override_until_utc=t_exp,
         mhi_last_sent_cmd=mhi_cmd,
-        hybrid_office_mode=l2.OfficeMode.AC_MAINTAIN,
-        hybrid_ac_last_switch_utc=t0 - 300,
         hybrid_last_fan_mode="quiet",
     )
     dhw_state = l2.DhwRuntimeState(
@@ -494,8 +492,6 @@ def test_all_eight_strenums_exact_values_and_json_roundtrip() -> None:
         "anti_short_cycle_sink",
         "floor_piggyback",
         "frost_guard",
-        "buffer_harvest",
-        "summer_exercise",
         "stale_lockout",
         "waiting_for_primary",
         "deferred_no_sink",
@@ -529,8 +525,6 @@ def test_all_eight_strenums_exact_values_and_json_roundtrip() -> None:
         "boost",
         "away",
         "vacation_preheat",
-        "frost_guard",
-        "off",
     ]
     assert [m.value for m in l2.ReasonCode] == [
         "summer",
@@ -570,14 +564,13 @@ def test_all_eight_strenums_exact_values_and_json_roundtrip() -> None:
         "legionella_planned",
         "legionella_skipped_7d",
         "on_target",
-        "coasting",
         "safe_hold",
         "defrost_active",
         "start_kick",
         "min_off_cooldown",
         "pvc_floor_cap",
     ]
-    assert len(l2.ReasonCode) == 43
+    assert len(l2.ReasonCode) == 42
     assert len(l2.ZoneKey) == 9
     assert len(l2.ZoneArchetype) == 4
 
@@ -689,7 +682,7 @@ def test_zone_demand_and_zone_override_sum_types() -> None:
     assert ov_off.expires_at_utc == t_exp
 
     # Hydrates all 3 canonical kinds while dropping malformed items (missing expiry).
-    restored = l2.RuntimePersistenceState.from_dict(
+    restored = layer2_codec.decode_runtime_state(
         {
             "overrides": {
                 "zone_overrides": [
@@ -731,8 +724,8 @@ def test_zone_demand_and_zone_override_sum_types() -> None:
 
 def test_weekly_schedule_from_ha_schedule_and_weather_anchor() -> None:
     """Verifies HA schedule parsing, half-open intervals, and WeatherAnchor."""
-    assert l2.WeeklySchedule.from_ha_schedule(None).is_empty is True
-    assert l2.WeeklySchedule.from_ha_schedule({}).is_empty is True
+    assert layer2_codec.decode_weekly_schedule(None).is_empty is True
+    assert layer2_codec.decode_weekly_schedule({}).is_empty is True
 
     ha_raw = {
         "monday": [
@@ -745,7 +738,7 @@ def test_weekly_schedule_from_ha_schedule_and_weather_anchor() -> None:
         "sat": [{"from": "08:00", "to": "24:00:00"}],
         "bogus_day": [{"from": "07:00:00", "to": "08:00:00"}],
     }
-    ws = l2.WeeklySchedule.from_ha_schedule(ha_raw)
+    ws = layer2_codec.decode_weekly_schedule(ha_raw)
     assert ws.is_empty is False
     assert ws.days[0] == (l2.TimeBlock(420, 570), l2.TimeBlock(1080, 1440))
     assert ws.days[1] == (l2.TimeBlock(420, 480), l2.TimeBlock(540, 1020))
@@ -762,11 +755,11 @@ def test_weekly_schedule_from_ha_schedule_and_weather_anchor() -> None:
 
     # JSON round-trip via `{"days": ...}` wrapper.
     encoded = json.loads(json.dumps(l2.to_jsonable(ws), allow_nan=False))
-    assert l2.WeeklySchedule.from_ha_schedule(encoded) == ws
+    assert layer2_codec.decode_weekly_schedule(encoded) == ws
 
     # WeatherAnchor + ForecastCacheSnapshot hydration & clamping.
     t0 = 1_764_288_000
-    cache = l2.ForecastCacheSnapshot.from_dict(
+    cache = layer2_codec.decode_forecast_cache(
         {
             "epex_prices_eur_kwh": {str(t0): 0.08, str(t0 + 900): float("nan")},
             "weather_anchors": [
@@ -898,7 +891,7 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     assert "dhw_control_strategy" not in opt_fields
     assert "flow_cap_enabled" not in opt_fields
 
-    defaults = l2.UserPlannerOptions.from_options(None)
+    defaults = layer2_codec.decode_planner_options(None)
     assert defaults.optimization_goal is l2.OptimizationGoal.EPEX
     assert set(defaults.zone_profiles.keys()) == set(l2.CANONICAL_ZONE_KEYS)
     assert defaults.zone_profiles[l2.ZoneKey.WK].use_workday is False
@@ -915,16 +908,16 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     assert defaults.zone_profiles[l2.ZoneKey.WK].has_schedule is True
 
     # M6: bathroom_bonus_delta_c propagates to BOTH bathrooms; dual-SoT keys ignored.
-    custom = l2.UserPlannerOptions.from_options(
+    custom = layer2_codec.decode_planner_options(
         {
-            const.CONF_COMFORT_VALUE_CT_H: 85.0,
+            "comfort_value_ct_per_c2h": 85.0,
             "auto_calibrate": False,
             const.CONF_BATHROOM_BONUS_DELTA_C: 2.2,
             const.CONF_SUMMER_ENTER_C: 16.5,
             "t_sup_min_c": 18,  # clamped to >= 20
             "t_sup_max_c": 19,  # clamped to >= t_sup_min_c (20)
             "eeprom_daily_cap": 0,  # clamped to >= 1
-            const.CONF_ZONE_SETTINGS: {
+            "zone_settings": {
                 "wk": {"comfort_temp_c": 20.0},
                 "badkamer": {"bathroom_bonus_enabled": False},
                 "badkamer_boven": {"bathroom_bonus_delta_c": 2.6},
@@ -964,11 +957,11 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     json.dumps(custom.to_dict(), allow_nan=False)
 
     # `optimization_goal` hydration: valid `"kwh"` -> KWH, invalid -> EPEX fallback.
-    kwh_opts = l2.UserPlannerOptions.from_options({"optimization_goal": "kwh"})
+    kwh_opts = layer2_codec.decode_planner_options({"optimization_goal": "kwh"})
     assert kwh_opts.optimization_goal is l2.OptimizationGoal.KWH
-    epex_opts = l2.UserPlannerOptions.from_options({"optimization_goal": "epex"})
+    epex_opts = layer2_codec.decode_planner_options({"optimization_goal": "epex"})
     assert epex_opts.optimization_goal is l2.OptimizationGoal.EPEX
-    invalid_opts = l2.UserPlannerOptions.from_options(
+    invalid_opts = layer2_codec.decode_planner_options(
         {"optimization_goal": "unknown_goal"}
     )
     assert invalid_opts.optimization_goal is l2.OptimizationGoal.EPEX
@@ -989,7 +982,7 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     samples = _sample_all_dataclasses()
     rt_orig = next(s for s in samples if isinstance(s, l2.RuntimePersistenceState))
     raw_json = json.dumps(rt_orig.to_dict(), allow_nan=False)
-    rt_restored = l2.RuntimePersistenceState.from_dict(json.loads(raw_json))
+    rt_restored = layer2_codec.decode_runtime_state(json.loads(raw_json))
     assert rt_restored == rt_orig
     assert rt_restored.active_control is True
     assert len(rt_restored.overrides.zone_overrides) == 3
@@ -1005,7 +998,7 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert len(rt_restored.forecast_cache.weather_anchors) == 1
 
     # Legacy `"basis"` mode & removed `previous_heating_mode` hydrate safely.
-    legacy_basis = l2.RuntimePersistenceState.from_dict(
+    legacy_basis = layer2_codec.decode_runtime_state(
         {
             "active_control": True,
             "mode": {
@@ -1020,7 +1013,7 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert legacy_basis.mode.previous_non_away_mode is l2.SystemMode.SLIM
 
     # Removed DHW watchdog keys are gracefully ignored on hydration.
-    legacy_dhw = l2.RuntimePersistenceState.from_dict(
+    legacy_dhw = layer2_codec.decode_runtime_state(
         {
             "active_control": True,
             "dhw": {
@@ -1067,7 +1060,7 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     )
     sanitized_dict = rt_nonfinite.to_dict()
     sanitized_json = json.dumps(sanitized_dict, allow_nan=False)
-    rt_clean = l2.RuntimePersistenceState.from_dict(json.loads(sanitized_json))
+    rt_clean = layer2_codec.decode_runtime_state(json.loads(sanitized_json))
     assert rt_clean.active_control is True
     assert rt_clean.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
     assert rt_clean.mode.t_out_72h_ring == ((1000, 6.5),)
@@ -1083,9 +1076,9 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
         {"active_control": 1},
         {"active_control": None},
     ):
-        assert l2.RuntimePersistenceState.from_dict(bad_raw).active_control is False
+        assert layer2_codec.decode_runtime_state(bad_raw).active_control is False
 
-    corrupt = l2.RuntimePersistenceState.from_dict(
+    corrupt = layer2_codec.decode_runtime_state(
         {
             "active_control": "not_a_bool",
             "mode": {
@@ -1120,6 +1113,175 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert corrupt.kpi.today.starts_today == 0
     assert len(corrupt.kpi.history_7d) == 7
     assert corrupt.kpi.history_7d[0].day_local == "2026-11-05"
+
+
+def _assert_field_parity(
+    orig: Any, decoded: Any, *, baseline: Any | None = None
+) -> None:
+    """Assert every dataclass field is non-default on `orig` and matches `decoded`."""
+    cls = type(orig)
+    assert type(decoded) is cls
+    for f in fields(cls):
+        orig_val, dec_val = getattr(orig, f.name), getattr(decoded, f.name)
+        assert dec_val == orig_val, (
+            f"{cls.__name__}.{f.name}: {dec_val!r} != {orig_val!r}"
+        )
+        if not f.init:
+            continue
+        if baseline is not None and f.name != "zone_key":
+            assert orig_val != getattr(baseline, f.name), (
+                f"{cls.__name__}.{f.name} equals baseline"
+            )
+        if f.default is not MISSING:
+            assert orig_val != f.default, f"{cls.__name__}.{f.name} equals default"
+        elif f.default_factory is not MISSING:
+            assert orig_val != f.default_factory(), (
+                f"{cls.__name__}.{f.name} equals default_factory"
+            )
+
+
+def test_layer2_codec_field_parity_roundtrip() -> None:
+    """Ensure every persisted/decoded dataclass field survives JSON round-trip."""
+    t0 = 1_764_288_000
+    weekly = l2.WeeklySchedule(days={0: (l2.TimeBlock(420, 1320),)})
+    anchor = l2.WeatherAnchor(t0, 5.4, 3.2, 82.0, "forecast", 0.4, "partlycloudy")
+    cache = l2.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={t0: 0.0642, t0 + 900: 0.059},
+        epex_resolution="hour_expanded",
+        epex_fetched_utc=t0 - 600,
+        weather_anchors=(anchor,),
+        weather_fetched_utc=t0 - 300,
+        solar_wh_by_ts={t0: 325.0},
+        solar_period_s=900,
+        solar_fetched_utc=t0 - 240,
+        schedules_by_entity={"schedule.woonkamer": weekly},
+    )
+    mhi_cmd = l2.MhiAcCommand("heat", 20.5, "low", "lowest")
+    overrides = (
+        l2.ManualTempOverride(l2.ZoneKey.WK, 21.0, t0, t0 + 3600),
+        l2.BoostOverride(l2.ZoneKey.WERKKAMER_1E, 20.5, t0 + 60, t0 + 7200),
+        l2.ManualOffOverride(l2.ZoneKey.LOGEERKAMER, t0 + 120, t0 + 10_800),
+    )
+    kpi_day = l2.KpiDayRecord(
+        day_local="2026-11-28",
+        epex_weighted_num=14.8,
+        epex_weighted_den=2.0,
+        epex_price_sum_ct=44.8,
+        epex_price_count=4,
+        starts_today=2,
+        comfort_hits_by_zone={l2.ZoneKey.WK: 47},
+        comfort_total_by_zone={l2.ZoneKey.WK: 48},
+    )
+    kpi_prev = replace(kpi_day, day_local="2026-11-27", starts_today=1)
+    rt = l2.RuntimePersistenceState(
+        active_control=True,
+        mode=l2.ModeState(
+            system_mode=l2.SystemMode.AFWEZIG,
+            previous_non_away_mode=l2.SystemMode.ZOMER,
+            manual_summer_lock=True,
+            manual_summer_exit_utc=t0 - 1200,
+            comfort_value_ct_per_c2h=42.5,
+            away_started_utc=t0 - 86_400,
+            vacation_return_utc=t0 + 172_800,
+            guests_active=True,
+            guests_until_utc=t0 + 86_400,
+            t_out_72h_ring=((t0 - 900, 7.4), (t0, 6.8)),
+        ),
+        overrides=l2.OverrideState(overrides, t0 + 7200, mhi_cmd, "medium"),
+        dhw=l2.DhwRuntimeState(
+            saved_dhw_target_c=53.5,
+            last_dhw_completed_utc=t0 - 43_200,
+            last_legionella_60c_utc=t0 - 172_800,
+            legionella_owned_by_bb=True,
+            legionella_above_60c_s=420,
+            legionella_session_latched=True,
+            dhw_hot_streak_s=360,
+        ),
+        execution=l2.ExecutionPersistenceState(
+            fsm_state=l2.ExecutionState.CV_RUNNING,
+            wp_currently_running=True,
+            run_started_utc=t0 - 1800,
+            run_stopped_utc=t0 - 7200,
+            harvest_started_utc=t0 - 5400,
+            defrost_ended_utc=t0 - 3600,
+            last_z1_write_utc=t0 - 900,
+            last_z1_target_c=31,
+            last_summer_exercise_utc=t0 - 604_800,
+            eeprom_write_timestamps_24h=(t0 - 14_400, t0 - 900),
+        ),
+        forecast_cache=cache,
+        kpi=l2.KpiState(kpi_day, (kpi_prev,), 7.4, 1024, t0 - 900, t0),
+    )
+    rt_dec = layer2_codec.decode_runtime_state(
+        json.loads(json.dumps(primitives.to_jsonable(rt), allow_nan=False))
+    )
+    cache_dec = layer2_codec.decode_forecast_cache(
+        json.loads(json.dumps(primitives.to_jsonable(cache), allow_nan=False))
+    )
+    assert cache_dec is not None
+    assert rt_dec.forecast_cache is not None
+    for orig_obj, dec_obj in (
+        (rt, rt_dec),
+        (rt.mode, rt_dec.mode),
+        (rt.overrides, rt_dec.overrides),
+        (mhi_cmd, rt_dec.overrides.mhi_last_sent_cmd),
+        (rt.dhw, rt_dec.dhw),
+        (rt.execution, rt_dec.execution),
+        (cache, cache_dec),
+        (cache, rt_dec.forecast_cache),
+        (anchor, cache_dec.weather_anchors[0]),
+        (rt.kpi, rt_dec.kpi),
+        (kpi_day, rt_dec.kpi.today),
+        (kpi_prev, rt_dec.kpi.history_7d[0]),
+        *zip(overrides, rt_dec.overrides.zone_overrides, strict=True),
+    ):
+        _assert_field_parity(orig_obj, dec_obj)
+
+    wk_base = l2.default_zone_profiles()[l2.ZoneKey.WK]
+    profiles = {
+        **l2.default_zone_profiles(),
+        l2.ZoneKey.WK: l2.ZoneProfile(
+            zone_key=l2.ZoneKey.WK,
+            comfort_temp_c=20.5,
+            inactive_temp_c=18.0,
+            away_temp_c=16.0,
+            schedule_entity_id="schedule.custom_wk",
+            use_workday=True,
+            bathroom_bonus_enabled=True,
+            bathroom_bonus_delta_c=2.4,
+            guests_temp_c=20.2,
+            preheat_rate_c_per_h=0.65,
+            preheat_dead_time_min=45,
+            weekly_schedule=weekly,
+        ),
+    }
+    opts = l2.UserPlannerOptions(
+        optimization_goal=l2.OptimizationGoal.KWH,
+        bathroom_bonus_delta_c=2.1,
+        solo_upper_deficit_c=0.9,
+        summer_enter_72h_c=17.5,
+        summer_exit_72h_c=12.5,
+        summer_exit_wk_deficit_c=1.1,
+        eeprom_min_interval_s=1200,
+        eeprom_daily_cap=55,
+        dhw_base_target_c=50.5,
+        dhw_guest_target_c=58.0,
+        legionella_cutoff_c=63.5,
+        watchdog_fallback_t_sup_c=29,
+        t_sup_min_c=25,
+        t_sup_max_c=36,
+        max_surface_temp_c=26.5,
+        min_run_s=4500,
+        min_off_s=1500,
+        zone_profiles=profiles,
+    )
+    opts_dec = layer2_codec.decode_planner_options(
+        json.loads(json.dumps(primitives.to_jsonable(opts), allow_nan=False))
+    )
+    _assert_field_parity(opts, opts_dec)
+    _assert_field_parity(
+        profiles[l2.ZoneKey.WK], opts_dec.zone_profiles[l2.ZoneKey.WK], baseline=wk_base
+    )
 
 
 # ============================================================================
@@ -1207,7 +1369,6 @@ def test_const_manifest_house_config_and_architectural_safety(tmp_path: Path) ->
     assert manifest["domain"] == const.DOMAIN
     assert const.RUNTIME_STORE_KEY == "betonbatterij.runtime_state"
     assert const.RUNTIME_STORE_VERSION == 2
-    assert len(const.REPAIR_ISSUE_CLASSES) == 5
     assert tuple(str(z) for z in l2.CANONICAL_ZONE_KEYS) == const.CANONICAL_ZONE_KEYS
     assert l2.compute_next_2300_local_utc is time_utils.compute_next_2300_local_utc
 

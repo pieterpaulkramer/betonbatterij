@@ -53,19 +53,24 @@ select = [
     "T20",
     "DTZ",
     "TRY201",
+    "SLF001",
+    "ARG",
 ]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 20
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = ["S101", "SLF001", "ARG"]
 
 [tool.mypy]
 python_version = "3.12"
 explicit_package_bases = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unreachable = true
 
 [[tool.mypy.overrides]]
 module = [

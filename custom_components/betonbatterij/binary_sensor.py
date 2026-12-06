@@ -7,23 +7,21 @@ Registers four binary sensors reading exclusively from `CoordinatorSnapshot`:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
+    BinarySensorEntityDescription,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import (
-    build_dhw_device_info,
-    build_hub_device_info,
-    resolve_coordinator_hub_device_id,
-)
+from .entity import BetonBatterijEntity
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -32,154 +30,115 @@ if TYPE_CHECKING:
 PARALLEL_UPDATES = 0
 
 
-class _BetonBatterijBinarySensorBase(
-    CoordinatorEntity["BetonBatterijCoordinator"], BinarySensorEntity
-):
-    """Shared base for Hub and Warmtapwater binary sensors."""
+def _probleem_attrs(snapshot: CoordinatorSnapshot | None) -> dict[str, Any]:
+    problem_codes = list(snapshot.active_problem_codes) if snapshot is not None else []
+    return {
+        "active_problem_codes": problem_codes,
+        "count": len(problem_codes),
+    }
 
-    _attr_has_entity_name = True
+
+def _override_actief_attrs(snapshot: CoordinatorSnapshot | None) -> dict[str, Any]:
+    if snapshot is None:
+        return {"active_zones": [], "mhi_override_active": False}
+    return {
+        "active_zones": [zone_key.value for zone_key in snapshot.active_override_zones],
+        "mhi_override_active": snapshot.mhi_override_active,
+    }
+
+
+@dataclass(frozen=True, kw_only=True)
+class BetonBatterijBinarySensorDescription(BinarySensorEntityDescription):
+    """Declarative specification for one Hub or Warmtapwater binary sensor."""
+
+    is_on_fn: Callable[[CoordinatorSnapshot], bool]
+    attrs_fn: Callable[[CoordinatorSnapshot | None], dict[str, Any]] | None = None
+    device_scope: Literal["hub", "dhw"] = "hub"
+
+
+BINARY_SENSOR_DESCRIPTIONS: tuple[BetonBatterijBinarySensorDescription, ...] = (
+    BetonBatterijBinarySensorDescription(
+        key="probleem",
+        translation_key="probleem",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        is_on_fn=lambda snap: bool(snap.active_problem_codes),
+        attrs_fn=_probleem_attrs,
+    ),
+    BetonBatterijBinarySensorDescription(
+        key="override_actief",
+        translation_key="override_actief",
+        icon="mdi:hand-back-right",
+        is_on_fn=lambda snap: bool(
+            snap.active_override_zones or snap.mhi_override_active
+        ),
+        attrs_fn=_override_actief_attrs,
+    ),
+    BetonBatterijBinarySensorDescription(
+        key="sww_actief",
+        translation_key="sww_actief",
+        device_class=BinarySensorDeviceClass.RUNNING,
+        icon="mdi:water-boiler",
+        device_scope="dhw",
+        is_on_fn=lambda snap: snap.dhw_active,
+    ),
+    BetonBatterijBinarySensorDescription(
+        key="legionella_actief",
+        translation_key="legionella_actief",
+        device_class=BinarySensorDeviceClass.RUNNING,
+        icon="mdi:water-thermometer",
+        device_scope="dhw",
+        is_on_fn=lambda snap: snap.legionella_active,
+    ),
+)
+
+
+class BetonBatterijBinarySensor(BetonBatterijEntity, BinarySensorEntity):
+    """Declarative binary sensor backed strictly by `CoordinatorSnapshot`."""
+
+    entity_description: BetonBatterijBinarySensorDescription
+    _unrecorded_attributes = frozenset(
+        {"active_problem_codes", "count", "active_zones", "mhi_override_active"}
+    )
 
     def __init__(
         self,
         coordinator: BetonBatterijCoordinator,
         entry_id: str,
-        entity_key: str,
-        *,
-        is_dhw_device: bool = False,
+        description: BetonBatterijBinarySensorDescription,
     ) -> None:
-        super().__init__(coordinator)
-        self.entity_id = f"binary_sensor.{DOMAIN}_{entity_key}"
-        self._attr_unique_id = f"{entry_id}_{entity_key}"
-        self._attr_translation_key = entity_key
-        if is_dhw_device:
-            self._attr_device_info = build_dhw_device_info(
-                entry_id,
-                via_device_id=resolve_coordinator_hub_device_id(coordinator, entry_id),
-            )
-        else:
-            self._attr_device_info = build_hub_device_info(entry_id)
-
-    def _snapshot(self) -> CoordinatorSnapshot | None:
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        return snapshot
-
-
-class BetonBatterijProbleemBinarySensor(_BetonBatterijBinarySensorBase):
-    """Hub problem indicator backed by active Home Assistant Repair codes."""
-
-    _attr_device_class = BinarySensorDeviceClass.PROBLEM
-    _unrecorded_attributes = frozenset({"active_problem_codes", "count"})
-
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the Hub problem binary sensor."""
-        super().__init__(coordinator, entry_id, "probleem")
+        """Initialize the binary sensor from its declarative description."""
+        self.entity_description = description
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"binary_sensor.{DOMAIN}_{description.key}",
+            unique_id=f"{entry_id}_{description.key}",
+            translation_key=description.translation_key or description.key,
+            device_scope=description.device_scope,
+        )
 
     @property
     def is_on(self) -> bool:
-        """Return True when at least one hard fault/repair code is active."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            return False
-        return bool(snapshot.active_problem_codes)
+        """Return True when the binary sensor condition holds in snapshot."""
+        snap = self.snapshot
+        return self.entity_description.is_on_fn(snap) if snap is not None else False
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Expose active problem codes and count."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            problem_codes: list[str] = []
-        else:
-            problem_codes = list(snapshot.active_problem_codes)
-        return {
-            "active_problem_codes": problem_codes,
-            "count": len(problem_codes),
-        }
-
-
-class BetonBatterijOverrideActiefBinarySensor(_BetonBatterijBinarySensorBase):
-    """Hub indicator reporting any active manual room/boost/MHI override."""
-
-    _attr_icon = "mdi:hand-back-right"
-    _unrecorded_attributes = frozenset({"active_zones", "mhi_override_active"})
-
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the Hub override-active binary sensor."""
-        super().__init__(coordinator, entry_id, "override_actief")
-
-    @property
-    def is_on(self) -> bool:
-        """Return True when any zone override, boost, or MHI override holds."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            return False
-        return bool(snapshot.active_override_zones or snapshot.mhi_override_active)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Expose active override zones and attic MHI override flag."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            return {"active_zones": [], "mhi_override_active": False}
-        return {
-            "active_zones": [
-                zone_key.value for zone_key in snapshot.active_override_zones
-            ],
-            "mhi_override_active": bool(snapshot.mhi_override_active),
-        }
-
-
-class BetonBatterijSwwActiefBinarySensor(_BetonBatterijBinarySensorBase):
-    """Warmtapwater indicator active during heat-pump DHW tank heating."""
-
-    _attr_device_class = BinarySensorDeviceClass.RUNNING
-    _attr_icon = "mdi:water-boiler"
-
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the DHW-active binary sensor."""
-        super().__init__(coordinator, entry_id, "sww_actief", is_dhw_device=True)
-
-    @property
-    def is_on(self) -> bool:
-        """Return True when heat-pump DHW heating is active."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            return False
-        return bool(snapshot.dhw_active)
-
-
-class BetonBatterijLegionellaActiefBinarySensor(_BetonBatterijBinarySensorBase):
-    """Warmtapwater indicator active while the external legionella heater runs."""
-
-    _attr_device_class = BinarySensorDeviceClass.RUNNING
-    _attr_icon = "mdi:water-thermometer"
-
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the legionella-active binary sensor."""
-        super().__init__(coordinator, entry_id, "legionella_actief", is_dhw_device=True)
-
-    @property
-    def is_on(self) -> bool:
-        """Return True when a legionella heating cycle is active."""
-        snapshot = self._snapshot()
-        if snapshot is None:
-            return False
-        return bool(snapshot.legionella_active)
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return optional extra state attributes when defined on description."""
+        attrs_fn = self.entity_description.attrs_fn
+        return attrs_fn(self.snapshot) if attrs_fn is not None else None
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
+    hass: HomeAssistant,  # noqa: ARG001
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 4 BetonBatterij binary sensors (2 Hub + 2 Warmtapwater)."""
-    del hass
     coordinator = entry.runtime_data
     entry_id = entry.entry_id
     async_add_entities(
-        [
-            BetonBatterijProbleemBinarySensor(coordinator, entry_id),
-            BetonBatterijOverrideActiefBinarySensor(coordinator, entry_id),
-            BetonBatterijSwwActiefBinarySensor(coordinator, entry_id),
-            BetonBatterijLegionellaActiefBinarySensor(coordinator, entry_id),
-        ]
+        BetonBatterijBinarySensor(coordinator, entry_id, description)
+        for description in BINARY_SENSOR_DESCRIPTIONS
     )

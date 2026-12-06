@@ -30,6 +30,7 @@ from custom_components.betonbatterij.domain import (
     preprocessing,
     priors,
     solar_weather,
+    time_utils,
     zoh_kalman,
 )
 
@@ -73,7 +74,6 @@ class PrecomputedZoneTape:
     ac_eff_el: list[float]
     q_ac_fixed: list[float]
     t_out: list[float]
-    v_excess: list[float]
     i_sol: list[float]
     t_down: list[float]
     q_int: list[float]
@@ -88,8 +88,7 @@ class PrecomputedZoneTape:
     cold_cap_active: list[bool]
     t_surf_meas: list[float | None]
     has_surf_meas: bool
-    fast_300_nowind: list[bool] = dataclasses.field(default_factory=list)
-    fast_300_anywind: list[bool] = dataclasses.field(default_factory=list)
+    fast_300: list[bool] = dataclasses.field(default_factory=list)
     gamma_cal: list[float] = dataclasses.field(default_factory=list)
 
 
@@ -142,7 +141,6 @@ def build_zone_tape(
     p_el_ac = list(hist.p_el_ac_kt_w)
     q_ac_base = list(hist.q_ac_base_kt_w)
     t_out = list(hist.t_out_c)
-    v_excess = [max(0.0, v - 3.0) for v in hist.v_wind_ms]
     i_sol = list(hist.i_sol_wk_wm2 if is_wk else hist.i_sol_kt_wm2)
     t_down = list(hist.t_down_wk_c if is_wk else hist.t_down_kt_c)
     q_int = list(hist.q_int_wk_w if is_wk else hist.q_int_kt_w)
@@ -221,11 +219,13 @@ def build_zone_tape(
                     base_q_ac_w=qbase_k,
                 )
             elif (
-                math.isfinite(am_k) and round(am_k) == ac_mode_heat_int and pac_k > 25.0
+                math.isfinite(am_k)
+                and round(am_k) == ac_mode_heat_int
+                and pac_k > solar_weather.AC_ACTIVE_POWER_MIN_W
             ):
                 ac_heat[k] = True
-                net_el_k = max(0.0, pac_k - 3.0)
-                tf_k = min(1.35, max(0.60, 1.0 + 0.025 * (t_out[k] - 7.0)))
+                net_el_k = max(0.0, pac_k - solar_weather.AC_STANDBY_POWER_W)
+                tf_k = solar_weather.ac_heating_cop_scale(t_out[k])
                 ac_net_el[k] = net_el_k
                 ac_temp_factor[k] = tf_k
                 ac_eff_el[k] = net_el_k * tf_k
@@ -236,7 +236,7 @@ def build_zone_tape(
         ts_k = ts_utc[k]
         hr_key = ts_k // 3600
         if hr_key != last_hr_key:
-            cached_hr_base, _ = preprocessing.local_hour_minute(hr_key * 3600, tz_name)
+            cached_hr_base, _ = time_utils.local_hour_minute(hr_key * 3600, tz_name)
             last_hr_key = hr_key
         mins = cached_hr_base * 60 + ((ts_k % 3600) // 60)
         if not aanwezig_k or 30 <= mins < 390:
@@ -317,7 +317,7 @@ def build_zone_tape(
                 cold_rem = max(0.0, cold_rem - step_s)
 
     ow_thr = zoh_kalman.OPEN_WINDOW_SLOPE_K_PER_H
-    fast_300_anywind = [
+    fast_300 = [
         (
             dt_s[k] == 300.0
             and meas_mode[k] == mode_direct
@@ -328,7 +328,6 @@ def build_zone_tape(
         )
         for k in range(n)
     ]
-    fast_300_nowind = [fast_300_anywind[k] and v_excess[k] == 0.0 for k in range(n)]
 
     return PrecomputedZoneTape(
         zone=zone,
@@ -356,7 +355,6 @@ def build_zone_tape(
         ac_eff_el=ac_eff_el,
         q_ac_fixed=q_ac_fixed,
         t_out=t_out,
-        v_excess=v_excess,
         i_sol=i_sol,
         t_down=t_down,
         q_int=q_int,
@@ -371,8 +369,7 @@ def build_zone_tape(
         cold_cap_active=cold_cap_active,
         t_surf_meas=t_surf_meas,
         has_surf_meas=has_surf_meas,
-        fast_300_nowind=fast_300_nowind,
-        fast_300_anywind=fast_300_anywind,
+        fast_300=fast_300,
         gamma_cal=gamma_cal,
     )
 
@@ -395,7 +392,6 @@ def _cold_start_scalars(
     params: contracts.ZoneParameters,
     t_air: float,
     t_out: float,
-    v_excess: float,
     i_sol: float,
     t_down: float,
     q_int: float,
@@ -408,8 +404,7 @@ def _cold_start_scalars(
 ) -> tuple[float, float, float, float, float, float, float, float, float]:
     """Computes scalar `(x0, x1, x2, p00..p22)` matching `cold_start`."""
     h_fh = 1000.0 / params.r_fh_k_kw
-    v_eff = 0.0 if params.c_wind == 0.0 else v_excess
-    h_oa = params.h_loss_w_k * (1.0 + params.c_wind * v_eff)
+    h_oa = params.h_loss_w_k
     h_up = params.h_up_w_k
     h_down = params.h_down_w_k
 
@@ -478,27 +473,6 @@ def _build_u4_fast(
     ]
 
 
-def _compute_slow_step_q_fh(
-    up_uz: float,
-    qh: float,
-    gamma_cal: float,
-    khx: float,
-    t_buf_top: float,
-    x1: float,
-    khx_ratio: float,
-    khx_scale_act: float,
-    *,
-    is_harvest: bool,
-) -> float:
-    """Computes waterside floor thermal power `q_fh_k` [W] for a slow tape step."""
-    if up_uz == 0.0:
-        return (qh * khx_ratio) if qh > 0.0 else 0.0
-    if is_harvest:
-        q_fh_k = (gamma_cal * up_uz) * khx * (t_buf_top - x1)
-        return 0.0 if q_fh_k < 0.0 else q_fh_k
-    return qh * khx_scale_act
-
-
 def _predict_slow_step(
     params: contracts.ZoneParameters,
     vent_params: contracts.ZoneParameters | None,
@@ -517,7 +491,6 @@ def _predict_slow_step(
     p12: float,
     p22: float,
     step_s: float,
-    v_exc_k: float,
     u0: float,
     u1: float,
     u2: float,
@@ -545,8 +518,7 @@ def _predict_slow_step(
     contracts.ZoneParameters | None,
 ]:
     """Runs prior state and covariance prediction for a non-fast tape step."""
-    c_wind = params.c_wind
-    if step_s == 300.0 and not use_fast_vent and (c_wind == 0.0 or v_exc_k == 0.0):
+    if step_s == 300.0 and not use_fast_vent:
         qc22 = sd_sq2_k * inv_tau_d
         ca00, ca01, ca02 = ad_std[0][0], ad_std[0][1], ad_std[0][2]
         ca10, ca11, ca12 = ad_std[1][0], ad_std[1][1], ad_std[1][2]
@@ -556,31 +528,22 @@ def _predict_slow_step(
         bf1 = bd_std[1]
         g0_k, g1_k, g2_k = g0_std, g1_std, g2_std
     else:
-        v_eff_k = 0.0 if c_wind == 0.0 else v_exc_k
         if use_fast_vent:
             if vent_params is None:
                 vent_params = dataclasses.replace(
                     params, tau_d_h=zoh_kalman.TAU_D_VENT_S / 3600.0
                 )
-            ad_k, bd_k, _, _, _ = zoh_kalman.discretize_ab_cached(
-                vent_params, step_s, v_eff_k
-            )
+            ad_k, bd_k, _, _, _ = zoh_kalman.discretize_ab_cached(vent_params, step_s)
             g0_k, g1_k, g2_k = zoh_kalman.discretize_qd_basis_cached(
-                vent_params, step_s, v_eff_k
+                vent_params, step_s
             )
-            ad_nom, bd_nom, _, _, _ = zoh_kalman.discretize_ab_cached(
-                params, step_s, v_eff_k
-            )
+            ad_nom, bd_nom, _, _, _ = zoh_kalman.discretize_ab_cached(params, step_s)
             af10, af11, af12 = ad_nom[1][0], ad_nom[1][1], ad_nom[1][2]
             bf1 = bd_nom[1]
             qc22 = sd_sq2_k * inv_tau_d_vent
         else:
-            ad_k, bd_k, _, _, _ = zoh_kalman.discretize_ab_cached(
-                params, step_s, v_eff_k
-            )
-            g0_k, g1_k, g2_k = zoh_kalman.discretize_qd_basis_cached(
-                params, step_s, v_eff_k
-            )
+            ad_k, bd_k, _, _, _ = zoh_kalman.discretize_ab_cached(params, step_s)
+            g0_k, g1_k, g2_k = zoh_kalman.discretize_qd_basis_cached(params, step_s)
             af10, af11, af12 = ad_k[1][0], ad_k[1][1], ad_k[1][2]
             bf1 = bd_k[1]
             qc22 = sd_sq2_k * inv_tau_d
@@ -839,16 +802,16 @@ def _run_slow_kalman_step(
     bool,
     contracts.ZoneParameters | None,
 ]:
-    """Executes one non-fast-path Kalman step (cold-start, wind/dt, vent, Tobit)."""
-    q_fh_k = _compute_slow_step_q_fh(
-        tape.u_prod[k],
-        tape.q_fh_hyd[k],
-        gamma_cal_arr[k],
-        params.k_hx_w_k,
-        tape.t_buf_top[k],
-        x1,
-        khx_ratio,
-        khx_scale_act,
+    """Executes one non-fast-path Kalman step (cold-start, dt, vent, Tobit)."""
+    q_fh_k = preprocessing.compute_step_q_fh_w(
+        u_prod=tape.u_prod[k],
+        q_fh_hyd_w=tape.q_fh_hyd[k],
+        gamma_cal=gamma_cal_arr[k],
+        k_hx_w_k=params.k_hx_w_k,
+        t_buf_top_c=tape.t_buf_top[k],
+        t_floor_prev_c=x1,
+        khx_ratio=khx_ratio,
+        khx_scale_act=khx_scale_act,
         is_harvest=tape.is_harvest[k],
     )
     q_ac_k = (tape.ac_eff_el[k] * params.eta_ac + tape.q_ac_fixed[k]) if is_kt else 0.0
@@ -859,7 +822,6 @@ def _run_slow_kalman_step(
             params,
             tape.t_meas[k],
             tape.t_out[k],
-            tape.v_excess[k],
             tape.i_sol[k],
             tape.t_down[k],
             tape.q_int[k],
@@ -916,7 +878,6 @@ def _run_slow_kalman_step(
         p12,
         p22,
         step_s,
-        tape.v_excess[k],
         tape.t_out[k],
         tape.t_up[k],
         tape.t_down[k],
@@ -1018,21 +979,16 @@ def run_kalman_on_tape(
 
     is_kt = tape.zone == "kt"
     khx = params.k_hx_w_k
-    base_khx = tape.hyd_k_hx
-    khx_ratio = (khx / base_khx) if base_khx > 1e-6 else 1.0
-    khx_scale_act = (
-        khx_ratio if (base_khx > 1e-6 and abs(khx - base_khx) > 1e-6) else 1.0
-    )
+    khx_ratio, khx_scale_act = preprocessing.compute_khx_scaling(khx, tape.hyd_k_hx)
     eta_ac = params.eta_ac
-    c_wind = params.c_wind
     c_floor_j = 3600.0 * params.c_floor_wh_k
     qc11_qfh_factor = (0.08 * 0.08) * zoh_kalman.TAU_HYDR_S / (c_floor_j * c_floor_j)
     inv_tau_d = 1.0 / (3600.0 * params.tau_d_h)
     inv_tau_d_vent = 1.0 / zoh_kalman.TAU_D_VENT_S
 
-    # Unpack standard 300s zero-wind ZOH + Q_d basis once outside the k-loop.
-    ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params, 300.0, 0.0)
-    g0_std, g1_std, g2_std = zoh_kalman.discretize_qd_basis_cached(params, 300.0, 0.0)
+    # Unpack standard 300s ZOH + Q_d basis once outside the k-loop.
+    ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params, 300.0)
+    g0_std, g1_std, g2_std = zoh_kalman.discretize_qd_basis_cached(params, 300.0)
     a00, a01, a02 = ad_std[0][0], ad_std[0][1], ad_std[0][2]
     a10, a11, a12 = ad_std[1][0], ad_std[1][1], ad_std[1][2]
     a22 = ad_std[2][2]
@@ -1076,7 +1032,7 @@ def run_kalman_on_tape(
     qg0_11 = q_air_base * g0_11
     qg0_12 = q_air_base * g0_12
     qg0_22 = q_air_base * g0_22
-    fast_arr = tape.fast_300_anywind if c_wind == 0.0 else tape.fast_300_nowind
+    fast_arr = tape.fast_300
     vent_params: contracts.ZoneParameters | None = None
 
     # k = 0 cold start
@@ -1085,7 +1041,6 @@ def run_kalman_on_tape(
         params,
         tape.t_meas[0],
         t_out_arr[0],
-        tape.v_excess[0],
         i_sol_arr[0],
         t_down_arr[0],
         q_int_arr[0],
@@ -1296,7 +1251,6 @@ def evaluate_windows_on_tape(
     is_kt = tape.zone == "kt"
     khx = params.k_hx_w_k
     eta_ac = params.eta_ac
-    c_wind = params.c_wind
 
     a00, a01 = ad_std[0][0], ad_std[0][1]
     a10, a11 = ad_std[1][0], ad_std[1][1]
@@ -1315,7 +1269,6 @@ def evaluate_windows_on_tape(
     ac_eff_arr = tape.ac_eff_el
     q_ac_fixed_arr = tape.q_ac_fixed
     t_out_arr = tape.t_out
-    v_exc_arr = tape.v_excess
     i_sol_arr = tape.i_sol
     t_down_arr = tape.t_down
     q_int_arr = tape.q_int
@@ -1330,22 +1283,21 @@ def evaluate_windows_on_tape(
         next_pt = sample_pts[0] if n_pts > 0 else -1
         for s in range(1, len_w + 1):
             idx = k0_w + s
-            up_uz = u_prod_arr[idx]
-            if up_uz == 0.0:
-                qh = q_fh_hyd_arr[idx]
-                q_fh_s = (qh * khx_ratio) if qh > 0.0 else 0.0
-            elif is_harvest_arr[idx]:
-                q_fh_s = (gamma_cal_arr[idx] * up_uz) * khx * (t_buf_top_arr[idx] - ox1)
-                if q_fh_s < 0.0:
-                    q_fh_s = 0.0
-            else:
-                q_fh_s = q_fh_hyd_arr[idx] * khx_scale_act
-
+            q_fh_s = preprocessing.compute_step_q_fh_w(
+                u_prod=u_prod_arr[idx],
+                q_fh_hyd_w=q_fh_hyd_arr[idx],
+                gamma_cal=gamma_cal_arr[idx],
+                k_hx_w_k=khx,
+                t_buf_top_c=t_buf_top_arr[idx],
+                t_floor_prev_c=ox1,
+                khx_ratio=khx_ratio,
+                khx_scale_act=khx_scale_act,
+                is_harvest=is_harvest_arr[idx],
+            )
             q_ac_s = (ac_eff_arr[idx] * eta_ac + q_ac_fixed_arr[idx]) if is_kt else 0.0
 
             dt_idx = dt_arr[idx]
-            v_exc_idx = v_exc_arr[idx]
-            if dt_idx == 300.0 and (c_wind == 0.0 or v_exc_idx == 0.0):
+            if dt_idx == 300.0:
                 nx0 = (
                     a00 * ox0
                     + a01 * ox1
@@ -1369,10 +1321,7 @@ def evaluate_windows_on_tape(
                     + b16 * q_ac_s
                 )
             else:
-                v_eff_idx = 0.0 if c_wind == 0.0 else v_exc_idx
-                ad_o, bd_o, _, _, _ = zoh_kalman.discretize_ab_cached(
-                    params, dt_idx, v_eff_idx
-                )
+                ad_o, bd_o, _, _, _ = zoh_kalman.discretize_ab_cached(params, dt_idx)
                 bo0 = bd_o[0]
                 bo1 = bd_o[1]
                 nx0 = (
@@ -1453,7 +1402,6 @@ def rollout_open_loop_window_fast(
     is_kt = tape.zone == "kt"
     khx = params.k_hx_w_k
     eta_ac = params.eta_ac
-    c_wind = params.c_wind
 
     a00, a01, a02 = ad_std[0][0], ad_std[0][1], ad_std[0][2]
     a10, a11, a12 = ad_std[1][0], ad_std[1][1], ad_std[1][2]
@@ -1473,7 +1421,6 @@ def rollout_open_loop_window_fast(
     ac_eff_arr = tape.ac_eff_el
     q_ac_fixed_arr = tape.q_ac_fixed
     t_out_arr = tape.t_out
-    v_exc_arr = tape.v_excess
     i_sol_arr = tape.i_sol
     t_down_arr = tape.t_down
     q_int_arr = tape.q_int
@@ -1484,22 +1431,21 @@ def rollout_open_loop_window_fast(
 
     for s in range(1, length_steps + 1):
         idx = k0 + s
-        up_uz = u_prod_arr[idx]
-        if up_uz == 0.0:
-            qh = q_fh_hyd_arr[idx]
-            q_fh_s = (qh * khx_ratio) if qh > 0.0 else 0.0
-        elif is_harvest_arr[idx]:
-            q_fh_s = (gamma_cal_arr[idx] * up_uz) * khx * (t_buf_top_arr[idx] - ox1)
-            if q_fh_s < 0.0:
-                q_fh_s = 0.0
-        else:
-            q_fh_s = q_fh_hyd_arr[idx] * khx_scale_act
-
+        q_fh_s = preprocessing.compute_step_q_fh_w(
+            u_prod=u_prod_arr[idx],
+            q_fh_hyd_w=q_fh_hyd_arr[idx],
+            gamma_cal=gamma_cal_arr[idx],
+            k_hx_w_k=khx,
+            t_buf_top_c=t_buf_top_arr[idx],
+            t_floor_prev_c=ox1,
+            khx_ratio=khx_ratio,
+            khx_scale_act=khx_scale_act,
+            is_harvest=is_harvest_arr[idx],
+        )
         q_ac_s = (ac_eff_arr[idx] * eta_ac + q_ac_fixed_arr[idx]) if is_kt else 0.0
 
         dt_idx = dt_arr[idx]
-        v_exc_idx = v_exc_arr[idx]
-        if dt_idx == 300.0 and (c_wind == 0.0 or v_exc_idx == 0.0):
+        if dt_idx == 300.0:
             nx0 = (
                 a00 * ox0
                 + a01 * ox1
@@ -1526,10 +1472,7 @@ def rollout_open_loop_window_fast(
             )
             ox2 = a22 * ox2
         else:
-            v_eff_idx = 0.0 if c_wind == 0.0 else v_exc_idx
-            ad_o, bd_o, _, _, _ = zoh_kalman.discretize_ab_cached(
-                params, dt_idx, v_eff_idx
-            )
+            ad_o, bd_o, _, _, _ = zoh_kalman.discretize_ab_cached(params, dt_idx)
             bo0 = bd_o[0]
             bo1 = bd_o[1]
             nx0 = (

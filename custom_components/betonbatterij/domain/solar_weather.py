@@ -19,10 +19,10 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Mapping
-from typing import Any, TypeGuard
+from typing import Any
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import priors
+from custom_components.betonbatterij.domain import primitives, priors
 
 INTERFLOOR_HOLD_MAX_S: int = 43_200  # 12 h soft hold for 1st-floor ZHA sensors.
 DESK_ON_THRESHOLD_W: float = 35.0
@@ -49,9 +49,13 @@ _ALL_1E_ROOMS: tuple[str, ...] = (
 )
 
 
-def _is_valid_number(value: float | int | None) -> TypeGuard[float | int]:
-    """Checks whether `value` is a finite non-boolean `float` or `int`."""
-    return value is not None and not isinstance(value, bool) and math.isfinite(value)
+AC_STANDBY_POWER_W: float = 3.0
+AC_ACTIVE_POWER_MIN_W: float = 25.0
+
+
+def ac_heating_cop_scale(t_out_c: float) -> float:
+    """Temperature-dependent split-AC heating COP multiplier (ref 1.0 @ 7 °C)."""
+    return max(0.60, min(1.35, 1.0 + 0.025 * (t_out_c - 7.0)))
 
 
 @functools.lru_cache(maxsize=4096)
@@ -251,19 +255,22 @@ def clear_sky_poa_wm2(
     Returns:
         Clear-sky plane-of-array irradiance [W/m²] (`0.0` at/below horizon).
     """
-    if not (_is_valid_number(elev_deg) and _is_valid_number(az_deg)):
+    if not (
+        primitives.is_finite_float(elev_deg) and primitives.is_finite_float(az_deg)
+    ):
         return 0.0
     elev = float(elev_deg)
     if elev <= 0.0:
         return 0.0
     eff_tilt = (
         float(tilt_deg)
-        if _is_valid_number(tilt_deg) and 0.0 <= float(tilt_deg) <= 90.0
+        if primitives.is_finite_float(tilt_deg) and 0.0 <= float(tilt_deg) <= 90.0
         else priors.PV_TILT_DEG
     )
     eff_az = (
         float(panel_az_deg)
-        if _is_valid_number(panel_az_deg) and 0.0 <= float(panel_az_deg) <= 360.0
+        if primitives.is_finite_float(panel_az_deg)
+        and 0.0 <= float(panel_az_deg) <= 360.0
         else priors.PV_AZIMUTH_DEG
     )
     i_poa_clear, _, _ = _clear_sky_poa_components(elev, float(az_deg), eff_tilt, eff_az)
@@ -319,12 +326,12 @@ def project_solar_irradiance(
     """
     pos_small = (
         100.0
-        if not _is_valid_number(screen_small_pos)
+        if not primitives.is_finite_float(screen_small_pos)
         else max(0.0, min(100.0, float(screen_small_pos)))
     )
     pos_large = (
         100.0
-        if not _is_valid_number(screen_large_pos)
+        if not primitives.is_finite_float(screen_large_pos)
         else max(0.0, min(100.0, float(screen_large_pos)))
     )
     open_frac = (
@@ -335,13 +342,15 @@ def project_solar_irradiance(
     eta_scr_dir = 0.10 + 0.90 * open_frac
     eta_scr_diff = 0.45 + 0.55 * open_frac
 
-    pv_missing = not _is_valid_number(p_pv_w)
+    pv_missing = not primitives.is_finite_float(p_pv_w)
     p_fc_clean = (
         0.0
-        if not _is_valid_number(p_pv_forecast_w)
+        if not primitives.is_finite_float(p_pv_forecast_w)
         else max(0.0, float(p_pv_forecast_w))
     )
-    epex_clean = 0.20 if not _is_valid_number(epex_eur_kwh) else float(epex_eur_kwh)
+    epex_clean = (
+        0.20 if not primitives.is_finite_float(epex_eur_kwh) else float(epex_eur_kwh)
+    )
 
     curtailment_detected = (
         not pv_missing
@@ -365,17 +374,18 @@ def project_solar_irradiance(
 
     eff_pv_kwp = (
         float(pv_peak_kwp)
-        if _is_valid_number(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
+        if primitives.is_finite_float(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
         else priors.PV_PEAK_KWP
     )
     eff_pv_tilt_deg = (
         float(pv_tilt_deg)
-        if _is_valid_number(pv_tilt_deg) and 0.0 <= float(pv_tilt_deg) <= 90.0
+        if primitives.is_finite_float(pv_tilt_deg) and 0.0 <= float(pv_tilt_deg) <= 90.0
         else priors.PV_TILT_DEG
     )
     eff_pv_az_deg = (
         float(pv_azimuth_deg)
-        if _is_valid_number(pv_azimuth_deg) and 0.0 <= float(pv_azimuth_deg) <= 360.0
+        if primitives.is_finite_float(pv_azimuth_deg)
+        and 0.0 <= float(pv_azimuth_deg) <= 360.0
         else priors.PV_AZIMUTH_DEG
     )
 
@@ -478,13 +488,13 @@ def select_outdoor_temp(
     Returns:
         Best available outdoor dry-bulb temperature [°C].
     """
-    bias = 0.0 if not _is_valid_number(hm_bias_c) else float(hm_bias_c)
+    bias = 0.0 if not primitives.is_finite_float(hm_bias_c) else float(hm_bias_c)
 
-    if _is_valid_number(t_dak_c):
+    if primitives.is_finite_float(t_dak_c):
         t_dak = float(t_dak_c)
-        if _is_valid_number(t_hm_ema_c):
+        if primitives.is_finite_float(t_hm_ema_c):
             clamp_ref: float | None = float(t_hm_ema_c) + bias + 1.0
-        elif _is_valid_number(t_weather_c):
+        elif primitives.is_finite_float(t_weather_c):
             clamp_ref = float(t_weather_c) + 1.0
         else:
             clamp_ref = None
@@ -494,9 +504,9 @@ def select_outdoor_temp(
                 return clamp_ref
         return t_dak
 
-    if _is_valid_number(t_weather_c):
+    if primitives.is_finite_float(t_weather_c):
         return float(t_weather_c)
-    if _is_valid_number(t_hm_ema_c):
+    if primitives.is_finite_float(t_hm_ema_c):
         return float(t_hm_ema_c) + bias
     return 10.0
 
@@ -533,10 +543,10 @@ def compute_interfloor_boundaries(
 
     for room in _ALL_1E_ROOMS:
         raw_val = room_temps_c.get(room)
-        if not _is_valid_number(raw_val):
+        if not primitives.is_finite_float(raw_val):
             raw_val = room_temps_c.get(f"t_air_{room}_c")
 
-        if _is_valid_number(raw_val):
+        if primitives.is_finite_float(raw_val):
             val = float(raw_val)
             resolved[room] = val
             if mutate_cache and isinstance(last_valid_cache, dict):
@@ -544,7 +554,9 @@ def compute_interfloor_boundaries(
         elif last_valid_cache is not None and room in last_valid_cache:
             cached_temp, cached_ts = last_valid_cache[room]
             age_s = ts_utc - cached_ts
-            if 0 <= age_s <= INTERFLOOR_HOLD_MAX_S and _is_valid_number(cached_temp):
+            if 0 <= age_s <= INTERFLOOR_HOLD_MAX_S and primitives.is_finite_float(
+                cached_temp
+            ):
                 resolved[room] = float(cached_temp)
 
     # Group fallback for any room still missing after the 12-hour hold.
@@ -598,23 +610,28 @@ def compute_ac_heating_power_w(
         Net convective thermal power delivered to `kt` air node [W] (negative
         during defrost or cooling/dry modes).
     """
-    p_ac = 0.0 if not _is_valid_number(p_el_ac_w) else max(0.0, float(p_el_ac_w))
-    mode = 0 if not _is_valid_number(ac_mode_code) else round(float(ac_mode_code))
-    t_out = 7.0 if not _is_valid_number(t_out_c) else float(t_out_c)
+    p_ac = (
+        0.0 if not primitives.is_finite_float(p_el_ac_w) else max(0.0, float(p_el_ac_w))
+    )
+    mode = (
+        0
+        if not primitives.is_finite_float(ac_mode_code)
+        else round(float(ac_mode_code))
+    )
+    t_out = 7.0 if not primitives.is_finite_float(t_out_c) else float(t_out_c)
 
     if ac_defrost:
         if base_q_ac_w is not None and base_q_ac_w < 0.0:
             return float(base_q_ac_w)
-        return -min(200.0, 50.0 + 0.15 * max(0.0, p_ac - 3.0))
-    if mode == int(const.AC_MODE_HEAT) and p_ac > 25.0:
-        cop_scale = max(0.60, min(1.35, 1.0 + 0.025 * (t_out - 7.0)))
-        return (p_ac - 3.0) * float(eta_ac) * cop_scale
+        return -min(200.0, 50.0 + 0.15 * max(0.0, p_ac - AC_STANDBY_POWER_W))
+    if mode == int(const.AC_MODE_HEAT) and p_ac > AC_ACTIVE_POWER_MIN_W:
+        return (p_ac - AC_STANDBY_POWER_W) * float(eta_ac) * ac_heating_cop_scale(t_out)
     if base_q_ac_w is not None:
         return float(base_q_ac_w)
-    if mode == int(const.AC_MODE_COOL) and p_ac > 25.0:
-        return -3.5 * (p_ac - 3.0)
-    if mode == int(const.AC_MODE_DRY) and p_ac > 25.0:
-        return -2.5 * (p_ac - 3.0)
+    if mode == int(const.AC_MODE_COOL) and p_ac > AC_ACTIVE_POWER_MIN_W:
+        return -3.5 * (p_ac - AC_STANDBY_POWER_W)
+    if mode == int(const.AC_MODE_DRY) and p_ac > AC_ACTIVE_POWER_MIN_W:
+        return -2.5 * (p_ac - AC_STANDBY_POWER_W)
     return 0.0
 
 
@@ -658,10 +675,12 @@ def compute_internal_and_ac_loads_kt(
     step_s = max(0.0, float(dt_s))
 
     q_grow_w = (
-        0.0 if not _is_valid_number(p_growlights_w) else max(0.0, float(p_growlights_w))
+        0.0
+        if not primitives.is_finite_float(p_growlights_w)
+        else max(0.0, float(p_growlights_w))
     )
 
-    if _is_valid_number(p_desk_w) and float(p_desk_w) >= 0.0:
+    if primitives.is_finite_float(p_desk_w) and float(p_desk_w) >= 0.0:
         p_desk = float(p_desk_w)
         prev_active = bool(state.get("desk_active", False))
         if p_desk >= DESK_ON_THRESHOLD_W:
@@ -687,7 +706,7 @@ def compute_internal_and_ac_loads_kt(
         state["desk_hold_s"] = new_hold_s
         q_workplace_w = p_desk + (DESK_METABOLIC_GAIN_W if person_present else 0.0)
     else:
-        pir_val = 0.0 if not _is_valid_number(pir_occ) else float(pir_occ)
+        pir_val = 0.0 if not primitives.is_finite_float(pir_occ) else float(pir_occ)
         if pir_val > PIR_OCC_THRESHOLD:
             consec_on_s = float(state.get("pir_consec_on_s", 0.0)) + step_s
             state["pir_consec_on_s"] = consec_on_s

@@ -273,11 +273,7 @@ def test_bug1_auto_weekly_khx_single_damping_consistency(
     monkeypatch.setattr(
         cop_model,
         "fit_cop_parameters",
-        lambda columns, current_params, memory, **kwargs: (
-            current_params,
-            memory or contracts.ParameterPosteriorMemory(mean={}, precision={}),
-            {},
-        ),
+        lambda columns, current_params, **kwargs: (current_params, {}),
     )
 
     plan = eng.compute_calibration_plan(cols, ctx, mode="auto_weekly")
@@ -581,7 +577,9 @@ def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> None:
 
     async def _run() -> None:
         hass_stub = SimpleNamespace(
-            config=SimpleNamespace(latitude=51.4, longitude=5.5)
+            config=SimpleNamespace(
+                latitude=51.4, longitude=5.5, time_zone="Europe/Amsterdam"
+            )
         )
         entry_stub = SimpleNamespace(entry_id="test_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(
@@ -619,7 +617,9 @@ def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_execution_lock() 
 
     async def _run() -> None:
         hass_stub = SimpleNamespace(
-            config=SimpleNamespace(latitude=51.4, longitude=5.5)
+            config=SimpleNamespace(
+                latitude=51.4, longitude=5.5, time_zone="Europe/Amsterdam"
+            )
         )
         entry_stub = SimpleNamespace(entry_id="test_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(
@@ -751,42 +751,6 @@ def _check_engine_forbidden_attrs(tree: ast.Module) -> list[str]:
     return violations
 
 
-def _check_house_config_domain_imports(tree: ast.Module) -> list[str]:
-    """Check `house_config.py` imports ONLY `domain.priors` from `domain/`."""
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                parts = alias.name.split(".")
-                if "domain" in parts and not alias.name.endswith(".domain.priors"):
-                    violations.append(
-                        f"house_config.py:{node.lineno} imports forbidden "
-                        f"domain module {alias.name!r}"
-                    )
-        elif isinstance(node, ast.ImportFrom):
-            mod_parts = node.module.split(".") if node.module else []
-            if "domain" in mod_parts:
-                is_priors_from_domain = mod_parts[-1] == "domain" and all(
-                    alias.name == "priors" for alias in node.names
-                )
-                is_from_domain_priors = (
-                    len(mod_parts) >= 2
-                    and mod_parts[-2] == "domain"
-                    and mod_parts[-1] == "priors"
-                )
-                if not (is_priors_from_domain or is_from_domain_priors):
-                    violations.append(
-                        f"house_config.py:{node.lineno} imports from forbidden "
-                        f"domain module {node.module!r}"
-                    )
-            elif any(alias.name.split(".")[0] == "domain" for alias in node.names):
-                violations.append(
-                    f"house_config.py:{node.lineno} imports forbidden "
-                    f"domain package from {node.module!r}"
-                )
-    return violations
-
-
 def test_no_forbidden_cross_module_private_calls() -> None:
     """AST-guards against forbidden cross-module private calls & accesses."""
     pkg_dir = (
@@ -801,7 +765,6 @@ def test_no_forbidden_cross_module_private_calls() -> None:
         *_check_coordinator_private_access(_parse("ha_bridge/coordinator.py")),
         *_check_non_self_private_attrs(_parse("sensor.py"), "sensor.py"),
         *_check_engine_forbidden_attrs(_parse("domain/engine.py")),
-        *_check_house_config_domain_imports(_parse("house_config.py")),
     ]
 
     assert violations == [], (
@@ -814,6 +777,12 @@ def test_no_forbidden_cross_module_private_calls() -> None:
 # (design/laag-2a/07 §1.3 — T7-01 & T7-02)
 # ============================================================================
 
+_SHARED_LEAF_DOMAIN_MODULES: frozenset[str] = frozenset(
+    {
+        "primitives",
+        "time_utils",
+    }
+)
 _LAYER1_DOMAIN_MODULES: frozenset[str] = frozenset(
     {
         "contracts",
@@ -832,7 +801,6 @@ _LAYER1_DOMAIN_MODULES: frozenset[str] = frozenset(
 )
 _LAYER2A_DOMAIN_MODULES: frozenset[str] = frozenset(
     {
-        "time_utils",
         "zones",
         "layer2_codec",
         "layer2_contracts",
@@ -1060,14 +1028,21 @@ def _check_layer_direction(
         violations.append(
             f"Layer 2a module {filename} imports forbidden 'domain/engine.py'"
         )
-    if mod_name in ("contracts", "time_utils") and all_deps:
+    if mod_name in _SHARED_LEAF_DOMAIN_MODULES and all_deps:
         violations.append(
             f"Pure leaf {filename} has intra-domain imports: {sorted(all_deps)}"
         )
+    if mod_name == "contracts":
+        extra_contracts = all_deps - {"primitives"}
+        if extra_contracts:
+            violations.append(
+                f"Leaf contracts.py imports unexpected modules: "
+                f"{sorted(extra_contracts)}"
+            )
     if mod_name == "layer2_contracts":
         extra_l2c = all_deps - {
             "contracts",
-            "layer2_codec",
+            "primitives",
             "time_utils",
             "zones",
         }
@@ -1077,10 +1052,10 @@ def _check_layer_direction(
                 f"modules: {sorted(extra_l2c)}"
             )
     if mod_name == "layer2_codec":
-        extra_codec = all_deps - {"time_utils", "zones"}
+        extra_codec = all_deps - {"layer2_contracts", "primitives", "zones"}
         if extra_codec:
             violations.append(
-                f"Codec leaf layer2_codec.py imports unexpected "
+                f"Codec module layer2_codec.py imports unexpected "
                 f"modules: {sorted(extra_codec)}"
             )
     return violations
@@ -1111,7 +1086,11 @@ def test_t7_01_domain_purity_acyclic_dag_and_layer_direction() -> None:
     module_names = {p.stem for p in py_files}
     non_init_modules = module_names - {"__init__"}
     assert _LAYER1_DOMAIN_MODULES.isdisjoint(_LAYER2A_DOMAIN_MODULES)
-    classified = _LAYER1_DOMAIN_MODULES | _LAYER2A_DOMAIN_MODULES
+    assert _SHARED_LEAF_DOMAIN_MODULES.isdisjoint(_LAYER1_DOMAIN_MODULES)
+    assert _SHARED_LEAF_DOMAIN_MODULES.isdisjoint(_LAYER2A_DOMAIN_MODULES)
+    classified = (
+        _SHARED_LEAF_DOMAIN_MODULES | _LAYER1_DOMAIN_MODULES | _LAYER2A_DOMAIN_MODULES
+    )
     unclassified = non_init_modules - classified
     stale_entries = classified - non_init_modules
     assert unclassified == set(), (
@@ -1286,11 +1265,15 @@ def test_t7_02_heatpump_state_unreachable_and_platform_isolation() -> None:
     assert all("heatpump_state" not in name for name in desired_fields)
 
     # Active-control switch safety: never inherits RestoreEntity, fail-safe False.
-    assert not issubclass(switch_mod.BetonBatterijActieveSturingSwitch, RestoreEntity)
+    assert not issubclass(switch_mod.BetonBatterijControlSwitch, RestoreEntity)
     assert layer2_contracts.RuntimePersistenceState().active_control is False
-    active_sw = switch_mod.BetonBatterijActieveSturingSwitch(
+    active_desc = next(
+        d for d in switch_mod.L2_SWITCH_DESCRIPTIONS if d.key == "actieve_sturing"
+    )
+    active_sw = switch_mod.BetonBatterijControlSwitch(
         SimpleNamespace(data=None),  # type: ignore[arg-type]
         "guard_entry",
+        active_desc,
     )
     assert active_sw.is_on is False
 

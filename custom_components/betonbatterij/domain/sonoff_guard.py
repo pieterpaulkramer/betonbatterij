@@ -12,14 +12,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from custom_components.betonbatterij.domain import layer2_contracts, time_utils
+from custom_components.betonbatterij.domain import layer2_contracts, primitives
 
-DHW_SENSOR_FRESH_MAX_AGE_S: int = 600
 LEGIONELLA_STERILIZE_C: float = 60.0
 LEGIONELLA_STREAK_RESET_C: float = 59.5
 LEGIONELLA_HOLD_S: int = 900
-DHW_HOT_SKIP_MARGIN_C: float = 1.0
-DHW_HOT_SKIP_HOLD_S: int = 300
 LEGIONELLA_HYSTERESIS_C: float = 2.0
 
 
@@ -45,25 +42,6 @@ class _SonoffTickState:
     next_hot_streak_s: int
     last_dhw_utc: int | None
     session_latched: bool
-
-
-def resolve_dhw_ref_temp_c(
-    t_dhw_top_c: float | None,
-    t_dhw_ntc_c: float | None,
-    *,
-    top_fresh: bool,
-    ntc_fresh: bool,
-) -> float | None:
-    """Returns fresh upper-tank temperature (`t_top` primary, `t_ntc` fallback)."""
-    if top_fresh:
-        parsed_top_c = time_utils.parse_finite_float(t_dhw_top_c)
-        if parsed_top_c is not None:
-            return parsed_top_c
-    if ntc_fresh:
-        parsed_ntc_c = time_utils.parse_finite_float(t_dhw_ntc_c)
-        if parsed_ntc_c is not None:
-            return parsed_ntc_c
-    return None
 
 
 def _update_streaks(
@@ -95,19 +73,21 @@ def _update_streaks(
     last_dhw_utc = dhw_rt.last_dhw_completed_utc
     tank_is_hot = (
         reference_tank_temp_c is not None
-        and reference_tank_temp_c >= target_c - DHW_HOT_SKIP_MARGIN_C
+        and reference_tank_temp_c >= target_c - primitives.DHW_HOT_SKIP_MARGIN_C
     )
     if threeway_valve == "Tank":
         next_hot_streak_s = 0
     elif tank_just_completed:
         last_dhw_utc = now_utc
         if tank_is_hot:
-            next_hot_streak_s = max(prev_hot_streak_s + step_s, DHW_HOT_SKIP_HOLD_S)
+            next_hot_streak_s = max(
+                prev_hot_streak_s + step_s, primitives.DHW_HOT_SKIP_HOLD_S
+            )
         else:
             next_hot_streak_s = 0
     elif tank_is_hot:
         next_hot_streak_s = prev_hot_streak_s + step_s
-        if prev_hot_streak_s < DHW_HOT_SKIP_HOLD_S <= next_hot_streak_s:
+        if prev_hot_streak_s < primitives.DHW_HOT_SKIP_HOLD_S <= next_hot_streak_s:
             last_dhw_utc = now_utc
     else:
         next_hot_streak_s = 0
@@ -135,7 +115,7 @@ def update_passive_dhw_streaks(
 ) -> layer2_contracts.DhwRuntimeState:
     """Updates DHW and legionella temperature streaks passively (read-only)."""
     step_s = max(0, round(dt_s))
-    reference_tank_temp_c = resolve_dhw_ref_temp_c(
+    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
         t_dhw_top_c,
         t_dhw_ntc_c,
         top_fresh=top_fresh,
@@ -260,7 +240,7 @@ def step_sonoff_guard(
     """Executes one deterministic 1-minute Sonoff mutex, target-cutoff & streak tick."""
     step_s = max(0, round(dt_s))
     live_on = live_sonoff_on is True
-    reference_tank_temp_c = resolve_dhw_ref_temp_c(
+    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
         t_dhw_top_c,
         t_dhw_ntc_c,
         top_fresh=top_fresh,
@@ -384,15 +364,11 @@ def step_sonoff_guard(
 
 
 __all__ = [
-    "DHW_HOT_SKIP_HOLD_S",
-    "DHW_HOT_SKIP_MARGIN_C",
-    "DHW_SENSOR_FRESH_MAX_AGE_S",
     "LEGIONELLA_HOLD_S",
     "LEGIONELLA_HYSTERESIS_C",
     "LEGIONELLA_STERILIZE_C",
     "LEGIONELLA_STREAK_RESET_C",
     "SonoffStepResult",
-    "resolve_dhw_ref_temp_c",
     "step_sonoff_guard",
     "update_passive_dhw_streaks",
 ]

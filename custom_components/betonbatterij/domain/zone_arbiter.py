@@ -14,14 +14,13 @@ from dataclasses import dataclass
 from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
-    time_utils,
+    primitives,
     zones,
 )
 
-PIGGYBACK_HYST_C: float = 0.15
+PIGGYBACK_HYST_C: float = primitives.PIGGYBACK_HYST_C
 BATHROOM_BONUS_HYST_C: float = 0.20
-EMERGENCY_MIN_AIR_C: float = zones.EMERGENCY_MIN_AIR_C
-EMERGENCY_EXIT_MARGIN_C: float = 0.50
+EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 WK_ANTI_PENDEL_AIR_CEILING_C: float = 1.30
 WK_ANTI_PENDEL_SURF_MARGIN_C: float = 0.40
 ANTI_PENDEL_T_SUP_MIN_C: int = 26
@@ -226,11 +225,8 @@ def _classify_single_solo_zone(
     """Classifies one active zone into urgent, waiting, or office piggyback."""
     setpoint_c = zone_demand.t_set_c
     preheat_target_c = max(zone_demand.t_set_c, zone_demand.t_comfort_day_c)
-    below_emergency_floor = _schmitt_active(
-        air_temp_c,
-        EMERGENCY_MIN_AIR_C,
-        was_active=was_solo_prev,
-        turn_off_c=EMERGENCY_MIN_AIR_C + EMERGENCY_EXIT_MARGIN_C,
+    below_emergency_floor = primitives.is_frost_guard_active(
+        air_temp_c, was_active=was_solo_prev
     )
     hydronic_frost_allowed = (
         zone_key.archetype is not zones.ZoneArchetype.HYBRIDE_KANTOOR
@@ -579,9 +575,7 @@ class ZoneArbiter:
         planned_t_sup_c: int | None,
         t_out_c: float,
         dhw_active_now: bool = False,
-        prev_valve_open: Mapping[zones.ZoneKey, bool] | None = None,
         was_solo_active: Mapping[zones.ZoneKey, bool] | None = None,
-        wk_is_epex_preheat: bool = False,
         has_live_epex_prices: bool = True,
         ac_available: bool = True,
         mhi_override_active: bool = False,
@@ -595,12 +589,9 @@ class ZoneArbiter:
 
         for zone_key in zones.CANONICAL_ZONE_KEYS:
             live_zone = live_zones.get(zone_key)
-            if prev_valve_open is not None and zone_key in prev_valve_open:
-                was_open_by_zone[zone_key] = bool(prev_valve_open[zone_key])
-            elif live_zone is not None:
-                was_open_by_zone[zone_key] = bool(live_zone.valve_open)
-            else:
-                was_open_by_zone[zone_key] = False
+            was_open_by_zone[zone_key] = bool(
+                live_zone is not None and live_zone.valve_open
+            )
 
             zone_demand = demands.get(zone_key)
             match zone_demand:
@@ -633,7 +624,7 @@ class ZoneArbiter:
                     )
                 case layer2_contracts.ActiveTarget():
                     air_temp_c = (
-                        time_utils.parse_finite_float(live_zone.t_air_c)
+                        primitives.parse_finite_float(live_zone.t_air_c)
                         if live_zone is not None
                         else None
                     )
@@ -707,7 +698,6 @@ class ZoneArbiter:
                 options,
                 system_mode,
                 planned_t_sup_c,
-                wk_is_epex_preheat=wk_is_epex_preheat,
                 has_live_epex_prices=has_live_epex_prices,
             )
         return self._arbitrate_solo_upper_demand(
@@ -735,7 +725,6 @@ class ZoneArbiter:
         system_mode: layer2_contracts.SystemMode,
         planned_t_sup_c: int | None,
         *,
-        wk_is_epex_preheat: bool,
         has_live_epex_prices: bool,
     ) -> ArbitrationResult:
         """Arbitrates valves when space-heating CV is planned (`wk` + piggyback)."""
@@ -747,7 +736,7 @@ class ZoneArbiter:
             was_open = was_open_by_zone[zone_key]
 
             if zone_key is zones.ZoneKey.WK:
-                is_epex = wk_is_epex_preheat or (
+                is_epex = (
                     has_live_epex_prices
                     and system_mode is layer2_contracts.SystemMode.SLIM
                     and air_temp_c >= (setpoint_c - 0.05)

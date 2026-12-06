@@ -10,18 +10,19 @@ Exposes three Hub switches reading exclusively from `CoordinatorSnapshot`:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import build_hub_device_info
+from .entity import BetonBatterijEntity
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -31,42 +32,38 @@ PARALLEL_UPDATES = 0
 
 
 class BetonBatterijAutoKalibratieSwitch(
-    CoordinatorEntity["BetonBatterijCoordinator"],
+    BetonBatterijEntity,
     RestoreEntity,
     SwitchEntity,
 ):
     """Configuration switch gating weekly Sunday `03:15` MAP calibration."""
 
-    _attr_has_entity_name = True
     _attr_translation_key = "auto_kalibratie"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:tune-variant"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
         """Initialize the Layer 1 auto-calibration switch with frozen ID."""
-        super().__init__(coordinator)
         object_id = "betonbatterij_auto_kalibratie"
-        self.entity_id = f"switch.{object_id}"
-        self._attr_unique_id = f"{DOMAIN}_{object_id}"
-        self._attr_device_info = build_hub_device_info(entry_id)
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"switch.{object_id}",
+            unique_id=f"{DOMAIN}_{object_id}",
+        )
 
     @property
     def is_on(self) -> bool:
         """Whether automatic weekly Sunday `03:15` calibration is enabled."""
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        if snapshot is None:
-            return True
-        return bool(snapshot.auto_calibrate_enabled)
+        snap = self.snapshot
+        return snap.auto_calibrate_enabled if snap is not None else True
 
     async def async_added_to_hass(self) -> None:
         """Restore prior switch state (defaulting to `on` on first install)."""
         await super().async_added_to_hass()
         if not self.coordinator.has_persisted_auto_cal_pref:
             previous_state = await self.async_get_last_state()
-            if previous_state is not None and previous_state.state in (
-                "on",
-                "off",
-            ):
+            if previous_state is not None and previous_state.state in ("on", "off"):
                 await self.coordinator.async_set_auto_calibrate(
                     enabled=previous_state.state == "on", persist=True
                 )
@@ -75,101 +72,95 @@ class BetonBatterijAutoKalibratieSwitch(
                     enabled=True, persist=False
                 )
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
+    async def async_turn_on(self, **_kwargs: Any) -> None:
         """Enable automatic weekly calibration."""
-        del kwargs
         await self.coordinator.async_set_auto_calibrate(enabled=True)
 
-    async def async_turn_off(self, **kwargs: Any) -> None:
+    async def async_turn_off(self, **_kwargs: Any) -> None:
         """Disable automatic weekly calibration."""
-        del kwargs
         await self.coordinator.async_set_auto_calibrate(enabled=False)
 
 
-class BetonBatterijActieveSturingSwitch(
-    CoordinatorEntity["BetonBatterijCoordinator"], SwitchEntity
-):
-    """Fail-safe Active control (`active_control`) switch (no `RestoreEntity`)."""
+@dataclass(frozen=True, kw_only=True)
+class BetonBatterijSwitchEntityDescription(SwitchEntityDescription):
+    """Declarative specification for a fail-safe Layer 2a Hub switch."""
 
-    _attr_has_entity_name = True
-    _attr_translation_key = "actieve_sturing"
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:shield-check-outline"
+    is_on_fn: Callable[[CoordinatorSnapshot], bool]
+    turn_on_fn: Callable[[BetonBatterijCoordinator], Awaitable[None]]
+    turn_off_fn: Callable[[BetonBatterijCoordinator], Awaitable[None]]
 
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the fail-safe Active control switch."""
-        super().__init__(coordinator)
-        self.entity_id = f"switch.{DOMAIN}_actieve_sturing"
-        self._attr_unique_id = f"{entry_id}_actieve_sturing"
-        self._attr_device_info = build_hub_device_info(entry_id)
+
+L2_SWITCH_DESCRIPTIONS: tuple[BetonBatterijSwitchEntityDescription, ...] = (
+    BetonBatterijSwitchEntityDescription(
+        key="actieve_sturing",
+        translation_key="actieve_sturing",
+        entity_category=EntityCategory.CONFIG,
+        icon="mdi:shield-check-outline",
+        is_on_fn=lambda snap: snap.active_control,
+        turn_on_fn=lambda coord: coord.async_set_active_control(enabled=True),
+        turn_off_fn=lambda coord: coord.async_set_active_control(enabled=False),
+    ),
+    BetonBatterijSwitchEntityDescription(
+        key="logees",
+        translation_key="logees",
+        icon="mdi:account-multiple-plus-outline",
+        is_on_fn=lambda snap: snap.guests_active,
+        turn_on_fn=lambda coord: coord.async_set_guests(enabled=True),
+        turn_off_fn=lambda coord: coord.async_set_guests(enabled=False),
+    ),
+)
+
+
+class BetonBatterijControlSwitch(BetonBatterijEntity, SwitchEntity):
+    """Fail-safe Layer 2a Hub switch backed by HA `Store` (no `RestoreEntity`)."""
+
+    entity_description: BetonBatterijSwitchEntityDescription
+
+    def __init__(
+        self,
+        coordinator: BetonBatterijCoordinator,
+        entry_id: str,
+        description: BetonBatterijSwitchEntityDescription,
+    ) -> None:
+        """Initialize the Layer 2a Hub switch."""
+        self.entity_description = description
+        super().__init__(
+            coordinator,
+            entry_id,
+            entity_id=f"switch.{DOMAIN}_{description.key}",
+            unique_id=f"{entry_id}_{description.key}",
+            translation_key=description.translation_key or description.key,
+        )
 
     @property
     def is_on(self) -> bool:
-        """Whether live actuator control (`active_control=True`) is enabled."""
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        if snapshot is None:
-            return False
-        return bool(snapshot.active_control)
+        """Return whether the control toggle is currently enabled in snapshot."""
+        snap = self.snapshot
+        return self.entity_description.is_on_fn(snap) if snap is not None else False
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        """Enable live actuator control (allow physical actuator writes)."""
-        del kwargs
-        await self.coordinator.async_set_active_control(enabled=True)
+    async def async_turn_on(self, **_kwargs: Any) -> None:
+        """Enable this control toggle via the coordinator."""
+        await self.entity_description.turn_on_fn(self.coordinator)
 
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        """Disable live actuator control (block all physical actuator writes)."""
-        del kwargs
-        await self.coordinator.async_set_active_control(enabled=False)
-
-
-class BetonBatterijLogeesSwitch(
-    CoordinatorEntity["BetonBatterijCoordinator"], SwitchEntity
-):
-    """Guest mode (`Logees`) switch on the Hub device."""
-
-    _attr_has_entity_name = True
-    _attr_translation_key = "logees"
-    _attr_icon = "mdi:account-multiple-plus-outline"
-
-    def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the Guest mode switch."""
-        super().__init__(coordinator)
-        self.entity_id = f"switch.{DOMAIN}_logees"
-        self._attr_unique_id = f"{entry_id}_logees"
-        self._attr_device_info = build_hub_device_info(entry_id)
-
-    @property
-    def is_on(self) -> bool:
-        """Whether Guest mode is currently active."""
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        if snapshot is None:
-            return False
-        return bool(snapshot.guests_active)
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        """Enable Guest mode while preserving any configured `guests_until`."""
-        del kwargs
-        await self.coordinator.async_set_guests(enabled=True)
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        """Disable Guest mode."""
-        del kwargs
-        await self.coordinator.async_set_guests(enabled=False)
+    async def async_turn_off(self, **_kwargs: Any) -> None:
+        """Disable this control toggle via the coordinator."""
+        await self.entity_description.turn_off_fn(self.coordinator)
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
+    hass: HomeAssistant,  # noqa: ARG001
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 3 BetonBatterij switches (1 Layer 1 + 2 Layer 2a)."""
-    del hass
     coordinator = entry.runtime_data
     entry_id = entry.entry_id
     async_add_entities(
         [
             BetonBatterijAutoKalibratieSwitch(coordinator, entry_id),
-            BetonBatterijActieveSturingSwitch(coordinator, entry_id),
-            BetonBatterijLogeesSwitch(coordinator, entry_id),
+            *(
+                BetonBatterijControlSwitch(coordinator, entry_id, description)
+                for description in L2_SWITCH_DESCRIPTIONS
+            ),
         ]
     )

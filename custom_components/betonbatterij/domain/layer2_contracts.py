@@ -8,14 +8,15 @@ canonical enums. Serialization and defensive hydration live in
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
 
 from custom_components.betonbatterij.domain import (
     contracts,
-    layer2_codec,
+    primitives,
     time_utils,
     zones,
 )
@@ -25,9 +26,9 @@ ZoneArchetype = zones.ZoneArchetype
 ManifoldNodeId = zones.ManifoldNodeId
 ZONE_REGISTRY = zones.ZONE_REGISTRY
 CANONICAL_ZONE_KEYS = zones.CANONICAL_ZONE_KEYS
-EMERGENCY_MIN_AIR_C: float = zones.EMERGENCY_MIN_AIR_C
+EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 compute_next_2300_local_utc = time_utils.compute_next_2300_local_utc
-to_jsonable = time_utils.to_jsonable
+to_jsonable = primitives.to_jsonable
 
 DT_PLAN_S: int = 900
 HORIZON_MIN_SLOTS: int = 4
@@ -121,7 +122,6 @@ class ReasonCode(StrEnum):
     LEGIONELLA_PLANNED = "legionella_planned"
     LEGIONELLA_SKIPPED_7D = "legionella_skipped_7d"
     ON_TARGET = "on_target"
-    COASTING = "coasting"
     SAFE_HOLD = "safe_hold"
     DEFROST_ACTIVE = "defrost_active"
     START_KICK = "start_kick"
@@ -130,7 +130,7 @@ class ReasonCode(StrEnum):
 
 
 class ValveIntentKind(StrEnum):
-    """Definitive per-zone valve intent (15 non-overlapping values)."""
+    """Definitive per-zone valve intent (13 non-overlapping values)."""
 
     OFF = "off"
     PRIMARY_DEMAND = "primary_demand"
@@ -142,8 +142,6 @@ class ValveIntentKind(StrEnum):
     ANTI_SHORT_CYCLE_SINK = "anti_short_cycle_sink"
     FLOOR_PIGGYBACK = "floor_piggyback"
     FROST_GUARD = "frost_guard"
-    BUFFER_HARVEST = "buffer_harvest"
-    SUMMER_EXERCISE = "summer_exercise"
     STALE_LOCKOUT = "stale_lockout"
     WAITING_FOR_PRIMARY = "waiting_for_primary"
     DEFERRED_NO_SINK = "deferred_no_sink"
@@ -186,8 +184,6 @@ class SetpointSource(StrEnum):
     BOOST = "boost"
     AWAY = "away"
     VACATION_PREHEAT = "vacation_preheat"
-    FROST_GUARD = "frost_guard"
-    OFF = "off"
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,11 +294,6 @@ class WeeklySchedule:
         return any(
             b.start_min <= minute_of_day < b.end_min for b in self.days.get(weekday, ())
         )
-
-    @classmethod
-    def from_ha_schedule(cls, raw: Mapping[Any, Any] | None) -> WeeklySchedule:
-        """Parses HA `schedule.get_schedule` or JSON-serialized schedules."""
-        return layer2_codec.parse_weekly_schedule(cls, TimeBlock, raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,15 +428,8 @@ class ForecastCacheSnapshot:
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes the forecast cache to JSON-safe primitives."""
-        return layer2_codec.to_dict(self)
-
-    @classmethod
-    def from_dict(
-        cls,
-        raw: Mapping[str, Any] | None,
-    ) -> ForecastCacheSnapshot | None:
-        """Deserializes `ForecastCacheSnapshot` with finite-number filtering."""
-        return layer2_codec.hydrate_forecast_cache(cls, raw)
+        payload: dict[str, Any] = primitives.to_jsonable(self)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,17 +544,8 @@ class UserPlannerOptions:
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes options to JSON-safe primitives."""
-        return layer2_codec.to_dict(self)
-
-    @classmethod
-    def from_options(
-        cls,
-        options: Mapping[str, Any] | None,
-    ) -> UserPlannerOptions:
-        """Builds options from HA `entry.options`, propagating bathroom delta."""
-        return layer2_codec.hydrate_user_planner_options(
-            cls, options, default_profiles=default_zone_profiles()
-        )
+        payload: dict[str, Any] = primitives.to_jsonable(self)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,7 +679,6 @@ class DhwPlan:
     estimated_cost_eur: float = 0.0
     deadline_utc: int | None = None
     max_interval_forced: bool = False
-    force_pulse_needed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -838,17 +812,11 @@ class MhiAcCommand:
 
 @dataclass(frozen=True, slots=True)
 class DesiredActuatorState:
-    """Full target actuator state (main WP power switch omitted by design)."""
+    """Target actuator state read by execution guards and status formatters."""
 
-    wp_z1_mode: Literal["heat", "off"] | None
     wp_z1_target_c: int | None
-    wp_operating_mode: DhwOperatingModeIntent | None
-    wp_force_dhw: bool
-    wp_dhw_target_c: float | None
     ec_pump_on: bool
-    valve_open_by_zone: Mapping[ZoneKey, bool]
     sonoff_heater_on: bool
-    mhi_ac: MhiAcCommand | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -897,8 +865,6 @@ class OverrideState:
     zone_overrides: tuple[ZoneOverride, ...] = ()
     mhi_override_until_utc: int | None = None
     mhi_last_sent_cmd: MhiAcCommand | None = None
-    hybrid_office_mode: OfficeMode = OfficeMode.OFF
-    hybrid_ac_last_switch_utc: int = 0
     hybrid_last_fan_mode: FanModeLiteral | None = None
 
 
@@ -947,15 +913,42 @@ class RuntimePersistenceState:
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes runtime state to `allow_nan=False`-safe JSON."""
-        return layer2_codec.to_dict(self)
+        payload: dict[str, Any] = primitives.to_jsonable(self)
+        return payload
 
-    @classmethod
-    def from_dict(
-        cls,
-        raw: Mapping[str, Any] | None,
-    ) -> RuntimePersistenceState:
-        """Deserializes runtime store payload with fail-safe `active_control=False`."""
-        return layer2_codec.hydrate_runtime_state(cls, raw)
+
+def estimate_office_ac_preheat_lead_time_min(
+    *,
+    twin: contracts.ThermalTwinProtocol | None,
+    t_air_c: float,
+    target_temp_c: float,
+    exog_kt: Sequence[contracts.ExogenousStepInput] = (),
+    p_el_ac_w: float = primitives.AC_PREHEAT_POWER_W,
+    max_surface_temp_c: float = 27.0,
+    dt_s: float = float(DT_PLAN_S),
+) -> int:
+    """Estimates attic split-AC preheat lead time [min] on 15-min `exog_kt`.
+
+    Calls `twin.estimate_preheat_lead_time("kt", ..., q_fh_max_w=0.0)` when
+    available, falling back to `4.0 °C/h + 5 min` (rounded up via `math.ceil`)
+    clamped to `[10, 45] min`.
+    """
+    if float(t_air_c) >= float(target_temp_c):
+        return 0
+    if twin is not None and exog_kt:
+        preheat_estimate = twin.estimate_preheat_lead_time(
+            zone="kt",
+            target_temp_c=float(target_temp_c),
+            exog_forecast=exog_kt,
+            q_fh_max_w=0.0,
+            p_el_ac_w=float(p_el_ac_w),
+            max_surface_temp_c=float(max_surface_temp_c),
+            dt_s=float(dt_s),
+        )
+        return max(10, min(60, int(preheat_estimate.lead_time_min) + 5))
+    deficit_c = max(0.0, float(target_temp_c) - float(t_air_c))
+    raw_lead_min = math.ceil((deficit_c / 4.0) * 60.0 + 5.0)
+    return max(10, min(45, int(raw_lead_min)))
 
 
 __all__ = [
@@ -1032,5 +1025,6 @@ __all__ = [
     "ZoneProfile",
     "compute_next_2300_local_utc",
     "default_zone_profiles",
+    "estimate_office_ac_preheat_lead_time_min",
     "to_jsonable",
 ]

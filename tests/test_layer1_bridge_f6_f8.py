@@ -28,6 +28,7 @@ from custom_components.betonbatterij.domain import (
     engine,
     hydraulics,
     preprocessing,
+    primitives,
     priors,
     solar_weather,
     time_utils,
@@ -58,7 +59,7 @@ def _make_clean_winter_columns(
 
     for k in range(n_steps):
         ts_k = ts0 + k * const.DT_STEP_S
-        hr, mn = preprocessing.local_hour_minute(ts_k)
+        hr, mn = time_utils.local_hour_minute(ts_k)
         mins = hr * 60 + mn
 
         cols["ts_utc"][k] = ts_k
@@ -338,27 +339,20 @@ class TestF8AndPlanningSnapshot:
     def test_f8_proxies_and_flow_rates_return_defensive_copies(self) -> None:
         eng = engine.DigitalTwinEngine()
         proxies = eng.get_unmodeled_floor_proxies()
-        flows = eng.get_flow_rates_l_min()
 
         assert set(proxies.keys()) == set(priors.UNMODELED_GROUP_THERMAL_PROPS.keys())
-        assert set(flows.keys()) == set(const.ALL_HYDRAULIC_GROUPS)
 
         orig_badkamer = proxies["badkamer"]
-        orig_wk_flow = flows["wk"]
 
-        # Mutate returned dicts aggressively.
+        # Mutate returned dict aggressively.
         proxies["badkamer"] = 99.9
         proxies["bogus"] = 12.3
-        flows["wk"] = 99.9
-        flows.pop("gang")
 
         # Internal engine state must remain completely untouched.
         assert eng.get_unmodeled_floor_proxies()["badkamer"] == pytest.approx(
             orig_badkamer
         )
         assert "bogus" not in eng.get_unmodeled_floor_proxies()
-        assert eng.get_flow_rates_l_min()["wk"] == pytest.approx(orig_wk_flow)
-        assert "gang" in eng.get_flow_rates_l_min()
 
     def test_twin_planning_snapshot_full_isolation_and_speed(self) -> None:
         eng = engine.DigitalTwinEngine(
@@ -385,7 +379,6 @@ class TestF8AndPlanningSnapshot:
 
         assert isinstance(eng, contracts.ThermalTwinProtocol)
         assert isinstance(snap, contracts.ThermalTwinProtocol)
-        assert isinstance(snap, contracts.TwinPlanningSnapshot)
         assert isinstance(snap, engine.TwinPlanningSnapshot)
         assert snap.capture_planning_snapshot() is snap
 
@@ -398,22 +391,12 @@ class TestF8AndPlanningSnapshot:
         base_kt = snap.get_zone_snapshot("kt")
         base_epoch = snap.param_epoch
         base_offsets = snap.buffer_offsets
-        base_cop_cv = snap.predict_cop_cv(4.0, 29.0, 85.0)
         base_cop_grid = snap.predict_cop_cv_grid(4.0, 85.0, (25.0, 28.0, 31.0, 34.0))
         base_cop_dhw = snap.predict_cop_dhw(4.0, 42.0, 52.0, 85.0)
         base_eff_khx = dict(snap.effective_k_hx_by_group_w_k())
-        base_wk_flow = snap.zone_flow_l_min("wk")
         base_sink = snap.estimate_total_sink_capacity_w(
             30.0, ("bg", "badkamer", "kantoor"), v_prim_l_min=15.0
         )
-        base_sim = snap.simulate_step(
-            "wk",
-            None,
-            exog_step,
-            actuator=contracts.ActuatorStepInput(t_supply_sec_c=30.0),
-            dt_s=900.0,
-        )
-        base_horizon = snap.simulate_horizon("wk", [exog_step] * 4, dt_s=900.0)
         base_stepper = snap.compile_horizon_stepper("wk", [exog_step] * 4, dt_s=900.0)
         base_coast = snap.estimate_coast_duration(
             "wk", 19.5, [exog_step] * 4, dt_s=900.0
@@ -421,9 +404,7 @@ class TestF8AndPlanningSnapshot:
         base_preheat = snap.estimate_preheat_lead_time(
             "wk", 21.0, [exog_step] * 8, max_surface_temp_c=27.0, dt_s=900.0
         )
-        base_solver = snap.export_solver_model("wk", dt_s=900.0)
         base_interfloor = dict(snap.interfloor_cache)
-        base_flows = snap.get_flow_rates_l_min()
         base_proxies = snap.get_unmodeled_floor_proxies()
 
         # Snapshot must match live engine at capture time!
@@ -433,14 +414,6 @@ class TestF8AndPlanningSnapshot:
             ),
             rel=1e-12,
         )
-        assert base_sim == eng.simulate_step(
-            "wk",
-            None,
-            exog_step,
-            actuator=contracts.ActuatorStepInput(t_supply_sec_c=30.0),
-            dt_s=900.0,
-        )
-        assert base_solver == eng.export_solver_model("wk", dt_s=900.0)
         assert base_stepper == eng.compile_horizon_stepper(
             "wk", [exog_step] * 4, dt_s=900.0
         )
@@ -474,22 +447,21 @@ class TestF8AndPlanningSnapshot:
 
         # Verify live engine actually changed.
         assert eng.param_epoch > base_epoch
-        assert eng.get_flow_rates_l_min()["wk"] == pytest.approx(10.0)
-        assert eng.predict_cop_cv(4.0, 29.0, 85.0) != pytest.approx(base_cop_cv)
+        assert eng.predict_cop_cv_grid(4.0, 85.0, (25.0, 28.0, 31.0, 34.0)) != (
+            base_cop_grid
+        )
 
         # Verify frozen TwinPlanningSnapshot is 100% isolated & bit-identical!
         assert snap.get_zone_snapshot("wk") == base_wk
         assert snap.get_zone_snapshot("kt") == base_kt
         assert snap.param_epoch == base_epoch
         assert snap.buffer_offsets == base_offsets
-        assert snap.predict_cop_cv(4.0, 29.0, 85.0) == base_cop_cv
         assert (
             snap.predict_cop_cv_grid(4.0, 85.0, (25.0, 28.0, 31.0, 34.0))
             == base_cop_grid
         )
         assert snap.predict_cop_dhw(4.0, 42.0, 52.0, 85.0) == base_cop_dhw
         assert dict(snap.effective_k_hx_by_group_w_k()) == base_eff_khx
-        assert snap.zone_flow_l_min("wk") == base_wk_flow
         assert (
             snap.compile_horizon_stepper("wk", [exog_step] * 4, dt_s=900.0)
             == base_stepper
@@ -501,17 +473,6 @@ class TestF8AndPlanningSnapshot:
             == base_sink
         )
         assert (
-            snap.simulate_step(
-                "wk",
-                None,
-                exog_step,
-                actuator=contracts.ActuatorStepInput(t_supply_sec_c=30.0),
-                dt_s=900.0,
-            )
-            == base_sim
-        )
-        assert snap.simulate_horizon("wk", [exog_step] * 4, dt_s=900.0) == base_horizon
-        assert (
             snap.estimate_coast_duration("wk", 19.5, [exog_step] * 4, dt_s=900.0)
             == base_coast
         )
@@ -521,9 +482,7 @@ class TestF8AndPlanningSnapshot:
             )
             == base_preheat
         )
-        assert snap.export_solver_model("wk", dt_s=900.0) == base_solver
         assert dict(snap.interfloor_cache) == base_interfloor
-        assert snap.get_flow_rates_l_min() == base_flows
         assert snap.get_unmodeled_floor_proxies() == base_proxies
 
         # Direct mutation attempts on TwinPlanningSnapshot must fail.
@@ -646,7 +605,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         train_end = preprocessing.compute_train_holdout_split(cols_full)
 
         # Baseline without FLAG_SUMMER in holdout produces > 0 holdout windows.
-        out_clean, _ = calibration.calibrate_zone_a2(
+        out_clean = calibration.calibrate_zone_a2(
             cols_full,
             "wk",
             priors.DAY1_PRIORS_WK,
@@ -663,7 +622,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
                 int(cols_summer_holdout["flags"][k]) | const.FLAG_SUMMER
             )
 
-        out_masked, _ = calibration.calibrate_zone_a2(
+        out_masked = calibration.calibrate_zone_a2(
             cols_summer_holdout,
             "wk",
             priors.DAY1_PRIORS_WK,
@@ -714,6 +673,24 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
         q_fh_seq_wk = [2800.0, 2600.0, 0.0, 0.0, 3100.0, 1900.0, 0.0, 1200.0]
         acts_wk = [contracts.ActuatorStepInput(q_fh_w=q) for q in q_fh_seq_wk]
 
+        def _rollout_ref(
+            zone: contracts.ZoneId,
+            exog_seq: list[contracts.ExogenousStepInput],
+            acts: list[contracts.ActuatorStepInput] | None,
+            init_st: contracts.ThermalState,
+            dt_s: float,
+        ) -> list[contracts.SimulationStepResult]:
+            out: list[contracts.SimulationStepResult] = []
+            st = init_st
+            for idx, ex in enumerate(exog_seq):
+                act = acts[idx] if acts is not None else None
+                res = eng._simulate_step(
+                    zone, st, ex, actuator=act, dt_s=dt_s, step_index=idx + 1
+                )
+                out.append(res)
+                st = res.state
+            return out
+
         for dt_s in (900.0, 300.0):
             stepper_wk = eng.compile_horizon_stepper("wk", exog_wk, dt_s=dt_s)
             assert stepper_wk == snap.compile_horizon_stepper("wk", exog_wk, dt_s=dt_s)
@@ -724,13 +701,7 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
                 abs=1e-12,
             )
 
-            ref_active = eng.simulate_horizon(
-                "wk",
-                exog_wk,
-                actuators=acts_wk,
-                initial_state=init_wk,
-                dt_s=dt_s,
-            )
+            ref_active = _rollout_ref("wk", exog_wk, acts_wk, init_wk, dt_s)
             t_air, t_fl, d_est = (
                 init_wk.t_air_c,
                 init_wk.t_floor_c,
@@ -743,18 +714,10 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
                 assert abs(t_air - res.state.t_air_c) < 1e-12
                 assert abs(t_fl - res.state.t_floor_c) < 1e-12
                 assert abs(d_est - res.state.d_est_w) < 1e-12
-                assert (
-                    abs(stepper_wk.surface_temp(t_air, t_fl) - res.t_surface_est_c)
-                    < 1e-12
-                )
+                t_surf = t_air + stepper_wk.gamma_surface * (t_fl - t_air)
+                assert abs(t_surf - res.t_surface_est_c) < 1e-12
 
-            ref_passive = eng.simulate_horizon(
-                "wk",
-                exog_wk,
-                actuators=None,
-                initial_state=init_wk,
-                dt_s=dt_s,
-            )
+            ref_passive = _rollout_ref("wk", exog_wk, None, init_wk, dt_s)
             p_air, p_fl, p_d = stepper_wk.rollout_passive(init_wk)
             assert len(p_air) == len(exog_wk)
             for k, res in enumerate(ref_passive):
@@ -775,9 +738,7 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
             contracts.ActuatorStepInput(q_fh_w=0.0, p_el_ac_w=0.0),
         ]
         stepper_kt = eng.compile_horizon_stepper("kt", exog_kt, dt_s=900.0)
-        ref_kt = eng.simulate_horizon(
-            "kt", exog_kt, actuators=acts_kt, initial_state=init_kt, dt_s=900.0
-        )
+        ref_kt = _rollout_ref("kt", exog_kt, acts_kt, init_kt, 900.0)
         t_air, t_fl, d_est = (
             init_kt.t_air_c,
             init_kt.t_floor_c,
@@ -796,12 +757,11 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
             assert abs(t_air - res.state.t_air_c) < 1e-12
             assert abs(t_fl - res.state.t_floor_c) < 1e-12
             assert abs(d_est - res.state.d_est_w) < 1e-12
-            assert (
-                abs(stepper_kt.surface_temp(t_air, t_fl) - res.t_surface_est_c) < 1e-12
-            )
+            t_surf = t_air + stepper_kt.gamma_surface * (t_fl - t_air)
+            assert abs(t_surf - res.t_surface_est_c) < 1e-12
             assert (
                 abs(
-                    stepper_kt.surface_temp(t_air, t_fl)
+                    t_surf
                     - zoh_kalman.estimate_zone_surface_temp(
                         "kt", t_air, t_fl, stepper_kt.params
                     )
@@ -809,9 +769,7 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
                 < 1e-12
             )
 
-        ref_kt_passive = eng.simulate_horizon(
-            "kt", exog_kt, actuators=None, initial_state=init_kt, dt_s=900.0
-        )
+        ref_kt_passive = _rollout_ref("kt", exog_kt, None, init_kt, 900.0)
         kt_p_air, kt_p_fl, kt_p_d = stepper_kt.rollout_passive(init_kt)
         for k, res in enumerate(ref_kt_passive):
             assert abs(kt_p_air[k] - res.state.t_air_c) < 1e-12
@@ -889,28 +847,6 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
         # Returned dict must be a defensive copy.
         eff_eng["wk"] = 9999.0
         assert eng.effective_k_hx_by_group_w_k()["wk"] != pytest.approx(9999.0)
-
-        # Zone flow topology: wk/bg => wk + gang; kt => kantoor.
-        assert eng.zone_flow_l_min("wk") == pytest.approx(9.5 + 3.2)
-        assert eng.zone_flow_l_min("bg") == pytest.approx(9.5 + 3.2)
-        assert eng.zone_flow_l_min("kt") == pytest.approx(1.8)
-        assert eng.zone_flow_l_min("kantoor") == pytest.approx(1.8)
-        assert eng.zone_flow_l_min("badkamer") == pytest.approx(1.4)
-        assert eng.zone_flow_l_min("unknown_group") == 0.0
-
-        assert snap.zone_flow_l_min("wk") == pytest.approx(9.5 + 3.2)
-        assert snap.zone_flow_l_min("kt") == pytest.approx(1.8)
-
-        # Direct hydraulics helper default & non-finite/negative clamping.
-        assert hydraulics.zone_flow_l_min("wk") == pytest.approx(
-            const.DEFAULT_FLOW_RATES_L_MIN["wk"]
-            + const.DEFAULT_FLOW_RATES_L_MIN["gang"]
-        )
-        assert hydraulics.zone_flow_l_min("kt") == pytest.approx(
-            const.DEFAULT_FLOW_RATES_L_MIN["kantoor"]
-        )
-        assert hydraulics.zone_flow_l_min("kt", {"kantoor": -2.0}) == 0.0
-        assert hydraulics.zone_flow_l_min("kt", {"kantoor": math.nan}) == 0.0
 
     def test_clear_sky_poa_wm2_horizon_and_south_peak(self) -> None:
         # At or below horizon (and non-finite inputs) => exact 0.0 W/m².
@@ -1020,7 +956,7 @@ class TestFase1RegressionsP110eAndP110d:
             cols_cop["t_dhw_top_c"][k] = 41.0 + 0.8 * idx_d
             cols_cop["t_dhw_bot_c"][k] = 37.0 + 0.8 * idx_d
 
-        fit_clean, _, diag_clean = cop_model.fit_cop_model(
+        fit_clean, diag_clean = cop_model.fit_cop_parameters(
             cols_cop, priors.DAY1_COP_PARAMS
         )
         assert diag_clean["n_cv_runs"] == 1
@@ -1033,7 +969,7 @@ class TestFase1RegressionsP110eAndP110d:
         cols_cop_summer["flags"] = [
             int(fl) | const.FLAG_SUMMER for fl in cols_cop["flags"]
         ]
-        fit_summer, _, diag_summer = cop_model.fit_cop_model(
+        fit_summer, diag_summer = cop_model.fit_cop_parameters(
             cols_cop_summer, priors.DAY1_COP_PARAMS
         )
         assert diag_summer["n_cv_runs"] == 0
@@ -1083,7 +1019,6 @@ class TestFase1RegressionsP110eAndP110d:
         assert snap_default.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP)
         assert snap_half.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP * 0.5)
         assert snap_angles.pv_peak_kwp == pytest.approx(5.5)
-        assert snap_angles.pv_kwp == pytest.approx(5.5)
         assert snap_angles.pv_tilt_deg == pytest.approx(42.0)
         assert snap_angles.pv_azimuth_deg == pytest.approx(180.0)
 
@@ -1217,15 +1152,15 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
                 _utc_ts(2026, 3, 29, 10, 0), tz_name
             ) == _utc_ts(2026, 3, 29, 21, 0)
 
-        # 2. `is_finite_float` & `parse_finite_float`.
-        assert time_utils.is_finite_float(42) is True
-        assert time_utils.is_finite_float(-3.5) is True
+        # 2. `is_finite_float` & `parse_finite_float` in `primitives`.
+        assert primitives.is_finite_float(42) is True
+        assert primitives.is_finite_float(-3.5) is True
         for invalid_float in (True, False, "3.5", math.nan, math.inf):
-            assert time_utils.is_finite_float(invalid_float) is False
+            assert primitives.is_finite_float(invalid_float) is False
 
-        assert time_utils.parse_finite_float(42) == 42.0
-        assert time_utils.parse_finite_float("3.25") == 3.25
-        assert time_utils.parse_finite_float("-0.5") == -0.5
+        assert primitives.parse_finite_float(42) == 42.0
+        assert primitives.parse_finite_float("3.25") == 3.25
+        assert primitives.parse_finite_float("-0.5") == -0.5
         for bad_val in (
             None,
             True,
@@ -1237,7 +1172,7 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
             "inf",
             "abc",
         ):
-            assert time_utils.parse_finite_float(bad_val) is None
+            assert primitives.parse_finite_float(bad_val) is None
 
         # 3. `to_jsonable` sanitizes NaN/Inf -> None and produces strict JSON.
         payload = {
@@ -1247,7 +1182,7 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
             "tuple_vals": (1, -math.inf, True, None),
             "ok_str": "betonbatterij",
         }
-        converted = time_utils.to_jsonable(payload)
+        converted = primitives.to_jsonable(payload)
         assert converted == {
             "state": {"t_air_c": 20.5, "t_floor_c": None, "d_est_w": None},
             "zone": "wk",

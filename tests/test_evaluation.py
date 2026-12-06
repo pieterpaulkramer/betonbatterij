@@ -28,8 +28,8 @@ from typing import Any
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
-    calibration,
     contracts,
+    cop_model,
     engine,
     evaluation,
     hydraulics,
@@ -37,6 +37,7 @@ from custom_components.betonbatterij.domain import (
     priors,
     reporting,
     solar_weather,
+    time_utils,
     zoh_kalman,
 )
 
@@ -78,7 +79,7 @@ def _generate_synthetic_columns(
     for k in range(n_steps):
         ts_k = start_ts_utc + k * const.DT_STEP_S
         day_idx = k // const.STEPS_PER_DAY
-        hr_loc, mn_loc = preprocessing.local_hour_minute(ts_k)
+        hr_loc, mn_loc = time_utils.local_hour_minute(ts_k)
         mins_loc = hr_loc * 60 + mn_loc
 
         fl = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
@@ -401,7 +402,6 @@ def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
                     dt_s=300.0,
                 )
 
-            assert tracker.last_published_exact_c == st_off.t_air_c
             assert pub_c == round(st_off.t_air_c, 2)
 
 
@@ -762,50 +762,9 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     # Side-effect-free check: snapshot must remain identical after simulations
     assert eng.get_zone_snapshot("wk") == snap_wk
 
-    lin_wk = eng.export_solver_model("wk", dt_s=1800.0)
-    lin_kt = eng.export_solver_model("kt", dt_s=1800.0)
-    assert lin_wk.gamma_fh[1] > lin_wk.gamma_fh[0] > 0.0
-    assert lin_wk.gamma_ac_el_ref == (0.0, 0.0)
-    assert lin_kt.gamma_ac_el_ref[0] > 0.0
-    assert 15.0 < lin_wk.effective_tau_coast_h < 80.0
-    assert lin_wk.steady_loss_total_w_k > priors.DAY1_PRIORS_WK.h_loss_w_k
-
-    ex_zero = contracts.ExogenousStepInput(
-        t_out_c=0.0,
-        v_wind_ms=2.0,
-        i_sol_wm2=0.0,
-        t_down_c=0.0,
-        q_int_known_w=0.0,
-        t_up_c=0.0,
-    )
-    s0 = eng.simulate_step(
-        "wk",
-        contracts.ThermalState(20.0, 20.0, 0.0),
-        ex_zero,
-        contracts.ActuatorStepInput(q_fh_w=0.0),
-        dt_s=1800.0,
-    )
-    s1 = eng.simulate_step(
-        "wk",
-        contracts.ThermalState(20.0, 20.0, 0.0),
-        ex_zero,
-        contracts.ActuatorStepInput(q_fh_w=1000.0),
-        dt_s=1800.0,
-    )
-    assert math.isclose(
-        (s1.state.t_air_c - s0.state.t_air_c) / 1000.0,
-        lin_wk.gamma_fh[0],
-        rel_tol=1e-9,
-    )
-    assert math.isclose(
-        (s1.state.t_floor_c - s0.state.t_floor_c) / 1000.0,
-        lin_wk.gamma_fh[1],
-        rel_tol=1e-9,
-    )
-
     sink_w = eng.estimate_total_sink_capacity_w(32.0, ["wk", "gang", "kantoor"])
     assert sink_w > 1500.0
-    assert 2.5 < eng.predict_cop_cv(7.0, 28.0, 80.0) < 6.5
+    assert 2.5 < cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0) < 6.5
     assert 1.0 <= eng.predict_cop_dhw(5.0, 40.0, 55.0, 85.0) < 5.0
 
     eng.update_flow_rates({"wk": 5.5})
@@ -826,26 +785,10 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     sanitized_none["posterior_std_kt"] = {"h_loss_w_k": None}
     sanitized_none["corr_wk"] = {"h_loss_w_k": {"h_loss_w_k": 1.0, "a": None}}
     sanitized_none["corr_kt"] = {"h_loss_w_k": {"h_loss_w_k": None}}
-    sanitized_none["memory_wk"] = {
-        "mean": {"h_loss_w_k": 55.0, "a_sol_m2": None},
-        "precision": {"h_loss_w_k": 0.25, "a_sol_m2": 1.0},
-    }
-    sanitized_none["memory_kt"] = {
-        "mean": {"h_loss_w_k": 35.0},
-        "precision": {"h_loss_w_k": None},
-    }
     eng3 = engine.DigitalTwinEngine()
     eng3.load_state_dict(sanitized_none)
     assert eng3.get_zone_snapshot("wk").q_fh_now_w == 0.0
     assert eng3.get_zone_fit_diagnostics("wk")["posterior_std"] == {"r_fh_k_kw": 0.1}
-    assert eng3.memory_wk is not None
-    assert "h_loss_w_k" in eng3.memory_wk.mean
-    assert "a_sol_m2" not in eng3.memory_wk.mean
-    assert eng3.memory_kt is not None
-    assert eng3.memory_kt.mean == {}
-    assert calibration.posterior_memory_from_dict(
-        {"mean": {"x": 1.0}, "precision": {"x": None}}
-    ) == contracts.ParameterPosteriorMemory(mean={}, precision={})
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
@@ -900,32 +843,32 @@ def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
 
 
 def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
-    """Verifies F5a (`gamma_cal` in `simulate_step`) & untouched `gamma_fh`."""
+    """Verifies F5a (`gamma_cal` in `_simulate_step`) & `compile_horizon_stepper`."""
     eng = engine.DigitalTwinEngine()
     st0 = contracts.ThermalState(t_air_c=19.5, t_floor_c=21.0, d_est_w=0.0)
     ex = contracts.ExogenousStepInput(t_out_c=3.0)
 
     eng.hydraulics.gamma_cal = 1.0
-    lin_1 = eng.export_solver_model("wk", dt_s=1800.0)
-    res_sup_1 = eng.simulate_step(
+    step_1 = eng.compile_horizon_stepper("wk", [ex], dt_s=1800.0)
+    res_sup_1 = eng._simulate_step(
         "wk",
         st0,
         ex,
         contracts.ActuatorStepInput(t_supply_sec_c=31.0, u_eff=1.0),
     )
-    res_qfh_1 = eng.simulate_step(
+    res_qfh_1 = eng._simulate_step(
         "wk", st0, ex, contracts.ActuatorStepInput(q_fh_w=1500.0)
     )
 
     eng.hydraulics.gamma_cal = 1.20
-    lin_12 = eng.export_solver_model("wk", dt_s=1800.0)
-    res_sup_12 = eng.simulate_step(
+    step_12 = eng.compile_horizon_stepper("wk", [ex], dt_s=1800.0)
+    res_sup_12 = eng._simulate_step(
         "wk",
         st0,
         ex,
         contracts.ActuatorStepInput(t_supply_sec_c=31.0, u_eff=1.0),
     )
-    res_qfh_12 = eng.simulate_step(
+    res_qfh_12 = eng._simulate_step(
         "wk", st0, ex, contracts.ActuatorStepInput(q_fh_w=1500.0)
     )
 
@@ -936,9 +879,9 @@ def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
         rel_tol=1e-9,
     )
     assert res_qfh_12.q_fh_applied_w == res_qfh_1.q_fh_applied_w == 1500.0
-    # NOT F5b: linearized solver gamma_fh [K/W] must remain identical
-    assert lin_12.gamma_fh == lin_1.gamma_fh
-    assert lin_12.phi_2x2 == lin_1.phi_2x2
+    # Stepper scales k_hx_eff_w_k by gamma_cal while preserving ZOH rows
+    assert math.isclose(step_12.k_hx_eff_w_k, 1.20 * step_1.k_hx_eff_w_k, rel_tol=1e-9)
+    assert step_12._rows == step_1._rows
 
     # Public pure wrapper compute_14d_evaluation_reports
     cols = _generate_synthetic_columns(
@@ -1022,11 +965,12 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     assert eng_replay.hydraulics.gamma_cal > 1.05
     assert eng_replay.hydraulics.t_floor_proxy_c == hist_ref.final_t_floor_proxy_c
 
-    # 3. `export_solver_model` exposes `gamma_cal` and `k_hx_eff_w_k`
-    lin_wk = eng_replay.export_solver_model("wk", dt_s=1800.0)
-    assert math.isclose(lin_wk.gamma_cal, eng_replay.hydraulics.gamma_cal, rel_tol=1e-9)
+    # 3. `compile_horizon_stepper` exposes gamma_cal-scaled `k_hx_eff_w_k`
+    stepper_wk = eng_replay.compile_horizon_stepper(
+        "wk", [contracts.ExogenousStepInput(t_out_c=3.0)], dt_s=1800.0
+    )
     assert math.isclose(
-        lin_wk.k_hx_eff_w_k,
+        stepper_wk.k_hx_eff_w_k,
         priors.DAY1_PRIORS_WK.k_hx_w_k * eng_replay.hydraulics.gamma_cal,
         rel_tol=1e-9,
     )

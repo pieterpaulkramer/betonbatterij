@@ -37,7 +37,11 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .accumulator import WindowAccumulatorCore, convert_power_to_w
+from .accumulator import (
+    WindowAccumulatorCore,
+    collect_watched_entity_ids,
+    convert_power_to_w,
+)
 from .row_utils import apply_engine_outputs_to_row, make_empty_raw_row
 from .storage_ring import ColumnarRingBuffer
 
@@ -595,7 +599,7 @@ async def async_run_cold_start_backfill(
     hass: HomeAssistant,
     engine: DigitalTwinEngine,
     ringbuffer: ColumnarRingBuffer,
-    ring_store: HARingBufferStore,
+    ring_store: HARingBufferStore | None,
     now_utc: float,
     entities: HouseEntityConfig = HOUSE_ENTITIES,
     room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
@@ -636,10 +640,7 @@ async def async_run_cold_start_backfill(
     raw_start_dt = datetime.fromtimestamp(raw_start_ts, tz=UTC)
     end_dt = datetime.fromtimestamp(end_ts, tz=UTC)
 
-    probe_acc = WindowAccumulatorCore(
-        t_mono=0.0, entities=entities, room_sensors=room_sensors
-    )
-    watched_ids = probe_acc.watched_entity_ids()
+    watched_ids = collect_watched_entity_ids(entities, room_sensors)
 
     # Snapshot entity units on the event loop; `hass.states` is not thread-safe.
     lts_units: dict[str, str | None] = {}
@@ -681,7 +682,7 @@ async def async_run_cold_start_backfill(
         return 0
 
     try:
-        rows_added = await hass.async_add_executor_job(
+        rows_added: int = await hass.async_add_executor_job(
             replay_backfill_into_engine,
             engine,
             ringbuffer,
@@ -695,7 +696,8 @@ async def async_run_cold_start_backfill(
             room_sensors,
         )
         if rows_added > 0:
-            await ring_store.async_save_dirty()
+            if ring_store is not None:
+                await ring_store.async_save_dirty()
             _LOGGER.info(
                 "BetonBatterij cold-start backfill completed: %d 5-minute rows "
                 "reconstructed.",

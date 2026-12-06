@@ -307,7 +307,7 @@ def _build_hydraulics_payload(*, wk_flow: float | None = None) -> dict[str, Any]
         for group, opt_key in const.FLOW_OPTION_KEYS.items()
     }
     if wk_flow is not None:
-        payload[const.OPT_FLOW_WK_L_MIN] = float(wk_flow)
+        payload[const.FLOW_OPTION_KEYS["wk"]] = float(wk_flow)
     return payload
 
 

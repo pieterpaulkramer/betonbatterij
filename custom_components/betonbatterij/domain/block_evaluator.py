@@ -17,17 +17,18 @@ from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
     planner_objective,
+    primitives,
 )
 
 PLANNER_ID: str = "block_evaluator_v1"
-C_BUF_WH_K: float = 232.44  # 200 L * 1.1622 Wh/(L*K)
+C_BUF_WH_K: float = primitives.C_BUF_WH_K
 Q_BUF_LOSS_W: float = 25.0
 P_WP_MAX_TH_W: float = 9000.0
 C_START_CT: float = 5.0
 HYSTERESIS_CT: float = 1.5
-EMERGENCY_MIN_AIR_C: float = layer2_contracts.EMERGENCY_MIN_AIR_C
+EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 TCAP_MIN_SINK_FACTOR: float = 0.85
-BUFFER_HARVEST_MARGIN_C: float = 1.5
+BUFFER_HARVEST_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
 BUFFER_HARVEST_MAX_SLOTS: int = 2
 
 _DT_PLAN_S: float = float(layer2_contracts.DT_PLAN_S)
@@ -1730,7 +1731,6 @@ class CandidateGenerator:
         pair_specs: Sequence[tuple[int, int, tuple[tuple[int, int], ...]]],
     ) -> tuple[int, int, tuple[tuple[int, int], ...]] | None:
         horizon_len = len(self.ctx.slots)
-        wk_schedule = self.request.wk_schedule
         main_valley_slot = valleys[0]
         early_candidates = [
             valley_slot for valley_slot in valleys[1:] if valley_slot < main_valley_slot
@@ -1744,12 +1744,6 @@ class CandidateGenerator:
             ):
                 continue
             if abs(early_anchor_slot - main_valley_slot) < 8:
-                continue
-            if (
-                self.r_run != 0
-                and self.base_ev.trajectory[0][early_anchor_slot]
-                > wk_schedule.t_set_c[early_anchor_slot]
-            ):
                 continue
             candidate_pair = (
                 (early_anchor_slot, main_valley_slot)

@@ -21,6 +21,7 @@ from custom_components.betonbatterij.domain import dhw_planner as dp
 from custom_components.betonbatterij.domain import layer2_contracts as l2
 from custom_components.betonbatterij.domain import (
     planner_objective,
+    primitives,
 )
 from custom_components.betonbatterij.domain import sonoff_guard as sg
 from tests.conftest import StubTwin as _StubTwin
@@ -199,7 +200,6 @@ class _MockCvEvaluator:
 
 def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     """Fix P0-3: Phase-1 defers DHW (ext & BB); Phase-2 cuts Sonoff on Tank/heater."""
-    assert sg.DHW_SENSOR_FRESH_MAX_AGE_S == 600
     params = inspect.signature(sg.step_sonoff_guard).parameters
     assert "sonoff_power_w" not in params
     assert "sonoff_started_utc" not in params
@@ -641,7 +641,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
         tank_just_completed=True,
     )
     assert rt_done.last_dhw_completed_utc == t_done
-    assert rt_done.dhw_hot_streak_s == sg.DHW_HOT_SKIP_HOLD_S
+    assert rt_done.dhw_hot_streak_s == primitives.DHW_HOT_SKIP_HOLD_S
     _assert_active_fields_untouched(rt_done)
 
 
@@ -729,7 +729,6 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
     )
     assert comb.dhw_plan.block is not None
     assert comb.dhw_plan.block.start_slot == 0
-    assert comb.dhw_plan.force_pulse_needed is True
 
     # P0-11: Guests ON -> saves 52.0 & requests 56.0; offline HeishaMon (None)
     # MUST preserve saved_dhw_target_c=52.0 without emitting any write!

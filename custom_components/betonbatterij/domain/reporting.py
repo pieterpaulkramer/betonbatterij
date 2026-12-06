@@ -14,7 +14,6 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
-import dataclasses
 import datetime
 import gzip
 import json
@@ -31,6 +30,7 @@ from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
     contracts,
     preprocessing,
+    primitives,
     priors,
     zoh_kalman,
 )
@@ -89,19 +89,7 @@ CSV_EXPORT_COLUMNS: tuple[str, ...] = (
 
 def sanitize_json_payload(obj: Any) -> Any:
     """Recursively replaces non-finite floats (`NaN`, `Inf`) with `None`."""
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return sanitize_json_payload(dataclasses.asdict(obj))
-    if isinstance(obj, Mapping):
-        return {str(k): sanitize_json_payload(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [sanitize_json_payload(item) for item in obj]
-    if isinstance(obj, (set, frozenset)):
-        return [sanitize_json_payload(item) for item in sorted(obj, key=str)]
-    return obj
+    return primitives.to_jsonable(obj)
 
 
 def _fmt_csv_float(val: float | None, decimals: int = 3) -> str:
@@ -168,9 +156,9 @@ def export_csv_and_report(
     k_hx_map: dict[str, float] = {}
     if isinstance(raw_khx, Mapping):
         for group_name, val in raw_khx.items():
-            if preprocessing.is_finite_number(val):
-                k_hx_map[preprocessing.zone_to_hydraulic_group(str(group_name))] = (
-                    float(val)
+            if primitives.is_finite_float(val):
+                k_hx_map[primitives.zone_to_hydraulic_group(str(group_name))] = float(
+                    val
                 )
     k_hx_map.setdefault("wk", params_wk.k_hx_w_k)
     k_hx_map.setdefault("kantoor", params_kt.k_hx_w_k)
@@ -225,8 +213,8 @@ def export_csv_and_report(
             t_hind_wk = float(t_hind_wk_seq[k]) if k < len(t_hind_wk_seq) else math.nan
             t_hind_kt = float(t_hind_kt_seq[k]) if k < len(t_hind_kt_seq) else math.nan
             p_wp_raw = (
-                preprocessing.safe_float(p_wp_raw_seq[k], 0.0)
-                if k < len(p_wp_raw_seq)
+                float(p_wp_raw_seq[k])
+                if k < len(p_wp_raw_seq) and primitives.is_finite_float(p_wp_raw_seq[k])
                 else 0.0
             )
 

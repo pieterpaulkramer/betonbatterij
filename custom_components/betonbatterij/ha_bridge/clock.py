@@ -46,10 +46,6 @@ class ClockJumpGuard:
         self.ntp_synced: bool = False
         self.rejected_ticks: int = 0
 
-    def reset_monotonic(self, t_mono: float) -> None:
-        """Anchor the monotonic clock reference."""
-        self.last_mono = float(t_mono)
-
     def record_bridged_utc(self, bridged_utc: int, t_mono: float) -> None:
         """Advance accepted UTC floor after restart-gap bridging or backfill."""
         if bridged_utc > self.last_accepted_utc and bridged_utc >= self.min_valid_utc:

@@ -8,23 +8,20 @@ NumPy, SciPy, `engine`, `priors`, or NL UI-string dependencies.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from typing import Literal
 
 from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
-    time_utils,
-    zones,
+    primitives,
 )
 
-AC_PREHEAT_POWER_W: float = 900.0
+AC_PREHEAT_POWER_W: float = primitives.AC_PREHEAT_POWER_W
 AC_PREHEAT_DT_S: float = float(layer2_contracts.DT_PLAN_S)
 MAX_SURFACE_TEMP_C: float = 27.0
-FLOOR_PIGGYBACK_HYST_C: float = 0.15
-EMERGENCY_MIN_AIR_C: float = zones.EMERGENCY_MIN_AIR_C
-FROST_EXIT_MARGIN_C: float = 0.50
+FLOOR_PIGGYBACK_HYST_C: float = primitives.PIGGYBACK_HYST_C
+EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 
 _ACTIVE_SOURCES = frozenset(
     {
@@ -36,40 +33,6 @@ _ACTIVE_SOURCES = frozenset(
         layer2_contracts.SetpointSource.GUESTS,
     }
 )
-
-
-def estimate_office_ac_preheat_lead_time_min(
-    *,
-    twin: contracts.ThermalTwinProtocol | None,
-    t_air_c: float,
-    target_temp_c: float,
-    exog_kt: Sequence[contracts.ExogenousStepInput] = (),
-    p_el_ac_w: float = AC_PREHEAT_POWER_W,
-    max_surface_temp_c: float = MAX_SURFACE_TEMP_C,
-    dt_s: float = AC_PREHEAT_DT_S,
-) -> int:
-    """Estimates split-AC preheat lead time [min] on 15-min `exog_kt`.
-
-    Calls `twin.estimate_preheat_lead_time("kt", ..., q_fh_max_w=0.0,
-    p_el_ac_w=900.0, max_surface_temp_c=27.0, dt_s=900.0)` when available,
-    falling back to `4.0 °C/h + 5 min` clamped to `[10, 45] min`.
-    """
-    if float(t_air_c) >= float(target_temp_c):
-        return 0
-    if twin is not None and exog_kt:
-        preheat_estimate = twin.estimate_preheat_lead_time(
-            zone="kt",
-            target_temp_c=float(target_temp_c),
-            exog_forecast=exog_kt,
-            q_fh_max_w=0.0,
-            p_el_ac_w=float(p_el_ac_w),
-            max_surface_temp_c=float(max_surface_temp_c),
-            dt_s=float(dt_s),
-        )
-        return max(10, min(60, int(preheat_estimate.lead_time_min) + 5))
-    deficit_c = max(0.0, float(target_temp_c) - float(t_air_c))
-    raw_lead_min = math.ceil((deficit_c / 4.0) * 60.0 + 5.0)
-    return max(10, min(45, int(raw_lead_min)))
 
 
 def _select_maintain_fan_mode(
@@ -281,7 +244,7 @@ class HybridOfficeController:
             return None, active_comfort, setpoint_c
 
         preheat_target_c = max(office_demand.t_comfort_day_c, setpoint_c)
-        lead_min = estimate_office_ac_preheat_lead_time_min(
+        lead_min = layer2_contracts.estimate_office_ac_preheat_lead_time_min(
             twin=twin,
             t_air_c=air_temp_c,
             target_temp_c=preheat_target_c,
@@ -344,10 +307,7 @@ class HybridOfficeController:
     ) -> layer2_contracts.OfficeAcIntent:
         """Evaluates BOOST preheat and `AC_MAINTAIN` hysteresis during comfort."""
         # Cold BOOST triggers AC_PREHEAT on "medium".
-        needs_boost_preheat = (
-            office_demand.is_boost
-            or office_demand.source is layer2_contracts.SetpointSource.BOOST
-        ) and (
+        needs_boost_preheat = office_demand.is_boost and (
             (
                 previous_mode is layer2_contracts.OfficeMode.OFF
                 and air_temp_c < (setpoint_c - 0.50)
@@ -422,7 +382,7 @@ class HybridOfficeController:
             )
         office_demand = kt_demand
 
-        air_temp_c = time_utils.parse_finite_float(live_state.t_air_c)
+        air_temp_c = primitives.parse_finite_float(live_state.t_air_c)
         if air_temp_c is None:
             return self._build_intent(
                 layer2_contracts.OfficeMode.OFF,
@@ -454,8 +414,8 @@ class HybridOfficeController:
         want_floor = air_temp_c < setpoint_c or (
             was_floor_open and air_temp_c < (setpoint_c + FLOOR_PIGGYBACK_HYST_C)
         )
-        frost_floor_needed = air_temp_c < EMERGENCY_MIN_AIR_C or (
-            was_floor_open and air_temp_c < (EMERGENCY_MIN_AIR_C + FROST_EXIT_MARGIN_C)
+        frost_floor_needed = primitives.is_frost_guard_active(
+            air_temp_c, was_active=was_floor_open
         )
 
         if ac_defrosting:
@@ -515,10 +475,12 @@ class HybridOfficeController:
         # Hard 15.0 °C minimum/frost protection: when attic air drops below
         # 15.0 °C outside active comfort (or while piggybacking during severe
         # frost), quiet AC_MAINTAIN protects the 15.0 °C floor until 15.5 °C.
-        in_ac_frost_band = air_temp_c < EMERGENCY_MIN_AIR_C or (
-            previous_mode is layer2_contracts.OfficeMode.AC_MAINTAIN
-            and prev_ac_heating
-            and air_temp_c < (EMERGENCY_MIN_AIR_C + FROST_EXIT_MARGIN_C)
+        in_ac_frost_band = primitives.is_frost_guard_active(
+            air_temp_c,
+            was_active=(
+                previous_mode is layer2_contracts.OfficeMode.AC_MAINTAIN
+                and prev_ac_heating
+            ),
         )
         if (
             ac_available
@@ -587,5 +549,4 @@ __all__ = [
     "AC_PREHEAT_DT_S",
     "AC_PREHEAT_POWER_W",
     "HybridOfficeController",
-    "estimate_office_ac_preheat_lead_time_min",
 ]

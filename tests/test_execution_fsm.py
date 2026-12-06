@@ -1537,6 +1537,11 @@ def test_kpi_tracker_all_three_kpis_ops_reset_guard_and_midnight_rollover() -> N
     powers = (1200.0, 0.0, 0.0, 0.0)
     wk_temps = (19.5, 19.2, 18.5, 20.4)  # 3/4 in [19.0, 20.5] band -> 75%
     for q in range(4):
+        in_band = (
+            19.5 - kpi_tracker.COMFORT_LOWER_TOL_C - 1e-9
+            <= wk_temps[q]
+            <= 19.5 + kpi_tracker.COMFORT_UPPER_TOL_C + 1e-9
+        )
         st = kpi_tracker.update_kpi_state(
             st,
             now_utc=t_day1 + q * 900,
@@ -1546,9 +1551,7 @@ def test_kpi_tracker_all_three_kpis_ops_reset_guard_and_midnight_rollover() -> N
             ac_power_el_w=0.0,
             sonoff_power_w=0.0,
             wp_ops_counter=ops_seq[q],
-            t_air_wk_c=wk_temps[q],
-            t_set_wk_c=19.5,
-            wk_active_hour=True,
+            active_zone_in_band={l2.ZoneKey.WK: in_band},
         )
     snap1 = kpi_tracker.build_kpi_snapshot(st)
     assert snap1.day_local == "2026-01-15"

@@ -35,6 +35,7 @@ from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
     calibration,
     contracts,
+    cop_model,
     engine,
     evaluation,
     hydraulics,
@@ -42,6 +43,7 @@ from custom_components.betonbatterij.domain import (
     preprocessing,
     priors,
     solar_weather,
+    time_utils,
     zoh_kalman,
 )
 
@@ -84,7 +86,7 @@ def _generate_calibration_dataset(
     for k in range(n_steps):
         ts_k = start_ts_utc + k * const.DT_STEP_S
         day_idx = k // const.STEPS_PER_DAY
-        hr_loc, mn_loc = preprocessing.local_hour_minute(ts_k)
+        hr_loc, mn_loc = time_utils.local_hour_minute(ts_k)
         mins_loc = hr_loc * 60 + mn_loc
 
         fl = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
@@ -425,7 +427,7 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
     assert abs(khx_fit["wk"] - 218.0) / 218.0 < 0.05
     assert abs(khx_fit["kantoor"] - 48.0) / 48.0 < 0.06
 
-    out_wk, mem_wk = calibration.calibrate_zone_a2(
+    out_wk = calibration.calibrate_zone_a2(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -444,9 +446,8 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
         priors.DAY1_PRIORS_WK.h_loss_w_k - true_wk.h_loss_w_k
     )
     assert abs(out_wk.params_applied.a_sol_m2 - true_wk.a_sol_m2) < 0.40
-    assert "c_floor_wh_k" in mem_wk.mean
 
-    out_kt, _ = calibration.calibrate_zone_a2(
+    out_kt = calibration.calibrate_zone_a2(
         cols,
         "kt",
         priors.DAY1_PRIORS_KT,
@@ -466,7 +467,7 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
         priors.DAY1_PRIORS_KT.h_loss_w_k - true_kt.h_loss_w_k
     )
 
-    out_auto, _ = calibration.calibrate_zone_a2(
+    out_auto = calibration.calibrate_zone_a2(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -504,7 +505,7 @@ def test_cooling_exclusion_with_2h_tail_and_seasonal_gate() -> None:
     assert ok_warm is False
     assert "14.0" in msg_warm
 
-    out_blocked, _ = calibration.calibrate_zone_a2(
+    out_blocked = calibration.calibrate_zone_a2(
         warm_cols, "wk", priors.DAY1_PRIORS_WK, mode="auto_weekly"
     )
     assert out_blocked.accepted is False
@@ -545,56 +546,8 @@ def test_cooling_exclusion_with_2h_tail_and_seasonal_gate() -> None:
         assert w_steps.isdisjoint(forbidden)
 
 
-def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
-    """Verifies Choice D2 Fisher gate & Choice D3 EpisodeBank across seasons."""
-    bounds = {k: v for k, v in priors.PARAM_BOUNDS_WK.items() if k != "h_up_w_k"}
-
-    _, _, mem_autumn = calibration.update_posterior_memory(
-        old_memory=None,
-        bounds=bounds,
-        fitted_mean={
-            "c_floor_wh_k": 4900.0,
-            "r_fh_k_kw": 2.25,
-            "h_loss_w_k": 54.0,
-            "a_sol_m2": 4.40,
-        },
-        fisher_diag={
-            "c_floor_wh_k": 5e-5,
-            "r_fh_k_kw": 40.0,
-            "h_loss_w_k": 0.25,
-            "a_sol_m2": 22.0,
-        },
-    )
-    assert math.isclose(mem_autumn.mean["a_sol_m2"], 4.40, abs_tol=1e-9)
-    init_prec_sol = mem_autumn.precision["a_sol_m2"]
-
-    mem_curr = mem_autumn
-    gated_mean: dict[str, float] = {}
-    for _ in range(13):
-        gated_mean, _, mem_curr = calibration.update_posterior_memory(
-            old_memory=mem_curr,
-            bounds=bounds,
-            fitted_mean={
-                "c_floor_wh_k": 4850.0,
-                "r_fh_k_kw": 2.22,
-                "h_loss_w_k": 53.0,
-                "a_sol_m2": 3.20,
-            },
-            fisher_diag={
-                "c_floor_wh_k": 8e-5,
-                "r_fh_k_kw": 55.0,
-                "h_loss_w_k": 0.40,
-                "a_sol_m2": 0.0,
-            },
-        )
-
-    assert math.isclose(gated_mean["a_sol_m2"], 4.40, abs_tol=1e-9)
-    assert math.isclose(mem_curr.mean["a_sol_m2"], 4.40, abs_tol=1e-9)
-    assert mem_curr.precision["a_sol_m2"] < init_prec_sol
-    assert mem_curr.precision["a_sol_m2"] > init_prec_sol * (
-        calibration.MEMORY_WEEKLY_GAMMA**15
-    )
-
+def test_seasonal_episode_bank_d3() -> None:
+    """Verifies Choice D3 EpisodeBank preserves solar excitation across seasons."""
     true_wk = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=52.0, a_sol_m2=4.50)
     autumn_ts = int(
         datetime.datetime(2025, 10, 20, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
@@ -629,7 +582,7 @@ def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
         start_ts_utc=winter_ts,
     )
 
-    out_no_bank, _ = calibration.calibrate_zone_a2(
+    out_no_bank = calibration.calibrate_zone_a2(
         dark_winter_cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -642,7 +595,7 @@ def test_seasonal_precision_memory_d2_and_episode_bank_d3() -> None:
         abs_tol=0.05,
     )
 
-    out_with_bank, _ = calibration.calibrate_zone_a2(
+    out_with_bank = calibration.calibrate_zone_a2(
         dark_winter_cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -662,21 +615,18 @@ def test_holdout_rejection_gate_when_candidate_degrades() -> None:
     train_end = preprocessing.compute_train_holdout_split(cols)
     corrupted = {k: list(v) for k, v in cols.items()}
     for k in range(train_end):
-        hr, mn = preprocessing.local_hour_minute(int(corrupted["ts_utc"][k]))
+        hr, mn = time_utils.local_hour_minute(int(corrupted["ts_utc"][k]))
         mins = hr * 60 + mn
         if 30 <= mins <= 390:
             corrupted["t_air_wk_c"][k] = float(corrupted["t_air_wk_c"][k]) - 0.8 * (
                 (mins - 30.0) / 360.0
             )
 
-    outcome, mem_out = calibration.calibrate_zone_a2(
-        corrupted, "wk", true_wk, mode="manual"
-    )
+    outcome = calibration.calibrate_zone_a2(corrupted, "wk", true_wk, mode="manual")
     assert outcome.accepted is False
     assert outcome.params_applied == true_wk
     assert outcome.params_candidate != true_wk
     assert "degraded" in outcome.reason.lower()
-    assert mem_out is not None
 
 
 def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay() -> None:
@@ -804,7 +754,6 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
         h_loss_w_k=54.3,
         a_sol_m2=4.22,
         k_hx_w_k=212.0,
-        c_wind=0.07,
     )
     cand_kt = dataclasses.replace(
         priors.DAY1_PRIORS_KT,
@@ -814,7 +763,6 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
         a_sol_m2=0.71,
         eta_ac=4.18,
         k_hx_w_k=55.0,
-        c_wind=0.05,
     )
 
     cols = _generate_calibration_dataset(n_days=6, params_wk=cand_wk, params_kt=cand_kt)
@@ -942,7 +890,7 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
     )
     assert not [w for w in wins_cn if w.regime == "night" and w.k0 == lts_night[0].k0]
 
-    # `SeasonalEpisodeBank` filters persisted `"heat"` / `"airco_heat"` LTS episodes
+    # `SeasonalEpisodeBank` filters persisted `"heat"` / `"ac"` LTS episodes
     bank = calibration.SeasonalEpisodeBank()
     bank.update_from_columns(raw_cols)
     raw_bank_dict = bank.to_dict()
@@ -952,7 +900,6 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
             int(ep_d["columns"]["flags"][10]) | const.FLAG_LTS_BACKFILL
         )
     for ep_d in raw_bank_dict["buckets"]["kt"]["ac"]:
-        ep_d["regime"] = "airco_heat"
         ep_d["columns"]["flags"][5] = (
             int(ep_d["columns"]["flags"][5]) | const.FLAG_LTS_BACKFILL
         )
@@ -1152,16 +1099,16 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     cols_clean["p_el_ac_kt_w"] = [0.0] * len(cols_clean["ts_utc"])
     cols_clean["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(cols_clean["ts_utc"])
 
-    out_frozen, _ = calibration.calibrate_zone_a2(
+    out_frozen = calibration.calibrate_zone_a2(
         cols_clean,
         "kt",
         dataclasses.replace(priors.DAY1_PRIORS_KT, eta_ac=4.20),
         mode="manual",
     )
-    # `eta_ac` and `a_sol_m2` must be frozen at aged prior (`3.60` / `0.40`)
+    # Unexcited `eta_ac` & `a_sol_m2` stay frozen at current_params (`4.20` / `0.40`).
     assert math.isclose(
         out_frozen.params_map_raw.eta_ac,
-        priors.DAY1_PRIORS_KT.eta_ac,
+        4.20,
         abs_tol=1e-9,
     )
     assert math.isclose(
@@ -1245,7 +1192,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     # Start from biased prior (`h_loss=95`, producing large negative bias):
     # improving toward truth must NOT be blocked by relative bias guard.
     bad_start = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=95.0)
-    out_imp, _ = calibration.calibrate_zone_a2(cols_hc, "wk", bad_start, mode="manual")
+    out_imp = calibration.calibrate_zone_a2(cols_hc, "wk", bad_start, mode="manual")
     assert out_imp.accepted is True
 
     # Corrupt training heating runs only -> worsens holdout heating_and_coast
@@ -1254,7 +1201,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     for k in range(train_end_hc):
         if float(cols_bad_heat["u_pump_sec"][k]) > 0.5:
             cols_bad_heat["t_air_wk_c"][k] = float(cols_bad_heat["t_air_wk_c"][k]) + 1.4
-    out_rej_hc, _ = calibration.calibrate_zone_a2(
+    out_rej_hc = calibration.calibrate_zone_a2(
         cols_bad_heat, "wk", true_wk, mode="manual"
     )
     assert out_rej_hc.accepted is False
@@ -1412,7 +1359,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _fake_eval)
 
     # 1. With `n_windows = 2` (< 5), noisy sub-regimes do not veto `-40%` J.
-    out_acc, _ = calibration.calibrate_zone_a2(
+    out_acc = calibration.calibrate_zone_a2(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -1425,7 +1372,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
 
     # 2. With `n_windows = 5` (>= 5), +0.09 C on sunny_afternoon vetoes!
     sunny_n_windows = 5
-    out_veto, _ = calibration.calibrate_zone_a2(
+    out_veto = calibration.calibrate_zone_a2(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -1476,7 +1423,6 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
         abs_tol=1e-6,
     )
     assert eng.hydraulics.buffer_offsets == eng.buffer_offsets
-    assert eng.prev_buffer_offsets == priors.DAY1_BUFFER_OFFSETS
 
     # 2. `manual` applies 100% raw offsets (+0.80, -0.60) & persists in state
     eng.run_calibration(cols, mode="manual")
@@ -1493,7 +1439,11 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
             "t_buf_top_end_c": 26.2,  # 26.2 + 0.80 = 27.0 C
         }
     )
-    assert math.isclose(live_cop, eng.predict_cop_cv(5.0, 27.0, 80.0), rel_tol=1e-9)
+    assert math.isclose(
+        live_cop,
+        cop_model.predict_cop_cv(eng.cop_params, 5.0, 27.0, 80.0),
+        rel_tol=1e-9,
+    )
 
     saved = json.loads(json.dumps(eng.to_state_dict(), allow_nan=False))
     eng_reloaded = engine.DigitalTwinEngine()
@@ -1501,12 +1451,11 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
     assert eng_reloaded.buffer_offsets == eng.buffer_offsets
     assert eng_reloaded.hydraulics.buffer_offsets == eng.buffer_offsets
 
-    # 3. `reset_parameters_to_day1()` resets to DAY1; rollback restores
+    # 3. `reset_parameters()` resets to DAY1; rollback restores
     manual_offsets = eng.buffer_offsets
-    eng.reset_parameters_to_day1(columns=None)
+    eng.reset_parameters(columns=None)
     assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
     assert eng.hydraulics.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
-    assert eng.prev_buffer_offsets == manual_offsets
 
     assert eng.rollback_parameters(columns=None) is True
     assert eng.buffer_offsets == manual_offsets
@@ -1573,7 +1522,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _fake_eval)
 
     # 1. Large J_eval improvement (-0.16 C) + |bias_end| 0.10 -> 0.31 C: ACCEPT
-    out_acc, _ = calibration.calibrate_zone_a2(
+    out_acc = calibration.calibrate_zone_a2(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_acc.accepted is True
@@ -1587,7 +1536,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
         bias_before=0.10,
         bias_after=0.22,
     )
-    out_marg, _ = calibration.calibrate_zone_a2(
+    out_marg = calibration.calibrate_zone_a2(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_marg.accepted is False
@@ -1602,7 +1551,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
         bias_before=0.10,
         bias_after=0.38,
     )
-    out_sev, _ = calibration.calibrate_zone_a2(
+    out_sev = calibration.calibrate_zone_a2(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_sev.accepted is False
@@ -1653,7 +1602,7 @@ def test_h15_zero_holdout_windows_rejected_and_ref_d_uses_current_params(
         return orig_reconstruct(hist, zone, params)
 
     monkeypatch.setattr(kalman_tape, "reconstruct_states_tuples", _spy_reconstruct)
-    out, _ = calibration.calibrate_zone_a2(
+    out = calibration.calibrate_zone_a2(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     # Symmetric holdout filtering reconstructs both `current_params` and
@@ -1738,10 +1687,7 @@ def test_h16_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> Non
             std_val=9.9,
             collin=["bad"],
         ),
-        "memory_wk": None,
-        "memory_kt": None,
         "new_cop": priors.DAY1_COP_PARAMS,
-        "memory_cop": None,
         "cop_diagnostics": {},
         "next_k_hx": dict(eng._k_hx_by_group_w_k),
         "next_buffer_offsets": rej_buf,
@@ -1865,37 +1811,8 @@ def test_h20a_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None
     assert len(d2["buckets"]["wk"]["night"]) == 1
 
 
-def test_widened_bounds_recover_heavy_concrete_mass_and_escape_wall_memory() -> None:
-    """Widened thermal bounds recover heavy concrete mass and avoid wall lock-in."""
-    bounds_wk = {k: v for k, v in priors.PARAM_BOUNDS_WK.items() if k != "h_up_w_k"}
-    b_cfloor = bounds_wk["c_floor_wh_k"]
-    b_rfh = bounds_wk["r_fh_k_kw"]
-    tau_0_cfloor = 1.0 / (b_cfloor.prior_std * b_cfloor.prior_std)
-    tau_0_rfh = 1.0 / (b_rfh.prior_std * b_rfh.prior_std)
-
-    # 1. Bound-pinned parameter must NOT inherit inflated wall Fisher precision.
-    _, new_prec, _ = calibration.update_posterior_memory(
-        old_memory=None,
-        bounds=bounds_wk,
-        fitted_mean={
-            "c_floor_wh_k": b_cfloor.upper,
-            "r_fh_k_kw": b_rfh.lower,
-            "h_loss_w_k": 52.0,
-            "a_sol_m2": 1.2,
-        },
-        fisher_diag={
-            "c_floor_wh_k": 5e-5,
-            "r_fh_k_kw": 250.0,
-            "h_loss_w_k": 0.4,
-            "a_sol_m2": 10.0,
-        },
-    )
-    assert math.isclose(new_prec["c_floor_wh_k"], tau_0_cfloor, rel_tol=1e-9)
-    assert math.isclose(new_prec["r_fh_k_kw"], tau_0_rfh, rel_tol=1e-9)
-    assert new_prec["h_loss_w_k"] > 1.0 / (bounds_wk["h_loss_w_k"].prior_std ** 2)
-
-    # 2. Both `manual` and `auto_weekly` use Day-1 priors on active parameters,
-    #    avoiding double-counting and escaping stale tight wall-pinned memory.
+def test_widened_bounds_recover_heavy_concrete_mass() -> None:
+    """Widened thermal bounds recover heavy concrete mass cleanly on Day-1 priors."""
     true_wk = dataclasses.replace(
         priors.DAY1_PRIORS_WK,
         c_floor_wh_k=19000.0,
@@ -1923,26 +1840,11 @@ def test_widened_bounds_recover_heavy_concrete_mass_and_escape_wall_memory() -> 
         a_sol_m2=1.00,
         k_hx_w_k=320.0,
     )
-    stale_mem_wk = contracts.ParameterPosteriorMemory(
-        mean={
-            "c_floor_wh_k": 12000.0,
-            "r_fh_k_kw": 1.80,
-            "h_loss_w_k": 50.0,
-            "a_sol_m2": 1.00,
-        },
-        precision={
-            "c_floor_wh_k": 1.0 / (333.0 * 333.0),
-            "r_fh_k_kw": 1.0 / (0.06 * 0.06),
-            "h_loss_w_k": 1.0 / (1.0 * 1.0),
-            "a_sol_m2": 1.0 / (0.08 * 0.08),
-        },
-    )
-    out_wk, _ = calibration.calibrate_zone_a2(
+    out_wk = calibration.calibrate_zone_a2(
         cols,
         "wk",
         stale_pinned_wk,
         mode="manual",
-        memory=stale_mem_wk,
         flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
         k_hx_by_group={**priors.DAY1_K_HX_BY_GROUP_W_K, "wk": 320.0, "kantoor": 75.0},
     )
@@ -1953,12 +1855,11 @@ def test_widened_bounds_recover_heavy_concrete_mass_and_escape_wall_memory() -> 
     assert not out_wk.bound_warnings
 
     # `auto_weekly` solves the exact same MAP objective (only damping 80/20 after).
-    out_wk_auto, _ = calibration.calibrate_zone_a2(
+    out_wk_auto = calibration.calibrate_zone_a2(
         cols,
         "wk",
         stale_pinned_wk,
         mode="auto_weekly",
-        memory=stale_mem_wk,
         flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
         k_hx_by_group={**priors.DAY1_K_HX_BY_GROUP_W_K, "wk": 320.0, "kantoor": 75.0},
     )
@@ -1968,7 +1869,7 @@ def test_widened_bounds_recover_heavy_concrete_mass_and_escape_wall_memory() -> 
         rel_tol=1e-6,
     )
 
-    out_kt, _ = calibration.calibrate_zone_a2(
+    out_kt = calibration.calibrate_zone_a2(
         cols,
         "kt",
         dataclasses.replace(priors.DAY1_PRIORS_KT, c_floor_wh_k=3500.0, r_fh_k_kw=3.50),

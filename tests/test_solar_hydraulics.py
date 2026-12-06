@@ -928,7 +928,7 @@ class TestChoiceC3Hydraulics:
             assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
             assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
 
-        ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params_wk, 300.0, 0.0)
+        ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params_wk, 300.0)
         errs_fast, q_fhs_fast = kalman_tape.rollout_open_loop_window_fast(
             tape_wk,
             k0=5,

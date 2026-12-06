@@ -18,7 +18,7 @@ from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
     planner_objective,
-    sonoff_guard,
+    primitives,
     time_utils,
 )
 
@@ -26,11 +26,9 @@ C_DHW_WH_K: float = 348.8
 DHW_STANDBY_LOSS_C_PER_H: float = 0.33
 SONOFF_HEATER_KW: float = 2.8
 SONOFF_SLOT_ENERGY_KWH: float = 0.70  # 2.8 kW * 0.25 h
-EPS_COP_CT_KWH_EL: float = 1.5
-P_CAP_NEG_EUR_KWH: float = 0.15
-DHW_COP_REF: float = 2.0
+DHW_COP_REF: float = primitives.DHW_COP_REF
 DHW_HYSTERESIS_BONUS_CT: float = -2.0
-DHW_MIN_INTERVAL_S: int = 12 * 3600
+DHW_MIN_INTERVAL_S: int = primitives.DHW_MIN_INTERVAL_S
 DHW_MAX_INTERVAL_S: int = 28 * 3600
 DHW_PANASONIC_HYSTERESIS_C: float = 8.0
 LEGIONELLA_WINDOW_START_S: int = 6 * 86400  # 144 h
@@ -57,6 +55,7 @@ class CombinedDhwCvPlan:
     dhw_plan: layer2_contracts.DhwPlan
     legionella_plan: layer2_contracts.LegionellaPlan
     dhw_runtime: layer2_contracts.DhwRuntimeState
+    guests_resolution: GuestsDhwResolution
     buffer_harvesting_allowed: bool
     cv_eval_calls: int
 
@@ -78,14 +77,14 @@ def estimate_effective_tank_temp_c(
     top_temp_c: float | None = None
     bot_temp_c: float | None = None
     if dhw_live.top_fresh:
-        top_temp_c = time_utils.parse_finite_float(dhw_live.t_top_c)
-        bot_temp_c = time_utils.parse_finite_float(dhw_live.t_bot_c)
+        top_temp_c = primitives.parse_finite_float(dhw_live.t_top_c)
+        bot_temp_c = primitives.parse_finite_float(dhw_live.t_bot_c)
     if top_temp_c is not None and bot_temp_c is not None:
         return 0.60 * top_temp_c + 0.40 * bot_temp_c
     if top_temp_c is not None:
         return top_temp_c - 1.5
     if dhw_live.ntc_fresh:
-        return time_utils.parse_finite_float(dhw_live.t_ntc_c)
+        return primitives.parse_finite_float(dhw_live.t_ntc_c)
     return None
 
 
@@ -150,7 +149,7 @@ def needs_dhw_force_pulse(
     """True when Panasonic's 8 K hysteresis requires `wp_force_dhw` to start."""
     if dhw_live.threeway_valve == "Tank":
         return False
-    ntc_temp_c = time_utils.parse_finite_float(dhw_live.t_ntc_c)
+    ntc_temp_c = primitives.parse_finite_float(dhw_live.t_ntc_c)
     return (
         not dhw_live.ntc_fresh
         or ntc_temp_c is None
@@ -188,7 +187,7 @@ def resolve_guests_dhw_target(
     guests_expired = guests_until_utc is not None and now_utc >= guests_until_utc
     effective_guests_active = bool(guests_active) and not guests_expired
 
-    raw_target_c = time_utils.parse_finite_float(dhw_live.heishamon_dhw_target_c)
+    raw_target_c = primitives.parse_finite_float(dhw_live.heishamon_dhw_target_c)
     if raw_target_c is not None and 35.0 <= raw_target_c <= 65.0:
         live_target_c: float | None = raw_target_c
     else:
@@ -281,7 +280,7 @@ def _resolve_tank_temps(
     dhw_live: layer2_contracts.DhwLiveState,
 ) -> tuple[float | None, float | None]:
     effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
-    reference_tank_temp_c = sonoff_guard.resolve_dhw_ref_temp_c(
+    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
         dhw_live.t_top_c,
         dhw_live.t_ntc_c,
         top_fresh=dhw_live.top_fresh,
@@ -806,6 +805,7 @@ def _finalize_dhw_cv_plan(
     forecast: layer2_contracts.HorizonForecast,
     dhw_live: layer2_contracts.DhwLiveState,
     dhw_runtime: layer2_contracts.DhwRuntimeState,
+    guests_resolution: GuestsDhwResolution,
     mode: layer2_contracts.EffectiveModeSnapshot,
     options: layer2_contracts.UserPlannerOptions,
     now_utc: int,
@@ -851,6 +851,7 @@ def _finalize_dhw_cv_plan(
         dhw_plan=dhw_plan,
         legionella_plan=legionella_plan,
         dhw_runtime=dhw_runtime,
+        guests_resolution=guests_resolution,
         buffer_harvesting_allowed=buffer_harvesting_allowed,
         cv_eval_calls=cv_eval_calls,
     )
@@ -1128,6 +1129,7 @@ def plan_dhw_and_cv(
             forecast=forecast,
             dhw_live=dhw_live,
             dhw_runtime=updated_dhw_runtime,
+            guests_resolution=guests_resolution,
             mode=mode,
             options=options,
             now_utc=now_utc,
@@ -1180,8 +1182,8 @@ def plan_dhw_and_cv(
         return _skip("skip_away", layer2_contracts.ReasonCode.AWAY)
     if (
         reference_tank_temp_c is not None
-        and reference_tank_temp_c >= target_c - sonoff_guard.DHW_HOT_SKIP_MARGIN_C
-        and updated_dhw_runtime.dhw_hot_streak_s >= sonoff_guard.DHW_HOT_SKIP_HOLD_S
+        and reference_tank_temp_c >= target_c - primitives.DHW_HOT_SKIP_MARGIN_C
+        and updated_dhw_runtime.dhw_hot_streak_s >= primitives.DHW_HOT_SKIP_HOLD_S
     ):
         return _skip("skip_already_hot", layer2_contracts.ReasonCode.DHW_SKIPPED_HOT)
 
@@ -1263,9 +1265,6 @@ def plan_dhw_and_cv(
         if is_vacation_mode
         else layer2_contracts.ReasonCode.DHW_PLANNED
     )
-    force_pulse = scheduled_block.start_slot == 0 and needs_dhw_force_pulse(
-        dhw_live, target_c
-    )
     dhw_plan = layer2_contracts.DhwPlan(
         action="schedule_wp",
         reason=plan_reason,
@@ -1279,7 +1278,6 @@ def plan_dhw_and_cv(
         estimated_cost_eur=selected_candidate.est_cost_eur,
         deadline_utc=deadline_utc,
         max_interval_forced=max_interval_forced,
-        force_pulse_needed=force_pulse,
     )
     return _finish(dhw_plan, selected_cv_plan, cv_eval_calls)
 
@@ -1292,12 +1290,10 @@ __all__ = [
     "DHW_MIN_INTERVAL_S",
     "DHW_PANASONIC_HYSTERESIS_C",
     "DHW_STANDBY_LOSS_C_PER_H",
-    "EPS_COP_CT_KWH_EL",
     "LEGIONELLA_DEADLINE_S",
     "LEGIONELLA_PREHEAT_THRESHOLD_C",
     "LEGIONELLA_TIME_TIEBREAKER_CT_PER_H",
     "LEGIONELLA_WINDOW_START_S",
-    "P_CAP_NEG_EUR_KWH",
     "SONOFF_HEATER_KW",
     "SONOFF_SLOT_ENERGY_KWH",
     "CombinedDhwCvPlan",

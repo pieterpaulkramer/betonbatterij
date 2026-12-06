@@ -22,12 +22,11 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import build_zone_device_info, resolve_coordinator_hub_device_id
-from .domain import layer2_contracts, time_utils
+from .domain import layer2_contracts, primitives, time_utils
+from .entity import BetonBatterijEntity
 from .ha_bridge import status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -60,12 +59,9 @@ class _ZoneReasonDisplay:
     text_nl: str
 
 
-class BetonBatterijClimateEntity(
-    CoordinatorEntity["BetonBatterijCoordinator"], ClimateEntity
-):
+class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
     """Per-room BetonBatterij thermostat linked to a zone sub-device."""
 
-    _attr_has_entity_name = True
     _attr_translation_key = "zone_thermostat"
     _attr_min_temp = 15.0
     _attr_max_temp = 24.0
@@ -97,19 +93,15 @@ class BetonBatterijClimateEntity(
         zone_key: layer2_contracts.ZoneKey,
     ) -> None:
         """Initialize the zone thermostat entity."""
-        super().__init__(coordinator)
         self._zone_key: layer2_contracts.ZoneKey = zone_key
-        self.entity_id = f"climate.{DOMAIN}_{zone_key.value}"
-        self._attr_unique_id = f"{entry_id}_climate_{zone_key.value}"
-        self._attr_device_info = build_zone_device_info(
+        super().__init__(
+            coordinator,
             entry_id,
-            zone_key.value,
-            via_device_id=resolve_coordinator_hub_device_id(coordinator, entry_id),
+            entity_id=f"climate.{DOMAIN}_{zone_key.value}",
+            unique_id=f"{entry_id}_climate_{zone_key.value}",
+            device_scope="zone",
+            zone_key=zone_key.value,
         )
-
-    def _snapshot(self) -> CoordinatorSnapshot | None:
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        return snapshot
 
     @staticmethod
     def _is_global_stop(snapshot: CoordinatorSnapshot | None) -> bool:
@@ -154,7 +146,7 @@ class BetonBatterijClimateEntity(
 
     def _ensure_heating_allowed(self) -> None:
         """Reject room heating commands while Summer or Cooling is active."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if snapshot is None or not self._is_global_stop(snapshot):
             return
         if snapshot.mode.cooling_active:
@@ -173,17 +165,17 @@ class BetonBatterijClimateEntity(
     @property
     def native_current_temperature(self) -> float | None:
         """Return live measured room air temperature rounded to 0.1 °C."""
-        zone_live_state = self._get_zone_live_state(self._snapshot())
-        if zone_live_state is None or not time_utils.is_finite_float(
+        zone_live_state = self._get_zone_live_state(self.snapshot)
+        if zone_live_state is None or not primitives.is_finite_float(
             zone_live_state.t_air_c
         ):
             return None
-        return round(float(zone_live_state.t_air_c), 1)
+        return round(zone_live_state.t_air_c, 1)
 
     @property
     def hvac_mode(self) -> HVACMode:
         """Return `OFF` during Summer/Cooling or manual OFF, else `HEAT`."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return HVACMode.OFF
         active_override = self._active_override(snapshot)
@@ -209,7 +201,7 @@ class BetonBatterijClimateEntity(
     @property
     def preset_mode(self) -> str:
         """Return `"boost"` when room boost is active, else `"none"`."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return "none"
         active_override = self._active_override(snapshot)
@@ -228,7 +220,7 @@ class BetonBatterijClimateEntity(
     @property
     def native_target_temperature(self) -> float | None:
         """Return stable display target (`zone_override` or `t_set_display_c`)."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return None
         active_override = self._active_override(snapshot)
@@ -237,19 +229,19 @@ class BetonBatterijClimateEntity(
         if isinstance(
             active_override,
             (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
-        ) and time_utils.is_finite_float(active_override.target_temp_c):
-            return round(float(active_override.target_temp_c), 1)
+        ) and primitives.is_finite_float(active_override.target_temp_c):
+            return round(active_override.target_temp_c, 1)
         zone_intent = self._get_zone_intent(snapshot)
-        if zone_intent is not None and time_utils.is_finite_float(
+        if zone_intent is not None and primitives.is_finite_float(
             zone_intent.t_set_display_c
         ):
-            return round(float(zone_intent.t_set_display_c), 1)
+            return round(zone_intent.t_set_display_c, 1)
         return None
 
     @property
     def hvac_action(self) -> HVACAction:
         """Return thermal action (`preheating`/`heating`/`idle`/`off`)."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return HVACAction.OFF
         active_override = self._active_override(snapshot)
@@ -326,7 +318,7 @@ class BetonBatterijClimateEntity(
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return compact zone telemetry and explanation attributes."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         office_ac_intent = self._get_office_ac_intent(snapshot)
@@ -335,12 +327,12 @@ class BetonBatterijClimateEntity(
         if (
             not self._is_global_stop(snapshot)
             and zone_intent is not None
-            and time_utils.is_finite_float(zone_intent.t_set_internal_c)
+            and primitives.is_finite_float(zone_intent.t_set_internal_c)
         ):
             internal_target_c = float(zone_intent.t_set_internal_c)
             differs_from_display = (
-                time_utils.is_finite_float(zone_intent.t_set_display_c)
-                and abs(internal_target_c - float(zone_intent.t_set_display_c)) > 1e-6
+                primitives.is_finite_float(zone_intent.t_set_display_c)
+                and abs(internal_target_c - zone_intent.t_set_display_c) > 1e-6
             )
             if zone_intent.kind in _INTERNAL_CHARGE_KINDS or differs_from_display:
                 internal_charge_target_c = round(internal_target_c, 1)
@@ -351,13 +343,13 @@ class BetonBatterijClimateEntity(
 
         global_stop = self._is_global_stop(snapshot)
         active_override = self._active_override(snapshot)
-        mhi_override_active = bool(
+        mhi_override_active = (
             not global_stop
             and self._zone_key == layer2_contracts.ZoneKey.KANTOOR
             and snapshot is not None
             and snapshot.mhi_override_active
         )
-        override_active = (not global_stop) and bool(
+        override_active = (not global_stop) and (
             active_override is not None
             or (
                 snapshot is not None
@@ -389,9 +381,9 @@ class BetonBatterijClimateEntity(
             valve_intent = layer2_contracts.ValveIntentKind.OFF.value
 
         if zone_live_state is not None:
-            sensor_stale = bool(zone_live_state.sensor_stale)
+            sensor_stale = zone_live_state.sensor_stale
         else:
-            sensor_stale = bool(
+            sensor_stale = (
                 zone_intent is not None
                 and zone_intent.kind == layer2_contracts.ValveIntentKind.STALE_LOCKOUT
             )
@@ -440,7 +432,7 @@ class BetonBatterijClimateEntity(
             return
 
         self._ensure_heating_allowed()
-        target_temp_c = time_utils.parse_finite_float(raw_temperature)
+        target_temp_c = primitives.parse_finite_float(raw_temperature)
         if target_temp_c is None:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
@@ -464,7 +456,7 @@ class BetonBatterijClimateEntity(
                     "zone": self._zone_key.value,
                 },
             )
-        if self._is_global_stop(self._snapshot()):
+        if self._is_global_stop(self.snapshot):
             if preset_mode == "boost":
                 self._ensure_heating_allowed()
             return
@@ -486,7 +478,7 @@ class BetonBatterijClimateEntity(
             )
         if mode_str == HVACMode.HEAT:
             self._ensure_heating_allowed()
-        elif self._is_global_stop(self._snapshot()):
+        elif self._is_global_stop(self.snapshot):
             return
         await self.coordinator.async_set_zone_hvac_mode(
             self._zone_key, cast(Literal["heat", "off"], mode_str)
@@ -502,12 +494,11 @@ class BetonBatterijClimateEntity(
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
+    hass: HomeAssistant,  # noqa: ARG001
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 9 BetonBatterij zone climate entities."""
-    del hass
     coordinator = entry.runtime_data
     async_add_entities(
         BetonBatterijClimateEntity(coordinator, entry.entry_id, zone_key)

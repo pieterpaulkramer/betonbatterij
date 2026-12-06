@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import IntFlag, StrEnum
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 __all__ = [
@@ -364,6 +364,7 @@ def _register_config_entries_stub() -> None:
         """Offline stub mirroring `homeassistant.config_entries.OptionsFlow`."""
 
         hass: Any = None
+        config_entry: Any = None
 
         def async_show_menu(
             self,
@@ -831,36 +832,42 @@ def _register_registry_stubs(device_info_cls: type[Any]) -> None:
     devreg_mod = _register_module("homeassistant.helpers.device_registry")
     issreg_mod = _register_module("homeassistant.helpers.issue_registry")
 
+    class DeviceEntry(SimpleNamespace):
+        """Offline stub mirroring Home Assistant `DeviceEntry`."""
+
+        id: str
+        config_entry_id: str | None = None
+
     class DeviceRegistry:
         """In-memory stub mirroring Home Assistant `DeviceRegistry`."""
 
         def __init__(self) -> None:
-            self.devices: dict[tuple[str, str], dict[str, Any]] = {}
+            self.devices: dict[tuple[str, str], DeviceEntry] = {}
 
-        def async_get_or_create(self, **kwargs: Any) -> dict[str, Any]:
+        def async_get_or_create(self, **kwargs: Any) -> DeviceEntry:
             identifiers = [tuple(ident) for ident in kwargs.get("identifiers", ())]
             existing_id: str | None = None
             for ident in identifiers:
                 existing = self.devices.get(ident)
-                if existing is not None and isinstance(existing.get("id"), str):
-                    existing_id = existing["id"]
+                if existing is not None and isinstance(existing.id, str):
+                    existing_id = existing.id
                     break
             device_id = existing_id or f"dev_{len(self.devices) + 1}"
-            record = {"id": device_id, **kwargs}
+            record = DeviceEntry(id=device_id, **kwargs)
             for ident in identifiers:
                 self.devices[ident] = record
-            return dict(record)
+            return record
 
         def async_get_device(
             self,
             identifiers: Iterable[tuple[str, str]] | None = None,
-        ) -> dict[str, Any] | None:
+        ) -> DeviceEntry | None:
             if not identifiers:
                 return None
             for ident in identifiers:
                 found = self.devices.get(tuple(ident))
                 if found is not None:
-                    return dict(found)
+                    return found
             return None
 
     dev_reg_fallback: dict[int, DeviceRegistry] = {}
@@ -880,14 +887,15 @@ def _register_registry_stubs(device_info_cls: type[Any]) -> None:
         entry = registry.async_get_device(identifiers={tuple(identifier)})
         if entry is None:
             return None
-        if config_entry_id is not None and entry.get("config_entry_id") not in (
+        if config_entry_id is not None and entry.config_entry_id not in (
             None,
             config_entry_id,
         ):
             return None
-        raw_id = entry.get("id")
+        raw_id = entry.id
         return raw_id if isinstance(raw_id, str) and raw_id else None
 
+    devreg_mod.DeviceEntry = DeviceEntry  # type: ignore[attr-defined]
     devreg_mod.DeviceInfo = device_info_cls  # type: ignore[attr-defined]
     devreg_mod.DeviceRegistry = DeviceRegistry  # type: ignore[attr-defined]
     devreg_mod.async_get = _get_device_registry  # type: ignore[attr-defined]
@@ -1500,7 +1508,18 @@ def _register_service_cv_and_typing_stubs() -> None:
             description_placeholders=description_placeholders,
         )
 
+    def positive_int(value: Any) -> int:
+        """Validate and coerce a non-negative integer like HA `cv.positive_int`."""
+        try:
+            ival = int(value)
+        except (TypeError, ValueError) as err:
+            raise _vol_invalid(f"expected int for {value!r}") from err
+        if ival < 0:
+            raise _vol_invalid(f"value must be at least 0, got {ival}")
+        return ival
+
     cv_mod.boolean = boolean  # type: ignore[attr-defined]
+    cv_mod.positive_int = positive_int  # type: ignore[attr-defined]
     cv_mod.config_entry_only_config_schema = (  # type: ignore[attr-defined]
         config_entry_only_config_schema
     )

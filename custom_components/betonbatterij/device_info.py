@@ -1,25 +1,22 @@
 """Home Assistant DeviceInfo builders and Hub pre-registration (Layer 1 + 2a).
 
-Implements Choice R2 (`design/laag-2a/06 §2.4`): 11 structured Home Assistant
-devices (1 Hub + 1 Domestic Hot Water sub-device + 9 per-room Zone sub-devices
-linked via `via_device_id`) while preserving 100% of existing Layer 1
-`unique_id`s and Long-Term Statistics.
-
-100% HACS-neutral and offline-testable via `tests/conftest.py`.
+Defines 11 structured Home Assistant devices (1 Hub + 1 Domestic Hot Water
+sub-device + 9 per-room Zone sub-devices linked via `via_device_id`).
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from .const import DOMAIN, VERSION, ZONE_DISPLAY_NAMES_NL
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .ha_bridge.coordinator import BetonBatterijCoordinator
 
 _LAYER1_ZONE_ALIAS: dict[str, str] = {"kt": "kantoor"}
 _HUB_NAME: str = "BetonBatterij"
@@ -27,93 +24,42 @@ _HUB_MANUFACTURER: str = "BetonBatterij"
 _HUB_MODEL: str = "Digital Twin & EPEX-Regelaar (Laag 1 + 2a)"
 
 __all__ = [
-    "async_register_hub_device",
     "build_dhw_device_info",
     "build_hub_device_info",
     "build_zone_device_info",
     "canonical_zone_key",
+    "register_hub_device",
     "resolve_coordinator_hub_device_id",
     "resolve_hub_device_id",
 ]
 
 
-def _extract_device_id(device_entry: Any) -> str | None:
-    """Extract a non-empty string registry ID from a HA `DeviceEntry` or dict."""
-    if isinstance(device_entry, Mapping):
-        raw_id = device_entry.get("id")
-    else:
-        raw_id = getattr(device_entry, "id", None)
-    if isinstance(raw_id, str) and raw_id:
-        return raw_id
-    return None
-
-
-def resolve_hub_device_id(hass: Any, entry_id: str) -> str | None:
-    """Resolve the Home Assistant Device Registry ID for the Hub device.
-
-    Uses Home Assistant 2026.8+ `device_registry.async_get_device_id_by_identifier`
-    when available, falling back to `DeviceRegistry.async_get_device`.
-    """
+def resolve_hub_device_id(hass: HomeAssistant, entry_id: str) -> str | None:
+    """Resolve the Home Assistant Device Registry ID for the Hub device."""
     hub_ident = (DOMAIN, entry_id)
-    try:
-        helper = getattr(device_registry, "async_get_device_id_by_identifier", None)
-        if callable(helper):
-            resolved = helper(hass, hub_ident, config_entry_id=entry_id)
-            if isinstance(resolved, str) and resolved:
-                return resolved
-        registry = device_registry.async_get(hass)
-        if registry is not None and hasattr(registry, "async_get_device"):
-            return _extract_device_id(
-                registry.async_get_device(identifiers={hub_ident})
-            )
-    except Exception as err:
-        _LOGGER.debug(
-            "Unable to resolve Hub device ID for entry %s: %s",
-            entry_id,
-            err,
-        )
+    registry = device_registry.async_get(hass)
+    device_entry = registry.async_get_device(identifiers={hub_ident})
+    if device_entry is not None and device_entry.id:
+        return str(device_entry.id)
     return None
 
 
-def resolve_coordinator_hub_device_id(coordinator: Any, entry_id: str) -> str | None:
+def resolve_coordinator_hub_device_id(
+    coordinator: BetonBatterijCoordinator, entry_id: str
+) -> str | None:
     """Return the Hub Device Registry ID cached on `coordinator` or in HA."""
-    cached = getattr(coordinator, "hub_device_id", None)
-    if isinstance(cached, str) and cached:
-        return cached
-    hass = getattr(coordinator, "hass", None)
-    if hass is None:
-        return None
-    return resolve_hub_device_id(hass, entry_id)
+    if coordinator.hub_device_id:
+        return coordinator.hub_device_id
+    return resolve_hub_device_id(coordinator.hass, entry_id)
 
 
 def canonical_zone_key(zone_key: str) -> str:
-    """Normalize a Layer 1 or Layer 2a zone key to its canonical 9-zone key.
-
-    Maps Layer 1's short attic-office key `"kt"` to `"kantoor"` so Layer 1
-    zone sensors and Layer 2a `climate.betonbatterij_kantoor` share the exact
-    same Home Assistant sub-device.
-
-    Args:
-        zone_key: Raw zone identifier (e.g. `"wk"`, `"kt"`, `"kantoor"`).
-
-    Returns:
-        Canonical zone key present in `const.CANONICAL_ZONE_KEYS`.
-    """
+    """Normalize a Layer 1 or Layer 2a zone key to its canonical 9-zone key."""
     return _LAYER1_ZONE_ALIAS.get(zone_key, zone_key)
 
 
 def build_hub_device_info(entry_id: str) -> DeviceInfo:
-    """Build Home Assistant `DeviceInfo` for the central BetonBatterij Hub.
-
-    Intentionally omits `via_device_id` (never sets `via_device_id=None`) as
-    required for top-level parent devices in Home Assistant's device registry.
-
-    Args:
-        entry_id: Active `ConfigEntry.entry_id`.
-
-    Returns:
-        Hub `DeviceInfo` with `identifiers={(DOMAIN, entry_id)}`.
-    """
+    """Build Home Assistant `DeviceInfo` for the central BetonBatterij Hub."""
     return DeviceInfo(
         identifiers={(DOMAIN, entry_id)},
         name=_HUB_NAME,
@@ -126,15 +72,7 @@ def build_hub_device_info(entry_id: str) -> DeviceInfo:
 def build_dhw_device_info(
     entry_id: str, *, via_device_id: str | None = None
 ) -> DeviceInfo:
-    """Build Home Assistant `DeviceInfo` for the Warmtapwater (DHW) sub-device.
-
-    Args:
-        entry_id: Active `ConfigEntry.entry_id`.
-        via_device_id: Optional Hub Device Registry ID (`DeviceEntry.id`).
-
-    Returns:
-        Sub-device `DeviceInfo` linked to the Hub via `via_device_id`.
-    """
+    """Build Home Assistant `DeviceInfo` for the Warmtapwater (DHW) sub-device."""
     info_kwargs: dict[str, Any] = {
         "identifiers": {(DOMAIN, f"{entry_id}_dhw")},
         "name": "BetonBatterij Warmtapwater",
@@ -150,22 +88,7 @@ def build_dhw_device_info(
 def build_zone_device_info(
     entry_id: str, zone_key: str, *, via_device_id: str | None = None
 ) -> DeviceInfo:
-    """Build Home Assistant `DeviceInfo` for one of the 9 heating zones.
-
-    Normalizes `"kt"` to `"kantoor"` and uses HACS-neutral display labels from
-    `const.ZONE_DISPLAY_NAMES_NL`.
-
-    Args:
-        entry_id: Active `ConfigEntry.entry_id`.
-        zone_key: Canonical 9-zone key or Layer 1 alias (`"kt"`).
-        via_device_id: Optional Hub Device Registry ID (`DeviceEntry.id`).
-
-    Returns:
-        Zone sub-device `DeviceInfo` linked to the Hub via `via_device_id`.
-
-    Raises:
-        ValueError: If `zone_key` does not resolve to a canonical zone.
-    """
+    """Build Home Assistant `DeviceInfo` for one of the 9 heating zones."""
     canonical = canonical_zone_key(zone_key)
     label = ZONE_DISPLAY_NAMES_NL.get(canonical)
     if label is None:
@@ -182,39 +105,17 @@ def build_zone_device_info(
     return DeviceInfo(**info_kwargs)
 
 
-async def async_register_hub_device(hass: Any, entry: Any) -> str | None:
-    """Pre-register the Hub parent device before parallel platform setup.
-
-    Prevents `via_device_id` registration races when Home Assistant loads all
-    8 platforms concurrently via `async_forward_entry_setups`, and returns the
-    registered Hub `DeviceEntry.id` for sub-device `DeviceInfo` links. Safely
-    degrades to returning `None` when invoked with minimal offline test stubs.
-
-    Args:
-        hass: Home Assistant instance (or offline test stub).
-        entry: Active `ConfigEntry` (or `entry_id` string).
-
-    Returns:
-        The Hub's Device Registry ID string, or `None` if unavailable.
-    """
-    entry_id = str(getattr(entry, "entry_id", entry))
-    try:
-        registry = device_registry.async_get(hass)
-        if registry is None or not hasattr(registry, "async_get_or_create"):
-            return None
-        device_entry = registry.async_get_or_create(
-            config_entry_id=entry_id,
-            identifiers={(DOMAIN, entry_id)},
-            name=_HUB_NAME,
-            manufacturer=_HUB_MANUFACTURER,
-            model=_HUB_MODEL,
-            sw_version=VERSION,
-        )
-        return _extract_device_id(device_entry)
-    except Exception as err:
-        _LOGGER.debug(
-            "Skipping Hub device pre-registration for entry %s: %s",
-            entry_id,
-            err,
-        )
-        return None
+@callback
+def register_hub_device(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Pre-register the Hub parent device synchronously before platform setup."""
+    entry_id = entry.entry_id
+    registry = device_registry.async_get(hass)
+    device_entry = registry.async_get_or_create(
+        config_entry_id=entry_id,
+        identifiers={(DOMAIN, entry_id)},
+        name=_HUB_NAME,
+        manufacturer=_HUB_MANUFACTURER,
+        model=_HUB_MODEL,
+        sw_version=VERSION,
+    )
+    return str(device_entry.id) if device_entry.id else None

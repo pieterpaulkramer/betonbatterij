@@ -1,10 +1,8 @@
-"""Self-learning parameter calibration, Box-Huber-LM solver, and seasonal memory.
+"""Self-learning parameter calibration, Box-Huber-LM solver, and episode bank.
 
 Owns pure-Python parameter identification for `wk` and `kt`:
 - Box-projected Huber Levenberg-Marquardt MAP solver (`solve_b2_box_huber_lm`)
   with Fisher covariance, correlation matrix, and collinearity diagnostics,
-- 52-week Bayesian precision-weighted seasonal memory (`compute_aged_prior`,
-  `update_posterior_memory`) with Fisher information gating,
 - Stratified 365-day `SeasonalEpisodeBank` retaining top-K clean excitation
   episodes per regime with 24-hour Kalman spin-up,
 - Robust steady-state floor pipe conductance calibration
@@ -35,12 +33,13 @@ from custom_components.betonbatterij.domain import (
     hydraulics,
     kalman_tape,
     preprocessing,
+    primitives,
     priors,
     solar_weather,
+    time_utils,
 )
 
-# Seasonal memory & calibration constants
-MEMORY_WEEKLY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
+# Calibration constants
 FISHER_GATE_REL_THRESHOLD: float = 0.05  # Min Fisher info vs Day-1 precision
 EPISODE_SPINUP_STEPS: int = 288  # 24h Kalman spin-up per stored episode
 EPISODE_WINDOW_STEPS: int = 72  # 6h rollout window per stored episode
@@ -530,95 +529,7 @@ def solve_b2_box_huber_lm(
 
 
 # ============================================================================
-# 2. Precision-Weighted Posterior Memory & Fisher Information Gate
-# ============================================================================
-def compute_aged_prior(
-    old_memory: contracts.ParameterPosteriorMemory | None,
-    bounds: Mapping[str, contracts.ParameterBounds],
-    gamma: float = MEMORY_WEEKLY_GAMMA,
-) -> tuple[dict[str, float], dict[str, float]]:
-    """Ages previous seasonal posterior memory 1 week toward Day-1 priors.
-
-    Args:
-        old_memory: Previously persisted seasonal posterior memory, or `None`.
-        bounds: Parameter box bounds and Day-1 Gaussian priors per parameter.
-        gamma: Weekly precision retention factor (`2**(-1/52)` for 52w half-life).
-
-    Returns:
-        Tuple `(prior_mean, prior_precision)` keyed by parameter name.
-    """
-    prior_mean, prior_prec, _ = preprocessing.age_precision_memory(
-        old_memory, bounds, gamma
-    )
-    return prior_mean, prior_prec
-
-
-def update_posterior_memory(
-    old_memory: contracts.ParameterPosteriorMemory | None,
-    bounds: Mapping[str, contracts.ParameterBounds],
-    fitted_mean: Mapping[str, float],
-    fisher_diag: Mapping[str, float],
-) -> tuple[
-    dict[str, float],
-    dict[str, float],
-    contracts.ParameterPosteriorMemory,
-]:
-    """Updates seasonal memory with 52-week aging and Fisher information gate.
-
-    Unobserved seasonal parameters (`fisher_diag[j] < 0.05 * tau_day1`, e.g.,
-    `a_sol_m2` during dark winter weeks) retain their learned
-    `old_memory.mean[j]` instead of drifting back toward the Day-1 prior.
-
-    Args:
-        old_memory: Previous posterior memory or `None`.
-        bounds: Parameter bounds and Day-1 Gaussian priors.
-        fitted_mean: Newly estimated MAP parameter dictionary.
-        fisher_diag: Data-only Fisher information diagonal per parameter.
-
-    Returns:
-        Tuple `(new_mean, new_precision, updated_memory)`.
-    """
-    aged_mean, aged_prec = compute_aged_prior(old_memory, bounds, MEMORY_WEEKLY_GAMMA)
-    new_mean: dict[str, float] = {}
-    new_prec: dict[str, float] = {}
-
-    for name, b in bounds.items():
-        tau_0 = 1.0 / max(1e-12, b.prior_std * b.prior_std)
-        info_j = max(0.0, float(fisher_diag.get(name, 0.0)))
-
-        if info_j < FISHER_GATE_REL_THRESHOLD * tau_0:
-            # Information gate active: preserve learned seasonal posterior mean
-            if old_memory is not None and name in old_memory.mean:
-                new_mean[name] = min(
-                    b.upper, max(b.lower, float(old_memory.mean[name]))
-                )
-                new_prec[name] = aged_prec[name]
-            else:
-                new_mean[name] = b.prior_mean
-                new_prec[name] = tau_0
-        else:
-            val = float(fitted_mean.get(name, aged_mean[name]))
-            clamped = min(b.upper, max(b.lower, val))
-            new_mean[name] = clamped
-            tol_b = 1e-3 * (b.upper - b.lower)
-            if clamped <= b.lower + tol_b or clamped >= b.upper - tol_b:
-                # Active box constraint: interior Gaussian curvature at the wall
-                # is invalid; keep Day-1 prior precision so future runs can move.
-                new_prec[name] = tau_0
-            else:
-                # Envelope precision so repeated manual fits never explode
-                new_prec[name] = min(
-                    100.0 * tau_0, max(aged_prec[name], tau_0 + info_j)
-                )
-
-    mem = contracts.ParameterPosteriorMemory(
-        mean=dict(new_mean), precision=dict(new_prec)
-    )
-    return new_mean, new_prec, mem
-
-
-# ============================================================================
-# 3. Clean Regime Window Extraction & 365-Day `SeasonalEpisodeBank`
+# 2. Clean Regime Window Extraction & 365-Day `SeasonalEpisodeBank`
 # ============================================================================
 @dataclasses.dataclass(slots=True)
 class TrainingWindow:
@@ -756,7 +667,7 @@ def _compute_local_time_and_cook_masks(
         ts_m = ts_arr[m]
         hr_key = ts_m // 3600
         if hr_key != last_hr_key:
-            cached_hr_base, _ = preprocessing.local_hour_minute(hr_key * 3600)
+            cached_hr_base, _ = time_utils.local_hour_minute(hr_key * 3600)
             last_hr_key = hr_key
         hr_m = cached_hr_base
         mn_m = (ts_m % 3600) // 60
@@ -1110,13 +1021,6 @@ class SeasonalEpisodeBank:
             }
         return copy_bank
 
-    def clear(self) -> None:
-        """Empties all episode buckets and invalidates the serialized cache."""
-        for reg_map in self._buckets.values():
-            for ep_list in reg_map.values():
-                ep_list.clear()
-        self._cached_dict = None
-
     @staticmethod
     def _is_episode_clean_for_regime(ep: StoredEpisode) -> bool:
         """Filters out episodes contaminated by summer/cooling or LTS rows."""
@@ -1128,7 +1032,7 @@ class SeasonalEpisodeBank:
             for raw_fl in flags_seq[eval_start:]:
                 if raw_fl is not None and (int(raw_fl) & _SUMMER_OR_COOLING_FLAGS) != 0:
                     return False
-        if ep.regime not in ("heat", "ac", "airco_heat"):
+        if ep.regime not in ("heat", "ac"):
             ep.clean_verified = True
             return True
         is_lts, missing_prim = preprocessing.detect_lts_and_missing_prim_rows(
@@ -1149,10 +1053,9 @@ class SeasonalEpisodeBank:
         """Returns clean stored episodes for `zone` (and optional `regime`)."""
         z_map = self._buckets[zone]
         if regime is not None:
-            reg_key = "ac" if regime == "airco_heat" else regime
             return [
                 ep
-                for ep in z_map.get(reg_key, ())
+                for ep in z_map.get(regime, ())
                 if self._is_episode_clean_for_regime(ep)
             ]
         out: list[StoredEpisode] = []
@@ -1405,9 +1308,8 @@ class SeasonalEpisodeBank:
             if not isinstance(z_raw, Mapping):
                 continue
             for reg, ep_list in z_raw.items():
-                reg_bucket = "ac" if reg == "airco_heat" else reg
                 if (
-                    reg_bucket not in bank._buckets[z_id]
+                    reg not in bank._buckets[z_id]
                     or not isinstance(ep_list, Sequence)
                     or isinstance(ep_list, (str, bytes, bytearray))
                 ):
@@ -1420,13 +1322,11 @@ class SeasonalEpisodeBank:
                         continue
                     raw_qs = item.get("quality_score", 0.0)
                     qs_val = (
-                        float(raw_qs)
-                        if raw_qs is not None and math.isfinite(float(raw_qs))
-                        else 0.0
+                        float(raw_qs) if primitives.is_finite_float(raw_qs) else 0.0
                     )
                     cand_ep = StoredEpisode(
                         zone=z_id,
-                        regime=reg_bucket,
+                        regime=reg,
                         start_ts_utc=int(item["start_ts_utc"]),
                         end_ts_utc=int(item["end_ts_utc"]),
                         spinup_steps=int(item["spinup_steps"]),
@@ -1436,9 +1336,9 @@ class SeasonalEpisodeBank:
                     )
                     if cls._is_episode_clean_for_regime(cand_ep):
                         restored.append(cand_ep)
-                bank._buckets[z_id][reg_bucket] = (
-                    list(bank._buckets[z_id][reg_bucket]) + restored
-                )[: bank._max_per_regime]
+                bank._buckets[z_id][reg] = (list(bank._buckets[z_id][reg]) + restored)[
+                    : bank._max_per_regime
+                ]
         return bank
 
 
@@ -1496,10 +1396,9 @@ def _finite_col_val(
 ) -> float:
     """Reads a finite float from `columns[key][idx]`, falling back cleanly."""
     seq = columns.get(key)
-    if seq is None or idx >= len(seq) or seq[idx] is None:
+    if seq is None or idx >= len(seq):
         return default
-    fval = float(seq[idx])
-    return fval if math.isfinite(fval) else default
+    return float(seq[idx]) if primitives.is_finite_float(seq[idx]) else default
 
 
 def _extract_group_valves(
@@ -1798,7 +1697,7 @@ def calibrate_k_hx_robust(
         for g in const.ALL_HYDRAULIC_GROUPS
     }
     for g, v in current_k_hx.items():
-        out_khx[preprocessing.zone_to_hydraulic_group(g)] = float(v)
+        out_khx[primitives.zone_to_hydraulic_group(g)] = float(v)
 
     ts_seq = columns.get("ts_utc", ())
     n = len(ts_seq)
@@ -1895,10 +1794,7 @@ def _opt_col_temp(
     seq = columns.get(key)
     if seq is None or idx >= len(seq):
         return None
-    fval = float(seq[idx])
-    if not math.isfinite(fval) or fval < -100.0:
-        return None
-    return fval
+    return primitives.opt_float(seq[idx])
 
 
 def check_seasonal_calibration_gate(
@@ -1968,8 +1864,7 @@ def check_seasonal_calibration_gate(
         t_hm = _opt_col_temp(columns, "t_out_hm_c", k)
         if t_dak is None and t_wea is None and t_hm is None:
             t_dak = _opt_col_temp(columns, "t_out_c", k)
-        if t_hm is not None:
-            hm_ema = t_hm if hm_ema is None else (t_hm / 6.0) + (5.0 / 6.0) * hm_ema
+        hm_ema = primitives.update_hm_ema(hm_ema, t_hm)
         t_out_k = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
             t_dak_c=t_dak,
@@ -2003,8 +1898,6 @@ def _active_bounds_for_zone(
 ) -> dict[str, contracts.ParameterBounds]:
     """Returns active parameter box bounds and priors for `zone`."""
     raw = priors.PARAM_BOUNDS_WK if zone == "wk" else priors.PARAM_BOUNDS_KT
-    if priors.FIT_INTERFLOOR_CONDUCTANCE:
-        return dict(raw)
     skip = "h_up_w_k" if zone == "wk" else "h_down_w_k"
     return {k: v for k, v in raw.items() if k != skip}
 
@@ -2056,7 +1949,6 @@ def _blend_zone_parameters(
         eta_ac=b * old_p.eta_ac + a * new_p.eta_ac,
         k_hx_w_k=k_hx_blended,
         h_up_w_k=b * old_p.h_up_w_k + a * new_p.h_up_w_k,
-        c_wind=b * old_p.c_wind + a * new_p.c_wind,
     )
 
 
@@ -2196,19 +2088,17 @@ def _resolve_holdout_histories(
             pv_geometry=pv_geometry,
         )
 
-    zone_hyd_group = preprocessing.zone_to_hydraulic_group(zone)
+    zone_hyd_group = primitives.zone_to_hydraulic_group(zone)
     old_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
     if eff_old_khx is not None:
         for g_name, val in eff_old_khx.items():
-            old_khx_eval_map[preprocessing.zone_to_hydraulic_group(g_name)] = float(val)
+            old_khx_eval_map[primitives.zone_to_hydraulic_group(g_name)] = float(val)
     old_khx_eval_map[zone_hyd_group] = current_params.k_hx_w_k
 
     cand_khx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
     if k_hx_by_group is not None:
         for g_name, val in k_hx_by_group.items():
-            cand_khx_eval_map[preprocessing.zone_to_hydraulic_group(g_name)] = float(
-                val
-            )
+            cand_khx_eval_map[primitives.zone_to_hydraulic_group(g_name)] = float(val)
 
     if (
         precomputed_holdout_before_hist is not None
@@ -2392,7 +2282,6 @@ def _build_calibration_diagnostics(
     param_names: Sequence[str],
     fit_param_names: Sequence[str],
     active_bounds: Mapping[str, contracts.ParameterBounds],
-    prior_prec_init: Mapping[str, float],
     sol: SolverResult,
     params_applied: contracts.ZoneParameters,
 ) -> tuple[
@@ -2408,9 +2297,7 @@ def _build_calibration_diagnostics(
         if name in fit_idx_map:
             post_std_dict[name] = round(sol.posterior_std[fit_idx_map[name]], 6)
         else:
-            post_std_dict[name] = round(
-                1.0 / math.sqrt(max(1e-12, prior_prec_init[name])), 6
-            )
+            post_std_dict[name] = round(active_bounds[name].prior_std, 6)
 
     corr_dict: dict[str, dict[str, float]] = {}
     for name_i in param_names:
@@ -2450,13 +2337,34 @@ def _build_calibration_diagnostics(
     return post_std_dict, corr_dict, collin_warns, bound_warns
 
 
+def _partition_excited_params(
+    param_names: Sequence[str],
+    reg_counts: Mapping[str, int],
+    current_params: contracts.ZoneParameters,
+    active_bounds: Mapping[str, contracts.ParameterBounds],
+) -> tuple[list[str], dict[str, float]]:
+    """Splits parameters into excited ones to fit and unexcited ones to freeze."""
+    min_windows_by_param = {"eta_ac": ("ac", 4), "a_sol_m2": ("solar", 2)}
+    fit_names: list[str] = []
+    frozen: dict[str, float] = {}
+    for name in param_names:
+        gate = min_windows_by_param.get(name)
+        if gate is not None and reg_counts.get(gate[0], 0) < gate[1]:
+            bnd = active_bounds[name]
+            frozen[name] = min(
+                bnd.upper, max(bnd.lower, float(getattr(current_params, name)))
+            )
+        else:
+            fit_names.append(name)
+    return fit_names, frozen
+
+
 def calibrate_zone_a2(
     columns: Mapping[str, Sequence[float | int]],
     zone: contracts.ZoneId,
     current_params: contracts.ZoneParameters,
     mode: Literal["manual", "auto_weekly"],
     episode_bank: SeasonalEpisodeBank | None = None,
-    memory: contracts.ParameterPosteriorMemory | None = None,
     flow_rates_l_min: Mapping[str, float] | None = None,
     k_hx_by_group: Mapping[str, float] | None = None,
     lat_deg: float = priors.LATITUDE_DEG,
@@ -2473,7 +2381,7 @@ def calibrate_zone_a2(
     khx_already_damped: bool = False,
     inhibit_reason: str | None = None,
     pv_geometry: contracts.PvGeometry | None = None,
-) -> tuple[contracts.CalibrationZoneOutcome, contracts.ParameterPosteriorMemory]:
+) -> contracts.CalibrationZoneOutcome:
     """Runs Joint Multi-Horizon Trajectory MAP + Out-of-Sample Holdout Gate.
 
     Args:
@@ -2483,7 +2391,6 @@ def calibrate_zone_a2(
         mode: `"manual"` (direct MAP on acceptance) or `"auto_weekly"`
             (`0.80 * old + 0.20 * map` damped update with seasonal gate).
         episode_bank: Optional 365-day `SeasonalEpisodeBank`.
-        memory: Optional seasonal `ParameterPosteriorMemory`.
         flow_rates_l_min: Optional manifold rotameter flow rates [L/min].
         k_hx_by_group: Optional candidate `K_hx` [W/K] per hydraulic group.
         lat_deg: Observer latitude in degrees North.
@@ -2503,7 +2410,7 @@ def calibrate_zone_a2(
             `0.20` upstream (prevents double-damping in `auto_weekly` mode).
 
     Returns:
-        Tuple `(outcome, updated_memory)`.
+        Immutable `CalibrationZoneOutcome`.
     """
     ts_all = columns.get("ts_utc", ())
     n_total = len(ts_all)
@@ -2515,14 +2422,6 @@ def calibrate_zone_a2(
     )
     active_bounds = _active_bounds_for_zone(zone)
     param_names = list(active_bounds.keys())
-    prior_mean_init, prior_prec_init = compute_aged_prior(memory, active_bounds)
-    fallback_mem = (
-        memory
-        if memory is not None
-        else contracts.ParameterPosteriorMemory(
-            mean=dict(prior_mean_init), precision=dict(prior_prec_init)
-        )
-    )
 
     def _eval_fallback(
         eval_steps_arg: int = evaluation.EVAL_14D_STEPS,
@@ -2546,18 +2445,15 @@ def calibrate_zone_a2(
         )
 
     if n_total < 4 * const.STEPS_PER_DAY:
-        return (
-            _make_rejected_outcome(
-                zone,
-                "Insufficient telemetry history (< 4 days) for train/holdout split",
-                mode,
-                ts_now,
-                current_params,
-                active_bounds,
-                param_names,
-                _eval_fallback(),
-            ),
-            fallback_mem,
+        return _make_rejected_outcome(
+            zone,
+            "Insufficient telemetry history (< 4 days) for train/holdout split",
+            mode,
+            ts_now,
+            current_params,
+            active_bounds,
+            param_names,
+            _eval_fallback(),
         )
 
     # Autonomous seasonal gate for scheduled Sunday 03:15 updates
@@ -2569,18 +2465,15 @@ def calibrate_zone_a2(
             inhibit_reason=inhibit_reason,
         )
         if not gate_ok:
-            return (
-                _make_rejected_outcome(
-                    zone,
-                    f"Seasonal gate blocked: {gate_reason}",
-                    mode,
-                    ts_now,
-                    current_params,
-                    active_bounds,
-                    param_names,
-                    _eval_fallback(),
-                ),
-                fallback_mem,
+            return _make_rejected_outcome(
+                zone,
+                f"Seasonal gate blocked: {gate_reason}",
+                mode,
+                ts_now,
+                current_params,
+                active_bounds,
+                param_names,
+                _eval_fallback(),
             )
 
     # Shared raw-aware chronological Train / Holdout split
@@ -2653,18 +2546,15 @@ def calibrate_zone_a2(
             ),
             pre_prior=precomputed_holdout_prior_hist,
         )
-        return (
-            _make_rejected_outcome(
-                zone,
-                "No clean excitation windows found in training history",
-                mode,
-                ts_now,
-                current_params,
-                active_bounds,
-                param_names,
-                rep,
-            ),
-            fallback_mem,
+        return _make_rejected_outcome(
+            zone,
+            "No clean excitation windows found in training history",
+            mode,
+            ts_now,
+            current_params,
+            active_bounds,
+            param_names,
+            rep,
         )
 
     # Balance regime weights so abundant regimes do not drown sparse regimes
@@ -2674,16 +2564,10 @@ def calibrate_zone_a2(
     for ep, _ in ext_episodes:
         reg_counts[ep.regime] = reg_counts.get(ep.regime, 0) + 1
 
-    # F4.1: Freeze weakly excited seasonal/actuator parameters at aged prior
-    frozen_params: dict[str, float] = {}
-    fit_param_names: list[str] = []
-    for name in param_names:
-        if (name == "eta_ac" and reg_counts.get("ac", 0) < 4) or (
-            name == "a_sol_m2" and reg_counts.get("solar", 0) < 2
-        ):
-            frozen_params[name] = prior_mean_init[name]
-        else:
-            fit_param_names.append(name)
+    # Freeze weakly excited seasonal/actuator parameters at their current value.
+    fit_param_names, frozen_params = _partition_excited_params(
+        param_names, reg_counts, current_params, active_bounds
+    )
 
     reg_scale: dict[str, float] = {
         reg: (1.0 / math.sqrt(max(1.0, cnt / 6.0))) if cnt > 0 else 1.0
@@ -2752,8 +2636,8 @@ def calibrate_zone_a2(
 
     # Regularize actively excited parameters against Day-1 priors in both modes
     # so the overlapping 90-day RingBuffer + SeasonalEpisodeBank are never
-    # double-counted; unexcited seasonal parameters remain frozen at
-    # `prior_mean_init` upstream, and `auto_weekly` damps via 80/20 blending.
+    # double-counted; unexcited seasonal parameters stay frozen at current
+    # values, and `auto_weekly` damps via 80/20 blending.
     sol = solve_b2_box_huber_lm(
         residual_fn=_residual_fn,
         theta0=[float(getattr(current_params, k)) for k in fit_param_names],
@@ -2775,9 +2659,15 @@ def calibrate_zone_a2(
         raw_fitted[name] = sol.theta[i]
         fisher_map[name] = sol.fisher_diag[i]
 
-    gated_mean, _, cand_memory = update_posterior_memory(
-        memory, active_bounds, raw_fitted, fisher_map
-    )
+    gated_mean: dict[str, float] = {}
+    for name, bnd in active_bounds.items():
+        tau_0 = 1.0 / max(1e-12, bnd.prior_std * bnd.prior_std)
+        info_j = max(0.0, float(fisher_map.get(name, 0.0)))
+        if info_j < FISHER_GATE_REL_THRESHOLD * tau_0:
+            raw_val = float(getattr(current_params, name))
+        else:
+            raw_val = float(raw_fitted[name])
+        gated_mean[name] = min(bnd.upper, max(bnd.lower, raw_val))
     params_map_raw = _apply_theta_to_params(
         current_params,
         param_names,
@@ -2867,7 +2757,6 @@ def calibrate_zone_a2(
     j_after = holdout_after.overall_6h.j_eval_c
     if accepted:
         params_applied = params_candidate
-        final_mem = cand_memory
         if j_before is not None and j_after is not None:
             reason = (
                 f"Accepted ({mode}): holdout J_eval {j_before:.3f} -> {j_after:.3f} °C"
@@ -2876,7 +2765,6 @@ def calibrate_zone_a2(
             reason = f"Accepted ({mode}): MAP converged in {sol.n_iter} steps"
     else:
         params_applied = current_params
-        final_mem = fallback_mem
         reason = "; ".join(reject_reasons)
 
     post_std_dict, corr_dict, collin_warns, bound_warns = (
@@ -2884,13 +2772,12 @@ def calibrate_zone_a2(
             param_names,
             fit_param_names,
             active_bounds,
-            prior_prec_init,
             sol,
             params_applied,
         )
     )
 
-    outcome = contracts.CalibrationZoneOutcome(
+    return contracts.CalibrationZoneOutcome(
         zone=zone,
         accepted=accepted,
         reason=reason,
@@ -2906,40 +2793,4 @@ def calibrate_zone_a2(
         holdout_before=holdout_before,
         holdout_after=holdout_after,
         bound_warnings=bound_warns,
-    )
-    return outcome, final_mem
-
-
-def posterior_memory_to_dict(
-    mem: contracts.ParameterPosteriorMemory | None,
-) -> dict[str, Any] | None:
-    """Serializes `ParameterPosteriorMemory` to a JSON-compatible dict."""
-    if mem is None:
-        return None
-    return {"mean": dict(mem.mean), "precision": dict(mem.precision)}
-
-
-def posterior_memory_from_dict(
-    data: Mapping[str, Any] | None,
-) -> contracts.ParameterPosteriorMemory | None:
-    """Deserializes `ParameterPosteriorMemory` from a persisted dict."""
-    if not isinstance(data, Mapping):
-        return None
-    raw_mean = data.get("mean")
-    raw_prec = data.get("precision")
-    if not isinstance(raw_mean, Mapping) or not isinstance(raw_prec, Mapping):
-        return None
-    mean: dict[str, float] = {}
-    precision: dict[str, float] = {}
-    for k, mean_val in raw_mean.items():
-        key = str(k)
-        prec_val = raw_prec.get(key)
-        if preprocessing.is_finite_number(mean_val) and preprocessing.is_finite_number(
-            prec_val
-        ):
-            mean[key] = float(mean_val)
-            precision[key] = float(prec_val)
-    return contracts.ParameterPosteriorMemory(
-        mean=mean,
-        precision=precision,
     )

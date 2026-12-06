@@ -176,7 +176,6 @@ class TestZohDiscretizationAndPhysics:
         ad, bd, qd = zoh_kalman.discretize_zoh_3x3(
             priors,
             dt_s=dt_s,
-            v_wind_ms=2.5,
             sigma_d_w=110.0,
             u_pump=1.0,
             q_fh_w=1850.0,
@@ -582,42 +581,22 @@ class TestResolutionTobitAndKalmanGuards:
             )
         assert abs(est_replay.state.t_floor_c - t_sim.t_floor_c) < 0.02
 
-        est_gap = zoh_kalman.ZoneKalmanEstimator.from_dict(est_replay.to_dict())
-        t_after_2h = zoh_kalman.propagate_open_loop_step(
-            t_sim, new_params, exog, q_fh_w=2000.0, dt_s=7200.0
-        )
-        bridged = est_gap.bridge_restart_gap(
-            ts_utc=history[-1][0] + 7200,
-            dt_gap_s=7200.0,
-            exog_saved=exog,
-            exog_now=exog,
-            q_fh_saved_w=2000.0,
-            q_fh_now_w=2000.0,
-            q_ac_saved_w=0.0,
-            q_ac_now_w=0.0,
-            u_pump_avg=1.0,
-            t_air_meas_c=t_after_2h.t_air_c,
-        )
-        assert abs(bridged.t_floor_c - t_after_2h.t_floor_c) < 0.05
-
     def test_qd_basis_cached_linearity_equivalence_and_zero_qfh_misses(
         self,
     ) -> None:
         """`discretize_qd_basis_cached` matches Van Loan (<1e-12) & caches."""
         params = dataclasses.replace(
             domain_priors.DAY1_PRIORS_WK,
-            c_wind=0.08,
             h_loss_w_k=53.5,
             r_fh_k_kw=2.12,
         )
-        for dt_s, v_wind, sigma_d, u_pump, q_fh, q_vent in [
-            (300.0, 2.0, 110.0, 1.0, 2350.0, 0.0),
-            (300.0, 7.5, 280.0, 0.7, 940.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S),
-            (10800.0, 1.5, 20.0, 0.0, 0.0, 0.0),
-            (900.0, 5.2, 75.0, 1.0, 1825.0, 0.0),
+        for dt_s, sigma_d, u_pump, q_fh, q_vent in [
+            (300.0, 110.0, 1.0, 2350.0, 0.0),
+            (300.0, 280.0, 0.7, 940.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S),
+            (10800.0, 20.0, 0.0, 0.0, 0.0),
+            (900.0, 75.0, 1.0, 1825.0, 0.0),
         ]:
-            v_exc = max(0.0, v_wind - 3.0) if params.c_wind != 0.0 else 0.0
-            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(params, dt_s, v_exc)
+            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(params, dt_s)
             for gm in (g0, g1, g2):
                 for i in range(3):
                     for j in range(3):
@@ -638,7 +617,6 @@ class TestResolutionTobitAndKalmanGuards:
             _, _, qd_fn = zoh_kalman.discretize_zoh_3x3(
                 params,
                 dt_s=dt_s,
-                v_wind_ms=v_wind,
                 sigma_d_w=sigma_d,
                 u_pump=u_pump,
                 q_fh_w=q_fh,
@@ -649,7 +627,7 @@ class TestResolutionTobitAndKalmanGuards:
                     qd_lin = qc00 * g0[i][j] + qc11 * g1[i][j] + qc22 * g2[i][j]
                     assert abs(qd_lin - qd_fn[i][j]) < 1e-12
 
-            if v_wind <= 3.0 and q_vent == 0.0:
+            if q_vent == 0.0:
                 _, _, qd_dec = _decimal_reference_zoh(
                     params, dt_s, sigma_d, u_pump, q_fh
                 )
@@ -662,7 +640,6 @@ class TestResolutionTobitAndKalmanGuards:
             zoh_kalman.discretize_zoh_3x3(
                 params,
                 dt_s=300.0,
-                v_wind_ms=2.2,
                 sigma_d_w=110.0,
                 u_pump=1.0,
                 q_fh_w=200.0 + 41.3 * step_idx,

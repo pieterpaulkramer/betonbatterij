@@ -18,11 +18,12 @@ from homeassistant.core import HomeAssistant
 
 from ..domain import layer2_contracts as l2
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
+from .ha_state_reader import get_state
+from .row_utils import OFFLINE_HA_STATES
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
 _ACTUATOR_APPLY_BUDGET_S: float = 20.0
-_OFFLINE_STATES: frozenset[str] = frozenset({"unavailable", "unknown"})
 _OP_MODE_MATCH: Mapping[l2.DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
     "heat_dhw": (
@@ -58,12 +59,6 @@ class ActuatorAdapter:
         self.entities = entities
         self._apply_deadline_mono: float | None = None
 
-    def _state_obj(self, entity_id: str) -> Any:
-        states = getattr(self.hass, "states", None)
-        if states is None:
-            return None
-        return states.get(entity_id)
-
     def _online_valves(
         self,
         zone_key: l2.ZoneKey,
@@ -75,11 +70,12 @@ class ActuatorAdapter:
         for entity_id in self.entities.zone_valves.get(zone_key, ()):
             if not entity_id:
                 continue
-            ha_state = self._state_obj(entity_id)
-            if ha_state is not None:
-                normalized_state = str(getattr(ha_state, "state", "")).strip().lower()
-                if normalized_state in _OFFLINE_STATES:
-                    continue
+            ha_state = get_state(self.hass, entity_id)
+            if (
+                ha_state is not None
+                and str(ha_state.state).strip().lower() in OFFLINE_HA_STATES
+            ):
+                continue
             online_entity_ids.append(entity_id)
         return tuple(online_entity_ids)
 
@@ -90,7 +86,8 @@ class ActuatorAdapter:
         targets: Sequence[str],
         default: str,
     ) -> str:
-        attrs = getattr(self._state_obj(entity_id), "attributes", None)
+        ha_state = get_state(self.hass, entity_id)
+        attrs = ha_state.attributes if ha_state is not None else None
         available_options = attrs.get(attr_name) if isinstance(attrs, Mapping) else None
         if isinstance(available_options, (list, tuple)):
             for target in targets:

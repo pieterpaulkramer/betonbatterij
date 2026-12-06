@@ -1,6 +1,6 @@
 """Diagnostics support for BetonBatterij (Integration Quality Scale Gold).
 
-Exports a single-pass JSON-sanitized (`time_utils.to_jsonable`), redacted
+Exports a single-pass JSON-sanitized (`primitives.to_jsonable`), redacted
 snapshot of coordinator configuration, clock-guard health, columnar ringbuffer
 status, active thermal zone states, COP parameters, 14-day hindcast metrics,
 and PII-free Layer 2a diagnostics read directly from typed `CoordinatorSnapshot`.
@@ -14,7 +14,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import BetonBatterijConfigEntry
-from .domain.time_utils import to_jsonable
+from .domain.primitives import to_jsonable
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 # Include `schedule_entity_id` so personal schedule entity names are redacted.
@@ -82,9 +82,9 @@ def _build_layer2a_section(
         "effective_mode": snapshot.mode.effective_mode,
         "forecast_quality": snapshot.forecast_quality,
         "cooling_active": snapshot.mode.cooling_active,
-        "active_control": bool(snapshot.active_control),
-        "dhw_active": bool(snapshot.dhw_active),
-        "legionella_active": bool(snapshot.legionella_active),
+        "active_control": snapshot.active_control,
+        "dhw_active": snapshot.dhw_active,
+        "legionella_active": snapshot.legionella_active,
         "fsm_state": fsm_state,
         "eeprom_writes_24h": eeprom_writes_24h,
         "active_problem_codes": list(snapshot.active_problem_codes),
@@ -101,10 +101,10 @@ def _build_layer2a_section(
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: BetonBatterijConfigEntry
+    hass: HomeAssistant,  # noqa: ARG001
+    entry: BetonBatterijConfigEntry,
 ) -> dict[str, Any]:
     """Return redacted, single-pass JSON-sanitized diagnostics."""
-    del hass
     coordinator = entry.runtime_data
     engine = coordinator.engine
     ringbuffer = coordinator.ringbuffer
@@ -113,8 +113,7 @@ async def async_get_config_entry_diagnostics(
     else:
         snapshot = None
 
-    runtime_state = getattr(coordinator, "runtime_state", None)
-    active_control_fallback = bool(getattr(runtime_state, "active_control", False))
+    active_control_fallback = coordinator.runtime_state.active_control
 
     if snapshot is not None:
         wk_zone_snapshot = snapshot.wk
@@ -124,7 +123,7 @@ async def async_get_config_entry_diagnostics(
         kt_zone_snapshot = engine.get_zone_snapshot("kt")
 
     payload: dict[str, Any] = {
-        "local_config_loaded": bool(coordinator.local_config_loaded),
+        "local_config_loaded": coordinator.local_config_loaded,
         "entry_options": dict(entry.options),
         "flow_rates_l_min": dict(coordinator.flow_rates_l_min),
         "auto_calibrate_enabled": coordinator.auto_calibrate_enabled,
@@ -161,4 +160,5 @@ async def async_get_config_entry_diagnostics(
             snapshot, active_control_fallback=active_control_fallback
         ),
     }
-    return async_redact_data(to_jsonable(payload), TO_REDACT)
+    redacted: dict[str, Any] = async_redact_data(to_jsonable(payload), TO_REDACT)
+    return redacted

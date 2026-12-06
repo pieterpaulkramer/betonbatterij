@@ -1184,23 +1184,25 @@ def test_compiled_plan_context_zoh_exactness_pc_speed_under_40ms_and_ast_purity(
     assert elapsed_ms < 40.0, f"144-slot plan took {elapsed_ms:.1f} ms (>= 40 ms)"
     assert plan_timed.compute_time_ms < 40.0
 
-    # Winner PlanSlots match Layer-1 `simulate_horizon` to < 1e-11 °C!
-    ref = snap.simulate_horizon(
-        zone="wk",
-        exog_forecast=req.exog_wk,
-        actuators=[
-            contracts.ActuatorStepInput(q_fh_w=s.q_fh_wk_w) for s in plan_timed.slots
-        ],
-        dt_s=900.0,
-    )
-    max_diff = max(
-        max(
+    # Winner PlanSlots match Layer-1 `_simulate_step` to < 1e-11 °C!
+    st_ref = ctx.init_state
+    max_diff = 0.0
+    for k, ps in enumerate(plan_timed.slots):
+        rw = snap._simulate_step(
+            "wk",
+            st_ref,
+            req.exog_wk[k],
+            actuator=contracts.ActuatorStepInput(q_fh_w=ps.q_fh_wk_w),
+            dt_s=900.0,
+            step_index=k + 1,
+        )
+        st_ref = rw.state
+        max_diff = max(
+            max_diff,
             abs(ps.predicted_t_air_c - rw.state.t_air_c),
             abs(ps.predicted_t_floor_c - rw.state.t_floor_c),
             abs(ps.predicted_t_surface_c - rw.t_surface_est_c),
         )
-        for ps, rw in zip(plan_timed.slots, ref, strict=True)
-    )
     assert max_diff < 1e-11
 
 

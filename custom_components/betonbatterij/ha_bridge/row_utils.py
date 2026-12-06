@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, is_dataclass
-from typing import Any
+from dataclasses import is_dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..const import (
     ALL_HYDRAULIC_GROUPS,
@@ -23,42 +23,26 @@ from ..const import (
     RINGBUFFER_FLOAT_COLS,
     RINGBUFFER_INT_COLS,
 )
+from ..domain.primitives import to_jsonable
 
-ENGINE_OUTPUT_KEYS: tuple[str, ...] = (
-    "t_floor_wk_c",
-    "d_est_wk_w",
-    "q_fh_wk_w",
-    "t_hind6h_wk_c",
-    "t_floor_kt_c",
-    "d_est_kt_w",
-    "q_fh_kt_w",
-    "t_hind6h_kt_c",
-)
+if TYPE_CHECKING:
+    from ..domain.contracts import ThermalTwinProtocol
+
+OFFLINE_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
 
 
-def sanitize_json_value(value: Any) -> Any:
-    """Recursively convert dataclasses and non-finite floats into JSON types.
-
-    Replaces `NaN` and `±Inf` floats with `None` so Home Assistant's `orjson`
-    state/diagnostics serializers never fail.
-
-    Args:
-        value: Arbitrary scalar, dataclass, mapping, list, or tuple.
-
-    Returns:
-        An `orjson`-serializable copy of `value`.
-    """
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if is_dataclass(value) and not isinstance(value, type):
-        return sanitize_json_value(asdict(value))
-    if isinstance(value, Mapping):
-        return {str(k): sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [sanitize_json_value(item) for item in value]
-    return value
+def parse_threeway_valve(raw_state: str | None) -> Literal["Room", "Tank", "unknown"]:
+    """Parse HeishaMon 3-way valve state into `'Room'`, `'Tank'`, or `'unknown'`."""
+    if raw_state is None:
+        return "unknown"
+    norm = raw_state.strip().lower()
+    if norm in OFFLINE_HA_STATES:
+        return "unknown"
+    if "tank" in norm or "dhw" in norm:
+        return "Tank"
+    if "room" in norm or "heat" in norm or norm == "0":
+        return "Room"
+    return "unknown"
 
 
 def to_plain_dict(obj: Any) -> dict[str, Any]:
@@ -72,10 +56,10 @@ def to_plain_dict(obj: Any) -> dict[str, Any]:
     """
     if obj is None:
         return {}
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return sanitize_json_value(asdict(obj))
-    if isinstance(obj, Mapping):
-        return sanitize_json_value(dict(obj))
+    if (is_dataclass(obj) and not isinstance(obj, type)) or isinstance(obj, Mapping):
+        sanitized = to_jsonable(obj)
+        if isinstance(sanitized, dict):
+            return sanitized
     return {}
 
 
@@ -94,8 +78,8 @@ def make_empty_raw_row(ts_utc: int, flags: int = 0) -> dict[str, float | int]:
         Dictionary containing every key in `const.RINGBUFFER_ALL_COLS`.
     """
     row: dict[str, float | int] = {col: 0 for col in RINGBUFFER_INT_COLS}
-    row["ts_utc"] = int(ts_utc)
-    row["flags"] = int(flags)
+    row["ts_utc"] = ts_utc
+    row["flags"] = flags
     for col in RINGBUFFER_FLOAT_COLS:
         row[col] = math.nan
     return row
@@ -105,7 +89,7 @@ def apply_engine_outputs_to_row(
     raw_row: dict[str, float | int],
     outputs: Mapping[str, Any],
     *,
-    engine: Any = None,
+    engine: ThermalTwinProtocol | None = None,
     open_window_wk: bool = False,
     open_window_kt: bool = False,
 ) -> None:
@@ -115,7 +99,7 @@ def apply_engine_outputs_to_row(
         raw_row: Mutable 60-column RingBuffer row dictionary to update in place.
         outputs: Output mapping returned by `DigitalTwinEngine.process_5m_window`.
         engine: Optional engine instance queried for live `open_window_active`
-            snapshot flags when `get_zone_snapshot` is available.
+            snapshot flags.
         open_window_wk: Explicit living-room open-window flag override.
         open_window_kt: Explicit attic-office open-window flag override.
     """
@@ -127,9 +111,9 @@ def apply_engine_outputs_to_row(
 
     win_wk = bool(open_window_wk or outputs.get("open_window_wk", False))
     win_kt = bool(open_window_kt or outputs.get("open_window_kt", False))
-    if engine is not None and hasattr(engine, "get_zone_snapshot"):
-        win_wk = win_wk or bool(engine.get_zone_snapshot("wk").open_window_active)
-        win_kt = win_kt or bool(engine.get_zone_snapshot("kt").open_window_active)
+    if engine is not None:
+        win_wk = win_wk or engine.get_zone_snapshot("wk").open_window_active
+        win_kt = win_kt or engine.get_zone_snapshot("kt").open_window_active
 
     flags = int(raw_row.get("flags", 0))
     if win_wk:
@@ -139,18 +123,20 @@ def apply_engine_outputs_to_row(
     raw_row["flags"] = flags
 
 
-def extract_flow_rates_from_entry(entry: Any) -> dict[str, float]:
-    """Read and clamp the 10 manifold rotameter flow rates from `entry.options`.
+def extract_flow_rates_from_options(
+    options: Mapping[str, Any] | None,
+) -> dict[str, float]:
+    """Read and clamp the 10 manifold rotameter flow rates from an options mapping.
 
     Args:
-        entry: Home Assistant `ConfigEntry` (or test double with `.options`).
+        options: Home Assistant `ConfigEntry.options` mapping (or `None`).
 
     Returns:
         Dictionary mapping every group in `ALL_HYDRAULIC_GROUPS` to a finite
         flow rate clamped to `[FLOW_RATE_MIN_L_MIN, FLOW_RATE_MAX_L_MIN]`.
     """
     flows: dict[str, float] = {}
-    opts = getattr(entry, "options", None) or {}
+    opts = options or {}
     for group in ALL_HYDRAULIC_GROUPS:
         opt_key = FLOW_OPTION_KEYS[group]
         raw = opts.get(opt_key, DEFAULT_FLOW_RATES_L_MIN[group])
@@ -162,5 +148,5 @@ def extract_flow_rates_from_entry(entry: Any) -> dict[str, float]:
                 raise ValueError("Non-finite flow rate")
             flows[group] = max(FLOW_RATE_MIN_L_MIN, min(FLOW_RATE_MAX_L_MIN, val))
         except (TypeError, ValueError):
-            flows[group] = float(DEFAULT_FLOW_RATES_L_MIN[group])
+            flows[group] = DEFAULT_FLOW_RATES_L_MIN[group]
     return flows

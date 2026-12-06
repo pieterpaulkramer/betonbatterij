@@ -77,8 +77,8 @@ class ColumnarRingBuffer:
         """Initialize the columnar C-array ring buffer."""
         if chunk_rows <= 0 or num_chunks <= 0:
             raise ValueError("chunk_rows and num_chunks must be positive")
-        self.chunk_rows: int = int(chunk_rows)
-        self.num_chunks: int = int(num_chunks)
+        self.chunk_rows: int = chunk_rows
+        self.num_chunks: int = num_chunks
         self.capacity: int = self.chunk_rows * self.num_chunks
 
         self._int_cols: dict[str, array] = {
@@ -106,12 +106,16 @@ class ColumnarRingBuffer:
         snap.chunk_rows = self.chunk_rows
         snap.num_chunks = self.num_chunks
         snap.capacity = self.capacity
-        snap._int_cols = {k: array("I", v) for k, v in self._int_cols.items()}
-        snap._float_cols = {k: array("f", v) for k, v in self._float_cols.items()}
-        snap._write_idx = self._write_idx
-        snap._last_written_idx = self._last_written_idx
-        snap._row_count = self._row_count
-        snap._is_monotonic = self._is_monotonic
+        snap._int_cols = {  # noqa: SLF001
+            k: array("I", v) for k, v in self._int_cols.items()
+        }
+        snap._float_cols = {  # noqa: SLF001
+            k: array("f", v) for k, v in self._float_cols.items()
+        }
+        snap._write_idx = self._write_idx  # noqa: SLF001
+        snap._last_written_idx = self._last_written_idx  # noqa: SLF001
+        snap._row_count = self._row_count  # noqa: SLF001
+        snap._is_monotonic = self._is_monotonic  # noqa: SLF001
         snap.dirty_slots = set()
         snap.corrupt_chunks_recovered = self.corrupt_chunks_recovered
         return snap
@@ -180,24 +184,6 @@ class ColumnarRingBuffer:
         slot = idx // self.chunk_rows
         self.dirty_slots.add(slot)
         return slot
-
-    def update_last_row_outputs(
-        self, outputs: Mapping[str, float | int | None]
-    ) -> None:
-        """Update computed estimator/hindcast columns on the latest row."""
-        if self._last_written_idx is None:
-            return
-        idx = self._last_written_idx
-        modified = False
-        for col, val in outputs.items():
-            if col in self._float_cols:
-                self._float_cols[col][idx] = _coerce_float32(val)
-                modified = True
-            elif col in self._int_cols and col != "ts_utc":
-                self._int_cols[col][idx] = _coerce_uint32(val)
-                modified = True
-        if modified:
-            self.dirty_slots.add(idx // self.chunk_rows)
 
     def get_columns(
         self, max_rows: int = RINGBUFFER_ROWS
@@ -408,7 +394,7 @@ class ColumnarRingBuffer:
             self.corrupt_chunks_recovered += 1
             self.dirty_slots.add(slot)
             if recompute_cursors:
-                self._recompute_cursors()
+                self.recompute_cursors()
             return False
 
         for col, arr in decoded_ints.items():
@@ -417,7 +403,7 @@ class ColumnarRingBuffer:
             self._float_cols[col][start:end] = arr
 
         if recompute_cursors:
-            self._recompute_cursors()
+            self.recompute_cursors()
         return True
 
     def _zero_slot(self, slot: int) -> None:
@@ -430,7 +416,8 @@ class ColumnarRingBuffer:
         for arr in self._float_cols.values():
             arr[start:end] = zero_f
 
-    def _recompute_cursors(self) -> None:
+    def recompute_cursors(self) -> None:
+        """Recompute write cursor, row count, and monotonicity after bulk decode."""
         ts_arr = self._int_cols["ts_utc"]
         count = 0
         max_ts = 0
@@ -525,7 +512,7 @@ class HARingBufferStore:
                         slot, payload, recompute_cursors=False
                     ):
                         self.ringbuffer.dirty_slots.discard(slot)
-                self.ringbuffer._recompute_cursors()
+                self.ringbuffer.recompute_cursors()
 
             await self._hass.async_add_executor_job(_decode_all)
         return self.ringbuffer.row_count

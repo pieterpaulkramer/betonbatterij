@@ -12,6 +12,7 @@ from custom_components.betonbatterij.domain import (
     engine,
     layer2_codec,
     layer2_contracts,
+    primitives,
     priors,
     time_utils,
     zones,
@@ -19,7 +20,7 @@ from custom_components.betonbatterij.domain import (
 
 DigitalTwinEngine = engine.DigitalTwinEngine
 ThermalTwinProtocol = contracts.ThermalTwinProtocol
-TwinPlanningSnapshot = contracts.TwinPlanningSnapshot
+TwinPlanningSnapshot = engine.TwinPlanningSnapshot
 
 __all__ = [
     "DigitalTwinEngine",
@@ -29,6 +30,7 @@ __all__ = [
     "engine",
     "layer2_codec",
     "layer2_contracts",
+    "primitives",
     "priors",
     "time_utils",
     "zones",

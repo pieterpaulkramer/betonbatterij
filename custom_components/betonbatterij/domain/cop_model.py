@@ -21,21 +21,22 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Mapping, Sequence
-from typing import Any, TypeGuard
+from typing import Any
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
     contracts,
     preprocessing,
+    primitives,
     priors,
     solar_weather,
+    time_utils,
 )
 
 MIN_CV_RUN_STEPS: int = 12  # >= 60 min steady CV run (incl. 15 min startup).
 DHW_COMP_MAX_TEMP_C: float = 51.0
 DHW_FIT_MAX_TEMP_C: float = 50.5
 BACKUP_HEATER_POWER_W: float = 3000.0
-MEMORY_DECAY_GAMMA: float = preprocessing.MEMORY_WEEKLY_GAMMA
 COP_FISHER_GATE_REL_THRESHOLD: float = 0.05
 TCAP_MIN_TH_REF_W: float = 3550.0  # 19-20 Hz ref output @ (7 °C, 27 °C).
 TCAP_MIN_TH_MIN_W: float = 3100.0
@@ -44,11 +45,6 @@ _COP_SKIP_FLAGS: int = const.FLAG_GAP_BRIDGED | const.FLAG_SUMMER
 
 type _CvRunSample = tuple[int, float, float, float, float]
 type _DhwRunSample = tuple[int, float, float, float, float, float]
-
-
-def _is_finite(val: float | int | None) -> TypeGuard[float | int]:
-    """Checks whether `val` is a finite non-boolean `float` or `int`."""
-    return preprocessing.is_finite_number(val)
 
 
 def frost_penalty_factor(t_out_c: float, rh_out_pct: float = 80.0) -> float:
@@ -67,13 +63,13 @@ def frost_penalty_factor(t_out_c: float, rh_out_pct: float = 80.0) -> float:
     Returns:
         Dimensionless frost penalty intensity in `[0.0, 1.0]`.
     """
-    if not _is_finite(t_out_c):
+    if not primitives.is_finite_float(t_out_c):
         return 0.0
     t_out = float(t_out_c)
     if t_out < -10.0 or t_out > 4.5:
         return 0.0
 
-    rh = 80.0 if not _is_finite(rh_out_pct) else float(rh_out_pct)
+    rh = 80.0 if not primitives.is_finite_float(rh_out_pct) else float(rh_out_pct)
     rh_factor = max(0.0, min(1.0, (rh - 70.0) / 22.0))
     if rh_factor <= 0.0:
         return 0.0
@@ -100,7 +96,9 @@ def predict_cop_cv(
     Returns:
         Expected net space-heating COP (`>= 1.0`).
     """
-    if not _is_finite(t_out_c) or not _is_finite(t_sup_c):
+    if not primitives.is_finite_float(t_out_c) or not primitives.is_finite_float(
+        t_sup_c
+    ):
         return 1.0
     t_out = float(t_out_c)
     t_sup = float(t_sup_c)
@@ -140,7 +138,7 @@ def predict_cop_cv_grid(
     """
     if not t_sup_values:
         return ()
-    if not _is_finite(t_out_c):
+    if not primitives.is_finite_float(t_out_c):
         return tuple(1.0 for _ in t_sup_values)
     t_out = float(t_out_c)
     t_evap_c = t_out - 4.0
@@ -149,7 +147,7 @@ def predict_cop_cv_grid(
     eff_eta = params.eta_carnot_cv * (1.0 - params.beta_defrost * frost)
     out: list[float] = []
     for raw_sup in t_sup_values:
-        if not _is_finite(raw_sup):
+        if not primitives.is_finite_float(raw_sup):
             out.append(1.0)
             continue
         lift_k = (float(raw_sup) + 3.0) - t_evap_c
@@ -177,8 +175,8 @@ def tcap_min_thermal_power_w(
     Returns:
         Minimum steady 19-20 Hz thermal power [W] in `[3100.0, 4300.0]`.
     """
-    t_out = 7.0 if not _is_finite(t_out_c) else float(t_out_c)
-    t_sup = 27.0 if not _is_finite(t_sup_c) else float(t_sup_c)
+    t_out = 7.0 if not primitives.is_finite_float(t_out_c) else float(t_out_c)
+    t_sup = 27.0 if not primitives.is_finite_float(t_sup_c) else float(t_sup_c)
     out_factor = max(0.0, 1.0 + 0.024 * (t_out - 7.0))
     sup_factor = max(0.0, 1.0 - 0.008 * (t_sup - 27.0))
     raw_w = TCAP_MIN_TH_REF_W * out_factor * sup_factor
@@ -188,7 +186,6 @@ def tcap_min_thermal_power_w(
 def predict_live_expected_cop_from_row(
     cop_params: contracts.CopParameters,
     raw_row: Mapping[str, Any],
-    cop_diagnostics: Mapping[str, Any] | None = None,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     *,
     lat_deg: float = priors.LATITUDE_DEG,
@@ -208,8 +205,6 @@ def predict_live_expected_cop_from_row(
     Args:
         cop_params: Active calibrated `CopParameters`.
         raw_row: Latest raw 5-minute telemetry row mapping.
-        cop_diagnostics: Optional diagnostic mapping (retained for signature
-            uniformity; `predict_cop_cv` is always authoritative).
         buffer_offsets: Active 1-Wire buffer tank sensor offsets.
         lat_deg: Observer latitude in degrees North for solar sun-guard.
         lon_deg: Observer longitude in degrees East for solar sun-guard.
@@ -217,15 +212,23 @@ def predict_live_expected_cop_from_row(
     Returns:
         Expected live space-heating COP (`>= 1.0`).
     """
-    del cop_diagnostics  # `predict_cop_cv` is the single authoritative formula.
-
-    t_dak = float(v) if _is_finite(v := raw_row.get("t_out_dak_c")) else None
-    t_wea = float(v) if _is_finite(v := raw_row.get("t_out_weather_c")) else None
-    t_hm = float(v) if _is_finite(v := raw_row.get("t_out_hm_c")) else None
+    t_dak = (
+        float(v)
+        if primitives.is_finite_float(v := raw_row.get("t_out_dak_c"))
+        else None
+    )
+    t_wea = (
+        float(v)
+        if primitives.is_finite_float(v := raw_row.get("t_out_weather_c"))
+        else None
+    )
+    t_hm = (
+        float(v) if primitives.is_finite_float(v := raw_row.get("t_out_hm_c")) else None
+    )
     raw_ts = raw_row.get("ts_utc")
     if (
         (t_dak is not None or t_wea is not None or t_hm is not None)
-        and _is_finite(raw_ts)
+        and primitives.is_finite_float(raw_ts)
         and float(raw_ts) > 0.0
     ):
         t_out = solar_weather.select_outdoor_temp(
@@ -246,14 +249,14 @@ def predict_live_expected_cop_from_row(
         t_out = 7.0
 
     raw_flags = raw_row.get("flags", 0)
-    flags_val = int(raw_flags) if _is_finite(raw_flags) else 0
+    flags_val = int(raw_flags) if primitives.is_finite_float(raw_flags) else 0
     is_dhw_tank = bool(flags_val & const.FLAG_DHW_TANK)
 
     wp_out_raw = raw_row.get("t_wp_out_c")
-    wp_out_hot_dhw = _is_finite(wp_out_raw) and float(wp_out_raw) > 40.0
+    wp_out_hot_dhw = primitives.is_finite_float(wp_out_raw) and float(wp_out_raw) > 40.0
 
     f_comp_raw = raw_row.get("f_comp_hz")
-    comp_idle = _is_finite(f_comp_raw) and float(f_comp_raw) <= 0.5
+    comp_idle = primitives.is_finite_float(f_comp_raw) and float(f_comp_raw) <= 0.5
 
     top_offset = float(buffer_offsets.buf_top_offset_c)
     t_sup = 30.0
@@ -261,7 +264,7 @@ def predict_live_expected_cop_from_row(
         found_buf = False
         for col in ("t_buf_top_end_c", "t_buf_top_start_c"):
             cand = raw_row.get(col)
-            if _is_finite(cand):
+            if primitives.is_finite_float(cand):
                 cand_cal = float(cand) + top_offset
                 if 15.0 < cand_cal <= 40.0:
                     t_sup = cand_cal
@@ -269,17 +272,17 @@ def predict_live_expected_cop_from_row(
                     break
         if (
             not found_buf
-            and _is_finite(wp_out_raw)
+            and primitives.is_finite_float(wp_out_raw)
             and 15.0 < float(wp_out_raw) <= 40.0
         ):
             t_sup = float(wp_out_raw)
     else:
-        if _is_finite(wp_out_raw) and 15.0 < float(wp_out_raw) <= 40.0:
+        if primitives.is_finite_float(wp_out_raw) and 15.0 < float(wp_out_raw) <= 40.0:
             t_sup = float(wp_out_raw)
         else:
             for col in ("t_buf_top_end_c", "t_buf_top_start_c"):
                 cand = raw_row.get(col)
-                if _is_finite(cand):
+                if primitives.is_finite_float(cand):
                     cand_cal = float(cand) + top_offset
                     if 15.0 < cand_cal <= 40.0:
                         t_sup = cand_cal
@@ -287,7 +290,7 @@ def predict_live_expected_cop_from_row(
 
     rh_out = 80.0
     cand_rh = raw_row.get("rh_out_pct")
-    if _is_finite(cand_rh) and 0.0 <= float(cand_rh) <= 100.0:
+    if primitives.is_finite_float(cand_rh) and 0.0 <= float(cand_rh) <= 100.0:
         rh_out = float(cand_rh)
 
     return predict_cop_cv(cop_params, t_out, t_sup, rh_out)
@@ -367,8 +370,12 @@ def corrected_wp_electrical_power_w(
     Returns:
         Bias- and heater-corrected heat-pump electrical power [W].
     """
-    p_raw = 0.0 if not _is_finite(p_wp_raw_el_w) else max(0.0, float(p_wp_raw_el_w))
-    f_hz = 0.0 if not _is_finite(f_comp_hz) else float(f_comp_hz)
+    p_raw = (
+        0.0
+        if not primitives.is_finite_float(p_wp_raw_el_w)
+        else max(0.0, float(p_wp_raw_el_w))
+    )
+    f_hz = 0.0 if not primitives.is_finite_float(f_comp_hz) else float(f_comp_hz)
     p_heater = BACKUP_HEATER_POWER_W if internal_heater_on else 0.0
 
     if f_hz > 0.0:
@@ -400,7 +407,7 @@ def _classify_nocturnal_p1_steps(
         if i < len(is_lts_row) and is_lts_row[i]:
             continue
         if ts_col is not None:
-            hr, mn = preprocessing.local_hour_minute(int(ts_col[i]), tz_name)
+            hr, mn = time_utils.local_hour_minute(int(ts_col[i]), tz_name)
             night_ok = 30 <= (hr * 60 + mn) < 360  # 00:30..06:00 local time.
         else:
             night_ok = True
@@ -414,7 +421,12 @@ def _classify_nocturnal_p1_steps(
         f_i = float(f_comp[i])
         pr_i = float(p_raw[i])
         p1_i = float(p_p1[i])
-        if not (night_ok and _is_finite(f_i) and _is_finite(pr_i) and _is_finite(p1_i)):
+        if not (
+            night_ok
+            and primitives.is_finite_float(f_i)
+            and primitives.is_finite_float(pr_i)
+            and primitives.is_finite_float(p1_i)
+        ):
             continue
 
         ac_i = (
@@ -591,7 +603,7 @@ def _optional_float_at(
 ) -> float | None:
     """Reads finite float at `columns[name][idx]` or returns `None`."""
     seq = columns.get(name)
-    if seq is not None and idx < len(seq) and _is_finite(seq[idx]):
+    if seq is not None and idx < len(seq) and primitives.is_finite_float(seq[idx]):
         return float(seq[idx])
     return None
 
@@ -680,7 +692,7 @@ def _extract_single_cv_run(
             break
         if (fl_e & (const.FLAG_DHW_TANK | const.FLAG_FLOOR_COOL)) != 0:
             break
-        f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
+        f_e = float(f_comp[end_i]) if primitives.is_finite_float(f_comp[end_i]) else 0.0
         if f_e > 5.0 or (fl_e & const.FLAG_DEFROST_WP) != 0:
             end_i += 1
         else:
@@ -752,7 +764,7 @@ def _find_dhw_run_end(
             break
         if (fl_e & const.FLAG_DHW_TANK) == 0:
             break
-        f_e = float(f_comp[end_i]) if _is_finite(f_comp[end_i]) else 0.0
+        f_e = float(f_comp[end_i]) if primitives.is_finite_float(f_comp[end_i]) else 0.0
         if (
             f_e > 5.0
             or (fl_e & (const.FLAG_DEFROST_WP | const.FLAG_INTERNAL_HEATER)) != 0
@@ -803,7 +815,7 @@ def _extract_single_dhw_run(
         fl_k = _row_flags_at(flags_col, k)
         if (fl_k & const.FLAG_INTERNAL_HEATER) != 0:
             continue
-        f_k = float(f_comp[k]) if _is_finite(f_comp[k]) else 0.0
+        f_k = float(f_comp[k]) if primitives.is_finite_float(f_comp[k]) else 0.0
         if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
             continue
         t_tank = _resolve_dhw_tank_temp(columns, k, t_sup_key)
@@ -895,7 +907,7 @@ def _extract_cop_runs(
         is_dhw = (fl & const.FLAG_DHW_TANK) != 0
         is_cool = (fl & const.FLAG_FLOOR_COOL) != 0
         is_defrost = (fl & const.FLAG_DEFROST_WP) != 0
-        f_val = float(f_comp[idx]) if _is_finite(f_comp[idx]) else 0.0
+        f_val = float(f_comp[idx]) if primitives.is_finite_float(f_comp[idx]) else 0.0
 
         if not is_dhw and not is_cool and f_val > 5.0:
             idx, cv_sample = _extract_single_cv_run(
@@ -973,33 +985,26 @@ def _kkt_box_step_2d(
     )
 
 
-def _update_cop_memory_entry(
+def _gate_cop_param(
     name: str,
     fitted_val: float,
     fisher_info: float,
     current_val: float,
-    memory: contracts.ParameterPosteriorMemory | None,
-    tau_prior_j: float,
     tau_day1_j: float,
-) -> tuple[float, float, float]:
-    """Applies Fisher gating and wall-bound precision guard for one COP param."""
+) -> tuple[float, float]:
+    """Applies Fisher gating and returns `(clamped_val, posterior_std)`."""
     bnd = priors.COP_PARAM_BOUNDS[name]
     if fisher_info >= COP_FISHER_GATE_REL_THRESHOLD * tau_day1_j:
         val = max(bnd.lower, min(bnd.upper, float(fitted_val)))
         tol_b = 1e-3 * (bnd.upper - bnd.lower)
-        if val <= bnd.lower + tol_b or val >= bnd.upper - tol_b:
-            mem_tau = tau_day1_j
-        else:
-            mem_tau = min(25.0 * tau_day1_j, tau_day1_j + fisher_info)
-        return val, val, mem_tau
-
-    raw_hold = (
-        float(memory.mean[name])
-        if (memory is not None and name in memory.mean)
-        else float(current_val)
-    )
-    val = max(bnd.lower, min(bnd.upper, raw_hold))
-    return val, val, tau_prior_j
+        post_tau = (
+            tau_day1_j
+            if (val <= bnd.lower + tol_b or val >= bnd.upper - tol_b)
+            else min(25.0 * tau_day1_j, tau_day1_j + fisher_info)
+        )
+        return val, 1.0 / math.sqrt(max(1e-12, post_tau))
+    val = max(bnd.lower, min(bnd.upper, float(current_val)))
+    return val, bnd.prior_std
 
 
 def _fit_cv_carnot_huber(
@@ -1122,38 +1127,35 @@ def _fit_dhw_carnot_huber(
 def fit_cop_parameters(
     columns: Mapping[str, Sequence[float | int]],
     current_params: contracts.CopParameters,
-    memory: contracts.ParameterPosteriorMemory | None = None,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
     eval_columns: Mapping[str, Sequence[float | int]] | None = None,
 ) -> tuple[
     contracts.CopParameters,
-    contracts.ParameterPosteriorMemory,
     dict[str, Any],
 ]:
-    """Calibrates `CopParameters` via Huber IRLS/LM and seasonal memory.
+    """Calibrates `CopParameters` via Huber IRLS/LM with Fisher gating.
 
     Args:
         columns: Columnar telemetry mapping from `ColumnarRingBuffer`.
         current_params: Currently active `CopParameters`.
-        memory: Optional precision-weighted seasonal posterior memory.
         lat_deg: Observer latitude in degrees North.
         lon_deg: Observer longitude in degrees East.
         eval_columns: Optional full column mapping used to compute 14-day
             run-COP RMSE diagnostics (`rmse_cop_14d`, `prior_rmse_cop_14d`).
 
     Returns:
-        A tuple `(fitted_params, updated_memory, diagnostics)`, where
-        `diagnostics` includes `rmse_cop_14d`, `prior_rmse_cop_14d`,
-        `n_cv_runs`, `n_dhw_runs`, `p1_bias_calibrated_w`, and `posterior_std`.
+        A tuple `(fitted_params, diagnostics)`, where `diagnostics` includes
+        `rmse_cop_14d`, `prior_rmse_cop_14d`, `n_cv_runs`, `n_dhw_runs`,
+        `p1_bias_calibrated_w`, and `posterior_std`.
     """
-    _, tau_prior, tau_day1 = preprocessing.age_precision_memory(
-        memory, priors.COP_PARAM_BOUNDS, MEMORY_DECAY_GAMMA
-    )
     mu_day1 = {k: b.prior_mean for k, b in priors.COP_PARAM_BOUNDS.items()}
+    tau_day1 = {
+        k: 1.0 / max(1e-12, b.prior_std * b.prior_std)
+        for k, b in priors.COP_PARAM_BOUNDS.items()
+    }
 
-    # 1. Calibrate electrical bias from P1 nocturnal flanks against Day-1 prior
-    #    (no double-counting of the overlapping 90-day RingBuffer).
+    # 1. Calibrate electrical bias from P1 nocturnal flanks against Day-1 prior.
     p1_bias_meas = calibrate_p1_power_bias(columns)
     if p1_bias_meas is not None:
         tau_obs_bias = 1.0 / (10.0 * 10.0)
@@ -1166,13 +1168,11 @@ def fit_cop_parameters(
         bias_raw = current_params.delta_p_wp_bias_w
         bias_fisher = 0.0
 
-    bias_w, mem_bias_mean, mem_bias_tau = _update_cop_memory_entry(
+    bias_w, std_bias = _gate_cop_param(
         "delta_p_wp_bias_w",
         bias_raw,
         bias_fisher,
         current_params.delta_p_wp_bias_w,
-        memory,
-        tau_prior["delta_p_wp_bias_w"],
         tau_day1["delta_p_wp_bias_w"],
     )
 
@@ -1199,22 +1199,18 @@ def fit_cop_parameters(
         fisher_eta_cv = 0.0
         fisher_beta = 0.0
 
-    eta_cv, mem_eta_cv_mean, mem_eta_cv_tau = _update_cop_memory_entry(
+    eta_cv, std_eta_cv = _gate_cop_param(
         "eta_carnot_cv",
         eta_cv_raw,
         fisher_eta_cv,
         current_params.eta_carnot_cv,
-        memory,
-        tau_prior["eta_carnot_cv"],
         tau_day1["eta_carnot_cv"],
     )
-    beta_def, mem_beta_mean, mem_beta_tau = _update_cop_memory_entry(
+    beta_def, std_beta = _gate_cop_param(
         "beta_defrost",
         beta_def_raw,
         fisher_beta,
         current_params.beta_defrost,
-        memory,
-        tau_prior["beta_defrost"],
         tau_day1["beta_defrost"],
     )
 
@@ -1230,13 +1226,11 @@ def fit_cop_parameters(
         eta_dhw_raw = current_params.eta_carnot_dhw
         fisher_eta_dhw = 0.0
 
-    eta_dhw, mem_eta_dhw_mean, mem_eta_dhw_tau = _update_cop_memory_entry(
+    eta_dhw, std_eta_dhw = _gate_cop_param(
         "eta_carnot_dhw",
         eta_dhw_raw,
         fisher_eta_dhw,
         current_params.eta_carnot_dhw,
-        memory,
-        tau_prior["eta_carnot_dhw"],
         tau_day1["eta_carnot_dhw"],
     )
 
@@ -1245,20 +1239,6 @@ def fit_cop_parameters(
         beta_defrost=beta_def,
         eta_carnot_dhw=eta_dhw,
         delta_p_wp_bias_w=bias_w,
-    )
-    new_memory = contracts.ParameterPosteriorMemory(
-        mean={
-            "eta_carnot_cv": mem_eta_cv_mean,
-            "beta_defrost": mem_beta_mean,
-            "eta_carnot_dhw": mem_eta_dhw_mean,
-            "delta_p_wp_bias_w": mem_bias_mean,
-        },
-        precision={
-            "eta_carnot_cv": mem_eta_cv_tau,
-            "beta_defrost": mem_beta_tau,
-            "eta_carnot_dhw": mem_eta_dhw_tau,
-            "delta_p_wp_bias_w": mem_bias_tau,
-        },
     )
 
     # 5. Evaluate 14-day run-COP RMSE (active fitted vs Day-1 priors).
@@ -1309,10 +1289,10 @@ def fit_cop_parameters(
         "n_dhw_runs": len(dhw_runs),
         "p1_bias_calibrated_w": p1_bias_meas,
         "posterior_std": {
-            k: 1.0 / math.sqrt(max(1e-12, v)) for k, v in new_memory.precision.items()
+            "eta_carnot_cv": std_eta_cv,
+            "beta_defrost": std_beta,
+            "eta_carnot_dhw": std_eta_dhw,
+            "delta_p_wp_bias_w": std_bias,
         },
     }
-    return fitted, new_memory, diagnostics
-
-
-fit_cop_model = fit_cop_parameters
+    return fitted, diagnostics

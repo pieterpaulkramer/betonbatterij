@@ -18,11 +18,12 @@ from custom_components.betonbatterij.domain import (
     contracts,
     forecast_bridge,
     layer2_contracts,
+    primitives,
     time_utils,
     zones,
 )
 
-EMERGENCY_MIN_AIR_C: float = zones.EMERGENCY_MIN_AIR_C
+EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 UNMODELED_LEAD_MIN_M: int = 30
 UNMODELED_LEAD_MAX_M: int = 360
 DEFAULT_UNMODELED_HEAT_RATE_C_PER_H: float = 0.45
@@ -33,12 +34,7 @@ VACATION_PREHEAT_T_SUP_C: float = 32.0
 VACATION_WK_MAX_SURFACE_TEMP_C: float = 27.0
 VACATION_WK_LEAD_BUFFER_MIN: int = 30
 VACATION_WK_LEAD_MAX_MIN: int = 72 * 60
-VACATION_KT_AC_POWER_W: float = 900.0
-VACATION_KT_LEAD_MIN_M: int = 10
-VACATION_KT_LEAD_MAX_M: int = 60
-VACATION_KT_LEAD_BUFFER_MIN: int = 5
-VACATION_KT_FALLBACK_RATE_C_PER_H: float = 4.0
-VACATION_KT_FALLBACK_MAX_M: int = 45
+VACATION_KT_AC_POWER_W: float = primitives.AC_PREHEAT_POWER_W
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,14 +57,6 @@ class ScheduleContext:
     exog_wk: Sequence[contracts.ExogenousStepInput] = ()
     exog_kt: Sequence[contracts.ExogenousStepInput] = ()
     tz_name: str = time_utils.DEFAULT_TZ_NAME
-
-
-def compute_override_expiry_utc(
-    now_utc: int,
-    tz_name: str = time_utils.DEFAULT_TZ_NAME,
-) -> int:
-    """Computes the universal local 23:00 expiry timestamp [UTC s]."""
-    return time_utils.compute_next_2300_local_utc(int(now_utc), tz_name)
 
 
 def _ceil_to_15min(minutes: float) -> int:
@@ -123,15 +111,15 @@ def compute_unmodeled_preheat_lead_slots(
     dead_time_min: int = 30,
 ) -> int:
     """Computes 15-min preheat lead slots in `[2, 24]` for unmodeled zones."""
-    parsed_rate = time_utils.parse_finite_float(heat_rate_c_per_h)
+    parsed_rate = primitives.parse_finite_float(heat_rate_c_per_h)
     if parsed_rate is not None and parsed_rate > 0.0:
         effective_rate_c_per_h = parsed_rate
     else:
         effective_rate_c_per_h = DEFAULT_UNMODELED_HEAT_RATE_C_PER_H
 
     dead_time_clamped_min = max(0, int(dead_time_min))
-    air_temp_c = time_utils.parse_finite_float(t_air_c)
-    target_temp_c = time_utils.parse_finite_float(t_target_c)
+    air_temp_c = primitives.parse_finite_float(t_air_c)
+    target_temp_c = primitives.parse_finite_float(t_target_c)
     if air_temp_c is None or target_temp_c is None:
         raw_lead_min = float(dead_time_clamped_min)
     else:
@@ -246,7 +234,7 @@ def compute_wk_vacation_lead_min(ctx: ScheduleContext) -> int:
         float(zone_profile.comfort_temp_c),
     )
     wk_live_state = ctx.live_states.get(zones.ZoneKey.WK)
-    if wk_live_state is not None and time_utils.is_finite_float(wk_live_state.t_air_c):
+    if wk_live_state is not None and primitives.is_finite_float(wk_live_state.t_air_c):
         wk_air_temp_c = float(wk_live_state.t_air_c)
     else:
         wk_air_temp_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.away_temp_c))
@@ -319,7 +307,7 @@ def compute_vacation_lead_times_min(
             continue
 
         live_state = ctx.live_states.get(zone_key)
-        if live_state is not None and time_utils.is_finite_float(live_state.t_air_c):
+        if live_state is not None and primitives.is_finite_float(live_state.t_air_c):
             current_air_temp_c = float(live_state.t_air_c)
         else:
             current_air_temp_c = away_target_c
@@ -327,34 +315,18 @@ def compute_vacation_lead_times_min(
         if zone_key is zones.ZoneKey.KANTOOR:
             if not return_schedule_active:
                 lead_times_by_zone[zone_key] = 0
-            elif ctx.twin is not None and ctx.exog_kt:
-                kantoor_estimate = ctx.twin.estimate_preheat_lead_time(
-                    zone="kt",
-                    target_temp_c=return_target_c,
-                    exog_forecast=ctx.exog_kt,
-                    q_fh_max_w=0.0,
-                    p_el_ac_w=VACATION_KT_AC_POWER_W,
-                    max_surface_temp_c=VACATION_WK_MAX_SURFACE_TEMP_C,
-                    dt_s=float(forecast_bridge.DT_PLAN_S),
-                )
-                lead_times_by_zone[zone_key] = max(
-                    VACATION_KT_LEAD_MIN_M,
-                    min(
-                        VACATION_KT_LEAD_MAX_M,
-                        int(kantoor_estimate.lead_time_min)
-                        + VACATION_KT_LEAD_BUFFER_MIN,
-                    ),
-                )
             else:
-                temp_gap_c = max(0.0, return_target_c - current_air_temp_c)
-                fallback_lead_min = (
-                    temp_gap_c / VACATION_KT_FALLBACK_RATE_C_PER_H
-                ) * 60.0 + VACATION_KT_LEAD_BUFFER_MIN
-                clamped_fallback_min = max(
-                    float(VACATION_KT_LEAD_MIN_M),
-                    min(float(VACATION_KT_FALLBACK_MAX_M), fallback_lead_min),
+                lead_times_by_zone[zone_key] = (
+                    layer2_contracts.estimate_office_ac_preheat_lead_time_min(
+                        twin=ctx.twin,
+                        t_air_c=current_air_temp_c,
+                        target_temp_c=return_target_c,
+                        exog_kt=ctx.exog_kt,
+                        p_el_ac_w=VACATION_KT_AC_POWER_W,
+                        max_surface_temp_c=VACATION_WK_MAX_SURFACE_TEMP_C,
+                        dt_s=float(forecast_bridge.DT_PLAN_S),
+                    )
                 )
-                lead_times_by_zone[zone_key] = round(clamped_fallback_min)
             continue
 
         lead_times_by_zone[zone_key] = 15 * compute_unmodeled_preheat_lead_slots(
@@ -589,7 +561,7 @@ def resolve_zone_demand(
     if _is_manual_off_at(live_state, zone_override, eval_ts_utc):
         return layer2_contracts.ManualOff()
 
-    current_air_temp_c = time_utils.parse_finite_float(live_state.t_air_c)
+    current_air_temp_c = primitives.parse_finite_float(live_state.t_air_c)
     zone_profile = ctx.options.zone_profiles[zone_key]
     day_comfort_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.comfort_temp_c))
 
@@ -788,18 +760,12 @@ __all__ = [
     "UNMODELED_LEAD_MAX_M",
     "UNMODELED_LEAD_MIN_M",
     "VACATION_KT_AC_POWER_W",
-    "VACATION_KT_FALLBACK_MAX_M",
-    "VACATION_KT_FALLBACK_RATE_C_PER_H",
-    "VACATION_KT_LEAD_BUFFER_MIN",
-    "VACATION_KT_LEAD_MAX_M",
-    "VACATION_KT_LEAD_MIN_M",
     "VACATION_PREHEAT_T_SUP_C",
     "VACATION_WK_LEAD_BUFFER_MIN",
     "VACATION_WK_LEAD_MAX_MIN",
     "VACATION_WK_MAX_SURFACE_TEMP_C",
     "ScheduleContext",
     "build_wk_horizon_schedule",
-    "compute_override_expiry_utc",
     "compute_unmodeled_preheat_lead_slots",
     "compute_vacation_lead_times_min",
     "compute_wk_vacation_lead_min",

@@ -54,6 +54,7 @@ from custom_components.betonbatterij.domain import (
     mhi_ac_guard,
     mode_controller,
     planning_pipeline,
+    primitives,
     priors,
     solar_weather,
     time_utils,
@@ -936,7 +937,7 @@ class SimulatedHousePlant:
 
         h_buf_loss = 25.0 / 12.0
         denom_k = k_sec_tot + h_buf_loss
-        a_rate = denom_k / priors.C_BUF_WH_K
+        a_rate = denom_k / primitives.C_BUF_WH_K
         t_eq = (
             q_prim_room_w + k_sec_tot * (t_fl_bar - delta_top_eff) + h_buf_loss * 18.0
         ) / denom_k
@@ -1933,7 +1934,6 @@ def _run_planning_step(
     # Persist office & saved guest DHW target mirrors (matching coordinator).
     next_ov = dataclasses.replace(
         ctrl.runtime.overrides,
-        hybrid_office_mode=plan_out.office_intent.mode,
         hybrid_last_fan_mode=(
             plan_out.office_intent.fan_mode
             if plan_out.office_intent.hvac_mode == "heat"
@@ -3076,7 +3076,7 @@ def test_week3_away_frost_guard_sink_bypass_and_vacation_return() -> None:
                 ctrl.runtime,
                 mode=mode_controller.apply_manual_mode_selection(
                     ctrl.runtime.mode, l2.SystemMode.SLIM, now_utc
-                )[0],
+                ),
             )
             ctrl.force_replan = True
 

@@ -13,9 +13,8 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry
 from homeassistant.helpers.issue_registry import IssueSeverity
 
@@ -28,18 +27,18 @@ from ..const import (
     REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
 )
 from ..domain import layer2_contracts as l2
-from ..domain import time_utils
+from ..domain import primitives
 from ..house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .ha_state_reader import parse_state_float, state_timestamp_utc
+from .ha_state_reader import get_state, parse_state_float, state_timestamp_utc
+from .row_utils import OFFLINE_HA_STATES
 
 _LOGGER = logging.getLogger(__name__)
-_OFFLINE_STATES = frozenset({"unavailable", "unknown", "none", ""})
-_STATUS_OFFLINE_STATES = frozenset({"off", "unavailable", "unknown", "none", ""})
+_STATUS_OFFLINE_STATES: frozenset[str] = OFFLINE_HA_STATES | {"off"}
 
 STALE_COMBINED_LOW_RES_S: float = 10_800.0
 STALE_TEMP_ONLY_LOW_RES_S: float = 14_400.0
@@ -82,12 +81,11 @@ class WatchdogCheckResult:
     offline_manifolds: frozenset[l2.ManifoldNodeId]
     unavailable_valve_zones: frozenset[l2.ZoneKey]
     heishamon_online: bool
-    heating_mode_mismatch: bool
 
 
 @dataclass(frozen=True, slots=True)
 class RepairSignals:
-    """Snapshot of fault signals evaluated by `async_reconcile_repairs`."""
+    """Snapshot of fault signals evaluated by `reconcile_repairs`."""
 
     monotonic_s: float
     eeprom_writes_24h: int = 0
@@ -158,20 +156,12 @@ class WatchdogManager:
         """Most recent 1-minute watchdog health result."""
         return self._last_check
 
-    def _state_obj(self, entity_id: str) -> Any:
-        if not entity_id:
-            return None
-        states = getattr(self.hass, "states", None)
-        if states is None:
-            return None
-        return states.get(entity_id)
-
     def _is_entity_offline(self, entity_id: str) -> bool:
         """Return True when `entity_id` is missing (`None`), unavailable, or unknown."""
-        ha_state = self._state_obj(entity_id)
+        ha_state = get_state(self.hass, entity_id)
         if ha_state is None:
             return True
-        return str(getattr(ha_state, "state", "")).strip().lower() in _OFFLINE_STATES
+        return str(ha_state.state).strip().lower() in OFFLINE_HA_STATES
 
     def _track_sensor_age(
         self,
@@ -213,7 +203,7 @@ class WatchdogManager:
         sensor_config = self.room_sensors.get(zone_key)
         if (
             sensor_config is not None
-            and time_utils.is_finite_float(sensor_config.resolution_c)
+            and primitives.is_finite_float(sensor_config.resolution_c)
             and sensor_config.resolution_c > 0.0
         ):
             resolution_c = float(sensor_config.resolution_c)
@@ -228,7 +218,7 @@ class WatchdogManager:
             temp_only_stale_limit_s = STALE_TEMP_ONLY_LOW_RES_S
 
         temp_state = (
-            self._state_obj(sensor_config.temp_entity_id)
+            get_state(self.hass, sensor_config.temp_entity_id)
             if sensor_config is not None
             else None
         )
@@ -261,7 +251,7 @@ class WatchdogManager:
         humidity_age_s: float | None = None
         humidity_fresh = False
         if sensor_config is not None and sensor_config.humidity_entity_id:
-            humidity_state = self._state_obj(sensor_config.humidity_entity_id)
+            humidity_state = get_state(self.hass, sensor_config.humidity_entity_id)
             humidity_value = parse_state_float(humidity_state)
             if humidity_value is not None:
                 humidity_age_s, humidity_fresh = self._track_sensor_age(
@@ -314,11 +304,10 @@ class WatchdogManager:
         else:
             status_entity_id = self.entities.esphome_2e_status
         if status_entity_id:
-            ha_state = self._state_obj(status_entity_id)
+            ha_state = get_state(self.hass, status_entity_id)
             if (
                 ha_state is None
-                or str(getattr(ha_state, "state", "")).strip().lower()
-                in _STATUS_OFFLINE_STATES
+                or str(ha_state.state).strip().lower() in _STATUS_OFFLINE_STATES
             ):
                 return True
         switches = list(
@@ -425,18 +414,6 @@ class WatchdogManager:
             "heishamon", is_offline=not heishamon_online, monotonic_s=current_mono_s
         )
 
-        heating_mode_state = self._state_obj(self.entities.wp_heating_mode)
-        if heating_mode_state is not None:
-            raw_heating_mode = (
-                str(getattr(heating_mode_state, "state", "")).strip().lower()
-            )
-        else:
-            raw_heating_mode = ""
-        heating_mode_mismatch = bool(
-            raw_heating_mode
-            and raw_heating_mode not in _OFFLINE_STATES
-            and raw_heating_mode != "direct"
-        )
         stale_zones = frozenset(
             zone_key
             for zone_key, health_status in zone_health.items()
@@ -448,26 +425,19 @@ class WatchdogManager:
             frozenset(offline_manifolds),
             frozenset(unavailable_valve_zones),
             heishamon_online,
-            heating_mode_mismatch,
         )
         return self._last_check
 
     def _discover_registry_issues(self) -> set[str]:
-        getter = getattr(issue_registry, "async_get", None)
-        if not callable(getter):
-            return set()
-        issues = getattr(getter(self.hass), "issues", None)
-        if not isinstance(issues, Mapping):
-            return set()
+        issues = issue_registry.async_get(self.hass).issues
         return {
             issue_id
             for domain_name, issue_id in issues
             if domain_name == DOMAIN and isinstance(issue_id, str)
         }
 
-    async def async_clear_stale_repairs(
-        self, keep_issue_ids: frozenset[str] = frozenset()
-    ) -> int:
+    @callback
+    def clear_stale_repairs(self, keep_issue_ids: frozenset[str] = frozenset()) -> int:
         """Delete orphaned `DOMAIN` Repairs on reload or shutdown."""
         stale_ids = sorted(
             (self._active_issues | self._discover_registry_issues()) - keep_issue_ids
@@ -479,7 +449,8 @@ class WatchdogManager:
         self._registry_synced = True
         return len(stale_ids)
 
-    async def async_reconcile_repairs(self, signals: RepairSignals) -> tuple[str, ...]:
+    @callback
+    def reconcile_repairs(self, signals: RepairSignals) -> tuple[str, ...]:
         """Reconcile the 5 real HA Repair classes idempotently on monotonic timers."""
         if not self._registry_synced:
             self._active_issues |= self._discover_registry_issues()
@@ -539,7 +510,7 @@ class WatchdogManager:
             and not signals.is_summer
             and not signals.wp_cooling_active
             and normalized_heating_mode
-            and normalized_heating_mode not in _OFFLINE_STATES
+            and normalized_heating_mode not in OFFLINE_HA_STATES
             and normalized_heating_mode != "direct"
         ):
             if self._heating_mode_mismatch_mono is None:

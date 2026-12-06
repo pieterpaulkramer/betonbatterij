@@ -1,6 +1,6 @@
 """Layer 1 maintenance jobs extracted from `BetonBatterijCoordinator`.
 
-Owns cold-start backfill (serialized under outermost `_calibration_lock`),
+Owns cold-start backfill (serialized under outermost `calibration_lock`),
 3-phase MAP calibration with direct `inhibit_reason`, 14-day hindcast
 evaluation refresh, rollback/reset, and isolated CSV/JSON diagnostics export.
 Heavy ringbuffer column extraction, calibration, evaluation, and export run
@@ -11,53 +11,34 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN, EXPORT_DIR_DEFAULT, RINGBUFFER_ROWS, STEPS_PER_DAY
-from ..domain.contracts import PvGeometry, ZoneEvaluationReport
+from ..domain.contracts import CalibrationZoneOutcome, PvGeometry, ZoneEvaluationReport
 from ..domain.engine import DigitalTwinEngine
 from ..domain.evaluation import SPINUP_48H_STEPS
-from ..domain.reporting import (
-    TELEMETRY_EPISODE_BANK_ENCODING,
-    TELEMETRY_RINGBUFFER_ENCODING,
-    TELEMETRY_SNAPSHOT_GZIP_LEVEL,
-    TELEMETRY_SNAPSHOT_SCHEMA_VERSION,
-    TELEMETRY_TO_REDACT,
-    decode_telemetry_snapshot,
-    encode_telemetry_snapshot,
-)
+from ..domain.reporting import encode_telemetry_snapshot
 from .backfill import async_run_cold_start_backfill
 from .persistence import capture_engine_snapshot
 from .row_utils import apply_engine_outputs_to_row
 from .storage_ring import ColumnarRingBuffer
 
+if TYPE_CHECKING:
+    from .coordinator import BetonBatterijCoordinator
+
 _LOGGER = logging.getLogger(__name__)
-_PLAN_DEBOUNCE_S: float = 2.0
 _DAYS_LOOKBACK_EXTRA_STEPS: int = 12
 
 
-class _NoopRingStore:
-    async def async_save_dirty(self) -> int:
-        return 0
-
-
-async def _run_executor(
-    coordinator: Any,
-    func: Callable[..., Any],
-    *args: Any,
-) -> Any:
-    runner = getattr(coordinator, "_run_in_executor", None)
-    if callable(runner):
-        return await runner(func, *args)
-    return await coordinator.hass.async_add_executor_job(func, *args)
-
-
 def _unpack_eval_reports(
-    eval_result: Any,
+    eval_result: (
+        Mapping[str, ZoneEvaluationReport | None]
+        | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
+    ),
 ) -> tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]:
     if isinstance(eval_result, Mapping):
         return eval_result.get("wk"), eval_result.get("kt")
@@ -85,20 +66,6 @@ def _export_from_snapshot_sync(
     return isolated_engine.export_diagnostics(export_dir, columns)
 
 
-def _bump_and_notify(coordinator: Any, *, replan: bool = False) -> None:
-    coordinator.fit_sensor_generation += 1
-    if replan and getattr(coordinator, "_is_setup_done", False):
-        coordinator._schedule_debounced_plan_tick(
-            delay_s=_PLAN_DEBOUNCE_S, bypass_hysteresis=True
-        )
-    coordinator._notify_listeners()
-
-
-async def _flush_if_alive(coordinator: Any) -> None:
-    if not coordinator._is_shut_down:
-        await coordinator.async_flush_storage()
-
-
 def format_calibration_activity_message(
     mode: str,
     elapsed_s: float,
@@ -117,33 +84,25 @@ def format_calibration_activity_message(
         return f"Kalibratie overgeslagen ({mode_nl}, {duration_s}s) — {skip_reason}"
 
     parts: list[str] = []
-    zone_outcomes = (
+    zone_outcomes: tuple[tuple[str, CalibrationZoneOutcome | None, bool], ...] = (
         ("wk", outcome.get("outcome_wk"), bool(outcome.get("accepted_wk", False))),
         ("kt", outcome.get("outcome_kt"), bool(outcome.get("accepted_kt", False))),
     )
     for zone_label, zone_outcome, fallback_accepted in zone_outcomes:
-        if zone_outcome is not None:
-            is_accepted = bool(getattr(zone_outcome, "accepted", fallback_accepted))
-        else:
-            is_accepted = fallback_accepted
+        is_accepted = (
+            zone_outcome.accepted if zone_outcome is not None else fallback_accepted
+        )
         status_nl = "geaccepteerd" if is_accepted else "geweigerd"
         detail: list[str] = []
-        holdout_before = getattr(zone_outcome, "holdout_before", None)
-        overall_before = getattr(holdout_before, "overall_6h", None)
-        j_eval_before_c = getattr(overall_before, "j_eval_c", None)
-        holdout_after = getattr(zone_outcome, "holdout_after", None)
-        overall_after = getattr(holdout_after, "overall_6h", None)
-        j_eval_after_c = getattr(overall_after, "j_eval_c", None)
-        if isinstance(j_eval_before_c, (int, float)) and isinstance(
-            j_eval_after_c, (int, float)
-        ):
-            detail.append(
-                f"{float(j_eval_before_c):.2f} -> {float(j_eval_after_c):.2f} °C"
-            )
-        if zone_outcome is not None and not is_accepted:
-            rejection_reason = str(getattr(zone_outcome, "reason", "") or "").strip()
-            if rejection_reason:
-                detail.append(rejection_reason[:110])
+        if zone_outcome is not None:
+            j_eval_before_c = zone_outcome.holdout_before.overall_6h.j_eval_c
+            j_eval_after_c = zone_outcome.holdout_after.overall_6h.j_eval_c
+            if j_eval_before_c is not None and j_eval_after_c is not None:
+                detail.append(f"{j_eval_before_c:.2f} -> {j_eval_after_c:.2f} °C")
+            if not is_accepted:
+                rejection_reason = zone_outcome.reason.strip()
+                if rejection_reason:
+                    detail.append(rejection_reason[:110])
         if detail:
             parts.append(f"{zone_label}: {status_nl} ({'; '.join(detail)})")
         else:
@@ -164,18 +123,15 @@ def format_calibration_activity_message(
 
 
 async def async_log_activity(
-    coordinator: Any,
+    coordinator: BetonBatterijCoordinator,
     message: str,
     *,
     entity_id: str,
 ) -> None:
     """Record a concise activity entry in Home Assistant's Logbook."""
     _LOGGER.info("BetonBatterij activity: %s", message)
-    services = getattr(coordinator.hass, "services", None)
-    if services is None or not hasattr(services, "async_call"):
-        return
-    has_service = getattr(services, "has_service", None)
-    if callable(has_service) and not has_service("logbook", "log"):
+    services = coordinator.hass.services
+    if not services.has_service("logbook", "log"):
         return
     try:
         await services.async_call(
@@ -193,10 +149,12 @@ async def async_log_activity(
         _LOGGER.debug("Skipping logbook activity entry: %s", err)
 
 
-async def async_run_cold_start_maintenance(coordinator: Any) -> int:
-    """Run cold-start backfill under outermost `_calibration_lock`."""
-    async with coordinator._calibration_lock:
-        if coordinator._is_shut_down or coordinator.ringbuffer.row_count > 0:
+async def async_run_cold_start_maintenance(
+    coordinator: BetonBatterijCoordinator,
+) -> int:
+    """Run cold-start backfill under outermost `calibration_lock`."""
+    async with coordinator.calibration_lock:
+        if coordinator.is_shut_down() or coordinator.ringbuffer.row_count > 0:
             return 0
         now_utc = dt_util.utcnow().timestamp()
         entities = coordinator.entities
@@ -205,30 +163,26 @@ async def async_run_cold_start_maintenance(coordinator: Any) -> int:
             chunk_rows=coordinator.ringbuffer.chunk_rows,
             num_chunks=coordinator.ringbuffer.num_chunks,
         )
-        is_real_engine = isinstance(coordinator.engine, DigitalTwinEngine)
-        if is_real_engine:
-            staging_engine: Any = DigitalTwinEngine(
-                flow_rates_l_min=dict(coordinator.flow_rates_l_min),
-                latitude_deg=coordinator.engine.latitude_deg,
-                longitude_deg=coordinator.engine.longitude_deg,
-                pv_peak_kwp=coordinator.engine.pv_peak_kwp,
-                pv_tilt_deg=coordinator.engine.pv_tilt_deg,
-                pv_azimuth_deg=coordinator.engine.pv_azimuth_deg,
-            )
-            staging_engine.load_state_dict(coordinator.engine.to_state_dict())
-        else:
-            staging_engine = coordinator.engine
+        staging_engine = DigitalTwinEngine(
+            flow_rates_l_min=dict(coordinator.flow_rates_l_min),
+            latitude_deg=coordinator.engine.latitude_deg,
+            longitude_deg=coordinator.engine.longitude_deg,
+            pv_peak_kwp=coordinator.engine.pv_peak_kwp,
+            pv_tilt_deg=coordinator.engine.pv_tilt_deg,
+            pv_azimuth_deg=coordinator.engine.pv_azimuth_deg,
+        )
+        staging_engine.load_state_dict(coordinator.engine.to_state_dict())
 
         backfilled_rows = await async_run_cold_start_backfill(
             hass=coordinator.hass,
             engine=staging_engine,
             ringbuffer=staging_ring,
-            ring_store=_NoopRingStore(),  # type: ignore[arg-type]
+            ring_store=None,
             now_utc=now_utc,
             entities=entities,
             room_sensors=room_sensors,
         )
-        if backfilled_rows <= 0 or coordinator._is_shut_down:
+        if backfilled_rows <= 0 or coordinator.is_shut_down():
             return 0
 
         if coordinator.ringbuffer.row_count > 0:
@@ -241,27 +195,22 @@ async def async_run_cold_start_maintenance(coordinator: Any) -> int:
                         for col_name, col_values in live_columns.items()
                         if row_index < len(col_values)
                     }
-                    if is_real_engine:
-                        try:
-                            outputs = staging_engine.process_5m_window(live_row)
-                            apply_engine_outputs_to_row(
-                                live_row, outputs, engine=staging_engine
-                            )
-                        except Exception as err:
-                            _LOGGER.debug(
-                                "Skipping live row replay at ts=%d: %s",
-                                int(ts_val),
-                                err,
-                            )
+                    try:
+                        outputs = staging_engine.process_5m_window(live_row)
+                        apply_engine_outputs_to_row(
+                            live_row, outputs, engine=staging_engine
+                        )
+                    except Exception as err:
+                        _LOGGER.debug(
+                            "Skipping live row replay at ts=%d: %s",
+                            int(ts_val),
+                            err,
+                        )
                     staging_ring.append_row(live_row)
 
-        coordinator.ringbuffer = staging_ring
-        coordinator.persistence.ringbuffer = staging_ring
-        if hasattr(coordinator.ring_store, "ringbuffer"):
-            coordinator.ring_store.ringbuffer = staging_ring
-        if is_real_engine:
-            coordinator.engine.load_state_dict(staging_engine.to_state_dict())
-            coordinator.engine.update_flow_rates(coordinator.flow_rates_l_min)
+        coordinator.replace_ringbuffer(staging_ring)
+        coordinator.engine.load_state_dict(staging_engine.to_state_dict())
+        coordinator.engine.update_flow_rates(coordinator.flow_rates_l_min)
         coordinator.clock_guard.record_bridged_utc(
             staging_ring.latest_ts_utc, time.monotonic()
         )
@@ -272,43 +221,45 @@ async def async_run_cold_start_maintenance(coordinator: Any) -> int:
                 for col_name, col_values in tail_columns.items()
                 if col_values
             }
-        _bump_and_notify(coordinator)
+        coordinator.publish_fit_update()
 
-        await _flush_if_alive(coordinator)
+        if not coordinator.is_shut_down():
+            await coordinator.async_flush_storage()
         return backfilled_rows
 
 
-async def async_refresh_14d_eval(coordinator: Any, *, flush: bool = False) -> None:
+async def async_refresh_14d_eval(
+    coordinator: BetonBatterijCoordinator, *, flush: bool = False
+) -> None:
     """Refresh 14-day hindcast evaluation reports off the event loop."""
-    async with coordinator._calibration_lock:
-        if coordinator._is_shut_down or (
+    async with coordinator.calibration_lock:
+        if coordinator.is_shut_down() or (
             coordinator.ringbuffer.row_count == 0 and not flush
         ):
             return
         if coordinator.ringbuffer.row_count == 0:
-            _bump_and_notify(coordinator)
-            await _flush_if_alive(coordinator)
+            coordinator.publish_fit_update()
+            if not coordinator.is_shut_down():
+                await coordinator.async_flush_storage()
             return
 
         ring_snap = coordinator.ringbuffer.snapshot()
-        if hasattr(coordinator.engine, "capture_calibration_context"):
-            calibration_context: Mapping[str, Any] | None = (
-                coordinator.engine.capture_calibration_context()
-            )
-        else:
-            calibration_context = None
-        param_epoch = int(getattr(coordinator.engine, "param_epoch", 0))
+        calibration_context = coordinator.engine.capture_calibration_context()
+        param_epoch = coordinator.engine.param_epoch
 
-        def _extract_and_eval() -> Any:
+        def _extract_and_eval() -> (
+            Mapping[str, ZoneEvaluationReport | None]
+            | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
+        ):
             columns = ring_snap.get_columns(RINGBUFFER_ROWS)
             return coordinator.engine.compute_14d_evaluation_reports(
                 columns, calibration_context
             )
 
         report_wk, report_kt = _unpack_eval_reports(
-            await _run_executor(coordinator, _extract_and_eval)
+            await coordinator.async_run_in_executor(_extract_and_eval)
         )
-        if coordinator._is_shut_down:
+        if coordinator.is_shut_down():
             return
         if report_wk is not None and report_kt is not None:
             coordinator.engine.apply_14d_evaluation_reports(
@@ -316,20 +267,20 @@ async def async_refresh_14d_eval(coordinator: Any, *, flush: bool = False) -> No
                 report_kt,
                 expected_param_epoch=param_epoch,
             )
-        _bump_and_notify(coordinator)
-        if flush:
-            await _flush_if_alive(coordinator)
+        coordinator.publish_fit_update()
+        if flush and not coordinator.is_shut_down():
+            await coordinator.async_flush_storage()
 
 
 async def async_run_calibration_job(
-    coordinator: Any,
+    coordinator: BetonBatterijCoordinator,
     *,
     mode: Literal["manual", "auto_weekly"] = "manual",
     inhibit_reason: str | None = None,
 ) -> dict[str, Any]:
     """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
-    async with coordinator._calibration_lock:
-        if coordinator._is_shut_down:
+    async with coordinator.calibration_lock:
+        if coordinator.is_shut_down():
             return {
                 "accepted_wk": False,
                 "accepted_kt": False,
@@ -342,17 +293,15 @@ async def async_run_calibration_job(
                 "reason": "Empty ringbuffer.",
             }
         ring_snap = coordinator.ringbuffer.snapshot()
-        calibration_context: dict[str, Any] = (
-            coordinator.engine.capture_calibration_context()
-        )
-        epoch_before = int(getattr(coordinator.engine, "param_epoch", 0))
+        calibration_context = coordinator.engine.capture_calibration_context()
+        epoch_before = coordinator.engine.param_epoch
 
         start_perf_s = time.perf_counter()
         extra_kwargs: dict[str, Any] = {}
         if inhibit_reason is not None:
             extra_kwargs["inhibit_reason"] = inhibit_reason
 
-        def _extract_and_plan() -> Any:
+        def _extract_and_plan() -> dict[str, Any]:
             columns = ring_snap.get_columns(RINGBUFFER_ROWS)
             return coordinator.engine.compute_calibration_plan(
                 columns,
@@ -361,8 +310,8 @@ async def async_run_calibration_job(
                 **extra_kwargs,
             )
 
-        calibration_result: dict[str, Any] = await _run_executor(
-            coordinator, _extract_and_plan
+        calibration_result: dict[str, Any] = await coordinator.async_run_in_executor(
+            _extract_and_plan
         )
         elapsed_s = time.perf_counter() - start_perf_s
         _LOGGER.info(
@@ -371,7 +320,7 @@ async def async_run_calibration_job(
             elapsed_s,
         )
 
-        if coordinator._is_shut_down:
+        if coordinator.is_shut_down():
             return {
                 "accepted_wk": False,
                 "accepted_kt": False,
@@ -383,22 +332,22 @@ async def async_run_calibration_job(
             if calibration_result.get("accepted_any", True)
             else None
         )
-        outcome = coordinator.engine.apply_calibration_plan(
+        outcome: dict[str, Any] = coordinator.engine.apply_calibration_plan(
             calibration_result, recent_columns
         )
 
-        raw_cop_diag = getattr(coordinator.engine, "cop_diagnostics", None)
-        if isinstance(raw_cop_diag, Mapping):
-            cop_diag: dict[str, Any] | None = dict(raw_cop_diag)
-        else:
-            cop_diag = None
-        epoch_after = int(getattr(coordinator.engine, "param_epoch", 0))
+        raw_cop_diag = coordinator.engine.cop_diagnostics
+        cop_diag: dict[str, Any] | None = (
+            dict(raw_cop_diag) if isinstance(raw_cop_diag, Mapping) else None
+        )
+        epoch_after = coordinator.engine.param_epoch
         accepted_any = bool(outcome.get("accepted_wk") or outcome.get("accepted_kt"))
-        _bump_and_notify(
-            coordinator, replan=(epoch_after != epoch_before or accepted_any)
+        coordinator.publish_fit_update(
+            replan=(epoch_after != epoch_before or accepted_any)
         )
 
-        await _flush_if_alive(coordinator)
+        if not coordinator.is_shut_down():
+            await coordinator.async_flush_storage()
         activity_message = format_calibration_activity_message(
             mode, elapsed_s, outcome, cop_diag
         )
@@ -411,12 +360,12 @@ async def async_run_calibration_job(
 
 
 async def _async_param_mutation(
-    coordinator: Any,
+    coordinator: BetonBatterijCoordinator,
     *,
     operation: Literal["rollback", "reset"],
 ) -> bool:
-    async with coordinator._calibration_lock:
-        if coordinator._is_shut_down:
+    async with coordinator.calibration_lock:
+        if coordinator.is_shut_down():
             return False
         if operation == "rollback" and not coordinator.engine.rollback_parameters(
             columns=None
@@ -425,24 +374,24 @@ async def _async_param_mutation(
         if operation == "reset":
             coordinator.engine.reset_parameters(columns=None)
 
-        has_rows = coordinator.ringbuffer.row_count > 0
-        if has_rows:
+        if coordinator.ringbuffer.row_count > 0:
             recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
             if recent_columns.get("ts_utc"):
                 coordinator.engine.replay_48h_from_columns(recent_columns)
             ring_snap: ColumnarRingBuffer | None = coordinator.ringbuffer.snapshot()
         else:
             ring_snap = None
-        calibration_context: Mapping[str, Any] = (
-            coordinator.engine.capture_calibration_context()
-        )
-        param_epoch = int(getattr(coordinator.engine, "param_epoch", 0))
+        calibration_context = coordinator.engine.capture_calibration_context()
+        param_epoch = coordinator.engine.param_epoch
 
         report_wk: ZoneEvaluationReport | None = None
         report_kt: ZoneEvaluationReport | None = None
         if ring_snap is not None:
 
-            def _extract_and_eval() -> Any:
+            def _extract_and_eval() -> (
+                Mapping[str, ZoneEvaluationReport | None]
+                | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
+            ):
                 columns = ring_snap.get_columns(RINGBUFFER_ROWS)
                 if not columns.get("ts_utc"):
                     return (None, None)
@@ -451,10 +400,10 @@ async def _async_param_mutation(
                 )
 
             report_wk, report_kt = _unpack_eval_reports(
-                await _run_executor(coordinator, _extract_and_eval)
+                await coordinator.async_run_in_executor(_extract_and_eval)
             )
 
-        if coordinator._is_shut_down:
+        if coordinator.is_shut_down():
             return False
         if report_wk is not None and report_kt is not None:
             coordinator.engine.apply_14d_evaluation_reports(
@@ -462,9 +411,10 @@ async def _async_param_mutation(
                 report_kt,
                 expected_param_epoch=param_epoch,
             )
-        _bump_and_notify(coordinator, replan=True)
+        coordinator.publish_fit_update(replan=True)
 
-        await _flush_if_alive(coordinator)
+        if not coordinator.is_shut_down():
+            await coordinator.async_flush_storage()
         if operation == "rollback":
             activity_message = "Parameters hersteld naar vorige snapshot (rollback)"
             button_entity_id = "button.betonbatterij_rollback_parameters"
@@ -477,25 +427,25 @@ async def _async_param_mutation(
         return True
 
 
-async def async_run_rollback(coordinator: Any) -> bool:
+async def async_run_rollback(coordinator: BetonBatterijCoordinator) -> bool:
     """Restore previous parameter snapshot with off-loop 14d evaluation."""
     return await _async_param_mutation(coordinator, operation="rollback")
 
 
-async def async_run_reset(coordinator: Any) -> None:
+async def async_run_reset(coordinator: BetonBatterijCoordinator) -> None:
     """Reset parameters to Day-1 priors with off-loop 14d evaluation."""
     await _async_param_mutation(coordinator, operation="reset")
 
 
 async def async_run_csv_export(
-    coordinator: Any,
+    coordinator: BetonBatterijCoordinator,
     export_dir: str = EXPORT_DIR_DEFAULT,
 ) -> tuple[str, str]:
     """Snapshot engine & ringbuffer on-loop and export CSV/JSON in executor."""
     ring_snap = coordinator.ringbuffer.snapshot()
     flow_rates_l_min = dict(coordinator.flow_rates_l_min)
-    lat_deg = float(getattr(coordinator.engine, "latitude_deg", 0.0))
-    lon_deg = float(getattr(coordinator.engine, "longitude_deg", 0.0))
+    lat_deg = coordinator.engine.latitude_deg
+    lon_deg = coordinator.engine.longitude_deg
     pv_geometry = coordinator.engine.pv_geometry
     engine_state_snapshot: dict[str, Any] = {
         key: value
@@ -515,50 +465,30 @@ async def async_run_csv_export(
             pv_geometry,
         )
 
-    csv_path, json_path = await _run_executor(coordinator, _extract_and_export)
+    csv_path, json_path = await coordinator.async_run_in_executor(_extract_and_export)
     _LOGGER.info("Exported BetonBatterij diagnostics to %s and %s", csv_path, json_path)
     return csv_path, json_path
 
 
 async def async_build_telemetry_snapshot(
-    coordinator: Any,
+    coordinator: BetonBatterijCoordinator,
     *,
     days: int | None = None,
     include_lts: bool = True,
     include_episode_bank: bool = True,
 ) -> dict[str, Any]:
-    """Capture a PII-free, compressed RingBuffer + engine snapshot off-loop.
-
-    Snapshots the columnar ringbuffer and engine state synchronously on the
-    event loop, then runs column extraction, LTS detection, redaction, binary
-    packing, and gzip compression in the executor.
-
-    Args:
-        coordinator: Active `BetonBatterijCoordinator` instance.
-        days: Optional trailing day window (`1..RINGBUFFER_DAYS`); `None`
-            exports up to the full `RINGBUFFER_ROWS` calibration window.
-        include_lts: Whether to keep historical LTS backfill rows.
-        include_episode_bank: Whether to include compressed `SeasonalEpisodeBank`.
-
-    Returns:
-        Strict JSON-serializable response dictionary for HA service responses.
-
-    Raises:
-        ServiceValidationError: If the coordinator is already shut down.
-    """
+    """Capture a PII-free, compressed RingBuffer + engine snapshot off-loop."""
     fetch_rows = (
         RINGBUFFER_ROWS
         if days is None
-        else min(
-            RINGBUFFER_ROWS, int(days) * STEPS_PER_DAY + _DAYS_LOOKBACK_EXTRA_STEPS
-        )
+        else min(RINGBUFFER_ROWS, days * STEPS_PER_DAY + _DAYS_LOOKBACK_EXTRA_STEPS)
     )
-    if getattr(coordinator, "_is_shut_down", False):
+    if coordinator.is_shut_down():
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
-    total_ringbuffer_rows = int(coordinator.ringbuffer.row_count)
+    total_ringbuffer_rows = coordinator.ringbuffer.row_count
     ring_snap = coordinator.ringbuffer.snapshot()
     flow_rates_l_min = dict(coordinator.flow_rates_l_min)
     engine_state, episode_bank = capture_engine_snapshot(coordinator.engine)
@@ -581,16 +511,13 @@ async def async_build_telemetry_snapshot(
             include_episode_bank=include_episode_bank,
         )
 
-    result: dict[str, Any] = await _run_executor(coordinator, _extract_and_encode)
+    result: dict[str, Any] = await coordinator.async_run_in_executor(
+        _extract_and_encode
+    )
     return result
 
 
 __all__ = [
-    "TELEMETRY_EPISODE_BANK_ENCODING",
-    "TELEMETRY_RINGBUFFER_ENCODING",
-    "TELEMETRY_SNAPSHOT_GZIP_LEVEL",
-    "TELEMETRY_SNAPSHOT_SCHEMA_VERSION",
-    "TELEMETRY_TO_REDACT",
     "async_build_telemetry_snapshot",
     "async_log_activity",
     "async_refresh_14d_eval",
@@ -599,6 +526,5 @@ __all__ = [
     "async_run_csv_export",
     "async_run_reset",
     "async_run_rollback",
-    "decode_telemetry_snapshot",
     "format_calibration_activity_message",
 ]

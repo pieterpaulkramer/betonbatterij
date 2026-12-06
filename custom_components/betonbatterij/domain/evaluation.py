@@ -26,7 +26,9 @@ from custom_components.betonbatterij.domain import (
     contracts,
     kalman_tape,
     preprocessing,
+    primitives,
     priors,
+    time_utils,
     zoh_kalman,
 )
 
@@ -157,7 +159,6 @@ class LiveHindcastTracker:
         self._horizon_steps: int = int(horizon_steps)
         self._queue: collections.deque[list[float | int]] = collections.deque()
         self._last_published_c: float | None = None
-        self._last_published_exact_c: float | None = None
         self._warmup_remaining_min: int = self._horizon_steps * 5
 
     @property
@@ -176,11 +177,6 @@ class LiveHindcastTracker:
         return self._last_published_c
 
     @property
-    def last_published_exact_c(self) -> float | None:
-        """Unrounded float of the most recently popped 72-step prediction."""
-        return self._last_published_exact_c
-
-    @property
     def warmup_remaining_min(self) -> int:
         """Minutes remaining before the oldest seed reaches `horizon_steps`."""
         return self._warmup_remaining_min
@@ -189,7 +185,6 @@ class LiveHindcastTracker:
         """Clears the FIFO queue on cold start or outages exceeding 3 hours."""
         self._queue.clear()
         self._last_published_c = None
-        self._last_published_exact_c = None
         self._warmup_remaining_min = self._horizon_steps * 5
 
     def step(
@@ -239,9 +234,7 @@ class LiveHindcastTracker:
         while self._queue and int(self._queue[0][0]) >= self._horizon_steps:
             oldest = self._queue.popleft()
             if int(oldest[0]) == self._horizon_steps or published_c is None:
-                exact_val = float(oldest[1])
-                self._last_published_exact_c = exact_val
-                published_c = round(exact_val, 2)
+                published_c = round(float(oldest[1]), 2)
 
         self._queue.append(
             [
@@ -309,7 +302,6 @@ class LiveHindcastTracker:
         while self._queue and int(self._queue[0][0]) >= self._horizon_steps:
             popped = self._queue.popleft()
             if int(popped[0]) == self._horizon_steps:
-                self._last_published_exact_c = float(popped[1])
                 self._last_published_c = round(float(popped[1]), 2)
                 self._warmup_remaining_min = 0
 
@@ -339,36 +331,12 @@ class LiveHindcastTracker:
 
         tail = steps_data[-(self._horizon_steps + 1) :]
 
-        first = tail[0]
-        init_st = first.get("initial_state") or first.get("prior_state")
-        if len(tail) == self._horizon_steps and isinstance(
-            init_st, contracts.ThermalState
-        ):
-            self._queue.append([0, init_st.t_air_c, init_st.t_floor_c, init_st.d_est_w])
-
         last_pub: float | None = None
         for item in tail:
-            post = item.get("posterior_state") or item.get("state")
-            if not isinstance(post, contracts.ThermalState):
-                post = contracts.ThermalState(
-                    t_air_c=float(item["t_air_c"]),
-                    t_floor_c=float(item["t_floor_c"]),
-                    d_est_w=float(item.get("d_est_w", 0.0)),
-                )
-            exog = item.get("exog") or item.get("exog_realized")
-            if not isinstance(exog, contracts.ExogenousStepInput):
-                exog = contracts.ExogenousStepInput(
-                    t_out_c=float(item.get("t_out_c", 10.0)),
-                    v_wind_ms=float(item.get("v_wind_ms", 3.0)),
-                    i_sol_wm2=float(item.get("i_sol_wm2", 0.0)),
-                    t_down_c=float(item.get("t_down_c", priors.T_GROUND_MEAN_C)),
-                    q_int_known_w=float(
-                        item.get("q_int_known_w", priors.BASELOAD_WK_W)
-                    ),
-                    t_up_c=float(item.get("t_up_c", 18.0)),
-                )
-            q_fh = float(item.get("q_fh_w", item.get("q_fh_realized_w", 0.0)))
-            q_ac = float(item.get("q_ac_w", item.get("q_ac_realized_w", 0.0)))
+            post: contracts.ThermalState = item["posterior_state"]
+            exog: contracts.ExogenousStepInput = item["exog"]
+            q_fh = float(item.get("q_fh_w", 0.0))
+            q_ac = float(item.get("q_ac_w", 0.0))
             dt_step = float(item.get("dt_s", const.DT_STEP_S))
             last_pub, _ = self.step(post, params, exog, q_fh, q_ac, dt_step)
 
@@ -398,7 +366,6 @@ class LiveHindcastTracker:
                 )
         last_pub = data.get("last_published_c")
         tracker._last_published_c = float(last_pub) if last_pub is not None else None
-        tracker._last_published_exact_c = tracker._last_published_c
         tracker._warmup_remaining_min = int(
             data.get(
                 "warmup_remaining_min",
@@ -604,10 +571,8 @@ def _resolve_eval_and_prior_histories(
     k_hx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
     if k_hx_by_group is not None:
         for group_name, val in k_hx_by_group.items():
-            k_hx_eval_map[preprocessing.zone_to_hydraulic_group(group_name)] = float(
-                val
-            )
-    zone_khx_key = preprocessing.zone_to_hydraulic_group(zone)
+            k_hx_eval_map[primitives.zone_to_hydraulic_group(group_name)] = float(val)
+    zone_khx_key = primitives.zone_to_hydraulic_group(zone)
     k_hx_eval_map[zone_khx_key] = params_eval.k_hx_w_k
 
     k_hx_prior_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
@@ -670,15 +635,6 @@ def _resolve_eval_and_prior_histories(
         )
 
     return hist_eval, hist_prior
-
-
-def _compute_khx_scaling(k_hx_w_k: float, hyd_k_hx: float) -> tuple[float, float]:
-    """Computes `(khx_ratio, khx_act)` relative to precomputed tape `hyd_k_hx`."""
-    if hyd_k_hx <= 1e-6:
-        return 1.0, 1.0
-    ratio = k_hx_w_k / hyd_k_hx
-    act = ratio if abs(k_hx_w_k - hyd_k_hx) > 1e-6 else 1.0
-    return ratio, act
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -775,7 +731,7 @@ def _collect_6h_regime_errors(
         overall_eval.append(e_eval)
         overall_prior.append(e_prior)
 
-        hr0, min0 = preprocessing.local_hour_minute(hist_eval.ts_utc[k0])
+        hr0, min0 = time_utils.local_hour_minute(hist_eval.ts_utc[k0])
         mins_of_day = hr0 * 60 + min0
         e_fh_wh = sum(
             q_fh_ol[s - 1] * (hist_eval.dt_s[k0 + s] / 3600.0) for s in range(1, lw + 1)
@@ -1002,14 +958,12 @@ def evaluate_14d_hindcast(
     )
     states_eval = kalman_tape.reconstruct_states_on_tape(tape_eval, params_eval)
     states_prior = kalman_tape.reconstruct_states_on_tape(tape_prior, params_prior)
-    ad_eval, bd_eval, _, _, _ = zoh_kalman.discretize_ab_cached(params_eval, 300.0, 0.0)
-    ad_prior, bd_prior, _, _, _ = zoh_kalman.discretize_ab_cached(
-        params_prior, 300.0, 0.0
-    )
-    eval_khx_ratio, eval_khx_act = _compute_khx_scaling(
+    ad_eval, bd_eval, _, _, _ = zoh_kalman.discretize_ab_cached(params_eval, 300.0)
+    ad_prior, bd_prior, _, _, _ = zoh_kalman.discretize_ab_cached(params_prior, 300.0)
+    eval_khx_ratio, eval_khx_act = preprocessing.compute_khx_scaling(
         params_eval.k_hx_w_k, tape_eval.hyd_k_hx
     )
-    prior_khx_ratio, prior_khx_act = _compute_khx_scaling(
+    prior_khx_ratio, prior_khx_act = preprocessing.compute_khx_scaling(
         params_prior.k_hx_w_k, tape_prior.hyd_k_hx
     )
 

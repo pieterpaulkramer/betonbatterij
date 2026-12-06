@@ -9,6 +9,7 @@ time-based exogenous projection. Zero `homeassistant.*`, `numpy`, `scipy`, or
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from typing import Any
 from custom_components.betonbatterij.domain import (
     contracts,
     layer2_contracts,
+    primitives,
     priors,
     solar_weather,
     time_utils,
@@ -31,7 +33,7 @@ HORIZON_NOMINAL_MIN_SLOTS: int = layer2_contracts.HORIZON_NOMINAL_MIN_SLOTS
 HORIZON_MAX_SLOTS: int = layer2_contracts.HORIZON_MAX_SLOTS
 
 FALLBACK_HORIZON_SLOTS: int = 96  # 24 h fallback horizon when feeds lack coverage
-FLAT_REF_PRICE_EUR_KWH: float = 0.10
+FLAT_REF_PRICE_EUR_KWH: float = primitives.FLAT_REF_PRICE_EUR_KWH
 FALLBACK_OUTDOOR_TEMP_C: float = 8.0
 
 WEATHER_MAX_CACHE_AGE_S: int = 86_400
@@ -96,6 +98,7 @@ _WIND_UNIT_TO_MS_SCALE: Mapping[str, float] = {
     "kt": 0.514444,
     "kts": 0.514444,
     "knots": 0.514444,
+    "ft/s": 0.3048,
 }
 
 
@@ -116,8 +119,9 @@ def _to_utc_datetime(raw_dt: datetime) -> datetime:
     return raw_dt.astimezone(UTC)
 
 
-def _parse_ts_utc(raw_timestamp: Any) -> int | None:
-    if time_utils.is_finite_float(raw_timestamp):
+def parse_ts_utc(raw_timestamp: Any) -> int | None:
+    """Parses epoch seconds, `datetime`, or ISO-8601 string into UTC epoch [s]."""
+    if primitives.is_finite_float(raw_timestamp):
         return math.floor(float(raw_timestamp))
     if isinstance(raw_timestamp, datetime):
         utc_dt = _to_utc_datetime(raw_timestamp)
@@ -141,7 +145,7 @@ def _parse_ts_utc(raw_timestamp: Any) -> int | None:
 
 
 def _finite_or(value: float, default: float) -> float:
-    parsed_value = time_utils.parse_finite_float(value)
+    parsed_value = primitives.parse_finite_float(value)
     if parsed_value is not None:
         return parsed_value
     return default
@@ -241,7 +245,7 @@ def convert_wind_speed_to_ms(
     unit: str | None = "m/s",
 ) -> float:
     """Converts wind speed into `m/s`, defaulting to `3.0 m/s` on invalid data."""
-    wind_speed_raw = time_utils.parse_finite_float(value)
+    wind_speed_raw = primitives.parse_finite_float(value)
     if wind_speed_raw is None or wind_speed_raw < 0.0 or not isinstance(unit, str):
         return DEFAULT_WIND_MS
     unit_scale = _WIND_UNIT_TO_MS_SCALE.get(unit.strip().lower())
@@ -255,7 +259,7 @@ def resolve_rh_from_weather(
     condition: str | None,
 ) -> tuple[float, layer2_contracts.RhSource]:
     """Resolves outdoor RH [%] with 5-tier condition fallback (`96/92/85/78/70`)."""
-    parsed_humidity_pct = time_utils.parse_finite_float(humidity_pct)
+    parsed_humidity_pct = primitives.parse_finite_float(humidity_pct)
     if parsed_humidity_pct is not None and 0.0 <= parsed_humidity_pct <= 100.0:
         return parsed_humidity_pct, "forecast"
     if isinstance(condition, str):
@@ -270,7 +274,7 @@ def resolve_cloud_cover_frac(
     condition: str | None,
 ) -> float:
     """Resolves cloud-cover fraction `[0.0, 1.0]` from percentage or condition."""
-    parsed_coverage_pct = time_utils.parse_finite_float(cloud_coverage_pct)
+    parsed_coverage_pct = primitives.parse_finite_float(cloud_coverage_pct)
     if parsed_coverage_pct is not None and 0.0 <= parsed_coverage_pct <= 100.0:
         return max(0.0, min(1.0, parsed_coverage_pct / 100.0))
     if isinstance(condition, str):
@@ -286,10 +290,10 @@ def parse_weather_anchor(
     wind_unit: str | None = "m/s",
 ) -> layer2_contracts.WeatherAnchor | None:
     """Normalizes one raw HA hourly weather forecast row into `WeatherAnchor`."""
-    anchor_ts_utc = _parse_ts_utc(raw.get("ts_utc"))
+    anchor_ts_utc = parse_ts_utc(raw.get("ts_utc"))
     if anchor_ts_utc is None:
-        anchor_ts_utc = _parse_ts_utc(raw.get("datetime"))
-    outdoor_temp_c = time_utils.parse_finite_float(
+        anchor_ts_utc = parse_ts_utc(raw.get("datetime"))
+    outdoor_temp_c = primitives.parse_finite_float(
         raw.get("temperature", raw.get("t_out_c"))
     )
     if anchor_ts_utc is None or outdoor_temp_c is None:
@@ -302,25 +306,25 @@ def parse_weather_anchor(
         condition_key = ""
 
     humidity_pct, humidity_source = resolve_rh_from_weather(
-        time_utils.parse_finite_float(raw.get("humidity", raw.get("rh_pct"))),
+        primitives.parse_finite_float(raw.get("humidity", raw.get("rh_pct"))),
         condition_key,
     )
-    raw_wind_unit = raw.get("wind_speed_unit", wind_unit)
-    if isinstance(raw_wind_unit, str):
-        effective_wind_unit: str | None = raw_wind_unit
+    raw_wind_unit = raw.get("wind_speed_unit")
+    if isinstance(raw_wind_unit, str) and raw_wind_unit.strip():
+        effective_wind_unit: str | None = raw_wind_unit.strip()
     else:
-        effective_wind_unit = wind_unit
+        effective_wind_unit = wind_unit or "m/s"
     wind_speed_ms = convert_wind_speed_to_ms(
-        time_utils.parse_finite_float(raw.get("wind_speed", raw.get("v_wind_ms"))),
+        primitives.parse_finite_float(raw.get("wind_speed", raw.get("v_wind_ms"))),
         effective_wind_unit,
     )
 
-    direct_cloud_frac = time_utils.parse_finite_float(raw.get("cloud_cover_frac"))
+    direct_cloud_frac = primitives.parse_finite_float(raw.get("cloud_cover_frac"))
     if direct_cloud_frac is not None:
         cloud_cover_frac = max(0.0, min(1.0, direct_cloud_frac))
     else:
         cloud_cover_frac = resolve_cloud_cover_frac(
-            time_utils.parse_finite_float(raw.get("cloud_coverage")),
+            primitives.parse_finite_float(raw.get("cloud_coverage")),
             condition_key,
         )
 
@@ -346,7 +350,7 @@ def expand_hourly_prices_to_quarters(
     """Expands hourly EPEX prices to 15-minute UTC slots via Zero-Order Hold."""
     quarter_prices_utc: dict[int, float] = {}
     for raw_ts, raw_price in sorted(hourly_prices_utc.items()):
-        parsed_price = time_utils.parse_finite_float(raw_price)
+        parsed_price = primitives.parse_finite_float(raw_price)
         if parsed_price is not None:
             hour_start_utc = align_to_quarter_utc(raw_ts)
             for quarter_offset in range(4):
@@ -363,8 +367,8 @@ def normalize_epex_prices(
     """Normalizes raw EPEX prices to 15-min UTC keys, auto-expanding hourly."""
     aligned_prices_utc: dict[int, float] = {}
     for raw_ts, raw_price in raw_prices_utc.items():
-        parsed_ts_utc = _parse_ts_utc(raw_ts)
-        parsed_price = time_utils.parse_finite_float(raw_price)
+        parsed_ts_utc = parse_ts_utc(raw_ts)
+        parsed_price = primitives.parse_finite_float(raw_price)
         if parsed_ts_utc is not None and parsed_price is not None:
             aligned_prices_utc[align_to_quarter_utc(parsed_ts_utc)] = parsed_price
 
@@ -410,7 +414,7 @@ def epex_covers_tomorrow(
         tz_name,
     )
     return any(
-        slot_ts_utc >= required_ts_utc and time_utils.is_finite_float(price_eur_kwh)
+        slot_ts_utc >= required_ts_utc and primitives.is_finite_float(price_eur_kwh)
         for slot_ts_utc, price_eur_kwh in epex_prices_utc.items()
     )
 
@@ -492,20 +496,20 @@ def kasten_czeplak_pv_fallback_w(
     if clear_sky_poa_wm2 <= 0.0:
         return 0.0
 
-    if time_utils.is_finite_float(pv_peak_kwp) and pv_peak_kwp >= 0.0:
+    if primitives.is_finite_float(pv_peak_kwp) and pv_peak_kwp >= 0.0:
         effective_peak_kwp = float(pv_peak_kwp)
     else:
         effective_peak_kwp = float(priors.PV_PEAK_KWP)
     if effective_peak_kwp <= 0.0:
         return 0.0
 
-    parsed_cloud_frac = time_utils.parse_finite_float(cloud_cover_frac)
+    parsed_cloud_frac = primitives.parse_finite_float(cloud_cover_frac)
     if parsed_cloud_frac is None:
         clamped_cloud_frac = DEFAULT_CLOUD_COVER_FRAC
     else:
         clamped_cloud_frac = max(0.0, min(1.0, parsed_cloud_frac))
 
-    transmittance = 1.0 - 0.75 * (clamped_cloud_frac**3.4)
+    transmittance = 1.0 - 0.75 * math.pow(clamped_cloud_frac, 3.4)
     return max(0.0, effective_peak_kwp * clear_sky_poa_wm2 * transmittance)
 
 
@@ -526,8 +530,8 @@ def _resolve_solar_series(
 
     parsed_solar_entries: list[tuple[int, float]] = []
     for raw_ts, raw_energy_wh in solar_wh_by_ts.items():
-        entry_ts_utc = _parse_ts_utc(raw_ts)
-        parsed_energy_wh = time_utils.parse_finite_float(raw_energy_wh)
+        entry_ts_utc = parse_ts_utc(raw_ts)
+        parsed_energy_wh = primitives.parse_finite_float(raw_energy_wh)
         if entry_ts_utc is not None and parsed_energy_wh is not None:
             parsed_solar_entries.append((entry_ts_utc, max(0.0, parsed_energy_wh)))
     sorted_solar_entries = sorted(parsed_solar_entries)
@@ -663,14 +667,7 @@ def _interpolate_weather(
             cloud_cover_frac=anchor.cloud_cover_frac,
         )
 
-    low_idx = 0
-    high_idx = len(anchors) - 1
-    while low_idx + 1 < high_idx:
-        mid_idx = (low_idx + high_idx) // 2
-        if anchors[mid_idx].ts_utc <= slot_mid_ts_utc:
-            low_idx = mid_idx
-        else:
-            high_idx = mid_idx
+    low_idx = bisect.bisect_right(anchors, slot_mid_ts_utc, key=lambda a: a.ts_utc) - 1
 
     start_anchor = anchors[low_idx]
     end_anchor = anchors[low_idx + 1]
@@ -720,7 +717,7 @@ def _apply_live_start_anchor(
     outdoor_temp_series_c: list[float],
     t_out_live_c: float | None,
 ) -> None:
-    live_temp_c = time_utils.parse_finite_float(t_out_live_c)
+    live_temp_c = primitives.parse_finite_float(t_out_live_c)
     if live_temp_c is None or not outdoor_temp_series_c:
         return
     clamped_delta_c = max(
@@ -747,7 +744,7 @@ def _merge_epex_cache(
     resolved_epex_fetched_utc: int | None = None
     if existing is not None:
         for slot_ts_utc, price_eur_kwh in existing.epex_prices_eur_kwh.items():
-            if slot_ts_utc >= prune_before_utc and time_utils.is_finite_float(
+            if slot_ts_utc >= prune_before_utc and primitives.is_finite_float(
                 price_eur_kwh
             ):
                 merged_epex_prices[int(slot_ts_utc)] = float(price_eur_kwh)
@@ -825,8 +822,8 @@ def _merge_solar_cache(
 
     incoming_solar_wh: dict[int, float] = {}
     for raw_ts, raw_energy_wh in (new_solar_wh or {}).items():
-        solar_ts_utc = _parse_ts_utc(raw_ts)
-        parsed_energy_wh = time_utils.parse_finite_float(raw_energy_wh)
+        solar_ts_utc = parse_ts_utc(raw_ts)
+        parsed_energy_wh = primitives.parse_finite_float(raw_energy_wh)
         if (
             solar_ts_utc is not None
             and solar_ts_utc >= prune_before_utc
@@ -840,7 +837,7 @@ def _merge_solar_cache(
     )
     if keep_existing_solar and existing is not None:
         for solar_ts_utc, energy_wh in existing.solar_wh_by_ts.items():
-            if solar_ts_utc >= prune_before_utc and time_utils.is_finite_float(
+            if solar_ts_utc >= prune_before_utc and primitives.is_finite_float(
                 energy_wh
             ):
                 merged_solar_wh[int(solar_ts_utc)] = max(0.0, float(energy_wh))
@@ -924,7 +921,7 @@ def _resolve_fallback_outdoor_temp_c(
     weather_expired: bool,
     t_out_live_c: float | None,
 ) -> float:
-    live_temp_c = time_utils.parse_finite_float(t_out_live_c)
+    live_temp_c = primitives.parse_finite_float(t_out_live_c)
     if live_temp_c is not None:
         return live_temp_c
     if anchors and not weather_expired:
@@ -1104,13 +1101,13 @@ def project_screen_position(
     heating_season_temp_c: float = SCREEN_OPEN_SEASON_TEMP_C,
 ) -> float:
     """Projects exterior screen opening `[0..100]` using time-based decay."""
-    parsed_initial_pos = time_utils.parse_finite_float(initial_pos)
+    parsed_initial_pos = primitives.parse_finite_float(initial_pos)
     if parsed_initial_pos is None:
         initial_opening_pct = 100.0
     else:
         initial_opening_pct = max(0.0, min(100.0, parsed_initial_pos))
 
-    parsed_outdoor_temp = time_utils.parse_finite_float(t_out_c)
+    parsed_outdoor_temp = primitives.parse_finite_float(t_out_c)
     outdoor_temp_c = 10.0 if parsed_outdoor_temp is None else parsed_outdoor_temp
 
     if elapsed_s <= hold_s or outdoor_temp_c >= heating_season_temp_c:
@@ -1152,7 +1149,7 @@ def project_horizon_exogenous(
             mutate_cache=False,
         )
     )
-    parsed_kt_gain_w = time_utils.parse_finite_float(q_int_kt_now_w)
+    parsed_kt_gain_w = primitives.parse_finite_float(q_int_kt_now_w)
     if parsed_kt_gain_w is not None and parsed_kt_gain_w > 0.0:
         initial_kt_internal_gain_w = parsed_kt_gain_w
     else:
@@ -1190,7 +1187,7 @@ def project_horizon_exogenous(
         )
         planned_1e_heat_w = 0.0
         if planned_q_fh_1e_w is not None and slot_index < len(planned_q_fh_1e_w):
-            parsed_1e_heat_w = time_utils.parse_finite_float(
+            parsed_1e_heat_w = primitives.parse_finite_float(
                 planned_q_fh_1e_w[slot_index]
             )
             if parsed_1e_heat_w is not None:
@@ -1266,6 +1263,7 @@ __all__ = [
     "merge_forecast_cache",
     "nl_public_holidays",
     "normalize_epex_prices",
+    "parse_ts_utc",
     "parse_weather_anchor",
     "project_horizon_exogenous",
     "project_screen_position",

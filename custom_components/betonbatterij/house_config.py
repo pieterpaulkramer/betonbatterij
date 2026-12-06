@@ -5,12 +5,9 @@ Owns generic placeholder `HouseEntityConfig` / `ROOM_SENSORS` mappings and
 overrides. Pure physical building constants, Day-1 priors, and calibration
 bounds live exclusively in `domain/priors.py`.
 
-Note: `HouseEntityConfig.sun_entity` is reserved/unused because solar elevation
-and azimuth are computed analytically in `domain/solar_weather.py`.
-
-Pure Python with zero `homeassistant.*` imports so bridge and config tests can
-run offline; imports `domain/priors.py` privately for PV geometry fallbacks
-without re-exporting any physical priors.
+Pure Python stdlib only — zero `homeassistant.*`, zero `voluptuous`, and zero
+`domain/` imports so offline scripts (`mock_house.py`) and bridge/config tests
+run without external dependencies.
 """
 
 from __future__ import annotations
@@ -19,12 +16,10 @@ import json
 import logging
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
-
-from custom_components.betonbatterij.domain import priors as _priors
 
 __all__ = [
     "HOUSE_ENTITIES",
@@ -50,8 +45,7 @@ class RoomSensorConfig:
         pre_swap_temp_entity_id: Previous temperature entity ID prior to swap.
         swap_timestamp_utc: UTC epoch timestamp when sensors were swapped.
         resolution_c: Sensor reporting resolution [°C] (`0.01` for high-res
-            ZHA sensors such as `_TZ3000_akqdg6g7` / `SNZB-02P`; `0.1` for
-            `_TZE200_a8sdabtg`), used by the staleness guard (`2 h` vs. `3 h`).
+            ZHA sensors; `0.1` for standard sensors), used by staleness guard.
     """
 
     temp_entity_id: str
@@ -66,8 +60,6 @@ class HouseEntityConfig:
     """Home Assistant entity IDs consumed by BetonBatterij (Layer 1 & 2a).
 
     Note:
-        - `sun_entity` is reserved/unused because solar geometry is computed
-          analytically in `domain/solar_weather.py`.
         - `wp_heatpump_state_switch` is intentionally absent so the heat pump's
           built-in freeze protection can never be disabled by Layer 2a.
         - Per-zone `schedule.*` entity IDs live in `ConfigEntry.options`
@@ -113,7 +105,6 @@ class HouseEntityConfig:
     outdoor_temp_dak: str = "sensor.buitenthermometer_temperatuur"
     outdoor_humidity_dak: str = "sensor.buitenthermometer_luchtvochtigheid"
     weather_entity: str = "weather.home"
-    sun_entity: str = "sun.sun"  # Reserved/unused; analytical solar geometry used
     pv_power_w: str = "sensor.pv_omvormer_vermogen"
     pv_forecast_now_w: str = "sensor.power_production_now"
     epex_price_eur_kwh: str = "sensor.epex_huidige_uurprijs"
@@ -151,29 +142,22 @@ class HouseEntityConfig:
     wp_heating_mode: str = "sensor.panasonic_heat_pump_main_heating_mode"
     wp_operations_counter: str = "sensor.panasonic_heat_pump_main_operations_counter"
     wp_dhw_temp_ntc: str = "sensor.panasonic_heat_pump_main_dhw_temp"
-    esphome_1e_status: str = ""
-    esphome_2e_status: str = ""
+    esphome_1e_status: str | None = None
+    esphome_2e_status: str | None = None
     zone_valves_overrides: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    _zone_valves: Mapping[str, tuple[str, ...]] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
 
-    @property
-    def zone_valves(self) -> Mapping[str, tuple[str, ...]]:
-        """Authoritative mapping from canonical zone key to valve entity IDs.
-
-        Built from the `valve_*` fields (with `slaapkamer` combining
-        `valve_slaapkamer_voor` and `valve_slaapkamer_achter`), with explicit
-        `zone_valves_overrides` taking precedence.
-        """
+    def __post_init__(self) -> None:
+        """Precompute immutable `zone_valves` mapping once on construction."""
         slaapkamer_valves = tuple(
             dict.fromkeys(
                 eid
-                for eid in (
-                    self.valve_slaapkamer_voor,
-                    self.valve_slaapkamer_achter,
-                )
+                for eid in (self.valve_slaapkamer_voor, self.valve_slaapkamer_achter)
                 if eid
             )
         )
-
         resolved: dict[str, tuple[str, ...]] = {
             "wk": (self.valve_bg,) if self.valve_bg else (),
             "slaapkamer": slaapkamer_valves,
@@ -197,34 +181,12 @@ class HouseEntityConfig:
         }
         for zone_key, valve_ids in self.zone_valves_overrides:
             resolved[zone_key] = valve_ids
-        return MappingProxyType(resolved)
+        object.__setattr__(self, "_zone_valves", MappingProxyType(resolved))
 
     @property
-    def pv_kwp(self) -> float:
-        """Effective PV peak capacity [kWp] (falls back to `priors.PV_PEAK_KWP`)."""
-        return (
-            self.pv_forecast_peak_kwp
-            if self.pv_forecast_peak_kwp is not None
-            else _priors.PV_PEAK_KWP
-        )
-
-    @property
-    def pv_tilt_deg(self) -> float:
-        """Effective PV roof tilt [deg] (falls back to `priors.PV_TILT_DEG`)."""
-        return (
-            self.pv_forecast_tilt_deg
-            if self.pv_forecast_tilt_deg is not None
-            else _priors.PV_TILT_DEG
-        )
-
-    @property
-    def pv_azimuth_deg(self) -> float:
-        """Effective PV roof azimuth [deg] (falls back to `priors.PV_AZIMUTH_DEG`)."""
-        return (
-            self.pv_forecast_azimuth_deg
-            if self.pv_forecast_azimuth_deg is not None
-            else _priors.PV_AZIMUTH_DEG
-        )
+    def zone_valves(self) -> Mapping[str, tuple[str, ...]]:
+        """Authoritative cached mapping from canonical zone key to valve IDs."""
+        return self._zone_valves
 
 
 ROOM_SENSORS: dict[str, RoomSensorConfig] = {
@@ -246,7 +208,7 @@ ROOM_SENSORS: dict[str, RoomSensorConfig] = {
     ),
     "kamer_1e_midden": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_kamer_1e_midden_temperatuur",
-        humidity_entity_id=("sensor.thermometer_kamer_1e_midden_luchtvochtigheid"),
+        humidity_entity_id="sensor.thermometer_kamer_1e_midden_luchtvochtigheid",
     ),
     "kamer_1e_zuid": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_kamer_1e_zuid_temperatuur",
@@ -258,7 +220,7 @@ ROOM_SENSORS: dict[str, RoomSensorConfig] = {
     ),
     "badkamer_boven": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_badkamer_boven_temperatuur",
-        humidity_entity_id=("sensor.thermometer_badkamer_boven_luchtvochtigheid"),
+        humidity_entity_id="sensor.thermometer_badkamer_boven_luchtvochtigheid",
     ),
     "logeerkamer": RoomSensorConfig(
         temp_entity_id="sensor.thermometer_logeerkamer_temperatuur",
@@ -277,22 +239,19 @@ _OPTIONAL_ENTITY_FIELDS: frozenset[str] = frozenset(
         "energyzero_config_entry_id",
         "forecast_solar_config_entry_id",
         "weather_forecast_entity",
-    }
-)
-_ALLOW_EMPTY_ENTITY_FIELDS: frozenset[str] = frozenset(
-    {
         "esphome_1e_status",
         "esphome_2e_status",
     }
 )
-# Mapping: field_name -> (lower, upper_or_None, strict_lower)
 _OPTIONAL_FLOAT_BOUNDS: dict[str, tuple[float, float | None, bool]] = {
     "pv_forecast_peak_kwp": (0.0, None, True),
     "pv_forecast_tilt_deg": (0.0, 90.0, False),
     "pv_forecast_azimuth_deg": (0.0, 360.0, False),
 }
 _VALID_ENTITY_FIELDS: frozenset[str] = frozenset(
-    f.name for f in fields(HouseEntityConfig) if f.name != "zone_valves_overrides"
+    f.name
+    for f in fields(HouseEntityConfig)
+    if f.init and f.name != "zone_valves_overrides"
 )
 _CANONICAL_ZONE_KEYS: frozenset[str] = frozenset(ROOM_SENSORS.keys())
 
@@ -306,7 +265,7 @@ def _parse_zone_valves_overrides(
     parsed: dict[str, tuple[str, ...]] = {}
     for key, val in raw_val.items():
         zone_key = str(key)
-        if zone_key.startswith("_"):
+        if zone_key.startswith("_") or val is None:
             continue
         if zone_key not in _CANONICAL_ZONE_KEYS:
             _LOGGER.warning(
@@ -314,8 +273,6 @@ def _parse_zone_valves_overrides(
                 zone_key,
                 context_label,
             )
-            continue
-        if val is None:
             continue
         if isinstance(val, str):
             cleaned = val.strip()
@@ -350,8 +307,7 @@ def _validate_optional_entity_field(raw_val: Any, context_label: str) -> str | N
     if raw_val is None:
         return None
     if isinstance(raw_val, str):
-        cleaned = raw_val.strip()
-        return cleaned if cleaned else None
+        return raw_val.strip() or None
     raise ValueError(f"Expected string or null for {context_label}")
 
 
@@ -359,11 +315,11 @@ def _validate_bounded_float(
     raw_val: Any,
     *,
     context_label: str,
-    lower: float,
-    upper: float | None,
-    strict_lower: bool,
+    lower: float | None = None,
+    upper: float | None = None,
+    strict_lower: bool = False,
 ) -> float:
-    """Validate a finite non-boolean float against configured numeric bounds."""
+    """Validate a finite non-boolean float against optional numeric bounds."""
     if isinstance(raw_val, bool):
         raise ValueError(f"Expected finite number for {context_label}")
     try:
@@ -372,11 +328,9 @@ def _validate_bounded_float(
         raise ValueError(f"Expected finite number for {context_label}") from err
     if not math.isfinite(fval):
         raise ValueError(f"Expected finite number for {context_label}")
-    if strict_lower:
-        if not (fval > lower):
-            raise ValueError(f"Expected {context_label} > {lower}, got {fval}")
-    elif fval < lower:
-        raise ValueError(f"Expected {context_label} >= {lower}, got {fval}")
+    if lower is not None and (fval <= lower if strict_lower else fval < lower):
+        op = ">" if strict_lower else ">="
+        raise ValueError(f"Expected {context_label} {op} {lower}, got {fval}")
     if upper is not None and fval > upper:
         raise ValueError(f"Expected {context_label} <= {upper}, got {fval}")
     return fval
@@ -389,12 +343,9 @@ def _parse_single_entity_override(
     if field_name == "bg_manifold_return_offset_c":
         if raw_val is None:
             return True, 0.0
-        if isinstance(raw_val, bool):
-            raise ValueError(f"Expected finite number for '{field_name}' in {cfg_path}")
-        off_val = float(raw_val)
-        if not math.isfinite(off_val):
-            raise ValueError(f"Expected finite number for '{field_name}' in {cfg_path}")
-        return True, off_val
+        return True, _validate_bounded_float(
+            raw_val, context_label=f"'{field_name}' in {cfg_path}"
+        )
     if field_name in _OPTIONAL_FLOAT_BOUNDS:
         if raw_val is None:
             return True, None
@@ -410,12 +361,6 @@ def _parse_single_entity_override(
         return True, _validate_optional_entity_field(
             raw_val, f"'{field_name}' in {cfg_path}"
         )
-    if field_name in _ALLOW_EMPTY_ENTITY_FIELDS:
-        if raw_val is None:
-            return True, ""
-        if isinstance(raw_val, str):
-            return True, raw_val.strip()
-        raise ValueError(f"Expected string or null for '{field_name}' in {cfg_path}")
     if raw_val is None:
         return False, None
     if not isinstance(raw_val, str) or not raw_val.strip():
@@ -478,14 +423,10 @@ def _parse_room_sensor_override(
 ) -> RoomSensorConfig:
     """Validate and merge one `room_sensors` override entry."""
     if isinstance(room_val, str) and room_val.strip():
-        return RoomSensorConfig(
-            temp_entity_id=room_val.strip(),
-            humidity_entity_id=base_cfg.humidity_entity_id if base_cfg else None,
-            pre_swap_temp_entity_id=(
-                base_cfg.pre_swap_temp_entity_id if base_cfg else None
-            ),
-            swap_timestamp_utc=base_cfg.swap_timestamp_utc if base_cfg else None,
-            resolution_c=base_cfg.resolution_c if base_cfg else 0.1,
+        return (
+            replace(base_cfg, temp_entity_id=room_val.strip())
+            if base_cfg is not None
+            else RoomSensorConfig(temp_entity_id=room_val.strip())
         )
     if not isinstance(room_val, Mapping):
         raise ValueError(f"Invalid room_sensors entry for '{room_key}' in {cfg_path}")
@@ -517,12 +458,21 @@ def _parse_room_sensor_override(
 
     if "swap_timestamp_utc" in room_val:
         swap_raw = room_val["swap_timestamp_utc"]
-        if isinstance(swap_raw, bool):
+        if swap_raw is None:
+            swap_ts: int | None = None
+        elif isinstance(swap_raw, bool):
             raise ValueError(
                 f"Expected integer or null for "
                 f"room_sensors.{room_key}.swap_timestamp_utc"
             )
-        swap_ts = int(swap_raw) if swap_raw is not None else None
+        else:
+            try:
+                swap_ts = int(swap_raw)
+            except (TypeError, ValueError) as err:
+                raise ValueError(
+                    f"Expected integer or null for "
+                    f"room_sensors.{room_key}.swap_timestamp_utc"
+                ) from err
     else:
         swap_ts = base_cfg.swap_timestamp_utc if base_cfg else None
 
