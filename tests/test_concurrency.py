@@ -20,12 +20,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import dt as dt_util
 
 from custom_components.betonbatterij import house_config
-from custom_components.betonbatterij.domain import (
-    layer2_contracts as l2,
-)
-from custom_components.betonbatterij.domain import (
-    planning_pipeline,
-)
+from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.ha_bridge import (
     actuators,
     forecast_fetcher,
@@ -107,35 +103,35 @@ def _seed_house(hass: FakeHass, now_utc: int) -> None:
     hass.states.set(e.workday_sensor, "on", last_reported=ts_dt)
 
 
-def _make_cv_and_ac_intent(now_utc: int) -> l2.ControlIntent:
+def _make_cv_and_ac_intent(now_utc: int) -> cc.ControlIntent:
     """Build a `ControlIntent` requesting both CV (`wk`) and MHI AC heat."""
-    eff_mode = l2.EffectiveModeSnapshot(
-        configured_mode=l2.SystemMode.SLIM,
-        effective_mode=l2.SystemMode.SLIM,
+    eff_mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.SLIM,
+        effective_mode=cc.SystemMode.SLIM,
         cooling_active=False,
         manual_summer_lock=False,
-        reason=l2.ReasonCode.PRIMARY_DEMAND,
+        reason=cc.ReasonCode.PRIMARY_DEMAND,
     )
     zones = {
-        zk: l2.ZoneIntent(
+        zk: cc.ZoneIntent(
             zone_key=zk,
             kind=(
-                l2.ValveIntentKind.PRIMARY_DEMAND
-                if zk is l2.ZoneKey.WK
-                else l2.ValveIntentKind.OFF
+                cc.ValveIntentKind.PRIMARY_DEMAND
+                if zk is cc.ZoneKey.WK
+                else cc.ValveIntentKind.OFF
             ),
-            valve_open=(zk is l2.ZoneKey.WK),
+            valve_open=(zk is cc.ZoneKey.WK),
             t_set_display_c=20.0,
             t_set_internal_c=20.0,
             reason=(
-                l2.ReasonCode.PRIMARY_DEMAND
-                if zk is l2.ZoneKey.WK
-                else l2.ReasonCode.ON_TARGET
+                cc.ReasonCode.PRIMARY_DEMAND
+                if zk is cc.ZoneKey.WK
+                else cc.ReasonCode.ON_TARGET
             ),
         )
-        for zk in l2.CANONICAL_ZONE_KEYS
+        for zk in cc.CANONICAL_ZONE_KEYS
     }
-    return l2.ControlIntent(
+    return cc.ControlIntent(
         generated_utc=now_utc,
         mode=eff_mode,
         cv_run_requested=True,
@@ -147,13 +143,13 @@ def _make_cv_and_ac_intent(now_utc: int) -> l2.ControlIntent:
         buffer_harvesting_allowed=True,
         summer_exercise_requested=False,
         zone_intents=zones,
-        office_ac_intent=l2.OfficeAcIntent(
-            l2.OfficeMode.AC_PREHEAT,
+        office_ac_intent=cc.OfficeAcIntent(
+            cc.OfficeMode.AC_PREHEAT,
             "heat",
             21.0,
             "medium",
             send_command=True,
-            reason=l2.ReasonCode.OFFICE_AC_PREHEAT,
+            reason=cc.ReasonCode.OFFICE_AC_PREHEAT,
         ),
     )
 
@@ -274,7 +270,7 @@ def test_r1_shutdown_waits_for_inflight_execution_rollback() -> None:
         async def _suspended_apply(*_args: Any, **_kwargs: Any) -> frozenset[str]:
             apply_entered.set()
             await allow_apply_finish.wait()
-            return frozenset({"heat_ac", "mhi_ac"})
+            return frozenset({"z1_heat", "mhi_ac"})
 
         coord.actuator_adapter.async_apply = _suspended_apply  # type: ignore[method-assign]
 
@@ -356,7 +352,7 @@ def test_r2_active_control_toggle_serialized_with_inflight_execution() -> None:
 
         assert events == ["rollback", "paused", "resumed"]
         assert coord.runtime_state.active_control is True
-        assert coord.runtime_state.execution.fsm_state is l2.ExecutionState.IDLE_OFF
+        assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.IDLE_OFF
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
         await coord.async_shutdown()
 
@@ -369,14 +365,14 @@ def test_r2_clear_all_overrides_serialized_with_inflight_mhi_call() -> None:
     async def _run() -> None:
         now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
         coord = await _setup_live_coord(now_utc)
-        prev_cmd = l2.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
+        prev_cmd = cc.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
         coord.mhi_guard.restore_override(None, prev_cmd)
         coord.runtime_state = replace(
             coord.runtime_state,
             overrides=replace(
                 coord.runtime_state.overrides,
                 zone_overrides=(
-                    l2.ManualTempOverride(l2.ZoneKey.WK, 21.5, now_utc, now_utc + 3600),
+                    cc.ManualTempOverride(cc.ZoneKey.WK, 21.5, now_utc, now_utc + 3600),
                 ),
                 mhi_last_sent_cmd=prev_cmd,
             ),
@@ -529,7 +525,7 @@ async def test_persist_runtime_state_retries_when_mutated_during_save(
     allow_first_save = asyncio.Event()
     saved_values: list[float] = []
 
-    async def _gated_save(state: l2.RuntimePersistenceState) -> None:
+    async def _gated_save(state: cc.RuntimePersistenceState) -> None:
         saved_values.append(state.mode.comfort_value_ct_per_c2h)
         if len(saved_values) == 1:
             first_save_entered.set()
@@ -582,10 +578,10 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
     hass.states.set(e.wp_z1_climate, "heat", {"temperature": 28.0})
 
     adapter = actuators.ActuatorAdapter(hass, entities=e)
-    all_open = dict.fromkeys(l2.CANONICAL_ZONE_KEYS, True)
-    plan = l2.ActuatorStepPlan(
-        fsm_state=l2.ExecutionState.CV_RUNNING,
-        desired=l2.DesiredActuatorState(
+    all_open = dict.fromkeys(cc.CANONICAL_ZONE_KEYS, True)
+    plan = cc.ActuatorStepPlan(
+        fsm_state=cc.ExecutionState.CV_RUNNING,
+        desired=cc.DesiredActuatorState(
             wp_z1_target_c=29,
             ec_pump_on=True,
             sonoff_heater_on=False,
@@ -595,7 +591,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
         ec_pump_cmd=True,
         valve_cmds=all_open,
     )
-    telemetry = l2.ExecutionTelemetry(
+    telemetry = cc.ExecutionTelemetry(
         ts_utc=1_770_026_400,
         heishamon_online=True,
         wp_heating_mode="direct",
@@ -609,7 +605,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
         wp_cooling_active=False,
         t_buf_top_raw_c=28.0,
         t_buf_bot_raw_c=26.0,
-        dhw=l2.DhwLiveState(
+        dhw=cc.DhwLiveState(
             t_top_c=50.0,
             t_bot_c=45.0,
             t_ntc_c=48.0,
@@ -622,7 +618,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
             sonoff_power_w=0.0,
         ),
         ec_pump_on=False,
-        valve_open_by_zone=dict.fromkeys(l2.CANONICAL_ZONE_KEYS, False),
+        valve_open_by_zone=dict.fromkeys(cc.CANONICAL_ZONE_KEYS, False),
         offline_manifolds=frozenset(),
         t_air_by_zone={},
         t_surface_wk_c=22.0,

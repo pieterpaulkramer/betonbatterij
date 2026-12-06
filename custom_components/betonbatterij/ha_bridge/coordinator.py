@@ -1,4 +1,4 @@
-"""Multi-rate Home Assistant coordinator for BetonBatterij (Layer 1 + Layer 2a).
+"""Multi-rate Home Assistant coordinator for BetonBatterij.
 
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator delegating pure
 domain logic to `domain/` and HA I/O to `ha_bridge/*`. Lock hierarchy:
@@ -35,29 +35,68 @@ from homeassistant.util import dt as dt_util
 
 from .. import const, house_config
 from ..domain import (
-    block_evaluator,
     contracts,
-    dhw_planner,
+    primitives,
+    state_codec,
+    time_utils,
+)
+from ..domain.control import (
+    execution_pipeline,
     hp_execution_fsm,
     hybrid_office,
-    kpi_tracker,
-    layer2_codec,
     mhi_ac_guard,
     mode_controller,
-    planning_pipeline,
-    primitives,
-    priors,
-    solar_weather,
     sonoff_guard,
-    time_utils,
     zone_arbiter,
 )
-from ..domain import (
-    engine as twin_engine,
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    ActiveTarget,
+    ActuatorStepPlan,
+    BoostOverride,
+    ControlIntent,
+    DayPlan,
+    DhwPlan,
+    EffectiveModeSnapshot,
+    ExecutionState,
+    ExecutionTelemetry,
+    FanModeLiteral,
+    ForecastCacheSnapshot,
+    ForecastQuality,
+    HorizonForecast,
+    KpiSnapshot,
+    KpiState,
+    ManualOffOverride,
+    ManualTempOverride,
+    ModeState,
+    OfficeAcIntent,
+    OfficeMode,
+    OptimizationGoal,
+    ReasonCode,
+    RuntimePersistenceState,
+    SetpointSource,
+    SystemMode,
+    UserPlannerOptions,
+    ValveIntentKind,
+    ZoneIntent,
+    ZoneKey,
+    ZoneLiveState,
+    ZoneOverride,
+    compute_next_2300_local_utc,
+    default_zone_profiles,
 )
-from ..domain import (
-    layer2_contracts as l2,
+from ..domain.planner import (
+    block_evaluator,
+    dhw_planner,
+    kpi_tracker,
+    planning_pipeline,
 )
+from ..domain.twin import (
+    cop_model,
+    priors,
+    solar_weather,
+)
+from ..domain.twin import engine as twin_engine
 from . import (
     accumulator,
     actuators,
@@ -77,14 +116,14 @@ _LOGGER = logging.getLogger(__name__)
 _PRESENCE_SYNC_SUPPRESS_S: float = 3.0
 _PLAN_DEBOUNCE_DEFAULT_S: float = 2.0
 _SONOFF_FALLBACK_POWER_W: float = 2800.0
-_ACTIVE_COMFORT_SOURCES: frozenset[l2.SetpointSource] = frozenset(
+_ACTIVE_COMFORT_SOURCES: frozenset[SetpointSource] = frozenset(
     {
-        l2.SetpointSource.SCHEDULE_ACTIVE,
-        l2.SetpointSource.FIXED_COMFORT,
-        l2.SetpointSource.GUESTS,
-        l2.SetpointSource.OVERRIDE,
-        l2.SetpointSource.BOOST,
-        l2.SetpointSource.VACATION_PREHEAT,
+        SetpointSource.SCHEDULE_ACTIVE,
+        SetpointSource.FIXED_COMFORT,
+        SetpointSource.GUESTS,
+        SetpointSource.OVERRIDE,
+        SetpointSource.BOOST,
+        SetpointSource.VACATION_PREHEAT,
     }
 )
 __all__ = ["BetonBatterijCoordinator"]
@@ -105,7 +144,7 @@ def _load_local_house_config(
 
 
 def _persisted_runtime_fingerprint(
-    state: l2.RuntimePersistenceState,
+    state: RuntimePersistenceState,
 ) -> tuple[Any, ...]:
     forecast_cache = state.forecast_cache
     if forecast_cache is not None:
@@ -144,8 +183,8 @@ def _persisted_runtime_fingerprint(
 
 
 def _prune_expired_runtime(
-    state: l2.RuntimePersistenceState, now_utc: int
-) -> l2.RuntimePersistenceState:
+    state: RuntimePersistenceState, now_utc: int
+) -> RuntimePersistenceState:
     overrides = state.overrides
     mode_state = state.mode
     kept_overrides = tuple(
@@ -205,17 +244,17 @@ def _remaining_slots(
 
 
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
-    """Central multi-rate coordinator for BetonBatterij Layer 1 + Layer 2a."""
+    """Central multi-rate coordinator for BetonBatterij."""
 
     config_entry: ConfigEntry
-    last_horizon: l2.HorizonForecast | None = None
-    last_day_plan: l2.DayPlan | None = None
-    last_dhw_plan: l2.DhwPlan | None = None
-    last_control_intent: l2.ControlIntent | None = None
-    last_step_plan: l2.ActuatorStepPlan | None = None
-    last_kpi_snapshot: l2.KpiSnapshot | None = None
+    last_horizon: HorizonForecast | None = None
+    last_day_plan: DayPlan | None = None
+    last_dhw_plan: DhwPlan | None = None
+    last_control_intent: ControlIntent | None = None
+    last_step_plan: ActuatorStepPlan | None = None
+    last_kpi_snapshot: KpiSnapshot | None = None
     last_heartbeat_utc: int | None = None
-    last_telemetry: l2.ExecutionTelemetry | None = None
+    last_telemetry: ExecutionTelemetry | None = None
     active_problem_codes: tuple[str, ...] = ()
     _last_plan: planning_pipeline.PlanningPipelineOutput | None = None
     _last_bundle: ha_state_reader.LiveTelemetryBundle | None = None
@@ -225,7 +264,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     _prev_threeway_valve: str | None = None
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        """Initialize Layer 1 & Layer 2a stores, domain controllers, and locks."""
+        """Initialize twin & control stores, domain controllers, and locks."""
         super().__init__(
             hass,
             _LOGGER,
@@ -271,11 +310,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.last_raw_row: dict[str, float | int] = {}
 
         self.runtime_store = persistence.RuntimeStateStore(hass)
-        self.runtime_state: l2.RuntimePersistenceState = l2.RuntimePersistenceState(
+        self.runtime_state: RuntimePersistenceState = RuntimePersistenceState(
             active_control=False
         )
-        self.planner_options: l2.UserPlannerOptions = (
-            layer2_codec.decode_planner_options(options)
+        self.planner_options: UserPlannerOptions = state_codec.decode_planner_options(
+            options
         )
         self.forecast_fetcher = forecast_fetcher.ForecastFetcher(
             hass,
@@ -293,7 +332,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.hybrid_office = hybrid_office.HybridOfficeController()
         self.execution_fsm = hp_execution_fsm.HpExecutionFSM(self.planner_options)
         self.mhi_guard = mhi_ac_guard.MhiAcGuard(tz_name=self.tz_name)
-        self.last_live_zones: dict[l2.ZoneKey, l2.ZoneLiveState] = {}
+        self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
         self._calibration_lock = asyncio.Lock()
         self._planner_lock = asyncio.Lock()
@@ -348,9 +387,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _resolve_effective_mode(
         self,
         *,
-        mode_state: l2.ModeState | None = None,
+        mode_state: ModeState | None = None,
         wp_cooling_active: bool | None = None,
-    ) -> l2.EffectiveModeSnapshot:
+    ) -> EffectiveModeSnapshot:
         if wp_cooling_active is not None:
             cooling_active = bool(wp_cooling_active)
         else:
@@ -372,7 +411,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         else:
             reference_utc = int(dt_util.utcnow().timestamp())
 
-        active_zone_overrides: dict[l2.ZoneKey, l2.ZoneOverride] = {
+        active_zone_overrides: dict[ZoneKey, ZoneOverride] = {
             override.zone_key: override
             for override in runtime.overrides.zone_overrides
             if (
@@ -382,13 +421,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         }
         active_override_zones = tuple(
             zone_key
-            for zone_key in l2.CANONICAL_ZONE_KEYS
+            for zone_key in CANONICAL_ZONE_KEYS
             if zone_key in active_zone_overrides
         )
         dhw_active = bool(
             (
                 runtime.active_control
-                and self.execution_fsm.state is l2.ExecutionState.DHW_RUNNING
+                and self.execution_fsm.state is ExecutionState.DHW_RUNNING
             )
             or (dhw_live is not None and dhw_live.threeway_valve == "Tank")
             or (
@@ -427,7 +466,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         return CoordinatorSnapshot(
             wk=self.engine.get_zone_snapshot("wk"),
-            kt=self.engine.get_zone_snapshot("kt"),
+            kt=self.engine.get_zone_snapshot("kantoor"),
             mode=effective_mode,
             forecast_quality=forecast_quality,
             fit_sensor_generation=self.fit_sensor_generation,
@@ -642,7 +681,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._last_persisted_rt_fp = _persisted_runtime_fingerprint(loaded_runtime)
         self.last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
             loaded_runtime.kpi,
-            is_heating_mode=loaded_runtime.mode.system_mode is l2.SystemMode.SLIM,
+            is_heating_mode=loaded_runtime.mode.system_mode is SystemMode.SLIM,
         )
         _, boot_bundle = self._read_bundle(now_utc, t_mono)
         boot_telemetry = boot_bundle.telemetry
@@ -797,16 +836,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _build_startup_hold_intent(
         self,
         now_utc: int,
-        mode: l2.EffectiveModeSnapshot,
-        live_telemetry: l2.ExecutionTelemetry,
-    ) -> l2.ControlIntent:
+        mode: EffectiveModeSnapshot,
+        live_telemetry: ExecutionTelemetry,
+    ) -> ControlIntent:
         is_summer_or_cooling = (
-            mode.effective_mode is l2.SystemMode.ZOMER or mode.cooling_active
+            mode.effective_mode is SystemMode.ZOMER or mode.cooling_active
         )
         fsm_state = self.execution_fsm.state
         dhw_active = (not mode.cooling_active) and (
             live_telemetry.dhw.threeway_valve == "Tank"
-            or fsm_state is l2.ExecutionState.DHW_RUNNING
+            or fsm_state is ExecutionState.DHW_RUNNING
         )
         cv_active = (
             (not is_summer_or_cooling)
@@ -814,12 +853,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             and (
                 fsm_state
                 in (
-                    l2.ExecutionState.CV_RUNNING,
-                    l2.ExecutionState.START_KICK,
-                    l2.ExecutionState.VALVE_PREOPEN,
+                    ExecutionState.CV_RUNNING,
+                    ExecutionState.START_KICK,
+                    ExecutionState.VALVE_PREOPEN,
                 )
                 or (
-                    fsm_state is l2.ExecutionState.DEFROST_HOLD
+                    fsm_state is ExecutionState.DEFROST_HOLD
                     and self.runtime_state.execution.wp_currently_running
                 )
             )
@@ -839,21 +878,21 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         else:
             supply_target_c = None
 
-        zones: dict[l2.ZoneKey, l2.ZoneIntent] = {}
-        for zone_key in l2.CANONICAL_ZONE_KEYS:
+        zones: dict[ZoneKey, ZoneIntent] = {}
+        for zone_key in CANONICAL_ZONE_KEYS:
             is_valve_open_online = (
                 cv_active
                 and live_telemetry.valve_open_by_zone.get(zone_key) is True
                 and zone_key.manifold_node_id not in live_telemetry.offline_manifolds
             )
             if is_valve_open_online:
-                if zone_key is l2.ZoneKey.WK:
-                    valve_kind = l2.ValveIntentKind.PRIMARY_DEMAND
-                    zone_reason = l2.ReasonCode.PRIMARY_DEMAND
+                if zone_key is ZoneKey.WK:
+                    valve_kind = ValveIntentKind.PRIMARY_DEMAND
+                    zone_reason = ReasonCode.PRIMARY_DEMAND
                 else:
-                    valve_kind = l2.ValveIntentKind.PIGGYBACK
-                    zone_reason = l2.ReasonCode.UPPER_PIGGYBACK
-                zones[zone_key] = l2.ZoneIntent(
+                    valve_kind = ValveIntentKind.PIGGYBACK
+                    zone_reason = ReasonCode.UPPER_PIGGYBACK
+                zones[zone_key] = ZoneIntent(
                     zone_key=zone_key,
                     kind=valve_kind,
                     valve_open=True,
@@ -865,10 +904,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 if is_summer_or_cooling:
                     off_reason = mode.reason
                 else:
-                    off_reason = l2.ReasonCode.ON_TARGET
-                zones[zone_key] = l2.ZoneIntent(
+                    off_reason = ReasonCode.ON_TARGET
+                zones[zone_key] = ZoneIntent(
                     zone_key=zone_key,
-                    kind=l2.ValveIntentKind.OFF,
+                    kind=ValveIntentKind.OFF,
                     valve_open=False,
                     t_set_display_c=None,
                     t_set_internal_c=None,
@@ -879,7 +918,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.runtime_state.dhw.legionella_owned_by_bb
             and live_telemetry.dhw.sonoff_heater_on is True
         )
-        return l2.ControlIntent(
+        return ControlIntent(
             generated_utc=now_utc,
             mode=mode,
             cv_run_requested=cv_active,
@@ -891,36 +930,36 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             buffer_harvesting_allowed=not is_summer_or_cooling,
             summer_exercise_requested=False,
             zone_intents=zones,
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.OFF, "off", None, "quiet", send_command=False
+            office_ac_intent=OfficeAcIntent(
+                OfficeMode.OFF, "off", None, "quiet", send_command=False
             ),
         )
 
     def _patch_1m_intent(
         self,
-        base: l2.ControlIntent,
-        effective_mode: l2.EffectiveModeSnapshot,
+        base: ControlIntent,
+        effective_mode: EffectiveModeSnapshot,
         watchdog_result: watchdog.WatchdogCheckResult,
         pending_dhw_target_c: float | None,
         *,
         clear_ac_now: bool,
         live_ac_mode: str | None = None,
-    ) -> l2.ControlIntent:
+    ) -> ControlIntent:
         is_summer_or_cooling = (
-            effective_mode.effective_mode is l2.SystemMode.ZOMER
+            effective_mode.effective_mode is SystemMode.ZOMER
             or effective_mode.cooling_active
         )
         zones = dict(base.zone_intents)
-        for zone_key in l2.CANONICAL_ZONE_KEYS:
+        for zone_key in CANONICAL_ZONE_KEYS:
             existing_intent = zones.get(zone_key)
             if (
                 zone_key in watchdog_result.stale_zones
                 or zone_key in watchdog_result.unavailable_valve_zones
             ):
                 if zone_key in watchdog_result.stale_zones:
-                    lockout_reason = l2.ReasonCode.SENSOR_STALE
+                    lockout_reason = ReasonCode.SENSOR_STALE
                 else:
-                    lockout_reason = l2.ReasonCode.MANIFOLD_OFFLINE
+                    lockout_reason = ReasonCode.MANIFOLD_OFFLINE
                 if existing_intent is not None:
                     display_temp_c = existing_intent.t_set_display_c
                     override_active = existing_intent.override_active
@@ -929,9 +968,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     display_temp_c = None
                     override_active = False
                     override_until_utc = None
-                zones[zone_key] = l2.ZoneIntent(
+                zones[zone_key] = ZoneIntent(
                     zone_key=zone_key,
-                    kind=l2.ValveIntentKind.STALE_LOCKOUT,
+                    kind=ValveIntentKind.STALE_LOCKOUT,
                     valve_open=False,
                     t_set_display_c=display_temp_c,
                     t_set_internal_c=None,
@@ -944,9 +983,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 and existing_intent is not None
                 and existing_intent.valve_open
             ):
-                zones[zone_key] = l2.ZoneIntent(
+                zones[zone_key] = ZoneIntent(
                     zone_key=zone_key,
-                    kind=l2.ValveIntentKind.OFF,
+                    kind=ValveIntentKind.OFF,
                     valve_open=False,
                     t_set_display_c=None,
                     t_set_internal_c=None,
@@ -955,7 +994,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
         # Immediate 1m attic AC emergency stop on stale sensor or summer/cooling
         # stop, without disturbing user-initiated cooling ("cool"/"dry"/"fan_only").
-        office_sensor_stale = l2.ZoneKey.KANTOOR in watchdog_result.stale_zones
+        office_sensor_stale = ZoneKey.KANTOOR in watchdog_result.stale_zones
         normalized_ac_mode = (
             live_ac_mode.strip().lower()
             if isinstance(live_ac_mode, str) and live_ac_mode.strip()
@@ -968,20 +1007,20 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         force_clear_ac_override = False
         if office_sensor_stale:
             stop_stale_ac = not is_non_heating_ac_mode
-            ac_intent = l2.OfficeAcIntent(
-                l2.OfficeMode.OFF,
+            ac_intent = OfficeAcIntent(
+                OfficeMode.OFF,
                 "off",
                 None,
                 "quiet",
                 request_floor_valve=False,
                 send_command=stop_stale_ac,
                 override_respected=False,
-                reason=l2.ReasonCode.SENSOR_STALE,
+                reason=ReasonCode.SENSOR_STALE,
             )
             force_clear_ac_override = stop_stale_ac
         elif is_summer_or_cooling:
-            ac_intent = l2.OfficeAcIntent(
-                l2.OfficeMode.OFF,
+            ac_intent = OfficeAcIntent(
+                OfficeMode.OFF,
                 "off",
                 None,
                 "quiet",
@@ -1012,7 +1051,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         buffer_harvesting_allowed = (
             False if is_summer_or_cooling else base.buffer_harvesting_allowed
         )
-        return l2.ControlIntent(
+        return ControlIntent(
             base.generated_utc,
             effective_mode,
             cv_requested,
@@ -1055,9 +1094,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         bundle: ha_state_reader.LiveTelemetryBundle,
         *,
         is_heating_mode: bool,
-    ) -> tuple[l2.KpiState, l2.KpiSnapshot]:
+    ) -> tuple[KpiState, KpiSnapshot]:
         dhw_telemetry = bundle.telemetry.dhw
-        wp_power_el_w = kpi_tracker.compute_wp_electrical_power_w(
+        wp_power_el_w = cop_model.corrected_wp_electrical_power_w(
             self.engine.cop_params,
             float(bundle.wp_power_raw_w or 0.0),
             float(bundle.telemetry.wp_compressor_freq_hz or 0.0),
@@ -1070,20 +1109,22 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         else:
             sonoff_power_w = 0.0
 
-        in_band: dict[l2.ZoneKey, bool] = {}
+        in_band: dict[ZoneKey, bool] = {}
         if is_heating_mode and self._last_plan is not None:
             living_room_open_window = self.engine.get_zone_snapshot(
                 "wk"
             ).open_window_active
-            office_open_window = self.engine.get_zone_snapshot("kt").open_window_active
+            office_open_window = self.engine.get_zone_snapshot(
+                "kantoor"
+            ).open_window_active
             for zone_key, zone_demand in self._last_plan.zone_demands.items():
                 if not (
-                    isinstance(zone_demand, l2.ActiveTarget)
+                    isinstance(zone_demand, ActiveTarget)
                     and zone_demand.source in _ACTIVE_COMFORT_SOURCES
                 ):
                     continue
-                if (zone_key is l2.ZoneKey.WK and living_room_open_window) or (
-                    zone_key is l2.ZoneKey.KANTOOR and office_open_window
+                if (zone_key is ZoneKey.WK and living_room_open_window) or (
+                    zone_key is ZoneKey.KANTOOR and office_open_window
                 ):
                     continue
                 live_zone = bundle.live_zones.get(zone_key)
@@ -1136,7 +1177,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if paused_mid_tick:
             rolled_exec = replace(
                 rolled_exec,
-                fsm_state=l2.ExecutionState.IDLE_OFF,
+                fsm_state=ExecutionState.IDLE_OFF,
                 wp_currently_running=False,
                 run_started_utc=None,
                 harvest_started_utc=None,
@@ -1165,7 +1206,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         *,
         now_utc: int | None = None,
         mono_now: float | None = None,
-    ) -> l2.ActuatorStepPlan | None:
+    ) -> ActuatorStepPlan | None:
         """Execute one 3-phase 1-minute (or 5 s drain) execution cycle."""
         async with self._execution_lock:
             if self.is_shut_down():
@@ -1197,14 +1238,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 current_mode = runtime.mode
 
             wk_demand = (
-                self._last_plan.zone_demands.get(l2.ZoneKey.WK)
+                self._last_plan.zone_demands.get(ZoneKey.WK)
                 if self._last_plan is not None
                 else None
             )
             wk_profile = self.planner_options.zone_profiles.get(
-                l2.ZoneKey.WK, l2.default_zone_profiles()[l2.ZoneKey.WK]
+                ZoneKey.WK, default_zone_profiles()[ZoneKey.WK]
             )
-            if isinstance(wk_demand, l2.ActiveTarget):
+            if isinstance(wk_demand, ActiveTarget):
                 t_set_wk_c = wk_demand.t_set_c
             else:
                 t_set_wk_c = wk_profile.comfort_temp_c
@@ -1213,7 +1254,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 current_mode,
                 self.planner_options,
                 wp_cooling_active=bundle.telemetry.wp_cooling_active,
-                t_air_wk_c=bundle.telemetry.t_air_by_zone.get(l2.ZoneKey.WK),
+                t_air_wk_c=bundle.telemetry.t_air_by_zone.get(ZoneKey.WK),
                 t_set_wk_c=t_set_wk_c,
                 now_utc=utc_now,
                 wk_cold_streak_s=self._wk_cold_streak_s,
@@ -1243,7 +1284,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 and dhw_telemetry.threeway_valve == "Room"
             )
             self._prev_threeway_valve = dhw_telemetry.threeway_valve
-            is_heating_mode = effective_mode.effective_mode is l2.SystemMode.SLIM
+            is_heating_mode = effective_mode.effective_mode is SystemMode.SLIM
             active_control_now = runtime.active_control
 
             if not active_control_now:
@@ -1261,7 +1302,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
                 next_execution = runtime.execution
                 next_overrides = runtime.overrides
-                step_plan: l2.ActuatorStepPlan | None = None
+                step_plan: ActuatorStepPlan | None = None
                 critical_save = mode_changed
             else:
                 if self.last_control_intent is not None:
@@ -1289,7 +1330,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     clear_ac_now=clear_ac_now,
                     live_ac_mode=bundle.telemetry.ac_hvac_mode,
                 )
-                execution_result = planning_pipeline.step_domain_execution(
+                execution_result = execution_pipeline.step_domain_execution(
                     self.execution_fsm,
                     self.mhi_guard,
                     replace(
@@ -1362,13 +1403,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 forecast_quality=(
                     self.last_horizon.quality
                     if self.last_horizon is not None
-                    else l2.ForecastQuality.FULL
+                    else ForecastQuality.FULL
                 ),
                 is_heating_season=is_heating_mode,
                 active_control=active_control_now,
-                is_summer=(effective_mode.effective_mode is l2.SystemMode.ZOMER),
+                is_summer=(effective_mode.effective_mode is SystemMode.ZOMER),
                 suppress_forecast_outage=(
-                    effective_mode.effective_mode is l2.SystemMode.ZOMER
+                    effective_mode.effective_mode is SystemMode.ZOMER
                 ),
             )
 
@@ -1420,7 +1461,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 await self._async_persist_runtime_state()
         return step_plan
 
-    # --- Timescale 2: 5-Minute Layer 1 Digital Twin Tick ---
+    # --- Timescale 2: 5-Minute Digital Twin Tick ---
 
     def _apply_closed_window(
         self,
@@ -1436,7 +1477,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         effective_mode = self._resolve_effective_mode(
             wp_cooling_active=floor_cooling_flag
         )
-        if effective_mode.effective_mode is l2.SystemMode.ZOMER:
+        if effective_mode.effective_mode is SystemMode.ZOMER:
             raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
         try:
             outputs = self.engine.process_5m_window(
@@ -1530,7 +1571,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         now_utc: int | None = None,
         bypass_hysteresis: bool = False,
         refresh_forecasts: bool = True,
-    ) -> l2.ControlIntent | None:
+    ) -> ControlIntent | None:
         """Run one 3-phase 15-minute receding-horizon planning cycle."""
         async with self._planner_lock:
             if self.is_shut_down():
@@ -1562,7 +1603,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if runtime_snapshot.active_control:
                 wp_cv_running_now = bool(
                     self.execution_fsm.state
-                    in (l2.ExecutionState.START_KICK, l2.ExecutionState.CV_RUNNING)
+                    in (ExecutionState.START_KICK, ExecutionState.CV_RUNNING)
                     or runtime_snapshot.execution.wp_currently_running
                 )
                 if bundle.telemetry.wp_z1_target_temp_c is not None:
@@ -1608,9 +1649,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 remaining_min_run_slots = 0
                 remaining_min_off_slots = 0
 
-            default_profiles = l2.default_zone_profiles()
+            default_profiles = default_zone_profiles()
             unique_schedule_ids: set[str] = set()
-            for zone_key in l2.CANONICAL_ZONE_KEYS:
+            for zone_key in CANONICAL_ZONE_KEYS:
                 zone_profile = options_snapshot.zone_profiles.get(
                     zone_key, default_profiles[zone_key]
                 )
@@ -1628,13 +1669,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
             if refresh_forecasts:
                 refreshed_cache: (
-                    l2.ForecastCacheSnapshot | None
+                    ForecastCacheSnapshot | None
                 ) = await self.forecast_fetcher.async_refresh_cache(
                     existing_cache,
                     now_utc=utc_now,
                     schedule_entity_ids=schedule_entity_ids,
                     fetch_epex=(
-                        options_snapshot.optimization_goal is l2.OptimizationGoal.EPEX
+                        options_snapshot.optimization_goal is OptimizationGoal.EPEX
                     ),
                 )
             else:
@@ -1711,7 +1752,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.last_dhw_plan = plan_output.dhw_plan
             self.last_control_intent = plan_output.control_intent
             if plan_output.office_intent.hvac_mode == "heat":
-                next_hybrid_fan_mode: l2.FanModeLiteral | None = (
+                next_hybrid_fan_mode: FanModeLiteral | None = (
                     plan_output.office_intent.fan_mode
                 )
             else:
@@ -1771,23 +1812,21 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         current_mode = self.runtime_state.mode
         if (
             new_state_str == "off"
-            and current_mode.system_mode is not l2.SystemMode.AFWEZIG
+            and current_mode.system_mode is not SystemMode.AFWEZIG
         ):
             updated_mode = mode_controller.apply_manual_mode_selection(
-                current_mode, l2.SystemMode.AFWEZIG, utc_now
+                current_mode, SystemMode.AFWEZIG, utc_now
             )
             self.runtime_state = replace(self.runtime_state, mode=updated_mode)
             should_save = True
-        elif (
-            new_state_str == "on" and current_mode.system_mode is l2.SystemMode.AFWEZIG
-        ):
+        elif new_state_str == "on" and current_mode.system_mode is SystemMode.AFWEZIG:
             restored_mode = (
                 current_mode.previous_non_away_mode
-                if current_mode.previous_non_away_mode is not l2.SystemMode.AFWEZIG
-                else l2.SystemMode.SLIM
+                if current_mode.previous_non_away_mode is not SystemMode.AFWEZIG
+                else SystemMode.SLIM
             )
             if self.last_telemetry is not None:
-                t_air_wk_c = self.last_telemetry.t_air_by_zone.get(l2.ZoneKey.WK)
+                t_air_wk_c = self.last_telemetry.t_air_by_zone.get(ZoneKey.WK)
             else:
                 t_air_wk_c = None
             mode_result = mode_controller.evaluate_mode_step(
@@ -1872,11 +1911,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     def _set_zone_override(
         self,
-        zone_key: l2.ZoneKey,
-        new_override: l2.ZoneOverride | None,
+        zone_key: ZoneKey,
+        new_override: ZoneOverride | None,
         *,
         clear_mhi: bool = False,
-        clear_only_cls: type[l2.ZoneOverride] | None = None,
+        clear_only_cls: type[ZoneOverride] | None = None,
     ) -> None:
         current_overrides = self.runtime_state.overrides
         if new_override is None and clear_only_cls is not None:
@@ -1910,21 +1949,21 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             ),
         )
 
-    async def async_set_system_mode(self, mode: l2.SystemMode | str) -> None:
+    async def async_set_system_mode(self, mode: SystemMode | str) -> None:
         """Switch top-level `SystemMode` (`slim`/`afwezig`/`zomer`)."""
-        target_mode = l2.SystemMode(mode)
+        target_mode = SystemMode(mode)
         sync_present: bool | None = None
 
         def _apply(utc_now: int) -> None:
             nonlocal sync_present
-            was_away = self.runtime_state.mode.system_mode is l2.SystemMode.AFWEZIG
+            was_away = self.runtime_state.mode.system_mode is SystemMode.AFWEZIG
             updated_mode = mode_controller.apply_manual_mode_selection(
                 self.runtime_state.mode, target_mode, utc_now
             )
             self._wk_cold_streak_s = 0
             self.runtime_state = replace(self.runtime_state, mode=updated_mode)
             if self.runtime_state.active_control:
-                if target_mode is l2.SystemMode.AFWEZIG:
+                if target_mode is SystemMode.AFWEZIG:
                     sync_present = False
                 elif was_away:
                     sync_present = True
@@ -1958,7 +1997,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._pending_clear_ac_override = False
                 clean_execution = replace(
                     self.runtime_state.execution,
-                    fsm_state=l2.ExecutionState.IDLE_OFF,
+                    fsm_state=ExecutionState.IDLE_OFF,
                     wp_currently_running=False,
                     run_started_utc=None,
                     harvest_started_utc=None,
@@ -2047,20 +2086,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_ui_edit(_apply_vacation_return)
 
     async def async_set_zone_override(
-        self, zone_key: l2.ZoneKey | str, temp_c: float
+        self, zone_key: ZoneKey | str, temp_c: float
     ) -> None:
         """Set manual temperature override until local 23:00 (clears MHI on kt)."""
-        resolved_zone = l2.ZoneKey(zone_key)
+        resolved_zone = ZoneKey(zone_key)
         if not primitives.is_finite_float(temp_c):
             raise ValueError(f"Invalid target temperature: {temp_c!r}")
         clamped_temp_c = max(15.0, min(24.0, float(temp_c)))
-        clear_mhi = resolved_zone is l2.ZoneKey.KANTOOR
+        clear_mhi = resolved_zone is ZoneKey.KANTOOR
 
         def _apply_override(utc_now: int) -> None:
-            expires_at_utc = l2.compute_next_2300_local_utc(
-                utc_now, tz_name=self.tz_name
-            )
-            override = l2.ManualTempOverride(
+            expires_at_utc = compute_next_2300_local_utc(utc_now, tz_name=self.tz_name)
+            override = ManualTempOverride(
                 resolved_zone, clamped_temp_c, utc_now, expires_at_utc
             )
             self._set_zone_override(
@@ -2072,24 +2109,24 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_ui_edit(_apply_override, serialize_execution=clear_mhi)
 
     async def async_set_zone_preset(
-        self, zone_key: l2.ZoneKey | str, preset: Literal["none", "boost"]
+        self, zone_key: ZoneKey | str, preset: Literal["none", "boost"]
     ) -> None:
         """Toggle `'boost'` (*Nu warm*, until 23:00) or `'none'` for `zone_key`."""
-        resolved_zone = l2.ZoneKey(zone_key)
+        resolved_zone = ZoneKey(zone_key)
         if preset not in ("none", "boost"):
             raise ValueError(f"Invalid preset mode: {preset!r}")
-        clear_mhi = preset == "boost" and resolved_zone is l2.ZoneKey.KANTOOR
+        clear_mhi = preset == "boost" and resolved_zone is ZoneKey.KANTOOR
 
         def _apply_preset(utc_now: int) -> None:
             if preset == "boost":
-                default_profiles = l2.default_zone_profiles()
+                default_profiles = default_zone_profiles()
                 zone_profile = self.planner_options.zone_profiles.get(
                     resolved_zone, default_profiles[resolved_zone]
                 )
-                expires_at_utc = l2.compute_next_2300_local_utc(
+                expires_at_utc = compute_next_2300_local_utc(
                     utc_now, tz_name=self.tz_name
                 )
-                boost_override: l2.ZoneOverride | None = l2.BoostOverride(
+                boost_override: ZoneOverride | None = BoostOverride(
                     resolved_zone,
                     float(zone_profile.comfort_temp_c),
                     utc_now,
@@ -2101,26 +2138,26 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 resolved_zone,
                 boost_override,
                 clear_mhi=clear_mhi,
-                clear_only_cls=l2.BoostOverride,
+                clear_only_cls=BoostOverride,
             )
 
         await self._async_ui_edit(_apply_preset, serialize_execution=clear_mhi)
 
     async def async_set_zone_hvac_mode(
-        self, zone_key: l2.ZoneKey | str, hvac_mode: Literal["heat", "off"]
+        self, zone_key: ZoneKey | str, hvac_mode: Literal["heat", "off"]
     ) -> None:
         """Set a zone thermostat to `'heat'` or `'off'` (until local 23:00)."""
-        resolved_zone = l2.ZoneKey(zone_key)
+        resolved_zone = ZoneKey(zone_key)
         if hvac_mode not in ("heat", "off"):
             raise ValueError(f"Invalid hvac_mode: {hvac_mode!r}")
-        clear_mhi = hvac_mode == "off" and resolved_zone is l2.ZoneKey.KANTOOR
+        clear_mhi = hvac_mode == "off" and resolved_zone is ZoneKey.KANTOOR
 
         def _apply_hvac_mode(utc_now: int) -> None:
             if hvac_mode == "off":
-                expires_at_utc = l2.compute_next_2300_local_utc(
+                expires_at_utc = compute_next_2300_local_utc(
                     utc_now, tz_name=self.tz_name
                 )
-                off_override: l2.ZoneOverride | None = l2.ManualOffOverride(
+                off_override: ZoneOverride | None = ManualOffOverride(
                     resolved_zone, utc_now, expires_at_utc
                 )
             else:
@@ -2129,7 +2166,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 resolved_zone,
                 off_override,
                 clear_mhi=clear_mhi,
-                clear_only_cls=l2.ManualOffOverride,
+                clear_only_cls=ManualOffOverride,
             )
 
         await self._async_ui_edit(_apply_hvac_mode, serialize_execution=clear_mhi)
@@ -2165,7 +2202,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Reload flows & `UserPlannerOptions` without touching UI runtime SSOT."""
         options_dict = dict(options) if isinstance(options, Mapping) else {}
         new_flow_rates = row_utils.extract_flow_rates_from_options(options_dict)
-        new_planner_options = layer2_codec.decode_planner_options(options_dict)
+        new_planner_options = state_codec.decode_planner_options(options_dict)
         self._apply_flows(new_flow_rates)
         self.planner_options = new_planner_options
         self.execution_fsm.update_options(new_planner_options)
@@ -2173,7 +2210,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if not self.is_shut_down():
             await self._async_save_layer1_state_only()
 
-    # --- Layer 1 Maintenance Delegation (`maintenance.py`) & Storage / Shutdown ---
+    # --- Twin Maintenance Delegation (`maintenance.py`) & Storage / Shutdown ---
 
     async def _async_on_6h_maintenance(self, _now: datetime) -> None:
         await maintenance.async_refresh_14d_eval(self, flush=True)
@@ -2182,7 +2219,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if dt_util.as_local(now).weekday() == 6 and self.auto_calibrate_enabled:
             effective_mode = self._resolve_effective_mode()
             if (
-                effective_mode.effective_mode is l2.SystemMode.ZOMER
+                effective_mode.effective_mode is SystemMode.ZOMER
                 or effective_mode.cooling_active
             ):
                 inhibit_reason: str | None = "zomer_or_cooling"
@@ -2325,7 +2362,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
         self._background_tasks.clear()
 
-        # Drain any in-flight Phase 2->3 execution tick (including rollback)
+        # Drain any in-flight execution tick (including rollback)
         # before taking the final snapshot.
         async with self._execution_lock:
             self._is_shut_down = True
@@ -2339,7 +2376,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 _LOGGER.warning("%s: %s", label, err)
 
         await _safe(
-            self.async_flush_storage(), "Error flushing Layer 1 storage on shutdown"
+            self.async_flush_storage(), "Error flushing twin storage on shutdown"
         )
         async with self._runtime_save_lock:
             needs_runtime_save = self.runtime_store.is_dirty or (
@@ -2353,7 +2390,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 runtime_flush_coro = self.runtime_store.async_flush()
             await _safe(
                 runtime_flush_coro,
-                "Error flushing Layer 2a runtime store on shutdown",
+                "Error flushing runtime control store on shutdown",
             )
         try:
             self.watchdog_manager.clear_stale_repairs()

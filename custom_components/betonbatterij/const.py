@@ -1,9 +1,9 @@
-"""Shared constants for the BetonBatterij integration (Layer 1 & Layer 2a).
+"""Shared constants for the BetonBatterij integration.
 
 Owns shared domain identifiers, storage keys, manifold rotameter option keys,
 status bitmask flags, the canonical 60-column RingBuffer schema (2 uint32 +
 58 float32), shared physical/runtime bounds (`FLOW_RATE_*`,
-`MAX_RESTART_BRIDGE_GAP_S`), and Layer 2a platform, zone, runtime store,
+`MAX_RESTART_BRIDGE_GAP_S`), and platform, zone, runtime store,
 HA Repairs, and OptionsFlow constants.
 
 Contains zero `homeassistant.*` imports so both `domain/` and offline tests can
@@ -171,7 +171,7 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
 RINGBUFFER_ALL_COLS: tuple[str, ...] = RINGBUFFER_INT_COLS + RINGBUFFER_FLOAT_COLS
 
 # ---------------------------------------------------------------------------
-# Layer 2a constants: zones, timing, atomic runtime store, Repairs & OptionsFlow
+# Control constants: zones, timing, atomic runtime store, Repairs & OptionsFlow
 # ---------------------------------------------------------------------------
 
 CANONICAL_ZONE_KEYS: tuple[str, ...] = (

@@ -113,7 +113,7 @@ def apply_engine_outputs_to_row(
     win_kt = bool(open_window_kt or outputs.get("open_window_kt", False))
     if engine is not None:
         win_wk = win_wk or engine.get_zone_snapshot("wk").open_window_active
-        win_kt = win_kt or engine.get_zone_snapshot("kt").open_window_active
+        win_kt = win_kt or engine.get_zone_snapshot("kantoor").open_window_active
 
     flags = int(raw_row.get("flags", 0))
     if win_wk:

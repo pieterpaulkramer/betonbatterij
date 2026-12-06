@@ -1,4 +1,4 @@
-"""Sensor staleness, hardware availability, and HA Repairs manager (Layer 2a).
+"""Sensor staleness, hardware availability, and HA Repairs manager.
 
 Owns resolution-aware Zigbee staleness with frozen-sensor latching,
 `last_reported`-preferred timestamps, missing-entity offline detection,
@@ -26,8 +26,14 @@ from ..const import (
     REPAIR_ISSUE_HEATING_MODE_MISMATCH,
     REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
 )
-from ..domain import layer2_contracts as l2
 from ..domain import primitives
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    ForecastQuality,
+    ManifoldNodeId,
+    ReasonCode,
+    ZoneKey,
+)
 from ..house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,
@@ -55,18 +61,18 @@ REPAIR_FORECAST_OUTAGE_S: float = 24 * 3600.0
 REPAIR_EEPROM_DAILY_CAP_DEFAULT: int = 40
 REPAIR_EEPROM_CLEAR_THRESHOLD_DEFAULT: int = 35
 _MAX_INIT_SENSOR_AGE_S: float = 7 * 86_400.0
-_MANIFOLD_NODES: tuple[l2.ManifoldNodeId, ...] = ("verdeler_1e", "verdeler_2e")
+_MANIFOLD_NODES: tuple[ManifoldNodeId, ...] = ("verdeler_1e", "verdeler_2e")
 
 
 @dataclass(frozen=True, slots=True)
 class ZoneHealthStatus:
     """Staleness, offline, and frozen-latch status for one room thermometer."""
 
-    zone_key: l2.ZoneKey
+    zone_key: ZoneKey
     stale: bool
     offline: bool
     latched_frozen: bool
-    reason: l2.ReasonCode | None
+    reason: ReasonCode | None
     temp_age_s: float | None
     combined_age_s: float | None
     resolution_c: float
@@ -76,10 +82,10 @@ class ZoneHealthStatus:
 class WatchdogCheckResult:
     """Result of one 1-minute watchdog health pass."""
 
-    zone_health: Mapping[l2.ZoneKey, ZoneHealthStatus]
-    stale_zones: frozenset[l2.ZoneKey]
-    offline_manifolds: frozenset[l2.ManifoldNodeId]
-    unavailable_valve_zones: frozenset[l2.ZoneKey]
+    zone_health: Mapping[ZoneKey, ZoneHealthStatus]
+    stale_zones: frozenset[ZoneKey]
+    offline_manifolds: frozenset[ManifoldNodeId]
+    unavailable_valve_zones: frozenset[ZoneKey]
     heishamon_online: bool
 
 
@@ -92,7 +98,7 @@ class RepairSignals:
     eeprom_daily_cap: int = REPAIR_EEPROM_DAILY_CAP_DEFAULT
     wp_heating_mode: str | None = "direct"
     wp_cooling_active: bool = False
-    forecast_quality: l2.ForecastQuality = l2.ForecastQuality.FULL
+    forecast_quality: ForecastQuality = ForecastQuality.FULL
     is_heating_season: bool = True  # 24 h heating season, 48 h Zomer/Afwezig
     active_control: bool = True
     is_summer: bool = False
@@ -131,12 +137,12 @@ class WatchdogManager:
         self.heating_mode_mismatch_s = max(0.0, float(heating_mode_mismatch_s))
         self.forecast_outage_s = max(3600.0, float(forecast_outage_s))
         self.eeprom_clear_threshold = max(0, int(eeprom_clear_threshold))
-        self._temp_sig: dict[l2.ZoneKey, tuple[float, int | None]] = {}
-        self._temp_mono: dict[l2.ZoneKey, float] = {}
-        self._hum_sig: dict[l2.ZoneKey, tuple[float, int | None]] = {}
-        self._hum_mono: dict[l2.ZoneKey, float] = {}
-        self._frozen_latch: set[l2.ZoneKey] = set()
-        self._sensor_unhealthy_mono: dict[l2.ZoneKey, float] = {}
+        self._temp_sig: dict[ZoneKey, tuple[float, int | None]] = {}
+        self._temp_mono: dict[ZoneKey, float] = {}
+        self._hum_sig: dict[ZoneKey, tuple[float, int | None]] = {}
+        self._hum_mono: dict[ZoneKey, float] = {}
+        self._frozen_latch: set[ZoneKey] = set()
+        self._sensor_unhealthy_mono: dict[ZoneKey, float] = {}
         self._hw_offline_mono: dict[str, float] = {}
         self._hw_online_mono: dict[str, float] = {}
         self._heishamon_unavail_mono: float | None = None
@@ -165,9 +171,9 @@ class WatchdogManager:
 
     def _track_sensor_age(
         self,
-        signatures: dict[l2.ZoneKey, tuple[float, int | None]],
-        last_change_monos: dict[l2.ZoneKey, float],
-        zone_key: l2.ZoneKey,
+        signatures: dict[ZoneKey, tuple[float, int | None]],
+        last_change_monos: dict[ZoneKey, float],
+        zone_key: ZoneKey,
         reading_value: float,
         ts_utc: int | None,
         now_utc: int,
@@ -194,7 +200,7 @@ class WatchdogManager:
 
     def _check_zone_sensor(
         self,
-        zone_key: l2.ZoneKey,
+        zone_key: ZoneKey,
         now_utc: int,
         monotonic_s: float,
         *,
@@ -233,7 +239,7 @@ class WatchdogManager:
                 stale=True,
                 offline=True,
                 latched_frozen=False,
-                reason=l2.ReasonCode.SENSOR_STALE,
+                reason=ReasonCode.SENSOR_STALE,
                 temp_age_s=None,
                 combined_age_s=None,
                 resolution_c=resolution_c,
@@ -286,7 +292,7 @@ class WatchdogManager:
                 self._frozen_latch.discard(zone_key)
         latched = zone_key in self._frozen_latch
         stale = latched or (actively_heated and is_frozen)
-        stale_reason = l2.ReasonCode.SENSOR_STALE if stale else None
+        stale_reason = ReasonCode.SENSOR_STALE if stale else None
         return ZoneHealthStatus(
             zone_key=zone_key,
             stale=stale,
@@ -298,7 +304,7 @@ class WatchdogManager:
             resolution_c=resolution_c,
         )
 
-    def _check_manifold_offline(self, node_id: l2.ManifoldNodeId) -> bool:
+    def _check_manifold_offline(self, node_id: ManifoldNodeId) -> bool:
         if node_id == "verdeler_1e":
             status_entity_id = self.entities.esphome_1e_status
         else:
@@ -313,7 +319,7 @@ class WatchdogManager:
         switches = list(
             dict.fromkeys(
                 entity_id
-                for zone_key in l2.CANONICAL_ZONE_KEYS
+                for zone_key in CANONICAL_ZONE_KEYS
                 if zone_key.manifold_node_id == node_id
                 for entity_id in self.entities.zone_valves.get(zone_key, ())
                 if entity_id
@@ -360,7 +366,7 @@ class WatchdogManager:
         now_utc: int,
         monotonic_s: float | None = None,
         *,
-        heated_zones: frozenset[l2.ZoneKey] | frozenset[str] = frozenset(),
+        heated_zones: frozenset[ZoneKey] | frozenset[str] = frozenset(),
     ) -> WatchdogCheckResult:
         """Run one 1-minute sensor-staleness, manifold, and HeishaMon pass."""
         current_mono_s = (
@@ -374,10 +380,10 @@ class WatchdogManager:
                 current_mono_s,
                 actively_heated=str(zone_key) in heated_zone_names,
             )
-            for zone_key in l2.CANONICAL_ZONE_KEYS
+            for zone_key in CANONICAL_ZONE_KEYS
         }
-        offline_manifolds: set[l2.ManifoldNodeId] = set()
-        unavailable_valve_zones: set[l2.ZoneKey] = set()
+        offline_manifolds: set[ManifoldNodeId] = set()
+        unavailable_valve_zones: set[ZoneKey] = set()
         for node_id in _MANIFOLD_NODES:
             is_offline = self._check_manifold_offline(node_id)
             self._update_hw_tracker(
@@ -387,10 +393,10 @@ class WatchdogManager:
                 offline_manifolds.add(node_id)
                 unavailable_valve_zones.update(
                     zone_key
-                    for zone_key in l2.CANONICAL_ZONE_KEYS
+                    for zone_key in CANONICAL_ZONE_KEYS
                     if zone_key.manifold_node_id == node_id
                 )
-        for zone_key in l2.CANONICAL_ZONE_KEYS:
+        for zone_key in CANONICAL_ZONE_KEYS:
             if zone_key in unavailable_valve_zones:
                 continue
             valve_entity_ids = self.entities.zone_valves.get(zone_key, ())
@@ -527,7 +533,7 @@ class WatchdogManager:
             self._heating_mode_mismatch_mono = None
 
         if (
-            signals.forecast_quality is l2.ForecastQuality.FALLBACK
+            signals.forecast_quality is ForecastQuality.FALLBACK
             and not signals.suppress_forecast_outage
         ):
             if self._forecast_fallback_mono is None:

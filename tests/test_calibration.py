@@ -2,7 +2,7 @@
 
 Covers:
 1. Pure-Python Box-Projected Huber Levenberg-Marquardt
-   (`solve_b2_box_huber_lm`): multi-scale convergence, IRLS Huber outlier
+   (`solve_box_huber_lm`): multi-scale convergence, IRLS Huber outlier
    damping, active KKT box projection, Fisher `1-sigma` standard deviations,
    and `|rho_jk| > 0.90` collinearity detection.
 2. Synthetic multi-day parameter recovery (`A2` + `B2` + `calibrate_k_hx_robust`)
@@ -33,8 +33,11 @@ from typing import Any
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
-    calibration,
     contracts,
+    time_utils,
+)
+from custom_components.betonbatterij.domain.twin import (
+    calibration,
     cop_model,
     engine,
     evaluation,
@@ -43,7 +46,6 @@ from custom_components.betonbatterij.domain import (
     preprocessing,
     priors,
     solar_weather,
-    time_utils,
     zoh_kalman,
 )
 
@@ -342,7 +344,7 @@ def _exponential_curve_residuals(
     ]
 
 
-def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() -> None:
+def test_solve_box_huber_lm_convergence_bounds_outliers_and_collinearity() -> None:
     """Verifies Choice B2 Huber robustness, KKT projection, & collinearity."""
     true_theta = [4800.0, 2.15]
     x_grid = [i * 0.25 for i in range(1, 35)]
@@ -352,7 +354,7 @@ def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() ->
     y_noisy = list(y_clean)
     y_noisy[10] += 25.0  # Gross +30 sigma outlier damped by Huber IRLS
 
-    sol = calibration.solve_b2_box_huber_lm(
+    sol = calibration.solve_box_huber_lm(
         residual_fn=lambda th: _exponential_curve_residuals(th, x_grid, y_noisy),
         theta0=[5600.0, 2.80],
         lower=[3500.0, 1.50],
@@ -368,7 +370,7 @@ def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() ->
     assert all(s > 0.0 for s in sol.posterior_std)
 
     # Active KKT box bound projection when unconstrained minimum < lower[0]
-    sol_box = calibration.solve_b2_box_huber_lm(
+    sol_box = calibration.solve_box_huber_lm(
         residual_fn=lambda th: [
             (th[0] - 2500.0) / 10.0,
             (th[1] - 2.30) / 0.02,
@@ -383,7 +385,7 @@ def test_solve_b2_box_huber_lm_convergence_bounds_outliers_and_collinearity() ->
     assert math.isclose(sol_box.theta[1], 2.30, abs_tol=1e-2)
 
     # Collinearity detection (`|rho_01| > 0.90`)
-    sol_col = calibration.solve_b2_box_huber_lm(
+    sol_col = calibration.solve_box_huber_lm(
         residual_fn=lambda th: [((th[0] + th[1]) - 10.0) * 50.0 for _ in range(20)],
         theta0=[4.5, 4.5],
         lower=[1.0, 1.0],
@@ -427,7 +429,7 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
     assert abs(khx_fit["wk"] - 218.0) / 218.0 < 0.05
     assert abs(khx_fit["kantoor"] - 48.0) / 48.0 < 0.06
 
-    out_wk = calibration.calibrate_zone_a2(
+    out_wk = calibration.calibrate_zone(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -447,9 +449,9 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
     )
     assert abs(out_wk.params_applied.a_sol_m2 - true_wk.a_sol_m2) < 0.40
 
-    out_kt = calibration.calibrate_zone_a2(
+    out_kt = calibration.calibrate_zone(
         cols,
-        "kt",
+        "kantoor",
         priors.DAY1_PRIORS_KT,
         mode="manual",
         flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
@@ -467,7 +469,7 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt_a2_b2() -> None:
         priors.DAY1_PRIORS_KT.h_loss_w_k - true_kt.h_loss_w_k
     )
 
-    out_auto = calibration.calibrate_zone_a2(
+    out_auto = calibration.calibrate_zone(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -505,7 +507,7 @@ def test_cooling_exclusion_with_2h_tail_and_seasonal_gate() -> None:
     assert ok_warm is False
     assert "14.0" in msg_warm
 
-    out_blocked = calibration.calibrate_zone_a2(
+    out_blocked = calibration.calibrate_zone(
         warm_cols, "wk", priors.DAY1_PRIORS_WK, mode="auto_weekly"
     )
     assert out_blocked.accepted is False
@@ -582,7 +584,7 @@ def test_seasonal_episode_bank_d3() -> None:
         start_ts_utc=winter_ts,
     )
 
-    out_no_bank = calibration.calibrate_zone_a2(
+    out_no_bank = calibration.calibrate_zone(
         dark_winter_cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -595,7 +597,7 @@ def test_seasonal_episode_bank_d3() -> None:
         abs_tol=0.05,
     )
 
-    out_with_bank = calibration.calibrate_zone_a2(
+    out_with_bank = calibration.calibrate_zone(
         dark_winter_cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -622,7 +624,7 @@ def test_holdout_rejection_gate_when_candidate_degrades() -> None:
                 (mins - 30.0) / 360.0
             )
 
-    outcome = calibration.calibrate_zone_a2(corrupted, "wk", true_wk, mode="manual")
+    outcome = calibration.calibrate_zone(corrupted, "wk", true_wk, mode="manual")
     assert outcome.accepted is False
     assert outcome.params_applied == true_wk
     assert outcome.params_candidate != true_wk
@@ -783,8 +785,8 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
     cols["t_air_wk_c"][700] = float(cols["t_air_wk_c"][699]) - 0.85
 
     hist = preprocessing.preprocess_history_columns(cols)
-    for zone, cand_p in (("wk", cand_wk), ("kt", cand_kt)):
-        z_id: contracts.ZoneId = "wk" if zone == "wk" else "kt"
+    for zone, cand_p in (("wk", cand_wk), ("kantoor", cand_kt)):
+        z_id: contracts.ZoneId = "wk" if zone == "wk" else "kantoor"
         st_init = kalman_tape.reconstruct_states_tuples(hist, z_id, cand_p)
         wins = calibration.extract_clean_regime_windows(
             hist, z_id, [s[2] for s in st_init], min_k0=144
@@ -899,13 +901,13 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> No
         ep_d["columns"]["flags"][10] = (
             int(ep_d["columns"]["flags"][10]) | const.FLAG_LTS_BACKFILL
         )
-    for ep_d in raw_bank_dict["buckets"]["kt"]["ac"]:
+    for ep_d in raw_bank_dict["buckets"]["kantoor"]["ac"]:
         ep_d["columns"]["flags"][5] = (
             int(ep_d["columns"]["flags"][5]) | const.FLAG_LTS_BACKFILL
         )
     cleaned_bank = calibration.SeasonalEpisodeBank.from_dict(raw_bank_dict)
     assert cleaned_bank.get_episodes("wk", "heat") == []
-    assert cleaned_bank.get_episodes("kt", "ac") == []
+    assert cleaned_bank.get_episodes("kantoor", "ac") == []
     assert len(cleaned_bank.get_episodes("wk", "night")) >= 1
 
     # Cold-start COP fallback: 7d LTS + 3d raw (< 7d non-LTS in `train_slice`)
@@ -1012,7 +1014,7 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch() 
     aborted = eng.apply_calibration_plan(plan_stale, recent_cols)
     assert aborted["aborted_stale_epoch"] is True
     assert aborted["accepted_wk"] is False
-    assert aborted["accepted_kt"] is False
+    assert aborted["accepted_kantoor"] is False
     assert eng.param_epoch == epoch_after_reset
     assert eng.get_zone_snapshot("wk").params == priors.DAY1_PRIORS_WK
 
@@ -1067,7 +1069,7 @@ def test_90_day_25920_row_calibration_speed_benchmark() -> None:
 
     assert res["accepted_any"] is True
     assert res["accepted_wk"] is True
-    assert res["accepted_kt"] is True
+    assert res["accepted_kantoor"] is True
     assert elapsed_s < 10.0
 
 
@@ -1099,9 +1101,9 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     cols_clean["p_el_ac_kt_w"] = [0.0] * len(cols_clean["ts_utc"])
     cols_clean["ac_mode_code"] = [float(const.AC_MODE_OFF)] * len(cols_clean["ts_utc"])
 
-    out_frozen = calibration.calibrate_zone_a2(
+    out_frozen = calibration.calibrate_zone(
         cols_clean,
-        "kt",
+        "kantoor",
         dataclasses.replace(priors.DAY1_PRIORS_KT, eta_ac=4.20),
         mode="manual",
     )
@@ -1130,16 +1132,16 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     )
     eng_b = engine.DigitalTwinEngine()
     res_b = eng_b.run_calibration(cols_bound, mode="manual")
-    out_kt_b: contracts.CalibrationZoneOutcome = res_b["outcome_kt"]
+    out_kt_b: contracts.CalibrationZoneOutcome = res_b["outcome_kantoor"]
     assert out_kt_b.accepted is True
     assert any("h_loss_w_k" in w for w in out_kt_b.bound_warnings)
-    diag_kt = eng_b.get_zone_fit_diagnostics("kt")
+    diag_kt = eng_b.get_zone_fit_diagnostics("kantoor")
     assert diag_kt["bound_warnings"] == out_kt_b.bound_warnings
 
     # Survives state serialization round-trip
     eng_b2 = engine.DigitalTwinEngine()
     eng_b2.load_state_dict(json.loads(json.dumps(eng_b.to_state_dict())))
-    assert eng_b2.get_zone_fit_diagnostics("kt")["bound_warnings"] == (
+    assert eng_b2.get_zone_fit_diagnostics("kantoor")["bound_warnings"] == (
         out_kt_b.bound_warnings
     )
 
@@ -1192,7 +1194,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     # Start from biased prior (`h_loss=95`, producing large negative bias):
     # improving toward truth must NOT be blocked by relative bias guard.
     bad_start = dataclasses.replace(priors.DAY1_PRIORS_WK, h_loss_w_k=95.0)
-    out_imp = calibration.calibrate_zone_a2(cols_hc, "wk", bad_start, mode="manual")
+    out_imp = calibration.calibrate_zone(cols_hc, "wk", bad_start, mode="manual")
     assert out_imp.accepted is True
 
     # Corrupt training heating runs only -> worsens holdout heating_and_coast
@@ -1201,9 +1203,7 @@ def test_f41_freeze_eta_ac_and_a_sol_f43_bound_warnings_and_f33_heat_guard() -> 
     for k in range(train_end_hc):
         if float(cols_bad_heat["u_pump_sec"][k]) > 0.5:
             cols_bad_heat["t_air_wk_c"][k] = float(cols_bad_heat["t_air_wk_c"][k]) + 1.4
-    out_rej_hc = calibration.calibrate_zone_a2(
-        cols_bad_heat, "wk", true_wk, mode="manual"
-    )
+    out_rej_hc = calibration.calibrate_zone(cols_bad_heat, "wk", true_wk, mode="manual")
     assert out_rej_hc.accepted is False
     assert "degraded" in out_rej_hc.reason.lower()
 
@@ -1359,7 +1359,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _fake_eval)
 
     # 1. With `n_windows = 2` (< 5), noisy sub-regimes do not veto `-40%` J.
-    out_acc = calibration.calibrate_zone_a2(
+    out_acc = calibration.calibrate_zone(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -1372,7 +1372,7 @@ def test_subregime_min_veto_windows_f33_and_pure_holdout_before(
 
     # 2. With `n_windows = 5` (>= 5), +0.09 C on sunny_afternoon vetoes!
     sunny_n_windows = 5
-    out_veto = calibration.calibrate_zone_a2(
+    out_veto = calibration.calibrate_zone(
         cols,
         "wk",
         priors.DAY1_PRIORS_WK,
@@ -1522,7 +1522,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _fake_eval)
 
     # 1. Large J_eval improvement (-0.16 C) + |bias_end| 0.10 -> 0.31 C: ACCEPT
-    out_acc = calibration.calibrate_zone_a2(
+    out_acc = calibration.calibrate_zone(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_acc.accepted is True
@@ -1536,7 +1536,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
         bias_before=0.10,
         bias_after=0.22,
     )
-    out_marg = calibration.calibrate_zone_a2(
+    out_marg = calibration.calibrate_zone(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_marg.accepted is False
@@ -1551,7 +1551,7 @@ def test_heating_and_coast_bias_veto_respects_substantial_j_gain(
         bias_before=0.10,
         bias_after=0.38,
     )
-    out_sev = calibration.calibrate_zone_a2(
+    out_sev = calibration.calibrate_zone(
         cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
     )
     assert out_sev.accepted is False
@@ -1602,9 +1602,7 @@ def test_h15_zero_holdout_windows_rejected_and_ref_d_uses_current_params(
         return orig_reconstruct(hist, zone, params)
 
     monkeypatch.setattr(kalman_tape, "reconstruct_states_tuples", _spy_reconstruct)
-    out = calibration.calibrate_zone_a2(
-        cols, "wk", priors.DAY1_PRIORS_WK, mode="manual"
-    )
+    out = calibration.calibrate_zone(cols, "wk", priors.DAY1_PRIORS_WK, mode="manual")
     # Symmetric holdout filtering reconstructs both `current_params` and
     # `params_candidate` so neither parameter set enjoys selection bias.
     assert len(reconstruct_params) >= 3
@@ -1636,7 +1634,7 @@ def test_h16_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> Non
         skill_score_pct=25.0,
     )
     rep_wk = contracts.ZoneEvaluationReport("wk", 1000, empty_metric, {})
-    rep_kt = contracts.ZoneEvaluationReport("kt", 1000, empty_metric, {})
+    rep_kt = contracts.ZoneEvaluationReport("kantoor", 1000, empty_metric, {})
 
     def _make_outcome(
         zone: contracts.ZoneId,
@@ -1680,8 +1678,8 @@ def test_h16_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> Non
             std_val=9.9,
             collin=["bad"],
         ),
-        "outcome_kt": _make_outcome(
-            "kt",
+        "outcome_kantoor": _make_outcome(
+            "kantoor",
             accepted=False,
             params=priors.DAY1_PRIORS_KT,
             std_val=9.9,
@@ -1692,7 +1690,7 @@ def test_h16_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> Non
         "next_k_hx": dict(eng._k_hx_by_group_w_k),
         "next_buffer_offsets": rej_buf,
         "eval_wk": rep_wk,
-        "eval_kt": rep_kt,
+        "eval_kantoor": rep_kt,
         "history_entry": {"event": "test_rej"},
     }
     res_rej = eng.apply_calibration_plan(plan_rej)
@@ -1762,9 +1760,9 @@ def test_h20a_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None
         "overall_6h", 72, 20, 0.99, 0.99, 0.99, 0.0, 0.99, 0.40, -100.0
     )
     rep1_wk = contracts.ZoneEvaluationReport("wk", 1000, m1, {})
-    rep1_kt = contracts.ZoneEvaluationReport("kt", 1000, m1, {})
+    rep1_kt = contracts.ZoneEvaluationReport("kantoor", 1000, m1, {})
     rep2_wk = contracts.ZoneEvaluationReport("wk", 2000, m2, {})
-    rep2_kt = contracts.ZoneEvaluationReport("kt", 2000, m2, {})
+    rep2_kt = contracts.ZoneEvaluationReport("kantoor", 2000, m2, {})
 
     epoch0 = eng.param_epoch
     assert (
@@ -1840,7 +1838,7 @@ def test_widened_bounds_recover_heavy_concrete_mass() -> None:
         a_sol_m2=1.00,
         k_hx_w_k=320.0,
     )
-    out_wk = calibration.calibrate_zone_a2(
+    out_wk = calibration.calibrate_zone(
         cols,
         "wk",
         stale_pinned_wk,
@@ -1855,7 +1853,7 @@ def test_widened_bounds_recover_heavy_concrete_mass() -> None:
     assert not out_wk.bound_warnings
 
     # `auto_weekly` solves the exact same MAP objective (only damping 80/20 after).
-    out_wk_auto = calibration.calibrate_zone_a2(
+    out_wk_auto = calibration.calibrate_zone(
         cols,
         "wk",
         stale_pinned_wk,
@@ -1869,9 +1867,9 @@ def test_widened_bounds_recover_heavy_concrete_mass() -> None:
         rel_tol=1e-6,
     )
 
-    out_kt = calibration.calibrate_zone_a2(
+    out_kt = calibration.calibrate_zone(
         cols,
-        "kt",
+        "kantoor",
         dataclasses.replace(priors.DAY1_PRIORS_KT, c_floor_wh_k=3500.0, r_fh_k_kw=3.50),
         mode="manual",
         flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
@@ -1954,7 +1952,7 @@ def test_sequence_deserialization_rejects_strings() -> None:
     eng.load_state_dict(
         {
             "bound_warnings_wk": "h_loss_w_k",
-            "bound_warnings_kt": b"c_floor",
+            "bound_warnings_kantoor": b"c_floor",
             "interfloor_cache": "corrupt",
             "calibration_history": "corrupt",
             "snapshot_stack": "corrupt",
@@ -1962,7 +1960,7 @@ def test_sequence_deserialization_rejects_strings() -> None:
         }
     )
     assert eng.get_zone_fit_diagnostics("wk")["bound_warnings"] == []
-    assert eng.get_zone_fit_diagnostics("kt")["bound_warnings"] == []
+    assert eng.get_zone_fit_diagnostics("kantoor")["bound_warnings"] == []
     assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == []
     assert eng.calibration_history == []
     assert list(eng.snapshot_stack) == []
@@ -1997,7 +1995,7 @@ def test_lm_solver_final_theta_jacobian_stall_success_and_pivot_sign() -> None:
         x = theta[0]
         return [x * x - 4.0]
 
-    res_ok = calibration.solve_b2_box_huber_lm(
+    res_ok = calibration.solve_box_huber_lm(
         _curved_res,
         theta0=[1.0],
         lower=[0.1],
@@ -2013,7 +2011,7 @@ def test_lm_solver_final_theta_jacobian_stall_success_and_pivot_sign() -> None:
     assert math.isclose(res_ok.fisher_diag[0], 16.0, rel_tol=1e-3)
 
     # Hitting max_iter before convergence must report success=False (not n_iter >= 1).
-    res_unconverged = calibration.solve_b2_box_huber_lm(
+    res_unconverged = calibration.solve_box_huber_lm(
         _curved_res,
         theta0=[0.2],
         lower=[0.1],

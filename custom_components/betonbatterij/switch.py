@@ -1,11 +1,11 @@
-"""Switch platform for BetonBatterij (Layer 1 & Layer 2a).
+"""Switch platform for BetonBatterij.
 
 Exposes three Hub switches reading exclusively from `CoordinatorSnapshot`:
-1. `switch.betonbatterij_auto_kalibratie` (Layer 1, frozen `unique_id`).
-2. `switch.betonbatterij_actieve_sturing` (Layer 2a, **no `RestoreEntity`**; HA
+1. `switch.betonbatterij_auto_kalibratie` (twin auto-calibration, frozen `unique_id`).
+2. `switch.betonbatterij_actieve_sturing` (master control, **no `RestoreEntity`**; HA
    `Store` is sole SSOT -> fail-safe `active_control=False` on empty/corrupt
    store).
-3. `switch.betonbatterij_logees` (Layer 2a; turning on preserves `until_utc`).
+3. `switch.betonbatterij_logees` (guests mode; turning on preserves `until_utc`).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ class BetonBatterijAutoKalibratieSwitch(
     _attr_icon = "mdi:tune-variant"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
-        """Initialize the Layer 1 auto-calibration switch with frozen ID."""
+        """Initialize the auto-calibration switch with frozen ID."""
         object_id = "betonbatterij_auto_kalibratie"
         super().__init__(
             coordinator,
@@ -83,7 +83,7 @@ class BetonBatterijAutoKalibratieSwitch(
 
 @dataclass(frozen=True, kw_only=True)
 class BetonBatterijSwitchEntityDescription(SwitchEntityDescription):
-    """Declarative specification for a fail-safe Layer 2a Hub switch."""
+    """Declarative specification for a fail-safe Hub control switch."""
 
     is_on_fn: Callable[[CoordinatorSnapshot], bool]
     turn_on_fn: Callable[[BetonBatterijCoordinator], Awaitable[None]]
@@ -112,7 +112,7 @@ L2_SWITCH_DESCRIPTIONS: tuple[BetonBatterijSwitchEntityDescription, ...] = (
 
 
 class BetonBatterijControlSwitch(BetonBatterijEntity, SwitchEntity):
-    """Fail-safe Layer 2a Hub switch backed by HA `Store` (no `RestoreEntity`)."""
+    """Fail-safe Hub control switch backed by HA `Store` (no `RestoreEntity`)."""
 
     entity_description: BetonBatterijSwitchEntityDescription
 
@@ -122,7 +122,7 @@ class BetonBatterijControlSwitch(BetonBatterijEntity, SwitchEntity):
         entry_id: str,
         description: BetonBatterijSwitchEntityDescription,
     ) -> None:
-        """Initialize the Layer 2a Hub switch."""
+        """Initialize the Hub control switch."""
         self.entity_description = description
         super().__init__(
             coordinator,
@@ -152,7 +152,7 @@ async def async_setup_entry(
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Register all 3 BetonBatterij switches (1 Layer 1 + 2 Layer 2a)."""
+    """Register all 3 BetonBatterij switches."""
     coordinator = entry.runtime_data
     entry_id = entry.entry_id
     async_add_entities(

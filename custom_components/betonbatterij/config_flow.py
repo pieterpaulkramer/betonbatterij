@@ -1,7 +1,7 @@
-"""ConfigFlow and 4-menu OptionsFlow for BetonBatterij (Layer 1 + Layer 2a).
+"""ConfigFlow and 4-menu OptionsFlow for BetonBatterij.
 
 Handles single-instance 1-click onboarding (`BetonBatterijConfigFlow`) seeding
-Layer 1 manifold rotameter flow rates, and the 4-menu `BetonBatterijOptionsFlow`
+manifold rotameter flow rates, and the 4-menu `BetonBatterijOptionsFlow`
 (`zones`, `hydraulics`, `comfort_and_seasons`, `hardware_limits`) with
 non-destructive `{**self._current_options(), **updates}` merge semantics.
 
@@ -27,8 +27,12 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from . import const
-from .domain import layer2_codec, primitives, zones
-from .domain.layer2_contracts import (
+from .domain import (
+    primitives,
+    state_codec,
+    zones,
+)
+from .domain.control_contracts import (
     OptimizationGoal,
     UserPlannerOptions,
     ZoneArchetype,
@@ -191,7 +195,7 @@ def _zone_suggested(
         suggested_values["bathroom_bonus_enabled"] = bool(
             zone_profile.bathroom_bonus_enabled
         )
-    if zone_spec.twin_zone_id is None:
+    if not zone_spec.has_twin_model:
         suggested_values["preheat_rate_c_per_h"] = float(
             zone_profile.preheat_rate_c_per_h
         )
@@ -260,7 +264,7 @@ def build_zone_edit_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build archetype-aware schema for editing one zone's comfort profile."""
-    planner_options = layer2_codec.decode_planner_options(current_options)
+    planner_options = state_codec.decode_planner_options(current_options)
     resolved_zone_key, zone_profile = _resolve_zone_profile(zone_key, planner_options)
     zone_spec = resolved_zone_key.spec
     min_air_c = primitives.EMERGENCY_MIN_AIR_C
@@ -292,7 +296,7 @@ def build_zone_edit_schema(
                 default=zone_profile.bathroom_bonus_enabled,
             )
         ] = bool
-    if zone_spec.twin_zone_id is None:
+    if not zone_spec.has_twin_model:
         schema_fields[
             vol.Required(
                 "preheat_rate_c_per_h",
@@ -306,7 +310,7 @@ def build_comfort_and_seasons_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build schema for the `comfort_and_seasons` submenu (6 options)."""
-    planner_options = layer2_codec.decode_planner_options(current_options)
+    planner_options = state_codec.decode_planner_options(current_options)
     return _fields_schema(
         planner_options,
         _COMFORT_SPECS,
@@ -330,7 +334,7 @@ def build_hardware_limits_schema(
 ) -> Any:
     """Build schema for the `hardware_limits` submenu (6 options)."""
     return _fields_schema(
-        layer2_codec.decode_planner_options(current_options), _HARDWARE_SPECS
+        state_codec.decode_planner_options(current_options), _HARDWARE_SPECS
     )
 
 
@@ -386,7 +390,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         user_input: Mapping[str, Any],
     ) -> ConfigFlowResult:
         current_options = self._current_options()
-        planner_options = layer2_codec.decode_planner_options(current_options)
+        planner_options = state_codec.decode_planner_options(current_options)
         resolved_zone_key, zone_profile = _resolve_zone_profile(
             zone_key, planner_options
         )
@@ -421,7 +425,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             "use_workday": use_workday,
             "bathroom_bonus_enabled": bathroom_bonus_enabled,
         }
-        if zone_spec.twin_zone_id is None:
+        if not zone_spec.has_twin_model:
             preheat_rate = user_input.get(
                 "preheat_rate_c_per_h", zone_profile.preheat_rate_c_per_h
             )
@@ -489,7 +493,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
                 return self._save_zone_edit(zone_key, user_input)
 
         current_options = self._current_options()
-        planner_options = layer2_codec.decode_planner_options(current_options)
+        planner_options = state_codec.decode_planner_options(current_options)
         resolved_zone_key, zone_profile = _resolve_zone_profile(
             zone_key, planner_options
         )
@@ -558,7 +562,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         if user_input is not None:
             suggested_values: dict[str, Any] = dict(user_input)
         else:
-            planner_options = layer2_codec.decode_planner_options(current_options)
+            planner_options = state_codec.decode_planner_options(current_options)
             suggested_values = {
                 const.CONF_OPTIMIZATION_GOAL: str(planner_options.optimization_goal),
                 **_numeric_suggested(planner_options, _COMFORT_SPECS),
@@ -590,7 +594,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         if user_input is not None:
             suggested_values: dict[str, Any] = dict(user_input)
         else:
-            planner_options = layer2_codec.decode_planner_options(current_options)
+            planner_options = state_codec.decode_planner_options(current_options)
             suggested_values = _numeric_suggested(planner_options, _HARDWARE_SPECS)
         return self.async_show_form(
             step_id="hardware_limits",

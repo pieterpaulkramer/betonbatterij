@@ -16,15 +16,15 @@ import math
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
     kalman_tape,
     preprocessing,
     zoh_kalman,
 )
-from custom_components.betonbatterij.domain import priors as domain_priors
+from custom_components.betonbatterij.domain.twin import priors as domain_priors
 from tests.conftest import utc_ts as _utc_ts
 
 
@@ -826,3 +826,18 @@ class TestEngineColdStartAndPreprocessingGuards:
             assert st_t[0] == pytest.approx(st_r.t_air_c, abs=1e-11)
             assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
             assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
+
+    def test_zone_kalman_from_dict_validates_zone_id(self) -> None:
+        """Rejects legacy `'kt'`, unknown, or `None` zones instead of `'wk'`."""
+        est_kt = zoh_kalman.ZoneKalmanEstimator("kantoor", domain_priors.DAY1_PRIORS_KT)
+        restored_kt = zoh_kalman.ZoneKalmanEstimator.from_dict(est_kt.to_dict())
+        assert restored_kt.zone == "kantoor"
+
+        payload_no_zone = est_kt.to_dict()
+        payload_no_zone.pop("zone")
+        assert zoh_kalman.ZoneKalmanEstimator.from_dict(payload_no_zone).zone == "wk"
+
+        for bad_zone in ("kt", "invalid", None):
+            bad_payload = dict(est_kt.to_dict(), zone=bad_zone)
+            with pytest.raises(ValueError, match="Unsupported zone"):
+                zoh_kalman.ZoneKalmanEstimator.from_dict(bad_payload)

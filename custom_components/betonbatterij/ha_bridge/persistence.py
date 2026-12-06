@@ -1,10 +1,10 @@
-"""Home Assistant persistence lifecycle for BetonBatterij (Layer 1 & Layer 2a).
+"""Home Assistant persistence lifecycle for BetonBatterij.
 
 Encapsulates:
-- Layer 1 3-store lifecycle behind `BetonBatterijPersistence`: state store
+- Twin 3-store lifecycle behind `BetonBatterijPersistence`: state store
   (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
   and 14-chunk rotating ringbuffer store (`betonbatterij.ringbuffer_w00..13`).
-- Layer 2a atomic runtime state store behind `RuntimeStateStore`
+- Atomic runtime control store behind `RuntimeStateStore`
   (`betonbatterij.runtime_state`), failing safe to
   `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
   corrupt.
@@ -27,13 +27,13 @@ from ..const import (
     STORAGE_KEY_STATE,
     STORAGE_VERSION,
 )
-from ..domain import layer2_codec
-from ..domain.layer2_contracts import RuntimePersistenceState
+from ..domain import state_codec
+from ..domain.control_contracts import RuntimePersistenceState
 from ..domain.primitives import to_jsonable
 from .storage_ring import ColumnarRingBuffer, HARingBufferStore
 
 if TYPE_CHECKING:
-    from ..domain.engine import DigitalTwinEngine
+    from ..domain.twin.engine import DigitalTwinEngine
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class BetonBatterijPersistence:
         engine_state: Mapping[str, Any],
         episode_bank: Any = None,
     ) -> None:
-        """Persist a pre-captured atomic Layer 1 engine & episode snapshot."""
+        """Persist a pre-captured atomic twin engine & episode snapshot."""
         state_doc: dict[str, Any] = {
             "last_ts_utc": last_ts_utc,
             "auto_calibrate_enabled": auto_calibrate_enabled,
@@ -134,7 +134,7 @@ class RuntimeStateStore:
         key: str = RUNTIME_STORE_KEY,
         version: int = RUNTIME_STORE_VERSION,
     ) -> None:
-        """Initialize the atomic store for Layer 2a runtime state."""
+        """Initialize the atomic store for runtime control state."""
         self._store: Store[dict[str, Any]] = Store(
             hass,
             version,
@@ -190,7 +190,7 @@ class RuntimeStateStore:
             return state
 
         try:
-            state = layer2_codec.decode_runtime_state(raw)
+            state = state_codec.decode_runtime_state(raw)
         except Exception as err:
             _LOGGER.warning(
                 "Failed to parse %s payload (%s); starting fail-safe paused "

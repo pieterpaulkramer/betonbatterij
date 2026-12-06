@@ -15,8 +15,8 @@ from collections.abc import Sequence
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
     hydraulics,
@@ -384,7 +384,7 @@ class TestOutdoorInterfloorAndInternalLoads:
 
     def test_stuck_pir_occupancy_guard_realtime_and_history(self) -> None:
         """Stuck 20+ hour `pir_occ` is muted; normal 8h schedule passes."""
-        from custom_components.betonbatterij.domain import preprocessing
+        from custom_components.betonbatterij.domain.twin import preprocessing
 
         state: dict[str, object] = {}
         # 8h active schedule (96 steps) stays active.
@@ -609,7 +609,7 @@ class TestChoiceC3Hydraulics:
         )
 
         cap_w = hyd.estimate_total_sink_capacity_w(
-            29.0, ["bg", "kt", "slaapkamer"], 22.0, 18.5
+            29.0, ["bg", "kantoor", "slaapkamer"], 22.0, 18.5
         )
         assert cap_w > 3200.0
 
@@ -700,7 +700,7 @@ class TestChoiceC3Hydraulics:
         expected_kt = hydraulics.scale_k_hx_eps_ntu(
             priors.DAY1_K_HX_BY_GROUP_W_K["kantoor"], 1.0, 2.0
         )
-        assert eng.get_zone_snapshot("kt").params.k_hx_w_k == pytest.approx(
+        assert eng.get_zone_snapshot("kantoor").params.k_hx_w_k == pytest.approx(
             expected_kt, rel=1e-9
         )
         assert eng.estimator_kt.params.k_hx_w_k == pytest.approx(expected_kt, rel=1e-9)

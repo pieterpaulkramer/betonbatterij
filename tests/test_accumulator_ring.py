@@ -39,12 +39,12 @@ from custom_components.betonbatterij.const import (
     RINGBUFFER_NUM_CHUNKS,
     RINGBUFFER_ROWS,
 )
-from custom_components.betonbatterij.domain import cop_model
-from custom_components.betonbatterij.domain.engine import DigitalTwinEngine
-from custom_components.betonbatterij.domain.forecast_bridge import (
+from custom_components.betonbatterij.domain.planner.forecast_bridge import (
     convert_wind_speed_to_ms,
 )
-from custom_components.betonbatterij.domain.priors import (
+from custom_components.betonbatterij.domain.twin import cop_model
+from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
+from custom_components.betonbatterij.domain.twin.priors import (
     LATITUDE_DEG,
     LONGITUDE_DEG,
 )
@@ -693,12 +693,14 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
     eng_empty.process_5m_window(row_empty, stale_kt=True)
     # Active PIR radar (+140 W workplace gain) must warm `kt` air vs unoccupied
     assert (
-        eng_occ.get_zone_snapshot("kt").state.t_air_c
-        > eng_empty.get_zone_snapshot("kt").state.t_air_c
+        eng_occ.get_zone_snapshot("kantoor").state.t_air_c
+        > eng_empty.get_zone_snapshot("kantoor").state.t_air_c
     )
 
     # Mapping `{zone: u_eff}` in `estimate_total_sink_capacity_w` respects weights
-    cap_bg_only = eng_occ.estimate_total_sink_capacity_w(32.0, {"bg": 1.0, "kt": 0.0})
+    cap_bg_only = eng_occ.estimate_total_sink_capacity_w(
+        32.0, {"bg": 1.0, "kantoor": 0.0}
+    )
     cap_bg_list = eng_occ.estimate_total_sink_capacity_w(32.0, ["bg"])
     cap_half_bg = eng_occ.estimate_total_sink_capacity_w(32.0, {"bg": 0.5})
     assert math.isclose(cap_bg_only, cap_bg_list, rel_tol=1e-9)
@@ -716,8 +718,8 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
             "reason_wk": "Accepted (manual)",
             "holdout_j_wk_before": 0.22,
             "holdout_j_wk_after": 0.14,
-            "accepted_kt": False,
-            "reason_kt": "Skipped",
+            "accepted_kantoor": False,
+            "reason_kantoor": "Skipped",
         }
     )
 
@@ -1092,7 +1094,7 @@ def test_zone_fit_sensor_exposes_bound_warnings() -> None:
 
     class _BoundWarnEngine:
         def get_zone_fit_summary(self, zone: str) -> dict[str, Any]:
-            assert zone == "kt"
+            assert zone == "kantoor"
             summary = base_eng.get_zone_fit_summary(zone)  # type: ignore[arg-type]
             summary["fisher_1sigma_std"] = {"h_loss_w_k": 2.1}
             summary["correlation_matrix"] = {"h_loss_w_k": {"h_loss_w_k": 1.0}}
@@ -1111,7 +1113,7 @@ def test_zone_fit_sensor_exposes_bound_warnings() -> None:
     sensor = BetonBatterijZoneFitSensor(
         coordinator=_StubCoord(),  # type: ignore[arg-type]
         entry_id="test_entry",
-        zone="kt",
+        zone="kantoor",
         object_id="betonbatterij_fit_kantoor",
         translation_key="fit_kantoor",
     )
@@ -1338,7 +1340,7 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
             return {
                 "accepted_any": True,
                 "accepted_wk": True,
-                "accepted_kt": True,
+                "accepted_kantoor": True,
                 "mode": plan["mode"],
             }
 
@@ -1391,7 +1393,7 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
         outcome = await asyncio.wait_for(cal_task, timeout=5.0)
 
         assert outcome["accepted_wk"] is True
-        assert outcome["accepted_kt"] is True
+        assert outcome["accepted_kantoor"] is True
         assert fake_engine.solver_input_ts == [
             t0,
             t0 + DT_STEP_S,
@@ -1498,15 +1500,15 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         37.2,
         {
             "accepted_wk": False,
-            "accepted_kt": True,
+            "accepted_kantoor": True,
             "outcome_wk": wk_out,
-            "outcome_kt": kt_out,
+            "outcome_kantoor": kt_out,
         },
         {"n_cv_runs": 10, "n_dhw_runs": 8, "rmse_cop_14d": 0.49},
     )
     assert "37s" in msg
     assert "wk: geweigerd (0.51 -> 0.35 °C" in msg
-    assert "kt: geaccepteerd (0.58 -> 0.37 °C)" in msg
+    assert "kantoor: geaccepteerd (0.58 -> 0.37 °C)" in msg
     assert "COP: 10 CV / 8 SWW (RMSE 0.49)" in msg
 
     hass_logbook = FakeHass()
@@ -1535,9 +1537,9 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             return {
                 "accepted_any": True,
                 "accepted_wk": False,
-                "accepted_kt": True,
+                "accepted_kantoor": True,
                 "outcome_wk": wk_out,
-                "outcome_kt": kt_out,
+                "outcome_kantoor": kt_out,
             }
 
         def get_zone_snapshot(self, zone: str) -> Any:
@@ -1546,20 +1548,30 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def to_state_dict(self) -> dict[str, Any]:
             return {"episode_bank": {}}
 
+    replan_flags: list[bool] = []
+
     async def _run() -> None:
         coord = BetonBatterijCoordinator(
             hass_logbook,  # type: ignore[arg-type]
             SimpleNamespace(entry_id="test_entry", options={}),  # type: ignore[arg-type]
         )
         coord.engine = _CalEngineStub()  # type: ignore[assignment]
+        orig_publish = coord.publish_fit_update
+
+        def _spy_publish(*, replan: bool = False) -> None:
+            replan_flags.append(replan)
+            orig_publish(replan=replan)
+
+        coord.publish_fit_update = _spy_publish  # type: ignore[method-assign]
         await coord.async_trigger_manual_calibration()
 
     asyncio.run(_run())
+    assert replan_flags == [True]
     logged = hass_logbook.services.calls
     assert len(logged) == 1
     assert logged[0][0] == "logbook"
     assert logged[0][1] == "log"
-    assert "kt: geaccepteerd (0.58 -> 0.37 °C)" in logged[0][2]["message"]
+    assert "kantoor: geaccepteerd (0.58 -> 0.37 °C)" in logged[0][2]["message"]
 
 
 def test_ringbuffer_store_keeps_slot_dirty_on_error_or_cancellation() -> None:

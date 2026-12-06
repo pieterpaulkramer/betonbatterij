@@ -1,7 +1,7 @@
-"""Button platform for BetonBatterij (Layer 1 maintenance & Layer 2a reset).
+"""Button platform for BetonBatterij (twin maintenance & override reset).
 
-Provides 4 Layer 1 maintenance action buttons (frozen `unique_id`s: manual MAP
-calibration, snapshot rollback, Day-1 prior reset, CSV export) plus 1 Layer 2a
+Provides 4 twin maintenance action buttons (frozen `unique_id`s: manual MAP
+calibration, snapshot rollback, Day-1 prior reset, CSV export) plus 1 control
 Hub action button (`button.betonbatterij_terug_op_slim`).
 """
 

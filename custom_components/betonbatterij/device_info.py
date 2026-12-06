@@ -1,4 +1,4 @@
-"""Home Assistant DeviceInfo builders and Hub pre-registration (Layer 1 + 2a).
+"""Home Assistant DeviceInfo builders and Hub pre-registration.
 
 Defines 11 structured Home Assistant devices (1 Hub + 1 Domestic Hot Water
 sub-device + 9 per-room Zone sub-devices linked via `via_device_id`).
@@ -18,20 +18,9 @@ from .const import DOMAIN, VERSION, ZONE_DISPLAY_NAMES_NL
 if TYPE_CHECKING:
     from .ha_bridge.coordinator import BetonBatterijCoordinator
 
-_LAYER1_ZONE_ALIAS: dict[str, str] = {"kt": "kantoor"}
 _HUB_NAME: str = "BetonBatterij"
 _HUB_MANUFACTURER: str = "BetonBatterij"
-_HUB_MODEL: str = "Digital Twin & EPEX-Regelaar (Laag 1 + 2a)"
-
-__all__ = [
-    "build_dhw_device_info",
-    "build_hub_device_info",
-    "build_zone_device_info",
-    "canonical_zone_key",
-    "register_hub_device",
-    "resolve_coordinator_hub_device_id",
-    "resolve_hub_device_id",
-]
+_HUB_MODEL: str = "Digital Twin & EPEX-Regelaar"
 
 
 def resolve_hub_device_id(hass: HomeAssistant, entry_id: str) -> str | None:
@@ -51,11 +40,6 @@ def resolve_coordinator_hub_device_id(
     if coordinator.hub_device_id:
         return coordinator.hub_device_id
     return resolve_hub_device_id(coordinator.hass, entry_id)
-
-
-def canonical_zone_key(zone_key: str) -> str:
-    """Normalize a Layer 1 or Layer 2a zone key to its canonical 9-zone key."""
-    return _LAYER1_ZONE_ALIAS.get(zone_key, zone_key)
 
 
 def build_hub_device_info(entry_id: str) -> DeviceInfo:
@@ -89,15 +73,14 @@ def build_zone_device_info(
     entry_id: str, zone_key: str, *, via_device_id: str | None = None
 ) -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for one of the 9 heating zones."""
-    canonical = canonical_zone_key(zone_key)
-    label = ZONE_DISPLAY_NAMES_NL.get(canonical)
+    label = ZONE_DISPLAY_NAMES_NL.get(zone_key)
     if label is None:
         raise ValueError(f"Unknown BetonBatterij zone key: {zone_key!r}")
     info_kwargs: dict[str, Any] = {
-        "identifiers": {(DOMAIN, f"{entry_id}_zone_{canonical}")},
+        "identifiers": {(DOMAIN, f"{entry_id}_zone_{zone_key}")},
         "name": f"BetonBatterij {label}",
         "manufacturer": _HUB_MANUFACTURER,
-        "model": f"Verwarmingszone ({canonical})",
+        "model": f"Verwarmingszone ({zone_key})",
         "sw_version": VERSION,
     }
     if via_device_id:

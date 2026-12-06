@@ -26,8 +26,8 @@ from homeassistant.config_entries import ConfigEntry  # noqa: E402
 from homeassistant.core import State  # noqa: E402
 
 from custom_components.betonbatterij import const  # noqa: E402
-from custom_components.betonbatterij.domain import (  # noqa: E402
-    contracts,
+from custom_components.betonbatterij.domain import contracts  # noqa: E402
+from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     cop_model,
     priors,
 )

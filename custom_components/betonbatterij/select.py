@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .domain.layer2_contracts import SystemMode
+from .domain.control_contracts import SystemMode
 from .entity import BetonBatterijEntity
 
 if TYPE_CHECKING:

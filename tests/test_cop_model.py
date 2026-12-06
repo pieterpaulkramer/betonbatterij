@@ -13,8 +13,8 @@ import math
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
     priors,

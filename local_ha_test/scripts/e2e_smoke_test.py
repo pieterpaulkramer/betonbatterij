@@ -33,7 +33,7 @@ if str(_LOCAL_HA_DIR) not in sys.path:
     sys.path.insert(0, str(_LOCAL_HA_DIR))
 
 from custom_components.betonbatterij import const  # noqa: E402
-from custom_components.betonbatterij.domain import reporting  # noqa: E402
+from custom_components.betonbatterij.ha_bridge import telemetry_export  # noqa: E402  # noqa: E402
 from scripts import ha_client, mock_house  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
@@ -965,7 +965,7 @@ def _verify_diagnostics(
             condition=key in data, message=f"Missing '{key}' in diagnostics payload."
         )
     _assert(
-        condition="wk" in data["zones"] and "kt" in data["zones"],
+        condition="wk" in data["zones"] and "kantoor" in data["zones"],
         message=f"Missing wk/kt in diagnostics zones: {data['zones'].keys()}",
     )
 
@@ -1085,7 +1085,7 @@ def _verify_telemetry_snapshot_action(
         condition=isinstance(payload, dict),
         message=f"Expected dict service_response, got: {type(payload).__name__}",
     )
-    decoded = reporting.decode_telemetry_snapshot(payload)
+    decoded = telemetry_export.decode_telemetry_snapshot(payload)
     _assert(
         condition=decoded["integration_version"] == const.VERSION,
         message=f"Unexpected integration_version: {decoded['integration_version']!r}",
@@ -1115,7 +1115,7 @@ def _verify_telemetry_snapshot_action(
         if isinstance(raw_filtered, dict)
         else raw_filtered
     )
-    dec_filtered = reporting.decode_telemetry_snapshot(filtered_payload)
+    dec_filtered = telemetry_export.decode_telemetry_snapshot(filtered_payload)
     _assert(
         condition=dec_filtered["episode_bank"] is None
         and dec_filtered["filters"]

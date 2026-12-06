@@ -30,7 +30,7 @@ from ..const import (
     RINGBUFFER_DAYS,
     RINGBUFFER_ROWS,
 )
-from ..domain.priors import WATER_POWER_FACTOR_W_PER_LMIN_K
+from ..domain.twin.priors import WATER_POWER_FACTOR_W_PER_LMIN_K
 from ..house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,
@@ -48,7 +48,7 @@ from .storage_ring import ColumnarRingBuffer
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
-    from ..domain.engine import DigitalTwinEngine
+    from ..domain.twin.engine import DigitalTwinEngine
     from .storage_ring import HARingBufferStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -677,7 +677,7 @@ async def async_run_cold_start_backfill(
     if not lts_points and not raw_events:
         _LOGGER.warning(
             "Recorder returned no historical data for BetonBatterij entities; "
-            "starting fresh in shadow mode."
+            "starting fresh with Day-1 priors."
         )
         return 0
 

@@ -50,13 +50,11 @@ from custom_components.betonbatterij import (
     datetime as dt_platform,
 )
 from custom_components.betonbatterij.device_info import register_hub_device
-from custom_components.betonbatterij.domain import (
+from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain import time_utils
+from custom_components.betonbatterij.domain.planner import (
     forecast_bridge,
     planning_pipeline,
-    time_utils,
-)
-from custom_components.betonbatterij.domain import (
-    layer2_contracts as l2,
 )
 from custom_components.betonbatterij.ha_bridge import (
     actuators,
@@ -196,7 +194,7 @@ def _seed_healthy_house(
 
 def _make_telemetry(
     ts_utc: int = 1_770_000_000, **overrides: Any
-) -> l2.ExecutionTelemetry:
+) -> cc.ExecutionTelemetry:
     """Build a valid default `ExecutionTelemetry` with targeted overrides."""
     dhw_map: dict[str, str] = {
         "wp_threeway_valve": "threeway_valve",
@@ -229,8 +227,8 @@ def _make_telemetry(
             dhw_fields[dhw_k] = remaining.pop(flat_k)
     dhw_state = (
         explicit_dhw
-        if isinstance(explicit_dhw, l2.DhwLiveState)
-        else l2.DhwLiveState(**dhw_fields)
+        if isinstance(explicit_dhw, cc.DhwLiveState)
+        else cc.DhwLiveState(**dhw_fields)
     )
     base: dict[str, Any] = {
         "ts_utc": ts_utc,
@@ -248,9 +246,9 @@ def _make_telemetry(
         "t_buf_bot_raw_c": 24.5,
         "dhw": dhw_state,
         "ec_pump_on": False,
-        "valve_open_by_zone": {zk: False for zk in l2.CANONICAL_ZONE_KEYS},
+        "valve_open_by_zone": {zk: False for zk in cc.CANONICAL_ZONE_KEYS},
         "offline_manifolds": frozenset(),
-        "t_air_by_zone": {zk: 20.0 for zk in l2.CANONICAL_ZONE_KEYS},
+        "t_air_by_zone": {zk: 20.0 for zk in cc.CANONICAL_ZONE_KEYS},
         "t_surface_wk_c": 23.0,
         "t_floor_wk_c": 23.5,
         "t_floor_kt_c": 21.0,
@@ -262,10 +260,10 @@ def _make_telemetry(
         "ac_defrosting": False,
     }
     base.update(remaining)
-    return l2.ExecutionTelemetry(**base)
+    return cc.ExecutionTelemetry(**base)
 
 
-def _make_desired(**overrides: Any) -> l2.DesiredActuatorState:
+def _make_desired(**overrides: Any) -> cc.DesiredActuatorState:
     """Build a default `DesiredActuatorState` with targeted overrides."""
     base: dict[str, Any] = {
         "wp_z1_target_c": 27,
@@ -273,22 +271,22 @@ def _make_desired(**overrides: Any) -> l2.DesiredActuatorState:
         "sonoff_heater_on": False,
     }
     base.update(overrides)
-    return l2.DesiredActuatorState(**base)
+    return cc.DesiredActuatorState(**base)
 
 
 def _make_populated_snapshot(
     coord: coord_mod.BetonBatterijCoordinator, now_utc: int
 ) -> snapshot.CoordinatorSnapshot:
     """Build a richly populated typed `CoordinatorSnapshot` for UI rendering."""
-    eff_mode = l2.EffectiveModeSnapshot(
-        configured_mode=l2.SystemMode.SLIM,
-        effective_mode=l2.SystemMode.SLIM,
+    eff_mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.SLIM,
+        effective_mode=cc.SystemMode.SLIM,
         cooling_active=False,
         manual_summer_lock=False,
-        reason=l2.ReasonCode.EPEX_CHARGING,
+        reason=cc.ReasonCode.EPEX_CHARGING,
     )
     slots = tuple(
-        l2.PlanSlot(
+        cc.PlanSlot(
             ts_utc=now_utc + k * const.DT_PLAN_S,
             wp_active=(k < 4),
             t_sup_c=29 if k < 4 else None,
@@ -309,14 +307,14 @@ def _make_populated_snapshot(
         )
         for k in range(48)
     )
-    day_plan = l2.DayPlan(
+    day_plan = cc.DayPlan(
         created_ts_utc=now_utc,
         mode=eff_mode,
         param_epoch=1,
         hysteresis_kept_previous=False,
         candidates_evaluated=18,
         compute_time_ms=12.4,
-        objective=l2.ObjectiveBreakdown(
+        objective=cc.ObjectiveBreakdown(
             total_ct=120.0,
             energy_ct=95.0,
             cold_ct=10.0,
@@ -325,18 +323,18 @@ def _make_populated_snapshot(
             terminal_value_ct=0.0,
             lambda_term_ct_kwh_th=4.2,
         ),
-        blocks=(l2.HeatingBlock(0, 4, 29),),
+        blocks=(cc.HeatingBlock(0, 4, 29),),
         slots=slots,
         eff_heat_now_ct_kwh=3.4,
         best_block_eff_heat_ct_kwh=3.4,
         best_block_start_utc=now_utc,
     )
-    dhw_block = l2.ScheduledBlock(
+    dhw_block = cc.ScheduledBlock(
         8, 11, now_utc + 8 * const.DT_PLAN_S, now_utc + 11 * const.DT_PLAN_S
     )
-    dhw_plan = l2.DhwPlan(
+    dhw_plan = cc.DhwPlan(
         action="schedule_wp",
-        reason=l2.ReasonCode.DHW_PLANNED,
+        reason=cc.ReasonCode.DHW_PLANNED,
         target_temp_c=52.0,
         guest_mode_active=False,
         block=dhw_block,
@@ -345,10 +343,10 @@ def _make_populated_snapshot(
         estimated_cop=2.8,
         estimated_cost_eur=0.19,
     )
-    leg_plan = l2.LegionellaPlan(
+    leg_plan = cc.LegionellaPlan(
         action="schedule_sonoff",
-        reason=l2.ReasonCode.LEGIONELLA_PLANNED,
-        block=l2.ScheduledBlock(
+        reason=cc.ReasonCode.LEGIONELLA_PLANNED,
+        block=cc.ScheduledBlock(
             12,
             14,
             now_utc + 12 * const.DT_PLAN_S,
@@ -358,7 +356,7 @@ def _make_populated_snapshot(
         last_60c_utc=now_utc - 6 * 86_400,
         due_deadline_utc=now_utc + 86_400,
     )
-    battery = l2.BatteryChargeTelemetry(
+    battery = cc.BatteryChargeTelemetry(
         soc_pct=62.0,
         usable_kwh=6.4,
         max_usable_kwh=10.3,
@@ -372,32 +370,32 @@ def _make_populated_snapshot(
         peak_coast_t_air_c=20.6,
     )
     zone_intents = {
-        zk: l2.ZoneIntent(
+        zk: cc.ZoneIntent(
             zone_key=zk,
             kind=(
-                l2.ValveIntentKind.PREHEAT_EPEX
-                if zk is l2.ZoneKey.WK
-                else l2.ValveIntentKind.OFF
+                cc.ValveIntentKind.PREHEAT_EPEX
+                if zk is cc.ZoneKey.WK
+                else cc.ValveIntentKind.OFF
             ),
-            valve_open=(zk is l2.ZoneKey.WK),
+            valve_open=(zk is cc.ZoneKey.WK),
             t_set_display_c=20.0,
-            t_set_internal_c=20.8 if zk is l2.ZoneKey.WK else 20.0,
+            t_set_internal_c=20.8 if zk is cc.ZoneKey.WK else 20.0,
             reason=(
-                l2.ReasonCode.EPEX_CHARGING
-                if zk is l2.ZoneKey.WK
-                else l2.ReasonCode.ON_TARGET
+                cc.ReasonCode.EPEX_CHARGING
+                if zk is cc.ZoneKey.WK
+                else cc.ReasonCode.ON_TARGET
             ),
         )
-        for zk in l2.CANONICAL_ZONE_KEYS
+        for zk in cc.CANONICAL_ZONE_KEYS
     }
-    office_intent = l2.OfficeAcIntent(
-        mode=l2.OfficeMode.AC_PREHEAT,
+    office_intent = cc.OfficeAcIntent(
+        mode=cc.OfficeMode.AC_PREHEAT,
         hvac_mode="heat",
         target_temp_c=21.0,
         fan_mode="medium",
-        reason=l2.ReasonCode.OFFICE_AC_PREHEAT,
+        reason=cc.ReasonCode.OFFICE_AC_PREHEAT,
     )
-    control_intent = l2.ControlIntent(
+    control_intent = cc.ControlIntent(
         generated_utc=now_utc,
         mode=eff_mode,
         cv_run_requested=True,
@@ -411,15 +409,15 @@ def _make_populated_snapshot(
         zone_intents=zone_intents,
         office_ac_intent=office_intent,
     )
-    step_plan = l2.ActuatorStepPlan(
-        fsm_state=l2.ExecutionState.CV_RUNNING,
+    step_plan = cc.ActuatorStepPlan(
+        fsm_state=cc.ExecutionState.CV_RUNNING,
         desired=_make_desired(
             wp_z1_target_c=29,
             ec_pump_on=True,
         ),
         eeprom_writes_24h=6,
     )
-    kpi = l2.KpiSnapshot(
+    kpi = cc.KpiSnapshot(
         day_local="2026-02-02",
         epex_weighted_ct_kwh=14.5,
         epex_day_avg_ct_kwh=19.0,
@@ -435,23 +433,23 @@ def _make_populated_snapshot(
         comfort_active_7d_pct=95.0,
         comfort_wk_7d_pct=97.0,
         comfort_measured_quarters=32,
-        comfort_per_zone_pct={l2.ZoneKey.WK: 98.0},
+        comfort_per_zone_pct={cc.ZoneKey.WK: 98.0},
     )
     live_zones = {
-        zk: l2.ZoneLiveState(
+        zk: cc.ZoneLiveState(
             zone_key=zk,
             t_air_c=20.1,
             sensor_stale=False,
             manifold_offline=False,
-            valve_open=(zk is l2.ZoneKey.WK),
+            valve_open=(zk is cc.ZoneKey.WK),
         )
-        for zk in l2.CANONICAL_ZONE_KEYS
+        for zk in cc.CANONICAL_ZONE_KEYS
     }
     return snapshot.CoordinatorSnapshot(
         wk=coord.engine.get_zone_snapshot("wk"),
-        kt=coord.engine.get_zone_snapshot("kt"),
+        kt=coord.engine.get_zone_snapshot("kantoor"),
         mode=eff_mode,
-        forecast_quality=l2.ForecastQuality.FULL,
+        forecast_quality=cc.ForecastQuality.FULL,
         fit_sensor_generation=1,
         auto_calibrate_enabled=True,
         ringbuffer_rows=12,
@@ -734,20 +732,20 @@ def test_climate_epex_preheating_ux_kantoor_hybrid_and_overrides() -> None:
         await wk_ent.async_set_temperature(temperature=21.5)
         ovs = coord.runtime_state.overrides.zone_overrides
         assert len(ovs) == 1
-        assert isinstance(ovs[0], l2.ManualTempOverride)
+        assert isinstance(ovs[0], cc.ManualTempOverride)
         assert ovs[0].target_temp_c == pytest.approx(21.5)
 
         # Boost preset -> BoostOverride; turn_off -> ManualOffOverride
         await kt_ent.async_set_preset_mode("boost")
         assert any(
-            isinstance(o, l2.BoostOverride) and o.zone_key is l2.ZoneKey.KANTOOR
+            isinstance(o, cc.BoostOverride) and o.zone_key is cc.ZoneKey.KANTOOR
             for o in coord.runtime_state.overrides.zone_overrides
         )
         await wk_ent.async_turn_off()
         off_ovs = [
             o
             for o in coord.runtime_state.overrides.zone_overrides
-            if isinstance(o, l2.ManualOffOverride) and o.zone_key is l2.ZoneKey.WK
+            if isinstance(o, cc.ManualOffOverride) and o.zone_key is cc.ZoneKey.WK
         ]
         assert len(off_ovs) == 1
         assert isinstance(off_ovs[0].expires_at_utc, int)
@@ -760,15 +758,15 @@ def test_climate_epex_preheating_ux_kantoor_hybrid_and_overrides() -> None:
 @pytest.mark.parametrize(
     ("eff_mode", "cooling_active", "reason"),
     [
-        (l2.SystemMode.ZOMER, False, l2.ReasonCode.SUMMER),
-        (l2.SystemMode.SLIM, True, l2.ReasonCode.WP_COOLING),
+        (cc.SystemMode.ZOMER, False, cc.ReasonCode.SUMMER),
+        (cc.SystemMode.SLIM, True, cc.ReasonCode.WP_COOLING),
     ],
 )
 def test_climate_p1_7d_summer_and_cool_off_rejects_ghost_overrides(
-    eff_mode: l2.SystemMode,
+    eff_mode: cc.SystemMode,
     *,
     cooling_active: bool,
-    reason: l2.ReasonCode,
+    reason: cc.ReasonCode,
 ) -> None:
     """Fix P1-7d: Summer/Cool exposes HVACMode.OFF & blocks ghost overrides."""
 
@@ -779,16 +777,16 @@ def test_climate_p1_7d_summer_and_cool_off_rejects_ghost_overrides(
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         snap = replace(
             _make_populated_snapshot(coord, now_utc),
-            mode=l2.EffectiveModeSnapshot(
+            mode=cc.EffectiveModeSnapshot(
                 configured_mode=eff_mode,
                 effective_mode=eff_mode,
                 cooling_active=cooling_active,
-                manual_summer_lock=(eff_mode is l2.SystemMode.ZOMER),
+                manual_summer_lock=(eff_mode is cc.SystemMode.ZOMER),
                 reason=reason,
             ),
         )
         coord.async_set_updated_data(snap)
-        ent = climate.BetonBatterijClimateEntity(coord, "p1_7d_entry", l2.ZoneKey.WK)
+        ent = climate.BetonBatterijClimateEntity(coord, "p1_7d_entry", cc.ZoneKey.WK)
 
         assert ent.hvac_mode == HVACMode.OFF
         assert ent.hvac_action == HVACAction.OFF
@@ -821,7 +819,7 @@ def test_climate_m3_validation_raises_service_validation_error() -> None:
         entry = _make_entry("m3_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         coord.async_set_updated_data(coord._build_snapshot())
-        ent = climate.BetonBatterijClimateEntity(coord, "m3_entry", l2.ZoneKey.WK)
+        ent = climate.BetonBatterijClimateEntity(coord, "m3_entry", cc.ZoneKey.WK)
 
         with pytest.raises(ServiceValidationError):
             await ent.async_set_temperature(temperature=float("nan"))
@@ -947,7 +945,7 @@ def test_controls_actieve_sturing_logees_p1_7b_vakantie_p1_7c_and_buttons() -> N
         with pytest.raises(ServiceValidationError):
             await num_comfort.async_set_native_value(float("nan"))
 
-        await coord.async_set_zone_override(l2.ZoneKey.WK, 21.5)
+        await coord.async_set_zone_override(cc.ZoneKey.WK, 21.5)
         assert len(coord.runtime_state.overrides.zone_overrides) == 1
         terug_desc = next(
             d for d in button.BUTTON_DESCRIPTIONS if d.key == "terug_op_slim"
@@ -1156,7 +1154,7 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         assert coord.runtime_state.mode.comfort_value_ct_per_c2h == pytest.approx(75.0)
         assert coord.auto_calibrate_enabled is False
         assert coord.runtime_state.active_control is True
-        assert coord.planner_options.optimization_goal is l2.OptimizationGoal.KWH
+        assert coord.planner_options.optimization_goal is cc.OptimizationGoal.KWH
         assert coord.planner_options.dhw_guest_target_c == pytest.approx(58.0)
         await coord.async_shutdown()
 
@@ -1184,8 +1182,8 @@ def test_actuator_adapter_active_control_gate_and_strategy_a_dispatch() -> None:
             sonoff_heater_on=True,
             ec_pump_on=False,
         )
-        plan_dhw = l2.ActuatorStepPlan(
-            fsm_state=l2.ExecutionState.DHW_RUNNING,
+        plan_dhw = cc.ActuatorStepPlan(
+            fsm_state=cc.ExecutionState.DHW_RUNNING,
             desired=_make_desired(sonoff_heater_on=False),
             wp_operating_mode_cmd="heat_dhw",
             wp_force_dhw_cmd=True,
@@ -1235,8 +1233,8 @@ def test_actuator_adapter_active_control_gate_and_strategy_a_dispatch() -> None:
 
         # Verify DHW safe (`Heat only`) dispatches BEFORE Sonoff ON
         hass.services.calls.clear()
-        plan_leg = l2.ActuatorStepPlan(
-            fsm_state=l2.ExecutionState.IDLE_OFF,
+        plan_leg = cc.ActuatorStepPlan(
+            fsm_state=cc.ExecutionState.IDLE_OFF,
             desired=_make_desired(sonoff_heater_on=True),
             wp_operating_mode_cmd="heat_only",
             sonoff_cmd=True,
@@ -1280,8 +1278,8 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         )
         ad1 = actuators.ActuatorAdapter(hass1, e)  # type: ignore[arg-type]
         failed1 = await ad1.async_apply(
-            l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.DHW_RUNNING,
+            cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.DHW_RUNNING,
                 desired=_make_desired(),
                 sonoff_cmd=False,
                 wp_operating_mode_cmd="heat_dhw",
@@ -1308,16 +1306,16 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         )
         ad2 = actuators.ActuatorAdapter(hass2, e)  # type: ignore[arg-type]
         failed2 = await ad2.async_apply(
-            l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.IDLE_OFF,
+            cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.IDLE_OFF,
                 desired=_make_desired(ec_pump_on=False),
                 ec_pump_cmd=False,
-                valve_cmds={l2.ZoneKey.WK: False},
+                valve_cmds={cc.ZoneKey.WK: False},
             ),
             live_telemetry=_make_telemetry(
                 ec_pump_on=True,
                 valve_open_by_zone={
-                    zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
+                    zk: (zk is cc.ZoneKey.WK) for zk in cc.CANONICAL_ZONE_KEYS
                 },
             ),
             active_control=True,
@@ -1339,10 +1337,10 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
             else None
         )
         ad3 = actuators.ActuatorAdapter(hass3, e)  # type: ignore[arg-type]
-        plan_cv = l2.ActuatorStepPlan(
-            fsm_state=l2.ExecutionState.CV_RUNNING,
+        plan_cv = cc.ActuatorStepPlan(
+            fsm_state=cc.ExecutionState.CV_RUNNING,
             desired=_make_desired(ec_pump_on=True),
-            valve_cmds={l2.ZoneKey.WK: True},
+            valve_cmds={cc.ZoneKey.WK: True},
             ec_pump_cmd=True,
         )
         failed3 = await ad3.async_apply(
@@ -1361,7 +1359,7 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
             live_telemetry=_make_telemetry(
                 ec_pump_on=False,
                 valve_open_by_zone={
-                    zk: (zk is l2.ZoneKey.BADKAMER) for zk in l2.CANONICAL_ZONE_KEYS
+                    zk: (zk is cc.ZoneKey.BADKAMER) for zk in cc.CANONICAL_ZONE_KEYS
                 },
             ),
             active_control=True,
@@ -1388,8 +1386,8 @@ def test_actuator_adapter_p0_3_all_four_hard_dependency_barriers() -> None:
         )
         ad4 = actuators.ActuatorAdapter(hass4, e)  # type: ignore[arg-type]
         failed4 = await ad4.async_apply(
-            l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.IDLE_OFF,
+            cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.IDLE_OFF,
                 desired=_make_desired(sonoff_heater_on=True),
                 wp_operating_mode_cmd="heat_only",
                 sonoff_cmd=True,
@@ -1423,14 +1421,14 @@ def test_ha_state_reader_zone_valves_p0_1_p0_4_p0_11_and_p1_8a() -> None:
     hass.states.set(e.valve_slaapkamer_achter, "on")
     hass.states.set("switch.custom_badkamer_valve", "on")
     valves = ha_state_reader.read_valve_states(hass, e)  # type: ignore[arg-type]
-    assert valves[l2.ZoneKey.SLAAPKAMER] is True
-    assert valves[l2.ZoneKey.BADKAMER] is True
-    assert valves[l2.ZoneKey.WK] is False
+    assert valves[cc.ZoneKey.SLAAPKAMER] is True
+    assert valves[cc.ZoneKey.BADKAMER] is True
+    assert valves[cc.ZoneKey.WK] is False
 
     # P0-1: ac_kantoor_defrosting
     hass.states.set(e.ac_kantoor_defrosting, "on")
     hass.states.set(e.ac_kantoor_climate, "heat", {"temperature": 21.0})
-    assert l2.ZoneKey.KANTOOR in ha_state_reader.read_heated_zones(hass, e)  # type: ignore[arg-type]
+    assert cc.ZoneKey.KANTOOR in ha_state_reader.read_heated_zones(hass, e)  # type: ignore[arg-type]
 
     # P0-4: 600 s DHW sensor freshness check
     assert ha_state_reader.DHW_SENSOR_FRESH_MAX_AGE_S == 600
@@ -1649,18 +1647,18 @@ def test_watchdog_p0_10_frozen_latch_and_p1_8b_missing_entity_offline() -> None:
     wd = watchdog.WatchdogManager(hass, e, rooms)  # type: ignore[arg-type]
 
     # Initial reading at mono=1000.0 (healthy)
-    r0 = wd.check_1m(now_utc, 1000.0, heated_zones=frozenset({l2.ZoneKey.WK}))
-    assert l2.ZoneKey.WK not in r0.stale_zones
+    r0 = wd.check_1m(now_utc, 1000.0, heated_zones=frozenset({cc.ZoneKey.WK}))
+    assert cc.ZoneKey.WK not in r0.stale_zones
 
     # Advance > 7200 s with unchanged temp/humidity while actively heated -> latch!
-    r1 = wd.check_1m(now_utc + 7300, 8300.0, heated_zones=frozenset({l2.ZoneKey.WK}))
-    assert l2.ZoneKey.WK in r1.stale_zones
-    assert r1.zone_health[l2.ZoneKey.WK].latched_frozen is True
+    r1 = wd.check_1m(now_utc + 7300, 8300.0, heated_zones=frozenset({cc.ZoneKey.WK}))
+    assert cc.ZoneKey.WK in r1.stale_zones
+    assert r1.zone_health[cc.ZoneKey.WK].latched_frozen is True
 
     # Heating stops (valve closes) -> MUST remain latched (no open/close oscillation)
     r2 = wd.check_1m(now_utc + 7360, 8360.0, heated_zones=frozenset())
-    assert l2.ZoneKey.WK in r2.stale_zones
-    assert r2.zone_health[l2.ZoneKey.WK].latched_frozen is True
+    assert cc.ZoneKey.WK in r2.stale_zones
+    assert r2.zone_health[cc.ZoneKey.WK].latched_frozen is True
 
     # Genuine new sensor reading arrives -> clears latch cleanly
     hass.states.set(
@@ -1669,16 +1667,16 @@ def test_watchdog_p0_10_frozen_latch_and_p1_8b_missing_entity_offline() -> None:
         last_reported=datetime.fromtimestamp(now_utc + 7420, tz=UTC),
     )
     r3 = wd.check_1m(now_utc + 7420, 8420.0, heated_zones=frozenset())
-    assert l2.ZoneKey.WK not in r3.stale_zones
-    assert r3.zone_health[l2.ZoneKey.WK].latched_frozen is False
+    assert cc.ZoneKey.WK not in r3.stale_zones
+    assert r3.zone_health[cc.ZoneKey.WK].latched_frozen is False
 
     # P1-8b: missing (None) entities count as OFFLINE
     hass.states.remove(rooms["badkamer"].temp_entity_id)
     hass.states.remove(e.esphome_1e_status)
     hass.states.remove(e.wp_outlet_temp)
     r4 = wd.check_1m(now_utc + 7500, 8500.0)
-    assert r4.zone_health[l2.ZoneKey.BADKAMER].offline is True
-    assert l2.ZoneKey.BADKAMER in r4.stale_zones
+    assert r4.zone_health[cc.ZoneKey.BADKAMER].offline is True
+    assert cc.ZoneKey.BADKAMER in r4.stale_zones
     assert "verdeler_1e" in r4.offline_manifolds
     assert r4.heishamon_online is True  # Inside 180 s grace
     r5 = wd.check_1m(now_utc + 7700, 8700.0)
@@ -1760,7 +1758,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
             watchdog.RepairSignals(
                 monotonic_s=300_200.0,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK,
+                forecast_quality=cc.ForecastQuality.FALLBACK,
             )
         )
         codes_all = wd.reconcile_repairs(
@@ -1769,7 +1767,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK,
+                forecast_quality=cc.ForecastQuality.FALLBACK,
                 is_heating_season=True,
             )
         )
@@ -1788,7 +1786,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK,
+                forecast_quality=cc.ForecastQuality.FALLBACK,
                 is_heating_season=True,
                 active_control=False,
             )
@@ -1992,7 +1990,7 @@ def test_forecast_fetcher_p1_10a_solar_ratelimit_p1_10b_period_and_parsers() -> 
         anchors = await fetcher.async_fetch_weather(now_utc, force=True)
         assert anchors is not None
         assert len(anchors) == 2
-        assert isinstance(anchors[0], l2.WeatherAnchor)
+        assert isinstance(anchors[0], cc.WeatherAnchor)
         assert anchors[0].v_wind_ms == pytest.approx(5.0)
         assert anchors[0].rh_source == "forecast"
         assert anchors[1].v_wind_ms == pytest.approx(4.0)
@@ -2001,7 +1999,7 @@ def test_forecast_fetcher_p1_10a_solar_ratelimit_p1_10b_period_and_parsers() -> 
         scheds = await fetcher.async_fetch_schedules(["schedule.woonkamer"], force=True)
         assert scheds is not None
         wk_sched = scheds["schedule.woonkamer"]
-        assert isinstance(wk_sched, l2.WeeklySchedule)
+        assert isinstance(wk_sched, cc.WeeklySchedule)
         assert wk_sched.is_active_at(0, 7 * 60) is True
         assert wk_sched.is_active_at(1, 8 * 60 + 30) is True
         assert wk_sched.is_active_at(1, 7 * 60) is False
@@ -2040,61 +2038,61 @@ def test_runtime_state_store_allow_nan_roundtrip_and_failsafe() -> None:
             await store_wrap.store.async_save({"bad": float("nan")})
 
         # Full 5-part round-trip (plus NaN sanitized cleanly via to_jsonable)
-        rich = l2.RuntimePersistenceState(
+        rich = cc.RuntimePersistenceState(
             active_control=True,
-            mode=l2.ModeState(
-                system_mode=l2.SystemMode.SLIM,
+            mode=cc.ModeState(
+                system_mode=cc.SystemMode.SLIM,
                 comfort_value_ct_per_c2h=35.0,
                 guests_active=True,
                 guests_until_utc=1_770_600_000,
                 vacation_return_utc=1_770_700_000,
                 t_out_72h_ring=((1_770_000_000, 8.5),),
             ),
-            overrides=l2.OverrideState(
+            overrides=cc.OverrideState(
                 zone_overrides=(
-                    l2.ManualTempOverride(
-                        l2.ZoneKey.WK, 21.0, 1_770_000_000, 1_770_050_000
+                    cc.ManualTempOverride(
+                        cc.ZoneKey.WK, 21.0, 1_770_000_000, 1_770_050_000
                     ),
                 ),
                 mhi_override_until_utc=1_770_040_000,
                 hybrid_last_fan_mode="medium",
             ),
-            dhw=l2.DhwRuntimeState(
+            dhw=cc.DhwRuntimeState(
                 saved_dhw_target_c=52.0,
                 last_dhw_completed_utc=1_769_950_000,
                 last_legionella_60c_utc=1_769_800_000,
             ),
-            execution=l2.ExecutionPersistenceState(
-                fsm_state=l2.ExecutionState.CV_RUNNING,
+            execution=cc.ExecutionPersistenceState(
+                fsm_state=cc.ExecutionState.CV_RUNNING,
                 wp_currently_running=True,
                 run_started_utc=1_769_999_000,
                 last_z1_target_c=30,
                 eeprom_write_timestamps_24h=(1_769_999_000,),
             ),
-            forecast_cache=l2.ForecastCacheSnapshot(
+            forecast_cache=cc.ForecastCacheSnapshot(
                 epex_prices_eur_kwh={1_770_000_000: 0.17},
                 epex_fetched_utc=1_770_000_000,
                 weather_anchors=(
-                    l2.WeatherAnchor(
+                    cc.WeatherAnchor(
                         1_770_000_000, 6.0, 3.0, 80.0, "forecast", 0.5, "cloudy"
                     ),
                 ),
                 solar_wh_by_ts={1_770_000_000: 250.0},
                 solar_period_s=1800,
                 schedules_by_entity={
-                    "schedule.woonkamer": l2.WeeklySchedule(
-                        days={0: (l2.TimeBlock(420, 1320),)}
+                    "schedule.woonkamer": cc.WeeklySchedule(
+                        days={0: (cc.TimeBlock(420, 1320),)}
                     )
                 },
             ),
-            kpi=l2.KpiState(
-                today=l2.KpiDayRecord(
+            kpi=cc.KpiState(
+                today=cc.KpiDayRecord(
                     day_local="2026-02-02",
                     epex_weighted_num=10.0,
                     epex_weighted_den=1.0,
                     starts_today=2,
-                    comfort_hits_by_zone={l2.ZoneKey.WK: 10},
-                    comfort_total_by_zone={l2.ZoneKey.WK: 10},
+                    comfort_hits_by_zone={cc.ZoneKey.WK: 10},
+                    comfort_total_by_zone={cc.ZoneKey.WK: 10},
                 ),
                 last_ops_counter=102,
             ),
@@ -2250,20 +2248,20 @@ def test_coordinator_execution_p0_10_ac_stop_p0_11_guests_dhw_paused_and_p2() ->
             cv_run_requested=False,
             t_sup_target_c=None,
             zone_intents={
-                zk: l2.ZoneIntent(
+                zk: cc.ZoneIntent(
                     zone_key=zk,
-                    kind=l2.ValveIntentKind.OFF,
+                    kind=cc.ValveIntentKind.OFF,
                     valve_open=False,
                     t_set_display_c=20.0,
                     t_set_internal_c=20.0,
-                    reason=l2.ReasonCode.ON_TARGET,
+                    reason=cc.ReasonCode.ON_TARGET,
                 )
-                for zk in l2.CANONICAL_ZONE_KEYS
+                for zk in cc.CANONICAL_ZONE_KEYS
             },
         )
         # Reset watchdog tracker for kantoor so frozen timestamp is evaluated fresh
-        coord.watchdog_manager._temp_sig.pop(l2.ZoneKey.KANTOOR, None)
-        coord.watchdog_manager._hum_sig.pop(l2.ZoneKey.KANTOOR, None)
+        coord.watchdog_manager._temp_sig.pop(cc.ZoneKey.KANTOOR, None)
+        coord.watchdog_manager._hum_sig.pop(cc.ZoneKey.KANTOOR, None)
 
         await coord.async_run_execution_tick(now_utc=now_utc + 60, mono_now=1060.0)
         assert any(
@@ -2319,11 +2317,11 @@ def test_coordinator_execution_p0_10_ac_stop_p0_11_guests_dhw_paused_and_p2() ->
         assert coord.runtime_state.dhw.saved_dhw_target_c is None
 
         # --- P2: Dirty-gated schedule_save skips unchanged steady ticks ---
-        save_calls: list[l2.RuntimePersistenceState] = []
+        save_calls: list[cc.RuntimePersistenceState] = []
         orig_sched = coord.runtime_store.schedule_save
 
         def _spy_sched(
-            state: l2.RuntimePersistenceState, delay_s: float = 30.0
+            state: cc.RuntimePersistenceState, delay_s: float = 30.0
         ) -> None:
             save_calls.append(state)
             orig_sched(state, delay_s=delay_s)
@@ -2353,20 +2351,20 @@ def test_coordinator_presence_sync_and_p1_9b_clean_shutdown() -> None:
 
         # While active_control=False, switching AFWEZIG <-> SLIM leaves
         # input_boolean untouched.
-        await coord.async_set_system_mode(l2.SystemMode.AFWEZIG)
+        await coord.async_set_system_mode(cc.SystemMode.AFWEZIG)
         assert hass.services.calls == []
         hass.states.set(e.presence_boolean, "off")
-        await coord.async_set_system_mode(l2.SystemMode.SLIM)
+        await coord.async_set_system_mode(cc.SystemMode.SLIM)
         assert hass.services.calls == []
         hass.states.set(e.presence_boolean, "on")
-        await coord.async_set_system_mode(l2.SystemMode.AFWEZIG)
+        await coord.async_set_system_mode(cc.SystemMode.AFWEZIG)
         assert hass.services.calls == []
 
         # In Live Mode (active_control=True), switching back to SLIM syncs
         # presence ON and skips its own echo.
         await coord.async_set_active_control(enabled=True)
         hass.states.set(e.presence_boolean, "off")
-        await coord.async_set_system_mode(l2.SystemMode.SLIM)
+        await coord.async_set_system_mode(cc.SystemMode.SLIM)
         assert any(
             d == "input_boolean" and s == "turn_on"
             for d, s, _, _ in hass.services.calls
@@ -2380,7 +2378,7 @@ def test_coordinator_presence_sync_and_p1_9b_clean_shutdown() -> None:
                 context=own_ctx,
             )
         )
-        assert coord.runtime_state.mode.system_mode is l2.SystemMode.SLIM
+        assert coord.runtime_state.mode.system_mode is cc.SystemMode.SLIM
 
         # External presence OFF switches to AFWEZIG; ON restores previous mode
         coord._presence_sync_suppress_until_mono = 0.0
@@ -2390,14 +2388,14 @@ def test_coordinator_presence_sync_and_p1_9b_clean_shutdown() -> None:
                 {"new_state": State(e.presence_boolean, "off")},
             )
         )
-        assert coord.runtime_state.mode.system_mode is l2.SystemMode.AFWEZIG
+        assert coord.runtime_state.mode.system_mode is cc.SystemMode.AFWEZIG
         await coord._async_on_presence_change(
             Event(
                 "state_changed",
                 {"new_state": State(e.presence_boolean, "on")},
             )
         )
-        assert coord.runtime_state.mode.system_mode is l2.SystemMode.SLIM
+        assert coord.runtime_state.mode.system_mode is cc.SystemMode.SLIM
 
         # P1-9b: Shutdown cancels active tasks & timers cleanly without hanging
         bg_cancelled = False
@@ -2660,7 +2658,7 @@ def test_option_a_paused_1m_tick_passive_streaks_kpi_and_no_fsm_mutation() -> No
             assert coord.last_heartbeat_utc == ts_i
 
         assert hass.services.calls == []
-        assert coord.execution_fsm.state is l2.ExecutionState.IDLE_OFF
+        assert coord.execution_fsm.state is cc.ExecutionState.IDLE_OFF
         assert (
             coord.execution_fsm.export_persistence(utc_now=now_utc, mono_now=1000.0)
             == fsm_before
@@ -2838,8 +2836,8 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
         stopped_ts = now_utc - 3600
         coord.runtime_state = replace(
             coord.runtime_state,
-            execution=l2.ExecutionPersistenceState(
-                fsm_state=l2.ExecutionState.CV_RUNNING,
+            execution=cc.ExecutionPersistenceState(
+                fsm_state=cc.ExecutionState.CV_RUNNING,
                 wp_currently_running=True,
                 run_started_utc=now_utc - 600,
                 run_stopped_utc=stopped_ts,
@@ -2871,7 +2869,7 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
         assert coord.last_step_plan is None
         assert coord._pending_clear_ac_override is False
         assert coord.runtime_state.active_control is False
-        assert coord.runtime_state.execution.fsm_state is l2.ExecutionState.IDLE_OFF
+        assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.IDLE_OFF
         assert coord.runtime_state.execution.wp_currently_running is False
         assert coord.runtime_state.execution.harvest_started_utc is None
         assert coord.runtime_state.execution.eeprom_write_timestamps_24h == eeprom_hist
@@ -2900,7 +2898,7 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
 
         assert coord.runtime_state.active_control is True
         assert coord._pending_clear_ac_override is False
-        assert coord.execution_fsm.state is l2.ExecutionState.IDLE_OFF
+        assert coord.execution_fsm.state is cc.ExecutionState.IDLE_OFF
         assert coord.mhi_guard.override_until_utc is None
 
         # Next live tick with CV + AC demand starts VALVE_PREOPEN immediately
@@ -2910,8 +2908,8 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
         ).control_intent
         step_live = await coord.async_run_execution_tick()
         assert step_live is not None
-        assert step_live.fsm_state is l2.ExecutionState.VALVE_PREOPEN
-        assert l2.ReasonCode.MIN_OFF_COOLDOWN not in step_live.reasons
+        assert step_live.fsm_state is cc.ExecutionState.VALVE_PREOPEN
+        assert cc.ReasonCode.MIN_OFF_COOLDOWN not in step_live.reasons
         assert coord.mhi_guard.override_until_utc is None
         assert coord.runtime_state.overrides.mhi_override_until_utc is None
 
@@ -2924,7 +2922,7 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
         hass.states.set(e.pump_secondary_switch, "on", last_reported=ts_dt)
         hass.states.set(e.valve_bg, "on", last_reported=ts_dt)
         await coord.async_set_active_control(enabled=True)
-        assert coord.execution_fsm.state is l2.ExecutionState.CV_RUNNING
+        assert coord.execution_fsm.state is cc.ExecutionState.CV_RUNNING
         await coord.async_shutdown()
 
     asyncio.run(_run())
@@ -2983,17 +2981,17 @@ def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> No
 
         await coord.async_config_entry_first_refresh()
         _cancel_debounce()
-        coord.last_horizon = l2.HorizonForecast(
+        coord.last_horizon = cc.HorizonForecast(
             t0_utc=now_utc,
             slots=(),
-            quality=l2.ForecastQuality.FALLBACK,
+            quality=cc.ForecastQuality.FALLBACK,
             epex_resolution="quarter",
             covers_tomorrow=False,
             has_live_epex_prices=False,
         )
 
         # Manual ZOMER suppresses forecast_outage_24h even after > 24 h.
-        await coord.async_set_system_mode(l2.SystemMode.ZOMER)
+        await coord.async_set_system_mode(cc.SystemMode.ZOMER)
         _cancel_debounce()
         await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
         await coord.async_run_execution_tick(
@@ -3002,7 +3000,7 @@ def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> No
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
 
         # In SLIM (EPEX goal), forecast_outage_24h fires once FALLBACK lasts >= 24 h.
-        await coord.async_set_system_mode(l2.SystemMode.SLIM)
+        await coord.async_set_system_mode(cc.SystemMode.SLIM)
         _cancel_debounce()
         await coord.async_run_execution_tick(
             now_utc=now_utc + 30 * 3600, mono_now=200_000.0
@@ -3020,13 +3018,13 @@ def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> No
         _cancel_debounce()
         coord.runtime_state = replace(
             coord.runtime_state,
-            forecast_cache=l2.ForecastCacheSnapshot(),
+            forecast_cache=cc.ForecastCacheSnapshot(),
         )
         await coord.async_run_plan_tick(now_utc=t_kwh, refresh_forecasts=True)
         assert ez_calls == []
         assert coord.last_horizon is not None
         assert coord.last_horizon.has_live_epex_prices is False
-        assert coord.last_horizon.quality is l2.ForecastQuality.FULL
+        assert coord.last_horizon.quality is cc.ForecastQuality.FULL
 
         await coord.async_run_execution_tick(now_utc=t_kwh, mono_now=500_000.0)
         await coord.async_run_execution_tick(
@@ -3038,12 +3036,12 @@ def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> No
         t_no_weather = t_kwh + 26 * 3600
         coord.runtime_state = replace(
             coord.runtime_state,
-            forecast_cache=l2.ForecastCacheSnapshot(),
+            forecast_cache=cc.ForecastCacheSnapshot(),
         )
         await coord.async_run_plan_tick(now_utc=t_no_weather, refresh_forecasts=False)
         assert coord.last_horizon is not None
         assert coord.last_horizon.has_live_epex_prices is False
-        assert coord.last_horizon.quality is l2.ForecastQuality.FALLBACK
+        assert coord.last_horizon.quality is cc.ForecastQuality.FALLBACK
 
         await coord.async_run_execution_tick(now_utc=t_no_weather, mono_now=700_000.0)
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
@@ -3084,14 +3082,14 @@ def test_wave3_p1_5_kantoor_stale_ac_stop_overrides_active_mhi_ir_override() -> 
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
-        eff_mode = l2.EffectiveModeSnapshot(
-            configured_mode=l2.SystemMode.SLIM,
-            effective_mode=l2.SystemMode.SLIM,
+        eff_mode = cc.EffectiveModeSnapshot(
+            configured_mode=cc.SystemMode.SLIM,
+            effective_mode=cc.SystemMode.SLIM,
             cooling_active=False,
             manual_summer_lock=False,
-            reason=l2.ReasonCode.ON_TARGET,
+            reason=cc.ReasonCode.ON_TARGET,
         )
-        coord.last_control_intent = l2.ControlIntent(
+        coord.last_control_intent = cc.ControlIntent(
             generated_utc=now_utc,
             mode=eff_mode,
             cv_run_requested=False,
@@ -3103,23 +3101,23 @@ def test_wave3_p1_5_kantoor_stale_ac_stop_overrides_active_mhi_ir_override() -> 
             buffer_harvesting_allowed=True,
             summer_exercise_requested=False,
             zone_intents={
-                zk: l2.ZoneIntent(
+                zk: cc.ZoneIntent(
                     zone_key=zk,
-                    kind=l2.ValveIntentKind.OFF,
+                    kind=cc.ValveIntentKind.OFF,
                     valve_open=False,
                     t_set_display_c=20.0,
                     t_set_internal_c=20.0,
-                    reason=l2.ReasonCode.ON_TARGET,
+                    reason=cc.ReasonCode.ON_TARGET,
                 )
-                for zk in l2.CANONICAL_ZONE_KEYS
+                for zk in cc.CANONICAL_ZONE_KEYS
             },
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.AC_MAINTAIN,
+            office_ac_intent=cc.OfficeAcIntent(
+                cc.OfficeMode.AC_MAINTAIN,
                 "heat",
                 20.5,
                 "quiet",
                 send_command=True,
-                reason=l2.ReasonCode.OFFICE_AC_MAINTAIN,
+                reason=cc.ReasonCode.OFFICE_AC_MAINTAIN,
             ),
         )
 
@@ -3175,17 +3173,17 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         _seed_healthy_house(hass_b2, now_utc, entities=e)
         ad_b2 = actuators.ActuatorAdapter(hass_b2, e)  # type: ignore[arg-type]
         failed_abort = await ad_b2.async_apply(
-            l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.IDLE_OFF,
+            cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.IDLE_OFF,
                 desired=_make_desired(ec_pump_on=False),
                 ec_pump_cmd=None,
-                valve_cmds={l2.ZoneKey.WK: False},
+                valve_cmds={cc.ZoneKey.WK: False},
             ),
             live_telemetry=_make_telemetry(
                 ts_utc=now_utc,
                 ec_pump_on=True,
                 valve_open_by_zone={
-                    zk: (zk is l2.ZoneKey.WK) for zk in l2.CANONICAL_ZONE_KEYS
+                    zk: (zk is cc.ZoneKey.WK) for zk in cc.CANONICAL_ZONE_KEYS
                 },
             ),
             active_control=True,
@@ -3195,18 +3193,18 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
 
         # Barrier 2 still allows closing one zone when another online valve stays open.
         failed_ok = await ad_b2.async_apply(
-            l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.CV_RUNNING,
+            cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.CV_RUNNING,
                 desired=_make_desired(ec_pump_on=True),
                 ec_pump_cmd=None,
-                valve_cmds={l2.ZoneKey.BADKAMER: False},
+                valve_cmds={cc.ZoneKey.BADKAMER: False},
             ),
             live_telemetry=_make_telemetry(
                 ts_utc=now_utc,
                 ec_pump_on=True,
                 valve_open_by_zone={
-                    zk: (zk in (l2.ZoneKey.WK, l2.ZoneKey.BADKAMER))
-                    for zk in l2.CANONICAL_ZONE_KEYS
+                    zk: (zk in (cc.ZoneKey.WK, cc.ZoneKey.BADKAMER))
+                    for zk in cc.CANONICAL_ZONE_KEYS
                 },
             ),
             active_control=True,
@@ -3229,8 +3227,8 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
                 {"options": ["Heat", alias_label, "Tank"]},
             )
             ad_ht = actuators.ActuatorAdapter(hass_ht, e)  # type: ignore[arg-type]
-            plan_ht = l2.ActuatorStepPlan(
-                fsm_state=l2.ExecutionState.DHW_RUNNING,
+            plan_ht = cc.ActuatorStepPlan(
+                fsm_state=cc.ExecutionState.DHW_RUNNING,
                 desired=_make_desired(),
                 wp_operating_mode_cmd="heat_dhw",
             )
@@ -3259,25 +3257,25 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
-        eff_mode = l2.EffectiveModeSnapshot(
-            configured_mode=l2.SystemMode.SLIM,
-            effective_mode=l2.SystemMode.SLIM,
+        eff_mode = cc.EffectiveModeSnapshot(
+            configured_mode=cc.SystemMode.SLIM,
+            effective_mode=cc.SystemMode.SLIM,
             cooling_active=False,
             manual_summer_lock=False,
-            reason=l2.ReasonCode.ON_TARGET,
+            reason=cc.ReasonCode.ON_TARGET,
         )
         idle_zones = {
-            zk: l2.ZoneIntent(
+            zk: cc.ZoneIntent(
                 zone_key=zk,
-                kind=l2.ValveIntentKind.OFF,
+                kind=cc.ValveIntentKind.OFF,
                 valve_open=False,
                 t_set_display_c=20.0,
                 t_set_internal_c=20.0,
-                reason=l2.ReasonCode.ON_TARGET,
+                reason=cc.ReasonCode.ON_TARGET,
             )
-            for zk in l2.CANONICAL_ZONE_KEYS
+            for zk in cc.CANONICAL_ZONE_KEYS
         }
-        coord.last_control_intent = l2.ControlIntent(
+        coord.last_control_intent = cc.ControlIntent(
             generated_utc=now_utc,
             mode=eff_mode,
             cv_run_requested=False,
@@ -3289,13 +3287,13 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
             buffer_harvesting_allowed=True,
             summer_exercise_requested=False,
             zone_intents=idle_zones,
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.AC_PREHEAT,
+            office_ac_intent=cc.OfficeAcIntent(
+                cc.OfficeMode.AC_PREHEAT,
                 "heat",
                 21.0,
                 "medium",
                 send_command=True,
-                reason=l2.ReasonCode.OFFICE_AC_PREHEAT,
+                reason=cc.ReasonCode.OFFICE_AC_PREHEAT,
             ),
         )
         hass_c.services.fail_predicate = lambda dom, _srv, data: (
@@ -3329,7 +3327,7 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         #    Force DHW pulse & EEPROM write, then retries cleanly on next tick.
         hass_c.states.set(e.ac_kantoor_climate, "off")
         coord.mhi_guard.clear_override()
-        coord.last_control_intent = l2.ControlIntent(
+        coord.last_control_intent = cc.ControlIntent(
             generated_utc=now_utc + 120,
             mode=eff_mode,
             cv_run_requested=False,
@@ -3341,8 +3339,8 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
             buffer_harvesting_allowed=True,
             summer_exercise_requested=False,
             zone_intents=idle_zones,
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.OFF,
+            office_ac_intent=cc.OfficeAcIntent(
+                cc.OfficeMode.OFF,
                 "off",
                 None,
                 "quiet",
@@ -3564,7 +3562,7 @@ def test_wave3_p1_1c_monotonic_dt_exec_and_persisted_summer_exit_mhi_cmd() -> No
             coord.runtime_state,
             mode=replace(
                 coord.runtime_state.mode,
-                system_mode=l2.SystemMode.ZOMER,
+                system_mode=cc.SystemMode.ZOMER,
                 manual_summer_lock=False,
             ),
         )
@@ -3592,19 +3590,19 @@ def test_wave3_p1_1c_monotonic_dt_exec_and_persisted_summer_exit_mhi_cmd() -> No
         hass2 = _FakeHass()
         _seed_healthy_house(hass2, now_utc, entities=e)
         store = persistence.RuntimeStateStore(hass2)  # type: ignore[arg-type]
-        sent_cmd = l2.MhiAcCommand(
+        sent_cmd = cc.MhiAcCommand(
             hvac_mode="heat",
             target_temp_c=21.5,
             fan_mode="low",
             swing_mode="lowest",
         )
-        persisted = l2.RuntimePersistenceState(
+        persisted = cc.RuntimePersistenceState(
             active_control=True,
-            mode=l2.ModeState(
-                system_mode=l2.SystemMode.SLIM,
+            mode=cc.ModeState(
+                system_mode=cc.SystemMode.SLIM,
                 manual_summer_exit_utc=now_utc - 600,
             ),
-            overrides=l2.OverrideState(
+            overrides=cc.OverrideState(
                 mhi_override_until_utc=None,
                 mhi_last_sent_cmd=sent_cmd,
             ),
@@ -3641,25 +3639,25 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
-        eff_mode = l2.EffectiveModeSnapshot(
-            configured_mode=l2.SystemMode.SLIM,
-            effective_mode=l2.SystemMode.SLIM,
+        eff_mode = cc.EffectiveModeSnapshot(
+            configured_mode=cc.SystemMode.SLIM,
+            effective_mode=cc.SystemMode.SLIM,
             cooling_active=False,
             manual_summer_lock=False,
-            reason=l2.ReasonCode.ON_TARGET,
+            reason=cc.ReasonCode.ON_TARGET,
         )
         idle_zones = {
-            zk: l2.ZoneIntent(
+            zk: cc.ZoneIntent(
                 zone_key=zk,
-                kind=l2.ValveIntentKind.OFF,
+                kind=cc.ValveIntentKind.OFF,
                 valve_open=False,
                 t_set_display_c=20.0,
                 t_set_internal_c=20.0,
-                reason=l2.ReasonCode.ON_TARGET,
+                reason=cc.ReasonCode.ON_TARGET,
             )
-            for zk in l2.CANONICAL_ZONE_KEYS
+            for zk in cc.CANONICAL_ZONE_KEYS
         }
-        ac_heat_intent = l2.ControlIntent(
+        ac_heat_intent = cc.ControlIntent(
             generated_utc=now_utc,
             mode=eff_mode,
             cv_run_requested=False,
@@ -3671,13 +3669,13 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
             buffer_harvesting_allowed=True,
             summer_exercise_requested=False,
             zone_intents=idle_zones,
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.AC_PREHEAT,
+            office_ac_intent=cc.OfficeAcIntent(
+                cc.OfficeMode.AC_PREHEAT,
                 "heat",
                 21.0,
                 "medium",
                 send_command=True,
-                reason=l2.ReasonCode.OFFICE_AC_PREHEAT,
+                reason=cc.ReasonCode.OFFICE_AC_PREHEAT,
             ),
         )
         coord.last_control_intent = ac_heat_intent
@@ -3691,7 +3689,7 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         assert coord.runtime_state.overrides.mhi_last_sent_cmd.hvac_mode == "heat"
 
         # Seed other override fields to verify pause preserves them.
-        wk_ov = l2.ManualTempOverride(l2.ZoneKey.WK, 21.5, now_utc, now_utc + 7200)
+        wk_ov = cc.ManualTempOverride(cc.ZoneKey.WK, 21.5, now_utc, now_utc + 7200)
         coord.runtime_state = replace(
             coord.runtime_state,
             overrides=replace(
@@ -3731,7 +3729,7 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
             now_utc=now_utc + 120, mono_now=1120.0
         )
         assert step_resume is not None
-        assert l2.ReasonCode.OFFICE_OVERRIDE not in step_resume.reasons
+        assert cc.ReasonCode.OFFICE_OVERRIDE not in step_resume.reasons
         assert coord.mhi_guard.override_until_utc is None
         assert coord.runtime_state.overrides.mhi_override_until_utc is None
         assert step_resume.mhi_ac_cmd is not None
@@ -3743,7 +3741,7 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         hass.states.set(e.ac_kantoor_climate, "off", last_reported=ts_dt)
         coord.mhi_guard.restore_override(
             None,
-            l2.MhiAcCommand(
+            cc.MhiAcCommand(
                 hvac_mode="off",
                 target_temp_c=None,
                 fan_mode=None,
@@ -3779,7 +3777,7 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         assert coord.runtime_state.active_control is False
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
         assert coord.runtime_state.execution.run_started_utc is None
-        assert coord.runtime_state.execution.fsm_state is l2.ExecutionState.IDLE_OFF
+        assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.IDLE_OFF
         await coord.async_shutdown()
 
     asyncio.run(_run())
@@ -3812,8 +3810,8 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         eeprom_hist = (now_utc - 4000, now_utc - 3900)
         coord.runtime_state = replace(
             coord.runtime_state,
-            execution=l2.ExecutionPersistenceState(
-                fsm_state=l2.ExecutionState.CV_RUNNING,
+            execution=cc.ExecutionPersistenceState(
+                fsm_state=cc.ExecutionState.CV_RUNNING,
                 wp_currently_running=True,
                 run_started_utc=old_start,
                 run_stopped_utc=stopped_ts,
@@ -3830,7 +3828,7 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         await coord.async_set_active_control(enabled=False)
         cancel_debounce(coord)
         ex_paused = coord.runtime_state.execution
-        assert ex_paused.fsm_state is l2.ExecutionState.IDLE_OFF
+        assert ex_paused.fsm_state is cc.ExecutionState.IDLE_OFF
         assert ex_paused.wp_currently_running is False
         assert ex_paused.run_started_utc is None
         assert ex_paused.harvest_started_utc is None
@@ -3854,20 +3852,20 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         cancel_debounce(coord)
         t_resume_mono = time.monotonic()
         t_resume_utc = int(dt_util.utcnow().timestamp())
-        assert coord.execution_fsm.state is l2.ExecutionState.CV_RUNNING
+        assert coord.execution_fsm.state is cc.ExecutionState.CV_RUNNING
         assert coord.runtime_state.execution.run_started_utc is not None
         assert coord.runtime_state.execution.run_started_utc >= t_resume_utc - 5
 
         # Next 1m tick with `cv_run_requested=False` MUST keep compressor running
         # under `min_run_s` (no immediate short-cycle shutdown).
-        eff_mode = l2.EffectiveModeSnapshot(
-            configured_mode=l2.SystemMode.SLIM,
-            effective_mode=l2.SystemMode.SLIM,
+        eff_mode = cc.EffectiveModeSnapshot(
+            configured_mode=cc.SystemMode.SLIM,
+            effective_mode=cc.SystemMode.SLIM,
             cooling_active=False,
             manual_summer_lock=False,
-            reason=l2.ReasonCode.ON_TARGET,
+            reason=cc.ReasonCode.ON_TARGET,
         )
-        coord.last_control_intent = l2.ControlIntent(
+        coord.last_control_intent = cc.ControlIntent(
             generated_utc=t_resume_utc,
             mode=eff_mode,
             cv_run_requested=False,
@@ -3879,18 +3877,18 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
             buffer_harvesting_allowed=True,
             summer_exercise_requested=False,
             zone_intents={
-                zk: l2.ZoneIntent(
+                zk: cc.ZoneIntent(
                     zone_key=zk,
-                    kind=l2.ValveIntentKind.OFF,
+                    kind=cc.ValveIntentKind.OFF,
                     valve_open=False,
                     t_set_display_c=20.0,
                     t_set_internal_c=20.0,
-                    reason=l2.ReasonCode.ON_TARGET,
+                    reason=cc.ReasonCode.ON_TARGET,
                 )
-                for zk in l2.CANONICAL_ZONE_KEYS
+                for zk in cc.CANONICAL_ZONE_KEYS
             },
-            office_ac_intent=l2.OfficeAcIntent(
-                l2.OfficeMode.OFF,
+            office_ac_intent=cc.OfficeAcIntent(
+                cc.OfficeMode.OFF,
                 "off",
                 None,
                 "quiet",
@@ -3902,7 +3900,7 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
             now_utc=t_resume_utc + 60, mono_now=t_resume_mono + 60.0
         )
         assert step_next is not None
-        assert step_next.fsm_state is l2.ExecutionState.CV_RUNNING
+        assert step_next.fsm_state is cc.ExecutionState.CV_RUNNING
         assert step_next.wp_z1_mode_cmd is None
         assert not any(
             dom == "climate"
@@ -3956,7 +3954,7 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
         await coord.async_set_active_control(enabled=True)
         cancel_debounce(coord)
 
-        assert coord.runtime_state.execution.fsm_state is l2.ExecutionState.CV_RUNNING
+        assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.CV_RUNNING
         assert coord.runtime_state.execution.wp_currently_running is True
         assert coord.runtime_state.execution.run_started_utc is not None
 
@@ -3990,10 +3988,10 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
         hass2.states.set(e.valve_bg, "on", last_reported=ts_dt)
         store2 = persistence.RuntimeStateStore(hass2)  # type: ignore[arg-type]
         await store2.async_save(
-            l2.RuntimePersistenceState(
+            cc.RuntimePersistenceState(
                 active_control=True,
-                execution=l2.ExecutionPersistenceState(
-                    fsm_state=l2.ExecutionState.IDLE_OFF,
+                execution=cc.ExecutionPersistenceState(
+                    fsm_state=cc.ExecutionState.IDLE_OFF,
                     wp_currently_running=False,
                     run_started_utc=None,
                 ),
@@ -4005,7 +4003,7 @@ def test_cutover_and_boot_export_reconciled_fsm_and_pause_bumps_plan_version(
         )
         coord2.runtime_store = store2
         await coord2.async_config_entry_first_refresh()
-        assert coord2.runtime_state.execution.fsm_state is l2.ExecutionState.CV_RUNNING
+        assert coord2.runtime_state.execution.fsm_state is cc.ExecutionState.CV_RUNNING
         assert coord2.runtime_state.execution.wp_currently_running is True
         assert coord2.runtime_state.execution.run_started_utc is not None
         await coord2.async_shutdown()
@@ -4036,7 +4034,7 @@ def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves() -> None:
         current_tick = 0
 
         def _spy_sched(
-            state: l2.RuntimePersistenceState, delay_s: float = 30.0
+            state: cc.RuntimePersistenceState, delay_s: float = 30.0
         ) -> None:
             save_ticks.append(current_tick)
             orig_sched(state, delay_s=delay_s)
@@ -4079,7 +4077,7 @@ def test_h1_summer_cooling_mhi_ac_untouched_while_heating_stopped() -> None:
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         await coord.async_config_entry_first_refresh()
         await coord.async_set_active_control(enabled=True)
-        await coord.async_set_system_mode(l2.SystemMode.ZOMER)
+        await coord.async_set_system_mode(cc.SystemMode.ZOMER)
         cancel_debounce(coord)
 
         # Even if stale 15m base intent still wanted AC heat, cooling modes stay on.
@@ -4142,10 +4140,10 @@ def test_h2_actuator_service_call_timeout_fails_cleanly(
         monkeypatch.setattr(actuators, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
 
         adapter = actuators.ActuatorAdapter(hass, e)  # type: ignore[arg-type]
-        plan = l2.ActuatorStepPlan(
-            fsm_state=l2.ExecutionState.CV_RUNNING,
+        plan = cc.ActuatorStepPlan(
+            fsm_state=cc.ExecutionState.CV_RUNNING,
             desired=_make_desired(ec_pump_on=True),
-            valve_cmds={l2.ZoneKey.WK: True},
+            valve_cmds={cc.ZoneKey.WK: True},
             ec_pump_cmd=True,
         )
         failed = await asyncio.wait_for(
@@ -4172,7 +4170,7 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
     entry = _make_entry("synth_epex_entry")
     coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
 
-    slot = l2.ForecastSlot(
+    slot = cc.ForecastSlot(
         ts_utc=now_utc,
         p_kaal_eur_kwh=0.10,
         t_out_c=7.0,
@@ -4184,10 +4182,10 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
         cloud_cover_frac=0.5,
     )
     # Without live EPEX prices (kWh goal or EPEX fallback), flat 0.10 is skipped.
-    coord.last_horizon = l2.HorizonForecast(
+    coord.last_horizon = cc.HorizonForecast(
         t0_utc=now_utc,
         slots=(slot,),
-        quality=l2.ForecastQuality.FALLBACK,
+        quality=cc.ForecastQuality.FALLBACK,
         epex_resolution="quarter",
         covers_tomorrow=False,
         has_live_epex_prices=False,
@@ -4201,7 +4199,7 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
     # Horizon with live EPEX prices reads directly from the horizon slot.
     coord.last_horizon = replace(
         coord.last_horizon,
-        quality=l2.ForecastQuality.FULL,
+        quality=cc.ForecastQuality.FULL,
         has_live_epex_prices=True,
     )
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.10)
@@ -4329,13 +4327,13 @@ def test_sww_status_prioritizes_legionella_schedule_over_hot_skip() -> None:
     hot_dhw_plan = replace(
         base_snap.dhw_plan,  # type: ignore[arg-type]
         action="skip_already_hot",
-        reason=l2.ReasonCode.DHW_SKIPPED_HOT,
+        reason=cc.ReasonCode.DHW_SKIPPED_HOT,
         block=None,
     )
     sched_leg_plan = replace(
         base_snap.legionella_plan,  # type: ignore[arg-type]
         action="schedule_sonoff",
-        reason=l2.ReasonCode.LEGIONELLA_PLANNED,
+        reason=cc.ReasonCode.LEGIONELLA_PLANNED,
     )
     snap_sched = replace(
         base_snap,
@@ -4363,9 +4361,9 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
         coord.last_live_zones = dict(base_snap.zone_live_states)
         coord.async_set_updated_data(coord._build_snapshot())
 
-        wk_ent = climate.BetonBatterijClimateEntity(coord, "h21_entry", l2.ZoneKey.WK)
+        wk_ent = climate.BetonBatterijClimateEntity(coord, "h21_entry", cc.ZoneKey.WK)
         kt_ent = climate.BetonBatterijClimateEntity(
-            coord, "h21_entry", l2.ZoneKey.KANTOOR
+            coord, "h21_entry", cc.ZoneKey.KANTOOR
         )
 
         # 1. Manual temp override updates target & override_until IMMEDIATELY.
@@ -4388,7 +4386,7 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
         await kt_ent.async_set_preset_mode("boost")
         assert kt_ent.preset_mode == "boost"
         kt_comfort = coord.planner_options.zone_profiles[
-            l2.ZoneKey.KANTOOR
+            cc.ZoneKey.KANTOOR
         ].comfort_temp_c
         assert kt_ent.native_target_temperature == pytest.approx(round(kt_comfort, 1))
         assert kt_ent.extra_state_attributes["override_active"] is True
@@ -4397,14 +4395,14 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
         await wk_ent.async_set_preset_mode("boost")
         assert wk_ent.preset_mode == "boost"
         for non_boost_reason in (
-            l2.ReasonCode.ON_TARGET,
-            l2.ReasonCode.DHW_ACTIVE,
-            l2.ReasonCode.WAITING_FOR_SINK,
+            cc.ReasonCode.ON_TARGET,
+            cc.ReasonCode.DHW_ACTIVE,
+            cc.ReasonCode.WAITING_FOR_SINK,
         ):
             assert coord.last_control_intent is not None
             updated_zones = dict(coord.last_control_intent.zone_intents)
-            updated_zones[l2.ZoneKey.WK] = replace(
-                updated_zones[l2.ZoneKey.WK], reason=non_boost_reason
+            updated_zones[cc.ZoneKey.WK] = replace(
+                updated_zones[cc.ZoneKey.WK], reason=non_boost_reason
             )
             coord.last_control_intent = replace(
                 coord.last_control_intent, zone_intents=updated_zones
@@ -4428,15 +4426,15 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
         assert kt_ent.extra_state_attributes["override_until"] is not None
 
         # 5. Global stop (Zomer) suppresses override_active/until & boost.
-        await coord.async_set_zone_preset(l2.ZoneKey.WK, "boost")
+        await coord.async_set_zone_preset(cc.ZoneKey.WK, "boost")
         zomer_snap = replace(
             coord._build_snapshot(),
-            mode=l2.EffectiveModeSnapshot(
-                configured_mode=l2.SystemMode.ZOMER,
-                effective_mode=l2.SystemMode.ZOMER,
+            mode=cc.EffectiveModeSnapshot(
+                configured_mode=cc.SystemMode.ZOMER,
+                effective_mode=cc.SystemMode.ZOMER,
                 cooling_active=False,
                 manual_summer_lock=True,
-                reason=l2.ReasonCode.SUMMER,
+                reason=cc.ReasonCode.SUMMER,
             ),
         )
         coord.async_set_updated_data(zomer_snap)
@@ -4710,7 +4708,7 @@ def test_status_formatting_live_epex_vs_non_epex_labels() -> None:
         )
         == "Op temperatuur — gepland blok om 11:00"
     )
-    assert "27" not in status_formatting.reason_to_nl(l2.ReasonCode.PVC_FLOOR_CAP)
+    assert "27" not in status_formatting.reason_to_nl(cc.ReasonCode.PVC_FLOOR_CAP)
 
 
 @pytest.mark.anyio
@@ -4744,15 +4742,15 @@ async def test_climate_manual_off_atomic_set_temp_and_translated_errors(
     entry = _make_entry("clim_atomic_entry")
     coord = coord_mod.BetonBatterijCoordinator(hass, entry)
     pop_snap = _make_populated_snapshot(coord, now_utc)
-    manual_off = l2.ManualOffOverride(l2.ZoneKey.WK, now_utc, now_utc + 3600)
+    manual_off = cc.ManualOffOverride(cc.ZoneKey.WK, now_utc, now_utc + 3600)
     coord.async_set_updated_data(
         replace(
             pop_snap,
-            zone_overrides=MappingProxyType({l2.ZoneKey.WK: manual_off}),
+            zone_overrides=MappingProxyType({cc.ZoneKey.WK: manual_off}),
         )
     )
 
-    wk_clim = climate.BetonBatterijClimateEntity(coord, entry.entry_id, l2.ZoneKey.WK)
+    wk_clim = climate.BetonBatterijClimateEntity(coord, entry.entry_id, cc.ZoneKey.WK)
     assert wk_clim.hvac_mode == HVACMode.OFF
     assert wk_clim.hvac_action == HVACAction.OFF
 
@@ -4760,11 +4758,11 @@ async def test_climate_manual_off_atomic_set_temp_and_translated_errors(
     orig_override = coord.async_set_zone_override
     orig_hvac = coord.async_set_zone_hvac_mode
 
-    async def _spy_override(zk: l2.ZoneKey | str, temp_c: float) -> None:
+    async def _spy_override(zk: cc.ZoneKey | str, temp_c: float) -> None:
         calls.append(f"override:{temp_c}")
         await orig_override(zk, temp_c)
 
-    async def _spy_hvac(zk: l2.ZoneKey | str, mode: Any) -> None:
+    async def _spy_hvac(zk: cc.ZoneKey | str, mode: Any) -> None:
         calls.append(f"hvac:{mode}")
         await orig_hvac(zk, mode)
 

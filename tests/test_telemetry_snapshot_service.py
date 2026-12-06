@@ -20,13 +20,13 @@ from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.betonbatterij import async_setup, const, services
-from custom_components.betonbatterij.domain import (
+from custom_components.betonbatterij.domain.twin import (
     calibration,
     engine,
     priors,
-    reporting,
 )
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
+from custom_components.betonbatterij.ha_bridge import telemetry_export
 from tests.conftest import FakeHass, make_entry
 
 
@@ -114,7 +114,7 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
         # Empty RingBuffer round-trip first.
         empty_resp = await _call_snapshot(hass)
-        empty_dec = reporting.decode_telemetry_snapshot(
+        empty_dec = telemetry_export.decode_telemetry_snapshot(
             json.loads(json.dumps(empty_resp, allow_nan=False))
         )
         assert empty_dec["ringbuffer_meta"]["row_count"] == 0
@@ -153,7 +153,7 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
         # Full default snapshot: strict JSON + bit-exact float32 & NaN check.
         resp = await _call_snapshot(hass)
-        dec = reporting.decode_telemetry_snapshot(
+        dec = telemetry_export.decode_telemetry_snapshot(
             json.loads(json.dumps(resp, allow_nan=False))
         )
         assert dec["ringbuffer_meta"]["row_count"] == total
@@ -179,13 +179,13 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         assert len(replayed.episode_bank.get_episodes("wk", "night")) == 1
 
         # Filter permutations: include_lts=False, days=2, include_episode_bank=False.
-        dec_raw = reporting.decode_telemetry_snapshot(
+        dec_raw = telemetry_export.decode_telemetry_snapshot(
             await _call_snapshot(hass, {"include_lts": False})
         )
         assert dec_raw["ringbuffer_meta"]["row_count"] == n_raw
         assert dec_raw["ringbuffer_meta"]["lts_row_count"] == 0
 
-        dec_2d = reporting.decode_telemetry_snapshot(
+        dec_2d = telemetry_export.decode_telemetry_snapshot(
             await _call_snapshot(hass, {"days": 2, "include_episode_bank": False})
         )
         assert dec_2d["ringbuffer_meta"]["row_count"] == 2 * const.STEPS_PER_DAY
@@ -197,7 +197,7 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
             coord.ringbuffer.append_row(
                 _make_row(gap_base + g * const.DT_STEP_S, idx=g)
             )
-        dec_gap = reporting.decode_telemetry_snapshot(
+        dec_gap = telemetry_export.decode_telemetry_snapshot(
             await _call_snapshot(hass, {"days": 1, "include_episode_bank": False})
         )
         assert dec_gap["ringbuffer_meta"]["row_count"] == 10
@@ -229,7 +229,7 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
 
     # PII redaction across engine_state and compressed episode_bank.
     secrets = ("51.987654", "sensor.private_temp", "schedule.private_work", "uid_99")
-    encoded = reporting.encode_telemetry_snapshot(
+    encoded = telemetry_export.encode_telemetry_snapshot(
         columns={
             col: (
                 [1_795_000_200] if col == "ts_utc" else [0] if col == "flags" else [1.0]
@@ -245,7 +245,7 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
         episode_bank={"buckets": {"wk": {"night": [{"unique_id": secrets[3]}]}}},
         captured_at_utc=1_795_000_500,
     )
-    decoded = reporting.decode_telemetry_snapshot(encoded)
+    decoded = telemetry_export.decode_telemetry_snapshot(encoded)
     combined = json.dumps(encoded, allow_nan=False) + json.dumps(
         decoded, allow_nan=False
     )
@@ -254,9 +254,9 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
 
     # Corruption guards.
     with pytest.raises(ValueError, match="schema_version"):
-        reporting.decode_telemetry_snapshot({**encoded, "schema_version": 99})
+        telemetry_export.decode_telemetry_snapshot({**encoded, "schema_version": 99})
     with pytest.raises(ValueError, match="CRC32 mismatch"):
-        reporting.decode_telemetry_snapshot(
+        telemetry_export.decode_telemetry_snapshot(
             {
                 **encoded,
                 "ringbuffer": {
@@ -266,7 +266,7 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
             }
         )
     with pytest.raises(ValueError, match="CRC32 mismatch on episode_bank"):
-        reporting.decode_telemetry_snapshot(
+        telemetry_export.decode_telemetry_snapshot(
             {
                 **encoded,
                 "episode_bank": {
@@ -326,8 +326,9 @@ def test_services_yaml_translations_and_offline_domain_import() -> None:
         "        if n == 'homeassistant' or n.startswith('homeassistant.'):\n"
         "            raise ModuleNotFoundError(name=n)\n"
         "sys.meta_path.insert(0, _BlockHA())\n"
-        "from custom_components.betonbatterij.domain import engine, reporting\n"
-        "assert callable(reporting.decode_telemetry_snapshot)\n"
+        "from custom_components.betonbatterij.domain.twin import engine\n"
+        "from custom_components.betonbatterij.ha_bridge import telemetry_export\n"
+        "assert callable(telemetry_export.decode_telemetry_snapshot)\n"
         "assert engine.DigitalTwinEngine\n"
     )
     proc = subprocess.run(

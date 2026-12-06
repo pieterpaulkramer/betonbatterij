@@ -1,4 +1,4 @@
-"""Single owner of Dutch Home Assistant UI status strings (Layer 2a).
+"""Single owner of Dutch Home Assistant UI status strings.
 
 Maps all canonical `ReasonCode` values to concise Dutch text and formats Hub
 status, day-plan state, and per-zone thermostat reasons (`<= 255` chars).
@@ -10,9 +10,26 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from ..domain import layer2_contracts as l2
-from ..domain import primitives, time_utils
-from ..domain.layer2_contracts import ExecutionState, ReasonCode, SystemMode
+from ..domain import (
+    primitives,
+    time_utils,
+)
+from ..domain.control_contracts import (
+    ActiveTarget,
+    ActuatorStepPlan,
+    DayPlan,
+    DhwPlan,
+    EffectiveModeSnapshot,
+    ExecutionState,
+    GlobalStop,
+    LegionellaPlan,
+    ManualOff,
+    ReasonCode,
+    SensorLockout,
+    SystemMode,
+    ZoneDemand,
+    ZoneIntent,
+)
 
 MAX_HA_STATE_LEN: int = 255
 _DEFAULT_NL: str = "Status onbekend"
@@ -97,14 +114,14 @@ def reason_to_nl(reason: ReasonCode | str | None) -> str:
 
 
 def format_zone_reason_nl(
-    intent: l2.ZoneIntent | None,
-    resolution: l2.ZoneDemand | None = None,
+    intent: ZoneIntent | None,
+    resolution: ZoneDemand | None = None,
 ) -> str:
     """Format a concise Dutch explanation for one room thermostat (`<= 255`)."""
     if intent is not None:
         base_text = reason_to_nl(intent.reason)
         if (
-            isinstance(resolution, l2.ActiveTarget)
+            isinstance(resolution, ActiveTarget)
             and resolution.reason is not intent.reason
             and resolution.reason in _CONTEXT_REASONS
             and intent.reason in (ReasonCode.PRIMARY_DEMAND, ReasonCode.ON_TARGET)
@@ -112,17 +129,17 @@ def format_zone_reason_nl(
             context_text = reason_to_nl(resolution.reason)
             return f"{base_text} ({context_text})"[:MAX_HA_STATE_LEN]
         return base_text
-    if isinstance(resolution, (l2.GlobalStop, l2.SensorLockout, l2.ActiveTarget)):
+    if isinstance(resolution, (GlobalStop, SensorLockout, ActiveTarget)):
         return reason_to_nl(resolution.reason)
-    if isinstance(resolution, l2.ManualOff):
+    if isinstance(resolution, ManualOff):
         return reason_to_nl(ReasonCode.MANUAL_OFF)
     return reason_to_nl(ReasonCode.ON_TARGET)
 
 
 def _format_active_heating_status_nl(
-    mode: l2.EffectiveModeSnapshot,
-    day_plan: l2.DayPlan | None,
-    step_plan: l2.ActuatorStepPlan | None,
+    mode: EffectiveModeSnapshot,
+    day_plan: DayPlan | None,
+    step_plan: ActuatorStepPlan | None,
 ) -> str:
     supply_temp_c = step_plan.desired.wp_z1_target_c if step_plan is not None else None
     current_slot = day_plan.current_slot if day_plan is not None else None
@@ -144,9 +161,9 @@ def _format_active_heating_status_nl(
 
 
 def _format_idle_status_nl(
-    mode: l2.EffectiveModeSnapshot,
-    day_plan: l2.DayPlan | None,
-    dhw_plan: l2.DhwPlan | None,
+    mode: EffectiveModeSnapshot,
+    day_plan: DayPlan | None,
+    dhw_plan: DhwPlan | None,
     fsm_state: ExecutionState,
     tz_name: str,
 ) -> str:
@@ -171,11 +188,11 @@ def _format_idle_status_nl(
 
 
 def format_hub_status_nl(
-    mode: l2.EffectiveModeSnapshot,
-    day_plan: l2.DayPlan | None,
-    dhw_plan: l2.DhwPlan | None,
-    leg_plan: l2.LegionellaPlan | None,
-    step_plan: l2.ActuatorStepPlan | None,
+    mode: EffectiveModeSnapshot,
+    day_plan: DayPlan | None,
+    dhw_plan: DhwPlan | None,
+    leg_plan: LegionellaPlan | None,
+    step_plan: ActuatorStepPlan | None,
     *,
     active_control: bool,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
@@ -223,8 +240,8 @@ def format_hub_status_nl(
 
 
 def format_day_plan_state(
-    day_plan: l2.DayPlan | None,
-    mode: l2.EffectiveModeSnapshot,
+    day_plan: DayPlan | None,
+    mode: EffectiveModeSnapshot,
 ) -> str:
     """Format the concise Dutch day-plan sensor state (`<= 255` chars)."""
     if mode.cooling_active:

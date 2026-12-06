@@ -1,9 +1,9 @@
-"""Immutable domain contracts and Layer-2 protocol for BetonBatterij.
+"""Immutable domain contracts and thermal-twin protocol for BetonBatterij.
 
 Pure leaf module depending only on `domain/primitives.py` with zero
 `homeassistant.*`, `numpy`, or `scipy` dependencies. All state, parameter,
 forecast, and evaluation records are immutable (`frozen=True, slots=True`)
-dataclasses, and `ThermalTwinProtocol` defines the read-only Layer-2 boundary.
+dataclasses, and `ThermalTwinProtocol` defines the read-only planner/control boundary.
 """
 
 from __future__ import annotations
@@ -12,9 +12,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from custom_components.betonbatterij.domain import primitives
+from . import primitives
 
-type ZoneId = Literal["wk", "kt"]
+type ZoneId = Literal["wk", "kantoor"]
 
 type CompiledZohRow = tuple[
     float,
@@ -243,10 +243,10 @@ class PvGeometry:
 
 @dataclass(frozen=True, slots=True)
 class ZoneSnapshot:
-    """Real-time O(1) readout of a modeled zone for HA sensors and Layer 2.
+    """Real-time O(1) readout of a modeled zone for HA sensors and planner.
 
     Attributes:
-        zone: Zone identifier (`"wk"` or `"kt"`).
+        zone: Zone identifier (`"wk"` or `"kantoor"`).
         ts_utc: UTC epoch timestamp of the latest processed step [s].
         state: Latest posterior 3-state vector `[T_air, T_floor, d_est]`.
         t_surface_est_c: Estimated PVC floor surface temperature [°C].
@@ -315,7 +315,7 @@ class SimulationStepResult:
 
 @dataclass(frozen=True, slots=True)
 class PreheatEstimate:
-    """Lead-time estimate for scheduled comfort targets (Layer 2)."""
+    """Lead-time estimate for scheduled comfort targets."""
 
     reachable: bool
     lead_time_min: int
@@ -326,7 +326,7 @@ class PreheatEstimate:
 
 @dataclass(frozen=True, slots=True)
 class CoastEstimate:
-    """Passive coasting and slab overshoot estimate at `Q_fh = 0` (Layer 2)."""
+    """Passive coasting and slab overshoot estimate at `Q_fh = 0`."""
 
     coast_duration_min: int
     min_t_air_horizon_c: float
@@ -335,10 +335,10 @@ class CoastEstimate:
 
 @dataclass(frozen=True, slots=True)
 class CompiledHorizonStepper:
-    """Pre-discretized zero-allocation ZOH horizon stepper compiled by Layer 1.
+    """Pre-discretized zero-allocation ZOH horizon stepper compiled by the twin.
 
-    Encapsulates Layer-1 3x3 ZOH state-transition matrices and exogenous input
-    contributions across a fixed horizon so Layer-2 planners evaluate hundreds
+    Encapsulates 3x3 ZOH state-transition matrices and exogenous input
+    contributions across a fixed horizon so planners evaluate hundreds
     of actuator schedules in pure float arithmetic without importing
     `zoh_kalman.py` or hardcoding internal `B_d` column layouts.
 
@@ -480,9 +480,9 @@ class CalibrationZoneOutcome:
 
 @runtime_checkable
 class ThermalTwinProtocol(Protocol):
-    """Read-only structural protocol defining the Layer-1 -> Layer-2 contract.
+    """Read-only structural protocol defining the twin -> planner/control contract.
 
-    Layer-2 optimization and MPC consumers interact with `DigitalTwinEngine`
+    Planner and control consumers interact with `DigitalTwinEngine`
     exclusively through these side-effect-free query, rollout, and solver
     export methods.
     """

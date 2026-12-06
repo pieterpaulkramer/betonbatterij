@@ -1,7 +1,7 @@
 """Single source of truth for canonical BetonBatterij zones and topology.
 
-Pure leaf module depending only on `domain/contracts.py` (`ZoneId`) with zero
-`homeassistant.*`, `numpy`, or `scipy` imports (`"requirements": []`).
+Pure leaf module with zero intra-domain imports and zero `homeassistant.*`,
+`numpy`, or `scipy` imports (`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal
-
-from custom_components.betonbatterij.domain import contracts
 
 ManifoldNodeId = Literal["bg_heishamon", "verdeler_1e", "verdeler_2e"]
 
@@ -45,9 +43,9 @@ class ZoneKey(StrEnum):
         return ZONE_REGISTRY[self]
 
     @property
-    def twin_zone_id(self) -> contracts.ZoneId | None:
-        """Returns Layer-1 twin ID (`'wk'` or `'kt'`), or `None`."""
-        return ZONE_REGISTRY[self].twin_zone_id
+    def has_twin_model(self) -> bool:
+        """Returns True when this zone has a 2R2C thermal twin model."""
+        return ZONE_REGISTRY[self].has_twin_model
 
     @property
     def archetype(self) -> ZoneArchetype:
@@ -58,11 +56,6 @@ class ZoneKey(StrEnum):
     def manifold_node_id(self) -> ManifoldNodeId:
         """Returns the manifold controller node owning this zone's valve."""
         return ZONE_REGISTRY[self].manifold_node_id
-
-    @property
-    def hydraulic_groups(self) -> tuple[str, ...]:
-        """Returns the Layer-1 hydraulic group keys served by this zone."""
-        return ZONE_REGISTRY[self].hydraulic_groups
 
     @property
     def hydraulic_sink_key(self) -> str:
@@ -77,11 +70,10 @@ class ZoneSpec:
     key: ZoneKey
     archetype: ZoneArchetype
     manifold_node_id: ManifoldNodeId
-    twin_zone_id: contracts.ZoneId | None
-    hydraulic_groups: tuple[str, ...]
     default_comfort_c: float
     default_inactive_c: float
     default_away_c: float
+    has_twin_model: bool = False
     guests_controlled: bool = False
     default_bathroom_bonus: bool = False
 
@@ -91,18 +83,15 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.WK,
         ZoneArchetype.BETONBATTERIJ,
         "bg_heishamon",
-        "wk",
-        ("wk", "gang"),
         19.5,
         17.5,
         15.5,
+        has_twin_model=True,
     ),
     ZoneSpec(
         ZoneKey.SLAAPKAMER,
         ZoneArchetype.SLAAP_KINDER,
         "verdeler_1e",
-        None,
-        ("slaapkamer",),
         18.0,
         17.5,
         15.5,
@@ -111,8 +100,6 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.BADKAMER,
         ZoneArchetype.BADKAMER,
         "verdeler_1e",
-        None,
-        ("badkamer",),
         20.5,
         19.5,
         15.5,
@@ -122,8 +109,6 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.WERKKAMER_1E,
         ZoneArchetype.SLAAP_KINDER,
         "verdeler_1e",
-        None,
-        ("werkkamer_1e",),
         20.0,
         16.5,
         15.5,
@@ -132,8 +117,6 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.KAMER_1E_MIDDEN,
         ZoneArchetype.SLAAP_KINDER,
         "verdeler_1e",
-        None,
-        ("kamer_1e_midden",),
         18.5,
         17.5,
         15.5,
@@ -142,8 +125,6 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.KAMER_1E_ZUID,
         ZoneArchetype.SLAAP_KINDER,
         "verdeler_1e",
-        None,
-        ("kamer_1e_zuid",),
         18.5,
         17.5,
         15.5,
@@ -152,18 +133,15 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.KANTOOR,
         ZoneArchetype.HYBRIDE_KANTOOR,
         "verdeler_2e",
-        "kt",
-        ("kantoor",),
         20.0,
         16.0,
         15.5,
+        has_twin_model=True,
     ),
     ZoneSpec(
         ZoneKey.BADKAMER_BOVEN,
         ZoneArchetype.BADKAMER,
         "verdeler_2e",
-        None,
-        ("badkamer_boven",),
         15.5,
         15.5,
         15.5,
@@ -174,8 +152,6 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         ZoneKey.LOGEERKAMER,
         ZoneArchetype.SLAAP_KINDER,
         "verdeler_2e",
-        None,
-        ("logeerkamer",),
         15.5,
         15.5,
         15.5,
@@ -187,12 +163,3 @@ ZONE_REGISTRY: Mapping[ZoneKey, ZoneSpec] = MappingProxyType(
     {spec.key: spec for spec in _ZONE_SPECS}
 )
 CANONICAL_ZONE_KEYS: tuple[ZoneKey, ...] = tuple(ZoneKey)
-
-__all__ = [
-    "CANONICAL_ZONE_KEYS",
-    "ZONE_REGISTRY",
-    "ManifoldNodeId",
-    "ZoneArchetype",
-    "ZoneKey",
-    "ZoneSpec",
-]

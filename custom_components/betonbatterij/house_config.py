@@ -57,11 +57,11 @@ class RoomSensorConfig:
 
 @dataclass(frozen=True, slots=True)
 class HouseEntityConfig:
-    """Home Assistant entity IDs consumed by BetonBatterij (Layer 1 & 2a).
+    """Home Assistant entity IDs consumed by BetonBatterij.
 
     Note:
         - `wp_heatpump_state_switch` is intentionally absent so the heat pump's
-          built-in freeze protection can never be disabled by Layer 2a.
+          built-in freeze protection can never be disabled by BetonBatterij.
         - Per-zone `schedule.*` entity IDs live in `ConfigEntry.options`
           (OptionsFlow), not in `HouseEntityConfig`.
     """
@@ -125,7 +125,7 @@ class HouseEntityConfig:
     bg_manifold_return_offset_c: float = 0.0
     floor_surface_sensor_wk: str | None = None
 
-    # Layer 2a forecast sources & optional PV-forecast geometry alignment
+    # Forecast sources & optional PV-forecast geometry alignment
     energyzero_config_entry_id: str | None = None
     forecast_solar_config_entry_id: str | None = None
     weather_forecast_entity: str | None = None
@@ -134,7 +134,7 @@ class HouseEntityConfig:
     pv_forecast_tilt_deg: float | None = None
     pv_forecast_azimuth_deg: float | None = None
 
-    # Layer 2a hardware entities (DHW, WP diagnostics & ESPHome status)
+    # Control hardware entities (DHW, WP diagnostics & ESPHome status)
     sonoff_dhw_heater_switch: str = "switch.sww_extern_element"
     sonoff_dhw_power_w: str = "sensor.sww_extern_element_vermogen"
     wp_water_heater: str = "water_heater.panasonic_heat_pump_main_dhw_target_temp"

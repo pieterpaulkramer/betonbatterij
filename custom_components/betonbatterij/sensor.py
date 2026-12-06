@@ -1,8 +1,8 @@
-"""Layer 1 & Layer 2a sensor entities for BetonBatterij.
+"""Sensor entities for BetonBatterij (twin telemetry & control status).
 
-Preserves 100% of all 13 Layer 1 `unique_id`s and `entity_id`s on per-room Zone
+Preserves all 13 twin telemetry `unique_id`s and `entity_id`s on per-room Zone
 sub-devices (`wk` -> Woonkamer, `kt` -> Kantoor) and the central Hub. Implements
-all 11 Layer 2a Hub and Warmtapwater sensors via declarative
+all 11 control Hub and Warmtapwater sensors via declarative
 `BetonBatterijL2SensorDescription(SensorEntityDescription)` + `BetonBatterijL2Sensor`
 plus specialized `BetonBatterijLadingSensor`, `BetonBatterijAutonomieSensor`,
 and `BetonBatterijHeartbeatSensor`, reading strictly from typed
@@ -38,11 +38,17 @@ from homeassistant.util import dt as dt_util
 from . import BetonBatterijConfigEntry, const
 from .domain import (
     contracts,
-    layer2_contracts,
     primitives,
-    priors,
     time_utils,
 )
+from .domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    DayPlan,
+    ExecutionState,
+    ReasonCode,
+    ValveIntentKind,
+)
+from .domain.twin import priors
 from .entity import BetonBatterijEntity, epoch_to_utc_datetime
 from .ha_bridge import row_utils, status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
@@ -76,7 +82,7 @@ def _forecast_quality(snapshot: CoordinatorSnapshot) -> str | None:
 
 
 def _serialize_plan_slots(
-    day_plan: layer2_contracts.DayPlan | None,
+    day_plan: DayPlan | None,
 ) -> list[dict[str, Any]]:
     """Serialize day-plan quarter-hour slots for frontend chart attributes."""
     if day_plan is None or not day_plan.slots:
@@ -103,7 +109,7 @@ def _serialize_plan_slots(
 
 
 # ---------------------------------------------------------------------------
-# Layer 1 Base & Zone/Fit Sensors (13 entities — frozen unique_ids!)
+# Twin Base & Zone/Fit Sensors (13 entities — frozen unique_ids!)
 # ---------------------------------------------------------------------------
 
 
@@ -249,7 +255,7 @@ class SmartThrottledSensor(BetonBatterijEntity, SensorEntity):
 
 @dataclass(frozen=True, kw_only=True)
 class ZoneMetricSpec:
-    """Declarative specification for one throttled Layer 1 zone sensor."""
+    """Declarative specification for one throttled twin zone sensor."""
 
     zone: contracts.ZoneId
     object_id: str
@@ -267,7 +273,7 @@ class ZoneMetricSpec:
 
 
 class ZoneMetricThrottledSensor(SmartThrottledSensor):
-    """Zone-bound Layer 1 telemetry sensor (`wk` or `kt`) on Zone sub-device."""
+    """Zone-bound twin telemetry sensor (`wk` or `kantoor`) on Zone sub-device."""
 
     _unrecorded_attributes = frozenset(
         {
@@ -297,7 +303,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         unavailable_on_none: bool = True,
         attr_builder: Callable[[contracts.ZoneSnapshot], dict[str, Any]] | None = None,
     ) -> None:
-        """Initialize the Layer 1 zone telemetry sensor with frozen `unique_id`."""
+        """Initialize the twin zone telemetry sensor with frozen `unique_id`."""
         super().__init__(
             coordinator,
             entry_id,
@@ -582,7 +588,7 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
 
 
 # ---------------------------------------------------------------------------
-# Layer 2a Declarative Descriptions & Value/Attribute Presenters
+# Control Declarative Descriptions & Value/Attribute Presenters
 # ---------------------------------------------------------------------------
 
 
@@ -603,12 +609,10 @@ def _status_attrs(
         eeprom_budget_warning = step_plan.eeprom_warning
         eeprom_budget_exhausted = step_plan.eeprom_cap_hit
         heating_mode_mismatch = step_plan.heating_mode_mismatch
-        secondary_harvest_active = (
-            step_plan.fsm_state is layer2_contracts.ExecutionState.BUFFER_HARVEST
-        )
+        secondary_harvest_active = step_plan.fsm_state is ExecutionState.BUFFER_HARVEST
         reasons = [str(reason) for reason in step_plan.reasons]
     else:
-        fsm_state = str(layer2_contracts.ExecutionState.IDLE_OFF)
+        fsm_state = str(ExecutionState.IDLE_OFF)
         eeprom_writes_24h = 0
         eeprom_budget_warning = False
         eeprom_budget_exhausted = False
@@ -623,7 +627,7 @@ def _status_attrs(
     )
 
     zone_summary: dict[str, dict[str, Any]] = {}
-    for zone_key in layer2_contracts.CANONICAL_ZONE_KEYS:
+    for zone_key in CANONICAL_ZONE_KEYS:
         zone_live = snapshot.zone_live_states.get(zone_key)
         zone_intent = zone_intents.get(zone_key)
 
@@ -643,7 +647,7 @@ def _status_attrs(
         else:
             t_set_c = None
             valve_open = zone_live.valve_open if zone_live is not None else False
-            valve_intent = str(layer2_contracts.ValveIntentKind.OFF)
+            valve_intent = str(ValveIntentKind.OFF)
             hvac_action = "idle"
             reason_code = ""
 
@@ -895,9 +899,7 @@ def _sww_status_value(
                 legionella_plan.block.start_utc, coordinator.tz_name
             )
             return f"Legionellacyclus gepland om {local_leg_dt:%H:%M}"
-        return status_formatting.reason_to_nl(
-            layer2_contracts.ReasonCode.LEGIONELLA_PLANNED
-        )
+        return status_formatting.reason_to_nl(ReasonCode.LEGIONELLA_PLANNED)
 
     idle_status_labels = {
         "skip_already_hot": "Boiler op temperatuur",
@@ -1038,7 +1040,7 @@ def _legionella_attrs(
 
 @dataclass(frozen=True, kw_only=True)
 class BetonBatterijL2SensorDescription(SensorEntityDescription):
-    """Declarative specification for a Layer 2a Hub or DHW sensor."""
+    """Declarative specification for a control Hub or DHW sensor."""
 
     object_id: str
     value_fn: Callable[[CoordinatorSnapshot, BetonBatterijCoordinator], Any]
@@ -1207,7 +1209,7 @@ _ALL_L2_UNRECORDED: frozenset[str] = frozenset().union(
 
 
 class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
-    """Declarative Layer 2a sensor backed strictly by `CoordinatorSnapshot`."""
+    """Declarative control sensor backed strictly by `CoordinatorSnapshot`."""
 
     _unrecorded_attributes = _ALL_L2_UNRECORDED
     entity_description: BetonBatterijL2SensorDescription
@@ -1218,7 +1220,7 @@ class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
         entry_id: str,
         description: BetonBatterijL2SensorDescription,
     ) -> None:
-        """Initialize the declarative Layer 2a Hub or DHW sensor."""
+        """Initialize the declarative control Hub or DHW sensor."""
         self.entity_description = description
         super().__init__(
             coordinator,
@@ -1302,7 +1304,7 @@ class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
 
 
 # ---------------------------------------------------------------------------
-# Specialized Layer 2a Throttled Hub Sensors (3 entities)
+# Specialized Control Throttled Hub Sensors (3 entities)
 # ---------------------------------------------------------------------------
 
 
@@ -1470,7 +1472,7 @@ class BetonBatterijHeartbeatSensor(BetonBatterijEntity, SensorEntity):
 
 
 # ---------------------------------------------------------------------------
-# Layer 1 ZoneMetricSpec Table & Platform Registration
+# Twin ZoneMetricSpec Table & Platform Registration
 # ---------------------------------------------------------------------------
 
 
@@ -1569,7 +1571,7 @@ def _zone_metric_specs(
 
 ZONE_METRIC_SPECS: tuple[ZoneMetricSpec, ...] = (
     *_zone_metric_specs("wk", "woonkamer", 50.0),
-    *_zone_metric_specs("kt", "kantoor", 35.0),
+    *_zone_metric_specs("kantoor", "kantoor", 35.0),
 )
 
 
@@ -1578,7 +1580,7 @@ async def async_setup_entry(
     entry: BetonBatterijConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Register all 13 Layer 1 + 11 Layer 2a BetonBatterij sensor entities."""
+    """Register all 24 BetonBatterij sensor entities (13 twin + 11 control)."""
     coordinator = entry.runtime_data
     entry_id = entry.entry_id
     async_add_entities(
@@ -1597,7 +1599,7 @@ async def async_setup_entry(
             BetonBatterijZoneFitSensor(
                 coordinator,
                 entry_id,
-                "kt",
+                "kantoor",
                 "betonbatterij_fit_kantoor",
                 "fit_kantoor",
             ),

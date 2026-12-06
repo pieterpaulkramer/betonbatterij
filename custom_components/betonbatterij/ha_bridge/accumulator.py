@@ -34,8 +34,8 @@ from ..const import (
     FLAG_VALID_WK,
     FLAG_Z1_OFF_HARVEST,
 )
-from ..domain.forecast_bridge import convert_wind_speed_to_ms
-from ..domain.priors import (
+from ..domain.planner.forecast_bridge import convert_wind_speed_to_ms
+from ..domain.twin.priors import (
     WATER_POWER_FACTOR_W_PER_LMIN_K,
     WAX_VALVE_CLOSE_TIME_S,
     WAX_VALVE_OPEN_TIME_S,

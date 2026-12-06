@@ -1,4 +1,4 @@
-"""Layer 1 maintenance jobs extracted from `BetonBatterijCoordinator`.
+"""Digital Twin maintenance jobs extracted from `BetonBatterijCoordinator`.
 
 Owns cold-start backfill (serialized under outermost `calibration_lock`),
 3-phase MAP calibration with direct `inhibit_reason`, 14-day hindcast
@@ -18,14 +18,18 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from ..const import DOMAIN, EXPORT_DIR_DEFAULT, RINGBUFFER_ROWS, STEPS_PER_DAY
-from ..domain.contracts import CalibrationZoneOutcome, PvGeometry, ZoneEvaluationReport
-from ..domain.engine import DigitalTwinEngine
-from ..domain.evaluation import SPINUP_48H_STEPS
-from ..domain.reporting import encode_telemetry_snapshot
+from ..domain.contracts import (
+    CalibrationZoneOutcome,
+    PvGeometry,
+    ZoneEvaluationReport,
+)
+from ..domain.twin.engine import DigitalTwinEngine
+from ..domain.twin.evaluation import SPINUP_48H_STEPS
 from .backfill import async_run_cold_start_backfill
 from .persistence import capture_engine_snapshot
 from .row_utils import apply_engine_outputs_to_row
 from .storage_ring import ColumnarRingBuffer
+from .telemetry_export import encode_telemetry_snapshot, export_engine_diagnostics
 
 if TYPE_CHECKING:
     from .coordinator import BetonBatterijCoordinator
@@ -41,7 +45,7 @@ def _unpack_eval_reports(
     ),
 ) -> tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]:
     if isinstance(eval_result, Mapping):
-        return eval_result.get("wk"), eval_result.get("kt")
+        return eval_result.get("wk"), eval_result.get("kantoor")
     return eval_result
 
 
@@ -63,7 +67,7 @@ def _export_from_snapshot_sync(
         pv_azimuth_deg=pv_geometry.azimuth_deg if pv_geometry is not None else None,
     )
     isolated_engine.load_state_dict(engine_state)
-    return isolated_engine.export_diagnostics(export_dir, columns)
+    return export_engine_diagnostics(isolated_engine, export_dir, columns)
 
 
 def format_calibration_activity_message(
@@ -86,7 +90,11 @@ def format_calibration_activity_message(
     parts: list[str] = []
     zone_outcomes: tuple[tuple[str, CalibrationZoneOutcome | None, bool], ...] = (
         ("wk", outcome.get("outcome_wk"), bool(outcome.get("accepted_wk", False))),
-        ("kt", outcome.get("outcome_kt"), bool(outcome.get("accepted_kt", False))),
+        (
+            "kantoor",
+            outcome.get("outcome_kantoor"),
+            bool(outcome.get("accepted_kantoor", False)),
+        ),
     )
     for zone_label, zone_outcome, fallback_accepted in zone_outcomes:
         is_accepted = (
@@ -283,13 +291,13 @@ async def async_run_calibration_job(
         if coordinator.is_shut_down():
             return {
                 "accepted_wk": False,
-                "accepted_kt": False,
+                "accepted_kantoor": False,
                 "reason": "Coordinator shut down.",
             }
         if mode == "auto_weekly" and coordinator.ringbuffer.row_count == 0:
             return {
                 "accepted_wk": False,
-                "accepted_kt": False,
+                "accepted_kantoor": False,
                 "reason": "Empty ringbuffer.",
             }
         ring_snap = coordinator.ringbuffer.snapshot()
@@ -323,7 +331,7 @@ async def async_run_calibration_job(
         if coordinator.is_shut_down():
             return {
                 "accepted_wk": False,
-                "accepted_kt": False,
+                "accepted_kantoor": False,
                 "reason": "Coordinator shut down.",
             }
 
@@ -341,7 +349,9 @@ async def async_run_calibration_job(
             dict(raw_cop_diag) if isinstance(raw_cop_diag, Mapping) else None
         )
         epoch_after = coordinator.engine.param_epoch
-        accepted_any = bool(outcome.get("accepted_wk") or outcome.get("accepted_kt"))
+        accepted_any = bool(
+            outcome.get("accepted_wk") or outcome.get("accepted_kantoor")
+        )
         coordinator.publish_fit_update(
             replan=(epoch_after != epoch_before or accepted_any)
         )

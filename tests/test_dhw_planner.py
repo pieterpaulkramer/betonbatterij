@@ -17,18 +17,16 @@ from typing import Any, get_args
 
 import pytest
 
-from custom_components.betonbatterij.domain import dhw_planner as dp
-from custom_components.betonbatterij.domain import layer2_contracts as l2
-from custom_components.betonbatterij.domain import (
-    planner_objective,
-    primitives,
-)
-from custom_components.betonbatterij.domain import sonoff_guard as sg
+from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain import primitives
+from custom_components.betonbatterij.domain.control import sonoff_guard as sg
+from custom_components.betonbatterij.domain.planner import dhw_planner as dp
+from custom_components.betonbatterij.domain.planner import planner_objective
 from tests.conftest import StubTwin as _StubTwin
 
 _CET = timezone(timedelta(hours=1))
-_RC = l2.ReasonCode
-_MODE = l2.SystemMode
+_RC = cc.ReasonCode
+_MODE = cc.SystemMode
 
 
 def _cet_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
@@ -41,11 +39,11 @@ def _cet_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
 
 
 def _mode_snap(
-    mode: l2.SystemMode = _MODE.SLIM,
+    mode: cc.SystemMode = _MODE.SLIM,
     *,
     cooling_active: bool = False,
-) -> l2.EffectiveModeSnapshot:
-    return l2.EffectiveModeSnapshot(
+) -> cc.EffectiveModeSnapshot:
+    return cc.EffectiveModeSnapshot(
         configured_mode=mode,
         effective_mode=mode,
         cooling_active=cooling_active,
@@ -65,12 +63,12 @@ def _make_horizon(
     default_t_out: float = 7.0,
     default_rh: float = 75.0,
     has_live_epex_prices: bool = True,
-    quality: l2.ForecastQuality | None = None,
-) -> l2.HorizonForecast:
+    quality: cc.ForecastQuality | None = None,
+) -> cc.HorizonForecast:
     """Builds a deterministic aligned 15-minute `HorizonForecast`."""
     slots = tuple(
-        l2.ForecastSlot(
-            ts_utc=t0_utc + k * l2.DT_PLAN_S,
+        cc.ForecastSlot(
+            ts_utc=t0_utc + k * cc.DT_PLAN_S,
             p_kaal_eur_kwh=(float(prices[k]) if prices is not None else default_price),
             t_out_c=float(t_outs[k]) if t_outs is not None else default_t_out,
             v_wind_ms=3.0,
@@ -85,9 +83,9 @@ def _make_horizon(
     resolved_quality = (
         quality
         if quality is not None
-        else (l2.ForecastQuality.FALLBACK if n_slots == 0 else l2.ForecastQuality.FULL)
+        else (cc.ForecastQuality.FALLBACK if n_slots == 0 else cc.ForecastQuality.FULL)
     )
-    return l2.HorizonForecast(
+    return cc.HorizonForecast(
         t0_utc=t0_utc,
         slots=slots,
         quality=resolved_quality,
@@ -108,8 +106,8 @@ def _dhw_live(
     target_c: float | None = 52.0,
     sonoff_on: bool = False,
     wp_heater_on: bool = False,
-) -> l2.DhwLiveState:
-    return l2.DhwLiveState(
+) -> cc.DhwLiveState:
+    return cc.DhwLiveState(
         t_top_c=t_top,
         t_bot_c=t_bot,
         t_ntc_c=t_ntc,
@@ -127,12 +125,12 @@ class _MockCvEvaluator:
 
     def __init__(
         self,
-        forecast: l2.HorizonForecast,
+        forecast: cc.HorizonForecast,
         *,
         preferred_block: tuple[int, int],
         base_cv_cost_ct: float = 40.0,
         overlap_penalty_ct: float = 15.0,
-        mode: l2.EffectiveModeSnapshot | None = None,
+        mode: cc.EffectiveModeSnapshot | None = None,
     ) -> None:
         self._forecast = forecast
         self._start, self._end = preferred_block
@@ -142,18 +140,18 @@ class _MockCvEvaluator:
         self._mode = mode or _mode_snap()
         self.calls: list[frozenset[int]] = []
 
-    def __call__(self, reserved: frozenset[int]) -> l2.DayPlan:
+    def __call__(self, reserved: frozenset[int]) -> cc.DayPlan:
         self.calls.append(reserved)
         overlaps = not self._preferred.isdisjoint(reserved)
         active = self._preferred - reserved
         total_ct = self._base_ct + (self._penalty_ct if overlaps else 0.0)
         blocks = (
-            (l2.HeatingBlock(self._start, self._end, 28),)
+            (cc.HeatingBlock(self._start, self._end, 28),)
             if not overlaps and self._end > self._start
             else ()
         )
         slots = tuple(
-            l2.PlanSlot(
+            cc.PlanSlot(
                 ts_utc=sl.ts_utc,
                 wp_active=(idx in active),
                 t_sup_c=28 if idx in active else None,
@@ -172,14 +170,14 @@ class _MockCvEvaluator:
             )
             for idx, sl in enumerate(self._forecast.slots)
         )
-        return l2.DayPlan(
+        return cc.DayPlan(
             created_ts_utc=self._forecast.t0_utc,
             mode=self._mode,
             param_epoch=1,
             hysteresis_kept_previous=False,
             candidates_evaluated=1,
             compute_time_ms=0.2,
-            objective=l2.ObjectiveBreakdown(
+            objective=cc.ObjectiveBreakdown(
                 total_ct=total_ct,
                 energy_ct=total_ct,
                 cold_ct=0.0,
@@ -206,7 +204,7 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     assert "update_passive_dhw_streaks" in sg.__all__
 
     t0 = _cet_ts(2026, 1, 12, 13, 0)
-    rt = l2.DhwRuntimeState()
+    rt = cc.DhwRuntimeState()
 
     # Phase 1a: External Sonoff ON -> no OFF cmd, defers planned WP DHW!
     ext = sg.step_sonoff_guard(
@@ -279,7 +277,7 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
 def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
     """Fix P1-1: Idle unowned Sonoff emits zero spurious `turn_off` / `SAFE_HOLD`."""
     t0 = _cet_ts(2026, 1, 12, 13, 0)
-    rt = l2.DhwRuntimeState()
+    rt = cc.DhwRuntimeState()
 
     # Daily DHW Tank run (or wp_internal_heater_on) with Sonoff OFF & unowned -> silent.
     for valve, heater in (("Tank", False), ("Room", True)):
@@ -350,7 +348,7 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
 def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
     """Fix P0-4: 62 °C latches session with 2 K hysteresis and resets on end."""
     t0 = _cet_ts(2026, 1, 12, 14, 0)
-    rt = l2.DhwRuntimeState(legionella_owned_by_bb=True)
+    rt = cc.DhwRuntimeState(legionella_owned_by_bb=True)
 
     # Hits 62.0 °C -> OFF, session latched!
     r_hit = sg.step_sonoff_guard(
@@ -438,7 +436,7 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
 def test_sonoff_guard_sensor_loss_failsafe() -> None:
     """Sensor loss during BB-owned run turns Sonoff OFF with SENSOR_STALE."""
     t0 = _cet_ts(2026, 1, 12, 12, 0)
-    rt = l2.DhwRuntimeState(legionella_owned_by_bb=True)
+    rt = cc.DhwRuntimeState(legionella_owned_by_bb=True)
 
     r_stale = sg.step_sonoff_guard(
         rt,
@@ -464,7 +462,7 @@ def test_sonoff_guard_sensor_loss_failsafe() -> None:
 def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
     """Fix M4: Rising-edge stamps for >=60 °C (15 m) & >=target-1 °C (5 m)."""
     t0 = _cet_ts(2026, 1, 12, 15, 0)
-    rt = l2.DhwRuntimeState()
+    rt = cc.DhwRuntimeState()
 
     # 16 ticks at 60.5 °C: hot-hold stamps on tick 5 (300 s), 60 °C stamps on
     # tick 15 (900 s), and NEITHER re-stamps on tick 16!
@@ -533,13 +531,13 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
 def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     """Verifies read-only passive streaks & preservation of active DHW fields."""
     t0 = _cet_ts(2026, 1, 12, 16, 0)
-    seed_rt = l2.DhwRuntimeState(
+    seed_rt = cc.DhwRuntimeState(
         saved_dhw_target_c=52.0,
         legionella_owned_by_bb=True,
         legionella_session_latched=True,
     )
 
-    def _assert_active_fields_untouched(rt: l2.DhwRuntimeState) -> None:
+    def _assert_active_fields_untouched(rt: cc.DhwRuntimeState) -> None:
         assert rt.saved_dhw_target_c == seed_rt.saved_dhw_target_c
         assert rt.legionella_owned_by_bb is seed_rt.legionella_owned_by_bb
         assert rt.legionella_session_latched is seed_rt.legionella_session_latched
@@ -652,7 +650,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 
 def test_dhw_decision_1_strategy_a_only_and_tank_physics() -> None:
     """Decision 1: Strategy A only; verifies 1-node tank physics & durations."""
-    assert set(get_args(l2.DhwOperatingModeIntent)) == {
+    assert set(get_args(cc.DhwOperatingModeIntent)) == {
         "heat_only",
         "heat_dhw",
         "dhw_only",
@@ -678,13 +676,13 @@ def test_dhw_decision_1_strategy_a_only_and_tank_physics() -> None:
 def test_dhw_decision_3_no_nocturnal_43c_morning_safety_net() -> None:
     """Decision 3: Cold tank (< 43 °C) at 02:00 still waits for cheap afternoon."""
     twin = _StubTwin()
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     t0 = _cet_ts(2026, 1, 12, 2, 0)  # 02:00 local
     # 02:00-14:00 (48 slots) expensive 0.35, 14:00-16:00 (8 slots) cheap 0.02.
     prices = [0.35] * 48 + [0.02] * 8 + [0.35] * 8
     forecast = _make_horizon(t0, 64, prices=prices)
     live = _dhw_live(t_top=39.5, t_bot=35.0, t_ntc=38.5)  # < 43 °C!
-    rt = l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 12 * 3600)  # 28h cap = 18:00
+    rt = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 12 * 3600)  # 28h cap = 18:00
     cv_ev = _MockCvEvaluator(forecast, preferred_block=(0, 4))
 
     comb = dp.plan_dhw_and_cv(
@@ -721,9 +719,9 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
         forecast=forecast,
         twin=_StubTwin(),
         dhw_live=_dhw_live(t_top=46.5, t_bot=44.0, t_ntc=46.0),
-        dhw_rt=l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600),
+        dhw_rt=cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600),
         mode=_mode_snap(_MODE.SLIM),
-        options=l2.UserPlannerOptions(),
+        options=cc.UserPlannerOptions(),
         evaluate_cv=_MockCvEvaluator(forecast, preferred_block=(12, 16)),
         now_utc=t0,
     )
@@ -732,7 +730,7 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
 
     # P0-11: Guests ON -> saves 52.0 & requests 56.0; offline HeishaMon (None)
     # MUST preserve saved_dhw_target_c=52.0 without emitting any write!
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     g_on = dp.resolve_guests_dhw_target(
         _dhw_live(target_c=52.0),
         guests_active=True,
@@ -795,7 +793,7 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
 def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
     """Verifies rolling 12..28 h cap, overdue force, and Choice-I p <= 0 COP order."""
     twin = _StubTwin()
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
 
     # Choice-I monotonicity across [-1.0, +2.0], C0 continuity, -0.15 clamp,
     # and exact parity with shared `planner_objective.effective_heat_price_ct_kwh`.
@@ -826,7 +824,7 @@ def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
         forecast=f_neg,
         twin=twin,
         dhw_live=live_44,
-        dhw_rt=l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600),
+        dhw_rt=cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600),
         mode=_mode_snap(_MODE.SLIM),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_neg, preferred_block=(20, 24)),
@@ -844,7 +842,7 @@ def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
         forecast=f_cap,
         twin=twin,
         dhw_live=_dhw_live(),
-        dhw_rt=l2.DhwRuntimeState(last_dhw_completed_utc=last_done),
+        dhw_rt=cc.DhwRuntimeState(last_dhw_completed_utc=last_done),
         mode=_mode_snap(_MODE.SLIM),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_cap, preferred_block=(40, 48)),
@@ -859,7 +857,7 @@ def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
         forecast=f_cap,
         twin=twin,
         dhw_live=_dhw_live(),
-        dhw_rt=l2.DhwRuntimeState(last_dhw_completed_utc=t_cap - 29 * 3600),
+        dhw_rt=cc.DhwRuntimeState(last_dhw_completed_utc=t_cap - 29 * 3600),
         mode=_mode_snap(_MODE.SLIM),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_cap, preferred_block=(40, 48)),
@@ -875,7 +873,7 @@ def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
         forecast=f_short,
         twin=twin,
         dhw_live=_dhw_live(),
-        dhw_rt=l2.DhwRuntimeState(last_dhw_completed_utc=t_cap - 2 * 3600),
+        dhw_rt=cc.DhwRuntimeState(last_dhw_completed_utc=t_cap - 2 * 3600),
         mode=_mode_snap(_MODE.SLIM),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_short, preferred_block=(0, 4)),
@@ -887,7 +885,7 @@ def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
 def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     """Verifies 1 CV call when disjoint vs <= 3 (1 + max 2) on overlap."""
     twin = _StubTwin()
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     t0 = _cet_ts(2026, 1, 12, 12, 0)
     # Slots 6..9 cheapest (0.035), slots 12..15 second diverse candidate (0.045)
     # strictly outside preferred CV block 4..10 (or separated by expensive 10..11).
@@ -896,7 +894,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     )
     forecast = _make_horizon(t0, 32, prices=prices)
     live_44 = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
-    rt = l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600)
+    rt = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600)
 
     # Disjoint CV (slots 20..28): exactly 1 CV evaluation call!
     ev_fast = _MockCvEvaluator(forecast, preferred_block=(20, 28))
@@ -954,10 +952,10 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     assert comb_keep6.dhw_plan.block.start_slot == 6
 
     # Receding-horizon -2.0 ct hysteresis holds previous_dhw_plan when delta < 2 ct.
-    prev_blk = l2.ScheduledBlock(
+    prev_blk = cc.ScheduledBlock(
         12, 16, forecast.slots[12].ts_utc, forecast.slots[16].ts_utc
     )
-    prev_plan = l2.DhwPlan(
+    prev_plan = cc.DhwPlan(
         action="schedule_wp",
         reason=_RC.DHW_PLANNED,
         target_temp_c=52.0,
@@ -986,7 +984,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     f_night = _make_horizon(t_night, 56, prices=prices_night)
     # 14 h since last DHW -> t_min=03:00 (slot 0), 28 h deadline=17:00 (slot 56),
     # so both the 03:00 cheap night window and the 13:00 afternoon anchor are feasible.
-    rt_night = l2.DhwRuntimeState(last_dhw_completed_utc=t_night - 14 * 3600)
+    rt_night = cc.DhwRuntimeState(last_dhw_completed_utc=t_night - 14 * 3600)
     live_night = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
     comb_slim_night = dp.plan_dhw_and_cv(
         forecast=f_night,
@@ -1006,7 +1004,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         56,
         default_price=0.10,
         has_live_epex_prices=False,
-        quality=l2.ForecastQuality.FALLBACK,
+        quality=cc.ForecastQuality.FALLBACK,
     )
     comb_anchor_switch = dp.plan_dhw_and_cv(
         forecast=f_flat_night,
@@ -1025,7 +1023,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
 
 def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     """Tests >7d vacation vs return_utc, 2-stage return, 7d-skip, and p<0 norm."""
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     twin = _StubTwin()
 
     # > 7d check evaluates against vacation_return_utc (not now_utc!).
@@ -1050,7 +1048,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=33.0, t_bot=30.0, t_ntc=32.0),
-        dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=away_start - 3600),
+        dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=away_start - 3600),
         mode=_mode_snap(_MODE.AFWEZIG),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
@@ -1073,7 +1071,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
         forecast=f_after,
         twin=twin,
         dhw_live=_dhw_live(t_top=52.5, t_bot=49.0, t_ntc=51.8),
-        dhw_rt=l2.DhwRuntimeState(
+        dhw_rt=cc.DhwRuntimeState(
             last_dhw_completed_utc=t_after_dhw - 600,
             last_legionella_60c_utc=away_start - 3600,
         ),
@@ -1091,9 +1089,9 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     leg_skip = dp.plan_legionella(
         forecast=f_vac,
         dhw_live=_dhw_live(t_top=50.0, t_bot=47.0, t_ntc=49.0),
-        dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=t0 - 3 * 86400),
+        dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 3 * 86400),
         mode=_mode_snap(_MODE.SLIM),
-        dhw_plan=l2.DhwPlan(
+        dhw_plan=cc.DhwPlan(
             action="skip_min_interval",
             reason=_RC.DHW_SKIPPED_INTERVAL,
             target_temp_c=52.0,
@@ -1111,9 +1109,9 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     leg_neg = dp.plan_legionella(
         forecast=f_neg,
         dhw_live=_dhw_live(t_top=51.0, t_bot=49.0, t_ntc=50.0),
-        dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
+        dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
         mode=_mode_snap(_MODE.SLIM),
-        dhw_plan=l2.DhwPlan(
+        dhw_plan=cc.DhwPlan(
             action="skip_min_interval",
             reason=_RC.DHW_SKIPPED_INTERVAL,
             target_temp_c=52.0,
@@ -1129,11 +1127,11 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
 
 def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     """Tests hold_active_wp, skip_already_hot, cv_active_run_s, anchors & guards."""
-    opts = l2.UserPlannerOptions(min_run_s=3600)
+    opts = cc.UserPlannerOptions(min_run_s=3600)
     twin = _StubTwin()
     t0 = _cet_ts(2026, 1, 11, 10, 0)  # Sunday 10:00 CET
     f48 = _make_horizon(t0, 48, prices=[0.01] * 4 + [0.25] * 44)
-    rt_ready = l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600)
+    rt_ready = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600)
 
     # Active Tank -> hold_active_wp; skip_already_hot at >= target - 1 & streak >= 300s.
     c_tank = dp.plan_dhw_and_cv(
@@ -1154,7 +1152,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(t_top=51.5, t_bot=49.0, t_ntc=51.0),
-        dhw_rt=l2.DhwRuntimeState(dhw_hot_streak_s=300),
+        dhw_rt=cc.DhwRuntimeState(dhw_hot_streak_s=300),
         mode=_mode_snap(_MODE.SLIM),
         options=opts,
         evaluate_cv=_MockCvEvaluator(f48, preferred_block=(20, 24)),
@@ -1211,13 +1209,13 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         48,
         default_price=0.10,
         has_live_epex_prices=False,
-        quality=l2.ForecastQuality.FALLBACK,
+        quality=cc.ForecastQuality.FALLBACK,
     )
     c_fb = dp.plan_dhw_and_cv(
         forecast=f48_flat,
         twin=twin,
         dhw_live=_dhw_live(t_top=49.5, t_bot=47.0, t_ntc=48.5),
-        dhw_rt=l2.DhwRuntimeState(
+        dhw_rt=cc.DhwRuntimeState(
             last_dhw_completed_utc=t0 - 20 * 3600,
             last_legionella_60c_utc=t0 - 7 * 86400,
         ),
@@ -1233,7 +1231,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     assert c_fb.legionella_plan.block.start_slot >= c_fb.dhw_plan.block.end_slot
 
     # Legionella guard states: wait_preheat_wp, hold_active_sonoff.
-    no_dhw = l2.DhwPlan(
+    no_dhw = cc.DhwPlan(
         action="skip_min_interval",
         reason=_RC.DHW_SKIPPED_INTERVAL,
         target_temp_c=52.0,
@@ -1243,7 +1241,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         dp.plan_legionella(
             forecast=f48,
             dhw_live=_dhw_live(t_top=44.0, t_bot=40.0, t_ntc=42.0),
-            dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
+            dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
             mode=_mode_snap(_MODE.SLIM),
             dhw_plan=no_dhw,
             options=opts,
@@ -1255,7 +1253,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         dp.plan_legionella(
             forecast=f48,
             dhw_live=_dhw_live(t_top=56.0, t_bot=54.0, t_ntc=55.0, sonoff_on=True),
-            dhw_rt=l2.DhwRuntimeState(legionella_owned_by_bb=True),
+            dhw_rt=cc.DhwRuntimeState(legionella_owned_by_bb=True),
             mode=_mode_snap(_MODE.SLIM),
             dhw_plan=no_dhw,
             options=opts,
@@ -1267,7 +1265,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
 
 def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
     """Verifies flat-price COP optimization vs 13:00 DHW and Sun-14:00 Legionella."""
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     twin = _StubTwin()
 
     # Sunday 02:00 CET: slots 0..51 (incl. 13:00 slot 44) cold/humid (-2 °C, 92%),
@@ -1277,7 +1275,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
     t_outs = [-2.0] * 52 + [14.0] * 12 + [2.0] * 16
     rhs = [92.0] * 52 + [65.0] * 12 + [86.0] * 16
     live = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
-    rt = l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 10 * 3600)  # 28h cap = 20:00
+    rt = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 10 * 3600)  # 28h cap = 20:00
 
     # (a) Flat price + varying t_out optimizes live COP_dhw -> picks warm 15:00-18:00
     #     window (slots 52..63), NOT cold night and NOT the 13:00 anchor (slot 44).
@@ -1310,7 +1308,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
         n_slots,
         default_price=0.10,
         has_live_epex_prices=False,
-        quality=l2.ForecastQuality.FALLBACK,
+        quality=cc.ForecastQuality.FALLBACK,
     )
     comb_anchor = dp.plan_dhw_and_cv(
         forecast=f_flat,
@@ -1328,7 +1326,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
 
     # (c) Legionella (Sonoff, COP=1) anchors at Sunday 14:00 (slot 48) whenever
     #     `not has_live_epex_prices` — even when outdoor temperature varies!
-    no_dhw = l2.DhwPlan(
+    no_dhw = cc.DhwPlan(
         action="skip_min_interval",
         reason=_RC.DHW_SKIPPED_INTERVAL,
         target_temp_c=52.0,
@@ -1337,7 +1335,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
     leg = dp.plan_legionella(
         forecast=f_varying,
         dhw_live=_dhw_live(t_top=51.0, t_bot=49.0, t_ntc=50.0),
-        dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
+        dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
         mode=_mode_snap(_MODE.SLIM),
         dhw_plan=no_dhw,
         options=opts,
@@ -1350,7 +1348,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
 
 def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> None:
     """Fix H6: Stratified cold tank (52/35 °C) or done preheat avoids deadlock."""
-    opts = l2.UserPlannerOptions()
+    opts = cc.UserPlannerOptions()
     twin = _StubTwin()
     away_start = _cet_ts(2026, 1, 1, 10, 0)
     ret_10d = away_start + 10 * 86400
@@ -1362,7 +1360,7 @@ def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> No
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=52.0, t_bot=35.0, t_ntc=51.5),
-        dhw_rt=l2.DhwRuntimeState(
+        dhw_rt=cc.DhwRuntimeState(
             dhw_hot_streak_s=300,
             last_legionella_60c_utc=away_start - 3600,
         ),
@@ -1382,7 +1380,7 @@ def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> No
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=46.5, t_bot=35.0, t_ntc=45.0),
-        dhw_rt=l2.DhwRuntimeState(
+        dhw_rt=cc.DhwRuntimeState(
             last_dhw_completed_utc=ret_10d - 5 * 3600,
             last_legionella_60c_utc=away_start - 3600,
         ),
@@ -1404,7 +1402,7 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
 
     # 1. External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW!
     r_ext_stale = sg.step_sonoff_guard(
-        l2.DhwRuntimeState(),
+        cc.DhwRuntimeState(),
         legionella_requested=False,
         wp_threeway_valve="Room",
         wp_internal_heater_on=False,
@@ -1424,7 +1422,7 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
     assert r_ext_stale.defer_planned_dhw is True
 
     # 2. Hitting 62.0 °C cutoff turns Sonoff OFF and latches ON_TARGET cleanly.
-    rt_bb = l2.DhwRuntimeState(legionella_owned_by_bb=True)
+    rt_bb = cc.DhwRuntimeState(legionella_owned_by_bb=True)
     r_cut = sg.step_sonoff_guard(
         rt_bb,
         legionella_requested=True,

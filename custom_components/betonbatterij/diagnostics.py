@@ -3,7 +3,7 @@
 Exports a single-pass JSON-sanitized (`primitives.to_jsonable`), redacted
 snapshot of coordinator configuration, clock-guard health, columnar ringbuffer
 status, active thermal zone states, COP parameters, 14-day hindcast metrics,
-and PII-free Layer 2a diagnostics read directly from typed `CoordinatorSnapshot`.
+and PII-free runtime diagnostics read directly from typed `CoordinatorSnapshot`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ def _build_layer2a_section(
     *,
     active_control_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Build PII-free Layer 2a diagnostics strictly from `CoordinatorSnapshot`."""
+    """Build PII-free control diagnostics strictly from `CoordinatorSnapshot`."""
     if snapshot is None:
         return {
             "system_mode": None,
@@ -120,7 +120,7 @@ async def async_get_config_entry_diagnostics(
         kt_zone_snapshot = snapshot.kt
     else:
         wk_zone_snapshot = engine.get_zone_snapshot("wk")
-        kt_zone_snapshot = engine.get_zone_snapshot("kt")
+        kt_zone_snapshot = engine.get_zone_snapshot("kantoor")
 
     payload: dict[str, Any] = {
         "local_config_loaded": coordinator.local_config_loaded,
@@ -142,18 +142,18 @@ async def async_get_config_entry_diagnostics(
         },
         "zones": {
             "wk": wk_zone_snapshot,
-            "kt": kt_zone_snapshot,
+            "kantoor": kt_zone_snapshot,
         },
         "zone_fit_diagnostics": {
             "wk": engine.get_zone_fit_diagnostics("wk"),
-            "kt": engine.get_zone_fit_diagnostics("kt"),
+            "kantoor": engine.get_zone_fit_diagnostics("kantoor"),
         },
         "buffer_offsets": engine.buffer_offsets,
         "cop_params": engine.cop_params,
         "cop_diagnostics": engine.cop_diagnostics,
         "evaluation_14d": {
             "wk": engine.eval_report_wk,
-            "kt": engine.eval_report_kt,
+            "kantoor": engine.eval_report_kt,
         },
         "calibration_history_count": len(engine.calibration_history),
         "layer2a": _build_layer2a_section(

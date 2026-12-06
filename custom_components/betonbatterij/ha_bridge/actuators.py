@@ -16,7 +16,15 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from ..domain import layer2_contracts as l2
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    ActuatorStepPlan,
+    DhwOperatingModeIntent,
+    ExecutionTelemetry,
+    ManifoldNodeId,
+    MhiAcCommand,
+    ZoneKey,
+)
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
 from .ha_state_reader import get_state
 from .row_utils import OFFLINE_HA_STATES
@@ -24,7 +32,7 @@ from .row_utils import OFFLINE_HA_STATES
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
 _ACTUATOR_APPLY_BUDGET_S: float = 20.0
-_OP_MODE_MATCH: Mapping[l2.DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
+_OP_MODE_MATCH: Mapping[DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
     "heat_dhw": (
         (
@@ -61,8 +69,8 @@ class ActuatorAdapter:
 
     def _online_valves(
         self,
-        zone_key: l2.ZoneKey,
-        offline_manifolds: frozenset[l2.ManifoldNodeId],
+        zone_key: ZoneKey,
+        offline_manifolds: frozenset[ManifoldNodeId],
     ) -> tuple[str, ...]:
         if zone_key.manifold_node_id in offline_manifolds:
             return ()
@@ -101,8 +109,8 @@ class ActuatorAdapter:
 
     def _build_ac_calls(
         self,
-        ac_command: l2.MhiAcCommand,
-        live_telemetry: l2.ExecutionTelemetry,
+        ac_command: MhiAcCommand,
+        live_telemetry: ExecutionTelemetry,
     ) -> list[_ServiceCall]:
         ac_entity_id = self.entities.ac_kantoor_climate
         if ac_command.hvac_mode == "off":
@@ -180,13 +188,13 @@ class ActuatorAdapter:
 
     def _build_steps(
         self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
+        plan: ActuatorStepPlan,
+        live_telemetry: ExecutionTelemetry,
     ) -> dict[str, list[_ServiceCall]]:
         entities = self.entities
         open_ids: list[str] = []
         close_ids: list[str] = []
-        for zone_key in l2.CANONICAL_ZONE_KEYS:
+        for zone_key in CANONICAL_ZONE_KEYS:
             if zone_key not in plan.valve_cmds:
                 continue
             online_ids = self._online_valves(zone_key, live_telemetry.offline_manifolds)
@@ -205,7 +213,7 @@ class ActuatorAdapter:
             "pump_on": [],
             "dhw_start": [],
             "dhw_safe": [],
-            "heat_ac": [],
+            "z1_heat": [],
             "mhi_ac": [],
             "valves_close": [],
             "sonoff_on": [],
@@ -277,7 +285,7 @@ class ActuatorAdapter:
                 )
             )
         if plan.wp_z1_mode_cmd == "heat":
-            steps["heat_ac"].append(
+            steps["z1_heat"].append(
                 (
                     "climate",
                     "set_hvac_mode",
@@ -286,7 +294,7 @@ class ActuatorAdapter:
             )
         if plan.wp_z1_target_cmd is not None:
             clamped_target_c = max(24, min(34, int(plan.wp_z1_target_cmd)))
-            steps["heat_ac"].append(
+            steps["z1_heat"].append(
                 (
                     "climate",
                     "set_temperature",
@@ -369,8 +377,8 @@ class ActuatorAdapter:
 
     async def _async_apply_valves_open_and_pump(
         self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
+        plan: ActuatorStepPlan,
+        live_telemetry: ExecutionTelemetry,
         steps: Mapping[str, list[_ServiceCall]],
         failed_steps: set[str],
     ) -> bool:
@@ -384,7 +392,7 @@ class ActuatorAdapter:
             failed_steps.add("valves_open")
         any_open = any(
             live_telemetry.valve_open_by_zone.get(zone_key, False)
-            for zone_key in l2.CANONICAL_ZONE_KEYS
+            for zone_key in CANONICAL_ZONE_KEYS
             if zone_key.manifold_node_id not in live_telemetry.offline_manifolds
         )
         if steps["pump_on"]:
@@ -420,16 +428,16 @@ class ActuatorAdapter:
         )
         if dhw_safe_failed:
             failed_steps.add("dhw_safe")
-        if steps["heat_ac"] and not await self._dispatch_all(steps["heat_ac"]):
-            failed_steps.add("heat_ac")
+        if steps["z1_heat"] and not await self._dispatch_all(steps["z1_heat"]):
+            failed_steps.add("z1_heat")
         if steps["mhi_ac"] and not await self._dispatch_all(steps["mhi_ac"]):
             failed_steps.add("mhi_ac")
         return dhw_safe_failed
 
     async def _async_apply_valves_close_and_sonoff(
         self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
+        plan: ActuatorStepPlan,
+        live_telemetry: ExecutionTelemetry,
         steps: Mapping[str, list[_ServiceCall]],
         failed_steps: set[str],
         *,
@@ -445,7 +453,7 @@ class ActuatorAdapter:
                     or (plan.valve_cmds.get(zone_key) is True and not valve_open_failed)
                 )
                 and plan.valve_cmds.get(zone_key) is not False
-                for zone_key in l2.CANONICAL_ZONE_KEYS
+                for zone_key in CANONICAL_ZONE_KEYS
                 if zone_key.manifold_node_id not in live_telemetry.offline_manifolds
             )
             pump_still_on_deadhead = (
@@ -475,9 +483,9 @@ class ActuatorAdapter:
 
     async def async_apply(
         self,
-        plan: l2.ActuatorStepPlan,
+        plan: ActuatorStepPlan,
         *,
-        live_telemetry: l2.ExecutionTelemetry,
+        live_telemetry: ExecutionTelemetry,
         active_control: bool = False,
     ) -> frozenset[str]:
         """Apply `plan` via single-point `active_control` gate with hard barriers."""

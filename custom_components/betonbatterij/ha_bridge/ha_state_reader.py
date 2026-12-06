@@ -1,4 +1,4 @@
-"""Non-blocking Home Assistant state reader for BetonBatterij Layer 2a.
+"""Non-blocking Home Assistant state reader for BetonBatterij.
 
 Reads all live Home Assistant entities in one O(1) event-loop pass (zero I/O)
 using `entities.zone_valves` and `primitives.parse_finite_float`. Populates
@@ -16,8 +16,24 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant, State
 
-from ..domain import contracts, primitives, priors, solar_weather
-from ..domain import layer2_contracts as l2
+from ..domain import (
+    contracts,
+    primitives,
+)
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    DhwLiveState,
+    ExecutionTelemetry,
+    ManualOffOverride,
+    OverrideState,
+    ZoneKey,
+    ZoneLiveState,
+    ZoneOverride,
+)
+from ..domain.twin import (
+    priors,
+    solar_weather,
+)
 from ..house_config import HouseEntityConfig, RoomSensorConfig
 from .accumulator import convert_power_to_w, is_wp_floor_cooling_active
 from .row_utils import OFFLINE_HA_STATES, parse_threeway_valve
@@ -32,9 +48,9 @@ DHW_SENSOR_FRESH_MAX_AGE_S: int = 600  # 10 min max age for DHW tank temp sensor
 class LiveTelemetryBundle:
     """Complete typed live Home Assistant snapshot collected in one pass."""
 
-    telemetry: l2.ExecutionTelemetry
-    live_zones: dict[l2.ZoneKey, l2.ZoneLiveState]
-    dhw_live: l2.DhwLiveState
+    telemetry: ExecutionTelemetry
+    live_zones: dict[ZoneKey, ZoneLiveState]
+    dhw_live: DhwLiveState
     t_out_live_c: float | None
     wp_ops_counter: int | None
     wp_power_raw_w: float | None
@@ -174,7 +190,7 @@ def is_sensor_fresh(
 
 def read_valve_states(
     hass: HomeAssistant, entities: HouseEntityConfig
-) -> dict[l2.ZoneKey, bool]:
+) -> dict[ZoneKey, bool]:
     """Read live physical valve open/closed states from `entities.zone_valves`."""
     zone_valves = entities.zone_valves
     return {
@@ -182,13 +198,13 @@ def read_valve_states(
             read_bool_state(hass, entity_id) is True
             for entity_id in zone_valves.get(zone_key, ())
         )
-        for zone_key in l2.CANONICAL_ZONE_KEYS
+        for zone_key in CANONICAL_ZONE_KEYS
     }
 
 
 def read_heated_zones(
     hass: HomeAssistant, entities: HouseEntityConfig
-) -> frozenset[l2.ZoneKey]:
+) -> frozenset[ZoneKey]:
     """Return zones currently actively heated (open valve or MHI AC in `heat`)."""
     heated = {
         zone_key
@@ -197,7 +213,7 @@ def read_heated_zones(
     }
     ac_mode = read_str_state(hass, entities.ac_kantoor_climate)
     if ac_mode is not None and ac_mode.lower() == "heat":
-        heated.add(l2.ZoneKey.KANTOOR)
+        heated.add(ZoneKey.KANTOOR)
     return frozenset(heated)
 
 
@@ -258,11 +274,11 @@ def _read_t_out_live_c(
 
 
 def _active_off_zones(
-    override_state: l2.OverrideState | None, now_utc: int
-) -> frozenset[l2.ZoneKey]:
+    override_state: OverrideState | None, now_utc: int
+) -> frozenset[ZoneKey]:
     if override_state is None:
         return frozenset()
-    latest_by_zone: dict[l2.ZoneKey, l2.ZoneOverride] = {}
+    latest_by_zone: dict[ZoneKey, ZoneOverride] = {}
     for override in override_state.zone_overrides:
         is_active = override.expires_at_utc is None or override.expires_at_utc > now_utc
         if not is_active:
@@ -276,7 +292,7 @@ def _active_off_zones(
     return frozenset(
         zone_key
         for zone_key, override in latest_by_zone.items()
-        if isinstance(override, l2.ManualOffOverride)
+        if isinstance(override, ManualOffOverride)
     )
 
 
@@ -288,7 +304,7 @@ def read_live_bundle(
     *,
     now_utc: int,
     watchdog_result: WatchdogCheckResult | None = None,
-    override_state: l2.OverrideState | None = None,
+    override_state: OverrideState | None = None,
     last_raw_row: Mapping[str, float | int] | None = None,
 ) -> LiveTelemetryBundle:
     """Collect all live HA states in one non-blocking event-loop pass."""
@@ -322,8 +338,8 @@ def read_live_bundle(
     ac_hvac_mode_raw = read_str_state(hass, entities.ac_kantoor_climate)
     ac_fan_mode_raw = read_attr_str(hass, entities.ac_kantoor_climate, "fan_mode")
 
-    t_air_by_zone: dict[l2.ZoneKey, float | None] = {}
-    for zone_key in l2.CANONICAL_ZONE_KEYS:
+    t_air_by_zone: dict[ZoneKey, float | None] = {}
+    for zone_key in CANONICAL_ZONE_KEYS:
         room_sensor_cfg = room_sensors.get(zone_key)
         if room_sensor_cfg is not None:
             t_air_by_zone[zone_key] = read_float_state(
@@ -345,7 +361,7 @@ def read_live_bundle(
 
     manual_off_zones = _active_off_zones(override_state, now_utc)
     live_zones = {
-        zone_key: l2.ZoneLiveState(
+        zone_key: ZoneLiveState(
             zone_key,
             t_air_by_zone[zone_key],
             zone_key in stale_zones,
@@ -354,7 +370,7 @@ def read_live_bundle(
             valves[zone_key],
             zone_key in manual_off_zones,
         )
-        for zone_key in l2.CANONICAL_ZONE_KEYS
+        for zone_key in CANONICAL_ZONE_KEYS
     }
 
     t_floor_wk_c: float | None = None
@@ -363,13 +379,13 @@ def read_live_bundle(
     t_floor_proxies_c: dict[str, float] = {}
     if twin_snapshot is not None:
         wk_snapshot = twin_snapshot.get_zone_snapshot("wk")
-        kt_snapshot = twin_snapshot.get_zone_snapshot("kt")
+        kt_snapshot = twin_snapshot.get_zone_snapshot("kantoor")
         t_floor_wk_c = primitives.parse_finite_float(wk_snapshot.state.t_floor_c)
         t_surface_wk_c = primitives.parse_finite_float(wk_snapshot.t_surface_est_c)
         t_floor_kt_c = primitives.parse_finite_float(kt_snapshot.state.t_floor_c)
         t_floor_proxies_c = dict(twin_snapshot.get_unmodeled_floor_proxies())
 
-    dhw_live = l2.DhwLiveState(
+    dhw_live = DhwLiveState(
         t_top_c=t_dhw_top_c,
         t_bot_c=t_dhw_bot_c,
         t_ntc_c=t_dhw_ntc_c,
@@ -390,7 +406,7 @@ def read_live_bundle(
     ac_hvac_mode = ac_hvac_mode_raw.lower() if ac_hvac_mode_raw is not None else None
     ac_fan_mode = ac_fan_mode_raw.lower() if ac_fan_mode_raw is not None else None
 
-    telemetry = l2.ExecutionTelemetry(
+    telemetry = ExecutionTelemetry(
         ts_utc=now_utc,
         heishamon_online=heishamon_online,
         wp_heating_mode=wp_heating_mode,

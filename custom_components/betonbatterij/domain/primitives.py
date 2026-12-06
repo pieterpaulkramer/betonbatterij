@@ -3,8 +3,8 @@
 Zero intra-domain imports and zero external dependencies (`"requirements": []`,
 zero `homeassistant.*`, `numpy`, or `scipy` imports). Single source of truth
 for strict finite-float parsing, JSON sanitization, shared safety/DHW/thermal
-constants, frost-guard hysteresis, DHW reference temperature selection, 6-step
-HeishaMon EMA filtering, and zone/group alias normalization.
+constants, frost-guard hysteresis, DHW reference temperature selection, and
+6-step HeishaMon EMA filtering.
 """
 
 from __future__ import annotations
@@ -31,9 +31,10 @@ AC_PREHEAT_POWER_W: float = 900.0
 PIGGYBACK_HYST_C: float = 0.15
 DHW_MIN_INTERVAL_S: int = 12 * 3600
 
-# Shared DHW hot-skip constants (breaks planner -> control dependency).
+# Shared DHW hot-skip & summer pump-exercise constants.
 DHW_HOT_SKIP_MARGIN_C: float = 1.0
 DHW_HOT_SKIP_HOLD_S: int = 300
+SUMMER_EXERCISE_INTERVAL_S: int = 604_800
 
 
 def is_finite_float(val: Any) -> TypeGuard[int | float]:
@@ -117,11 +118,6 @@ def is_frost_guard_active(t_air_c: float, *, was_active: bool) -> bool:
     )
 
 
-def zone_to_hydraulic_group(zone: str) -> str:
-    """Maps a zone or group identifier to its canonical hydraulic group key."""
-    return "kantoor" if zone == "kt" else zone
-
-
 def update_hm_ema(
     prev_ema_c: float | None,
     t_hm_c: float | None,
@@ -131,26 +127,3 @@ def update_hm_ema(
         return prev_ema_c
     t_val = float(t_hm_c)
     return t_val if prev_ema_c is None else (t_val / 6.0) + (5.0 / 6.0) * prev_ema_c
-
-
-__all__ = [
-    "AC_PREHEAT_POWER_W",
-    "BUFFER_HARVEST_MARGIN_C",
-    "C_BUF_WH_K",
-    "DHW_COP_REF",
-    "DHW_HOT_SKIP_HOLD_S",
-    "DHW_HOT_SKIP_MARGIN_C",
-    "DHW_MIN_INTERVAL_S",
-    "EMERGENCY_MIN_AIR_C",
-    "FLAT_REF_PRICE_EUR_KWH",
-    "FROST_EXIT_MARGIN_C",
-    "PIGGYBACK_HYST_C",
-    "is_finite_float",
-    "is_frost_guard_active",
-    "opt_float",
-    "parse_finite_float",
-    "resolve_dhw_ref_temp_c",
-    "to_jsonable",
-    "update_hm_ema",
-    "zone_to_hydraulic_group",
-]

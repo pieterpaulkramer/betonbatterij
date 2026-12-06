@@ -29,17 +29,19 @@ from typing import Any
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import (
     contracts,
+    time_utils,
+)
+from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
     evaluation,
     hydraulics,
     preprocessing,
     priors,
-    reporting,
     solar_weather,
-    time_utils,
     zoh_kalman,
 )
+from custom_components.betonbatterij.ha_bridge import telemetry_export
 
 
 def _generate_synthetic_columns(
@@ -566,9 +568,9 @@ def test_airco_heating_1h_hindcast_sensitivity_and_flank_trigger() -> None:
         params_kt=true_kt,
     )
 
-    rep_true = evaluation.evaluate_14d_hindcast(cols, "kt", true_kt, wrong_kt)
+    rep_true = evaluation.evaluate_14d_hindcast(cols, "kantoor", true_kt, wrong_kt)
     rep_wrong = evaluation.evaluate_14d_hindcast(
-        cols, "kt", wrong_kt, priors.DAY1_PRIORS_KT
+        cols, "kantoor", wrong_kt, priors.DAY1_PRIORS_KT
     )
 
     ac_true = rep_true.by_regime["airco_heating_1h"]
@@ -596,7 +598,9 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
     eng = engine.DigitalTwinEngine()
     eng.replay_48h_from_columns(cols)
 
-    csv_path, json_path = eng.export_diagnostics(tmp_path, cols)
+    csv_path, json_path = telemetry_export.export_engine_diagnostics(
+        eng, tmp_path, cols
+    )
     assert pathlib.Path(csv_path).is_file()
     assert pathlib.Path(json_path).is_file()
     assert not (tmp_path / "telemetry_5m.csv.tmp").exists()
@@ -606,7 +610,7 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
         rows = list(csv.reader(f_csv))
 
     assert len(rows[0]) == 31
-    assert tuple(rows[0]) == reporting.CSV_EXPORT_COLUMNS
+    assert tuple(rows[0]) == telemetry_export.CSV_EXPORT_COLUMNS
     assert "t_surf_wk_c" in rows[0]
     assert "t_surf_kt_c" in rows[0]
     assert "p_wp_raw_el_w" in rows[0]
@@ -618,10 +622,10 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
 
     assert report["ringbuffer"]["n_rows"] == len(cols["ts_utc"])
     assert "wk" in report["zones"]
-    assert "kt" in report["zones"]
+    assert "kantoor" in report["zones"]
     assert report["zones"]["wk"]["evaluation_14d"] is not None
 
-    csv2, json2 = reporting.export_csv_and_report(
+    csv2, json2 = telemetry_export.export_csv_and_report(
         tmp_path / "sub", {k: v[:20] for k, v in cols.items()}, report
     )
     assert pathlib.Path(csv2).is_file()
@@ -634,7 +638,7 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
         **report["k_hx_by_group_w_k"],
         "gang": 220.0,
     }
-    csv3, _ = reporting.export_csv_and_report(
+    csv3, _ = telemetry_export.export_csv_and_report(
         tmp_path / "sub_gang", cols, report_high_gang
     )
     with (
@@ -739,7 +743,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     ]
     st_cold_kt = contracts.ThermalState(t_air_c=17.5, t_floor_c=18.0, d_est_w=0.0)
     pre_floor = eng.estimate_preheat_lead_time(
-        "kt",
+        "kantoor",
         target_temp_c=19.5,
         exog_forecast=fc_kt,
         t_supply_sec_c=35.0,
@@ -747,7 +751,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
         initial_state=st_cold_kt,
     )
     pre_hybrid = eng.estimate_preheat_lead_time(
-        "kt",
+        "kantoor",
         target_temp_c=19.5,
         exog_forecast=fc_kt,
         t_supply_sec_c=35.0,
@@ -780,11 +784,11 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
     # Hardening: `None` values from JSON NaN sanitization never raise TypeError.
     sanitized_none = dict(saved)
     sanitized_none["last_q_fh_wk_w"] = None
-    sanitized_none["last_q_fh_kt_w"] = None
+    sanitized_none["last_q_fh_kantoor_w"] = None
     sanitized_none["posterior_std_wk"] = {"h_loss_w_k": None, "r_fh_k_kw": 0.1}
-    sanitized_none["posterior_std_kt"] = {"h_loss_w_k": None}
+    sanitized_none["posterior_std_kantoor"] = {"h_loss_w_k": None}
     sanitized_none["corr_wk"] = {"h_loss_w_k": {"h_loss_w_k": 1.0, "a": None}}
-    sanitized_none["corr_kt"] = {"h_loss_w_k": {"h_loss_w_k": None}}
+    sanitized_none["corr_kantoor"] = {"h_loss_w_k": {"h_loss_w_k": None}}
     eng3 = engine.DigitalTwinEngine()
     eng3.load_state_dict(sanitized_none)
     assert eng3.get_zone_snapshot("wk").q_fh_now_w == 0.0
@@ -892,7 +896,7 @@ def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
     ctx = eng.capture_calibration_context()
     rep_wk, rep_kt = eng.compute_14d_evaluation_reports(cols, ctx)
     assert rep_wk.zone == "wk"
-    assert rep_kt.zone == "kt"
+    assert rep_kt.zone == "kantoor"
     assert rep_wk.overall_6h.n_windows > 0
     assert eng.eval_report_wk is None  # Pure: does not mutate engine state
 
@@ -903,7 +907,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     #    non-fitted constants while preserving learned 2R2C parameters.
     eng = engine.DigitalTwinEngine()
     v010_state = eng.to_state_dict()
-    v010_state["params_kt"] = {
+    v010_state["params_kantoor"] = {
         **priors.DAY1_PRIORS_KT.to_dict(),
         "h_down_w_k": 75.0,
         "c_air_wh_k": 260.0,
@@ -919,7 +923,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     }
     eng_migrated = engine.DigitalTwinEngine()
     eng_migrated.load_state_dict(v010_state)
-    kt_p = eng_migrated.get_zone_snapshot("kt").params
+    kt_p = eng_migrated.get_zone_snapshot("kantoor").params
     wk_p = eng_migrated.get_zone_snapshot("wk").params
     assert kt_p.h_down_w_k == priors.DAY1_PRIORS_KT.h_down_w_k == 40.0
     assert kt_p.c_air_wh_k == priors.DAY1_PRIORS_KT.c_air_wh_k
@@ -1086,14 +1090,16 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
         abs_tol=1e-9,
     )
 
-    # 2. `export_diagnostics` applies calibrated `buffer_offsets` to CSV columns
+    # 2. `export_engine_diagnostics` applies calibrated `buffer_offsets` to CSV columns
     eng_exp = engine.DigitalTwinEngine(params_wk=true_wk, buffer_offsets=cal_offsets)
     short_ref = {k: v[:48] for k, v in cols.items() if k != "q_fh_wk_w"}
     short_shf = {k: v[:48] for k, v in cols_shifted.items()}
-    csv_ref, _ = engine.DigitalTwinEngine(params_wk=true_wk).export_diagnostics(
-        tmp_path / "ref", short_ref
+    csv_ref, _ = telemetry_export.export_engine_diagnostics(
+        engine.DigitalTwinEngine(params_wk=true_wk), tmp_path / "ref", short_ref
     )
-    csv_cal, _ = eng_exp.export_diagnostics(tmp_path / "cal", short_shf)
+    csv_cal, _ = telemetry_export.export_engine_diagnostics(
+        eng_exp, tmp_path / "cal", short_shf
+    )
     with (
         open(csv_ref, encoding="utf-8", newline="") as f_r,
         open(csv_cal, encoding="utf-8", newline="") as f_c,
@@ -1127,17 +1133,17 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     # Push a legacy v0.1.0 snapshot with `kt.h_down_w_k = 75.0` and custom K_hx
     legacy_snap = eng_10._capture_snapshot(reason="legacy_v010")
     legacy_snap["params_wk"]["k_hx_w_k"] = 195.0
-    legacy_snap["params_kt"]["h_down_w_k"] = 75.0
-    legacy_snap["params_kt"]["h_loss_w_k"] = 21.0
+    legacy_snap["params_kantoor"]["h_down_w_k"] = 75.0
+    legacy_snap["params_kantoor"]["h_loss_w_k"] = 21.0
     eng_10.snapshot_stack.append(legacy_snap)
     assert eng_10.rollback_parameters() is True
     assert eng_10.get_zone_snapshot("wk").params.k_hx_w_k == 195.0
     assert (
-        eng_10.get_zone_snapshot("kt").params.h_down_w_k
+        eng_10.get_zone_snapshot("kantoor").params.h_down_w_k
         == priors.DAY1_PRIORS_KT.h_down_w_k
         == 40.0
     )
-    assert eng_10.get_zone_snapshot("kt").params.h_loss_w_k == 21.0
+    assert eng_10.get_zone_snapshot("kantoor").params.h_loss_w_k == 21.0
 
     # `reset_parameters()` restores eps-NTU flow-scaled Day-1 `K_hx`
     eng_10.reset_parameters()
