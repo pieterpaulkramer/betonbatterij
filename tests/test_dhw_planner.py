@@ -10,24 +10,20 @@ offline in pure Python (`"requirements": []`).
 
 from __future__ import annotations
 
-import ast
 import inspect
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 
-from custom_components.betonbatterij.domain import (
-    contracts,
-    cop_model,
-    planner_objective,
-    priors,
-)
 from custom_components.betonbatterij.domain import dhw_planner as dp
 from custom_components.betonbatterij.domain import layer2_contracts as l2
+from custom_components.betonbatterij.domain import (
+    planner_objective,
+)
 from custom_components.betonbatterij.domain import sonoff_guard as sg
+from tests.conftest import StubTwin as _StubTwin
 
 _CET = timezone(timedelta(hours=1))
 _RC = l2.ReasonCode
@@ -55,133 +51,6 @@ def _mode_snap(
         manual_summer_lock=(mode is _MODE.ZOMER),
         reason=_RC.SUMMER if mode is _MODE.ZOMER else _RC.EPEX_CHARGING,
     )
-
-
-class _StubTwin:
-    """Minimal pure-Python `ThermalTwinProtocol` stub backed by `cop_model`."""
-
-    def __init__(
-        self,
-        cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS,
-        *,
-        fixed_cop_dhw: float | None = None,
-    ) -> None:
-        self._cop_params = cop_params
-        self._fixed_cop_dhw = fixed_cop_dhw
-
-    @property
-    def cop_params(self) -> contracts.CopParameters:
-        return self._cop_params
-
-    @property
-    def buffer_offsets(self) -> contracts.BufferSensorOffsets:
-        return priors.DAY1_BUFFER_OFFSETS
-
-    @property
-    def param_epoch(self) -> int:
-        return 1
-
-    @property
-    def latitude_deg(self) -> float:
-        return priors.LATITUDE_DEG
-
-    @property
-    def longitude_deg(self) -> float:
-        return priors.LONGITUDE_DEG
-
-    @property
-    def pv_peak_kwp(self) -> float:
-        return priors.PV_PEAK_KWP
-
-    @property
-    def pv_tilt_deg(self) -> float:
-        return priors.PV_TILT_DEG
-
-    @property
-    def pv_azimuth_deg(self) -> float:
-        return priors.PV_AZIMUTH_DEG
-
-    def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
-        return {}
-
-    def predict_cop_dhw(
-        self,
-        t_out_c: float,
-        t_dhw_start_c: float,
-        t_dhw_target_c: float,
-        rh_out_pct: float = 80.0,
-    ) -> float:
-        if self._fixed_cop_dhw is not None:
-            return self._fixed_cop_dhw
-        return cop_model.predict_cop_dhw(
-            self._cop_params,
-            t_out_c=t_out_c,
-            t_dhw_start_c=t_dhw_start_c,
-            t_dhw_target_c=t_dhw_target_c,
-            rh_out_pct=rh_out_pct,
-        )
-
-    def predict_cop_cv(
-        self, t_out_c: float, t_sup_c: float, rh_out_pct: float = 80.0
-    ) -> float:
-        return cop_model.predict_cop_cv(self._cop_params, t_out_c, t_sup_c, rh_out_pct)
-
-    def predict_cop_cv_grid(
-        self,
-        t_out_c: float,
-        rh_out_pct: float,
-        t_sup_values: Sequence[float],
-    ) -> tuple[float, ...]:
-        return cop_model.predict_cop_cv_grid(
-            t_out_c, rh_out_pct, t_sup_values, self._cop_params
-        )
-
-    def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
-        raise NotImplementedError
-
-    def simulate_step(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    def simulate_horizon(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    def compile_horizon_stepper(
-        self,
-        zone: contracts.ZoneId,
-        exog_forecast: Sequence[contracts.ExogenousStepInput],
-        dt_s: float = 900.0,
-    ) -> contracts.CompiledHorizonStepper:
-        raise NotImplementedError
-
-    def estimate_coast_duration(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    def estimate_preheat_lead_time(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    def tcap_min_thermal_power_w(self, t_out_c: float, t_sup_c: float) -> float:
-        return 3000.0
-
-    def estimate_total_sink_capacity_w(self, *args: Any, **kwargs: Any) -> float:
-        return 3500.0
-
-    def get_unmodeled_floor_proxies(self) -> dict[str, float]:
-        return {}
-
-    def get_flow_rates_l_min(self) -> dict[str, float]:
-        return {}
-
-    def effective_k_hx_by_group_w_k(self) -> Mapping[str, float]:
-        return {}
-
-    def zone_flow_l_min(self, zone_key: str) -> float:
-        return 0.0
-
-    def capture_planning_snapshot(self) -> Any:
-        return self
-
-    def export_solver_model(self, zone: contracts.ZoneId, dt_s: float = 1800.0) -> Any:
-        raise NotImplementedError
 
 
 def _make_horizon(
@@ -788,8 +657,6 @@ def test_dhw_decision_1_strategy_a_only_and_tank_physics() -> None:
         "heat_dhw",
         "dhw_only",
     }
-    assert not hasattr(l2.UserPlannerOptions(), "dhw_control_strategy")
-    assert not hasattr(l2.UserPlannerOptions(), "fixed_supply_temp_c")
 
     assert dp.estimate_effective_tank_temp_c(
         _dhw_live(t_top=50.0, t_bot=40.0)
@@ -1578,23 +1445,3 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
     assert r_cut.sonoff_cmd is False
     assert r_cut.reason is _RC.ON_TARGET
     assert r_cut.dhw_runtime.legionella_session_latched is True
-
-
-def test_dhw_and_sonoff_ast_pure_python_boundaries() -> None:
-    """Verifies zero HA/NumPy/SciPy/`engine` imports in sonoff_guard & dhw_planner."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    forbidden = {"homeassistant", "numpy", "scipy", "engine"}
-    for fname in ("sonoff_guard.py", "dhw_planner.py"):
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert set(node.module.split(".")).isdisjoint(forbidden)
-                assert "engine" not in {a.name for a in node.names}

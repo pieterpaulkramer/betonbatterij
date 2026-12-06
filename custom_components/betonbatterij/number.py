@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import BetonBatterijConfigEntry
 from .const import (
     COMFORT_PRESETS_CT_H,
@@ -20,7 +27,6 @@ from .const import (
 )
 from .device_info import build_hub_device_info
 from .domain import time_utils
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -35,7 +41,7 @@ _PRESETS_INT: dict[str, int] = {
 
 
 class BetonBatterijComfortWaardeNumber(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.NumberEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], NumberEntity
 ):
     """Comfort-vs-EPEX weighting slider (`5..100 ct/u`, default `25`)."""
 
@@ -46,8 +52,8 @@ class BetonBatterijComfortWaardeNumber(
     _attr_native_max_value = COMFORT_VALUE_MAX_CT_H
     _attr_native_step = COMFORT_VALUE_STEP_CT_H
     _attr_native_unit_of_measurement = "ct/u"
-    _attr_mode = ha.NumberMode.SLIDER
-    _attr_entity_category = ha.EntityCategory.CONFIG
+    _attr_mode = NumberMode.SLIDER
+    _attr_entity_category = EntityCategory.CONFIG
     _unrecorded_attributes = frozenset({"presets", "active_preset"})
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -81,14 +87,14 @@ class BetonBatterijComfortWaardeNumber(
     async def async_set_native_value(self, value: float) -> None:
         """Persist a new comfort weighting and trigger immediate replanning."""
         if not time_utils.is_finite_float(value):
-            raise ha.ServiceValidationError(f"Invalid comfort value: {value!r}")
+            raise ServiceValidationError(f"Invalid comfort value: {value!r}")
         await self.coordinator.async_set_comfort_value(float(value))
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register the BetonBatterij comfort-value number entity."""
     del hass

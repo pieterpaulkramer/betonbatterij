@@ -5,7 +5,7 @@ devices (1 Hub + 1 Domestic Hot Water sub-device + 9 per-room Zone sub-devices
 linked via `via_device_id`) while preserving 100% of existing Layer 1
 `unique_id`s and Long-Term Statistics.
 
-100% HACS-neutral and offline-testable via `ha_bridge._ha_compat`.
+100% HACS-neutral and offline-testable via `tests/conftest.py`.
 """
 
 from __future__ import annotations
@@ -14,8 +14,10 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from homeassistant.helpers import device_registry
+from homeassistant.helpers.device_registry import DeviceInfo
+
 from .const import DOMAIN, VERSION, ZONE_DISPLAY_NAMES_NL
-from .ha_bridge._ha_compat import DeviceInfo, device_registry
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -13,9 +13,10 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from homeassistant.core import HomeAssistant
+
 from ..domain import layer2_contracts as l2
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from ._ha_compat import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0

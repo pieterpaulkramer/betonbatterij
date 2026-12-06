@@ -22,10 +22,12 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any
 
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+
 from ..domain import forecast_bridge, priors, time_utils
 from ..domain import layer2_contracts as l2
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from ._ha_compat import HomeAssistant, ServiceValidationError
 
 _LOGGER = logging.getLogger(__name__)
 

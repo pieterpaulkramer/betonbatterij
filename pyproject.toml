@@ -4,6 +4,17 @@ version = "0.3.0"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "anyio==4.16.0",
+    "voluptuous==0.15.2",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "mdformat==1.0.0",
+    "mdformat-gfm==1.0.0",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
@@ -38,6 +49,10 @@ select = [
     "SIM",
     "PIE",
     "PT",
+    "ERA",
+    "T20",
+    "DTZ",
+    "TRY201",
 ]
 
 [tool.ruff.lint.mccabe]

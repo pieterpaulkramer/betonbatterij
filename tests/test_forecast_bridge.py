@@ -39,13 +39,11 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import datetime
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -61,26 +59,12 @@ from custom_components.betonbatterij.domain import (
     zones,
 )
 from custom_components.betonbatterij.domain import layer2_contracts as l2
+from tests.conftest import StubTwin
+from tests.conftest import utc_ts as _utc_epoch
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _utc_epoch(
-    year: int,
-    month: int,
-    day: int,
-    hour: int = 0,
-    minute: int = 0,
-    second: int = 0,
-) -> int:
-    """Returns integer UTC Unix epoch seconds."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, second, tzinfo=datetime.UTC
-        ).timestamp()
-    )
 
 
 def _local_utc(day: datetime.date, hour: int, minute: int = 0) -> int:
@@ -929,40 +913,6 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
         0.0
     )
 
-    class _StubTwin:
-        def __init__(self, pv_kwp: float = priors.PV_PEAK_KWP) -> None:
-            self._lat = priors.LATITUDE_DEG
-            self._lon = priors.LONGITUDE_DEG
-            self._pv_kwp = pv_kwp
-            self._pv_tilt = priors.PV_TILT_DEG
-            self._pv_az = priors.PV_AZIMUTH_DEG
-            self._interfloor_cache: dict[str, tuple[float, int]] = {
-                "slaapkamer": (17.2, _utc_epoch(2026, 3, 20, 8, 0)),
-            }
-
-        @property
-        def latitude_deg(self) -> float:
-            return self._lat
-
-        @property
-        def longitude_deg(self) -> float:
-            return self._lon
-
-        @property
-        def pv_peak_kwp(self) -> float:
-            return self._pv_kwp
-
-        @property
-        def pv_tilt_deg(self) -> float:
-            return self._pv_tilt
-
-        @property
-        def pv_azimuth_deg(self) -> float:
-            return self._pv_az
-
-        def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
-            return dict(self._interfloor_cache)
-
     t0 = _utc_epoch(2026, 3, 20, 9, 0)
     slots_cool = tuple(
         l2.ForecastSlot(
@@ -989,7 +939,9 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     )
     hf_warm = replace(hf_cool, slots=slots_warm)
 
-    twin = _StubTwin()
+    twin = StubTwin(
+        interfloor_cache={"slaapkamer": (17.2, _utc_epoch(2026, 3, 20, 8, 0))}
+    )
     cache_before = dict(twin.get_interfloor_cache())
     ex_wk_closed, ex_kt = forecast_bridge.project_horizon_exogenous(
         hf_cool,
@@ -1034,13 +986,10 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     # Custom twin PV geometry halves kWp -> higher inferred irradiance.
     ex_wk_half, _ = forecast_bridge.project_horizon_exogenous(
         hf_cool,
-        _StubTwin(pv_kwp=priors.PV_PEAK_KWP * 0.5),  # type: ignore[arg-type]
+        StubTwin(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5),  # type: ignore[arg-type]
     )
     assert ex_wk_half[0].i_sol_wm2 > 1.5 * ex_wk_open[0].i_sol_wm2
 
-    # Deleted duplicate helpers removed; single owner is planner_objective.
-    assert not hasattr(forecast_bridge, "clip_d_init_w")
-    assert not hasattr(forecast_bridge, "planner_initial_state")
     for raw_d, open_win, exp_d in (
         (-900.0, False, -250.0),
         (1000.0, False, 350.0),
@@ -1483,48 +1432,3 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     # at/above upper hysteresis bound (19.15 °C) -> NOT urgent.
     assert _demand_wk1(8, 30, 18.9).preheat_urgent is True
     assert _demand_wk1(8, 30, 19.2).preheat_urgent is False
-
-
-# ---------------------------------------------------------------------------
-# 4. Pure-Python AST Purity & Acyclic DAG Guard
-# ---------------------------------------------------------------------------
-
-
-def test_mode_forecast_schedule_ast_purity_and_dag() -> None:
-    """Ensures zero HA/numpy/scipy/engine/I/O imports and strict acyclic DAG."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    forbidden = {
-        "homeassistant",
-        "numpy",
-        "scipy",
-        "house_config",
-        "engine",
-        "aiohttp",
-        "requests",
-        "urllib",
-        "socket",
-        "subprocess",
-    }
-    for fname in ("mode_controller.py", "forecast_bridge.py", "schedule_projection.py"):
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not (set(alias.name.split(".")) & forbidden)
-            elif isinstance(node, ast.ImportFrom):
-                mod_parts = set(node.module.split(".")) if node.module else set()
-                assert not (mod_parts & forbidden)
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden
-                    if fname == "mode_controller.py":
-                        assert alias.name not in (
-                            "forecast_bridge",
-                            "schedule_projection",
-                        )
-                    elif fname == "forecast_bridge.py":
-                        assert alias.name != "schedule_projection"

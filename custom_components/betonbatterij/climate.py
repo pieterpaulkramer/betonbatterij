@@ -12,11 +12,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
+from homeassistant.components.climate import (
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import build_zone_device_info, resolve_coordinator_hub_device_id
 from .domain import layer2_contracts, time_utils
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge import status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -50,7 +61,7 @@ class _ZoneReasonDisplay:
 
 
 class BetonBatterijClimateEntity(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.ClimateEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], ClimateEntity
 ):
     """Per-room BetonBatterij thermostat linked to a zone sub-device."""
 
@@ -59,14 +70,14 @@ class BetonBatterijClimateEntity(
     _attr_min_temp = 15.0
     _attr_max_temp = 24.0
     _attr_target_temperature_step = 0.5
-    _attr_native_temperature_unit = ha.UnitOfTemperature.CELSIUS
-    _attr_hvac_modes: ClassVar[list[ha.HVACMode]] = [ha.HVACMode.HEAT, ha.HVACMode.OFF]
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.HEAT, HVACMode.OFF]
     _attr_preset_modes: ClassVar[list[str]] = ["none", "boost"]
     _attr_supported_features = (
-        ha.ClimateEntityFeature.TARGET_TEMPERATURE
-        | ha.ClimateEntityFeature.PRESET_MODE
-        | ha.ClimateEntityFeature.TURN_ON
-        | ha.ClimateEntityFeature.TURN_OFF
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.PRESET_MODE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
     )
     _unrecorded_attributes = frozenset(
         {
@@ -150,7 +161,7 @@ class BetonBatterijClimateEntity(
             stop_mode = "cooling"
         else:
             stop_mode = str(snapshot.mode.effective_mode)
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             f"Heating disabled for '{self._zone_key.value}' during {stop_mode} mode"
         )
 
@@ -165,19 +176,19 @@ class BetonBatterijClimateEntity(
         return round(float(zone_live_state.t_air_c), 1)
 
     @property
-    def hvac_mode(self) -> ha.HVACMode:
+    def hvac_mode(self) -> HVACMode:
         """Return `OFF` during Summer/Cooling or manual OFF, else `HEAT`."""
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
-            return ha.HVACMode.OFF
+            return HVACMode.OFF
         active_override = self._active_override(snapshot)
         if isinstance(active_override, layer2_contracts.ManualOffOverride):
-            return ha.HVACMode.OFF
+            return HVACMode.OFF
         if isinstance(
             active_override,
             (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
         ):
-            return ha.HVACMode.HEAT
+            return HVACMode.HEAT
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         manual_off_active = (
@@ -187,8 +198,8 @@ class BetonBatterijClimateEntity(
             and zone_intent.reason == layer2_contracts.ReasonCode.MANUAL_OFF
         )
         if manual_off_active:
-            return ha.HVACMode.OFF
-        return ha.HVACMode.HEAT
+            return HVACMode.OFF
+        return HVACMode.HEAT
 
     @property
     def preset_mode(self) -> str:
@@ -231,28 +242,28 @@ class BetonBatterijClimateEntity(
         return None
 
     @property
-    def hvac_action(self) -> ha.HVACAction:
+    def hvac_action(self) -> HVACAction:
         """Return thermal action (`preheating`/`heating`/`idle`/`off`)."""
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
-            return ha.HVACAction.OFF
+            return HVACAction.OFF
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         office_ac_intent = self._get_office_ac_intent(snapshot)
         if zone_intent is not None:
-            action = ha.HVACAction(zone_intent.hvac_action)
+            action = HVACAction(zone_intent.hvac_action)
             if (
-                action == ha.HVACAction.IDLE
+                action == HVACAction.IDLE
                 and office_ac_intent is not None
                 and office_ac_intent.hvac_mode == "heat"
             ):
                 if office_ac_intent.mode == layer2_contracts.OfficeMode.AC_PREHEAT:
-                    return ha.HVACAction.PREHEATING
-                return ha.HVACAction.HEATING
+                    return HVACAction.PREHEATING
+                return HVACAction.HEATING
             return action
         if zone_live_state is not None and zone_live_state.hvac_off:
-            return ha.HVACAction.OFF
-        return ha.HVACAction.IDLE
+            return HVACAction.OFF
+        return HVACAction.IDLE
 
     def _resolve_reason_display(
         self,
@@ -400,14 +411,14 @@ class BetonBatterijClimateEntity(
         if raw_hvac_mode is not None:
             mode_str = str(raw_hvac_mode)
             try:
-                parsed_mode = ha.HVACMode(mode_str)
+                parsed_mode = HVACMode(mode_str)
             except ValueError as err:
-                raise ha.ServiceValidationError(
+                raise ServiceValidationError(
                     f"Unsupported HVAC mode '{mode_str}' for zone "
                     f"'{self._zone_key.value}'"
                 ) from err
             await self.async_set_hvac_mode(parsed_mode)
-            if parsed_mode == ha.HVACMode.OFF:
+            if parsed_mode == HVACMode.OFF:
                 return
 
         raw_temperature = kwargs.get("temperature")
@@ -416,7 +427,7 @@ class BetonBatterijClimateEntity(
         self._ensure_heating_allowed()
         target_temp_c = time_utils.parse_finite_float(raw_temperature)
         if target_temp_c is None:
-            raise ha.ServiceValidationError(
+            raise ServiceValidationError(
                 f"Invalid temperature for zone '{self._zone_key.value}': "
                 f"{raw_temperature!r}"
             )
@@ -425,7 +436,7 @@ class BetonBatterijClimateEntity(
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Toggle `"boost"` (*Nu warm*, until 23:00) or `"none"`."""
         if preset_mode not in ("none", "boost"):
-            raise ha.ServiceValidationError(
+            raise ServiceValidationError(
                 f"Unsupported preset mode '{preset_mode}' for zone "
                 f"'{self._zone_key.value}'"
             )
@@ -437,14 +448,14 @@ class BetonBatterijClimateEntity(
             self._zone_key, cast(Literal["none", "boost"], preset_mode)
         )
 
-    async def async_set_hvac_mode(self, hvac_mode: ha.HVACMode) -> None:
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Switch this zone between `"heat"` and `"off"` (until local 23:00)."""
         mode_str = str(hvac_mode)
-        if mode_str not in (ha.HVACMode.HEAT, ha.HVACMode.OFF):
-            raise ha.ServiceValidationError(
+        if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
+            raise ServiceValidationError(
                 f"Unsupported HVAC mode '{hvac_mode}' for zone '{self._zone_key.value}'"
             )
-        if mode_str == ha.HVACMode.HEAT:
+        if mode_str == HVACMode.HEAT:
             self._ensure_heating_allowed()
         elif self._is_global_stop(self._snapshot()):
             return
@@ -454,17 +465,17 @@ class BetonBatterijClimateEntity(
 
     async def async_turn_on(self) -> None:
         """Turn heating on for this zone (clears manual OFF override)."""
-        await self.async_set_hvac_mode(ha.HVACMode.HEAT)
+        await self.async_set_hvac_mode(HVACMode.HEAT)
 
     async def async_turn_off(self) -> None:
         """Turn heating off for this zone until local 23:00 ("Uit is uit")."""
-        await self.async_set_hvac_mode(ha.HVACMode.OFF)
+        await self.async_set_hvac_mode(HVACMode.OFF)
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 9 BetonBatterij zone climate entities."""
     del hass

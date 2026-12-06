@@ -10,11 +10,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from homeassistant.components.datetime import DateTimeEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import build_hub_device_info
 from .domain import time_utils
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -36,7 +42,7 @@ def _datetime_to_utc_epoch(
 ) -> int:
     """Convert a `datetime` (naive localized to `tz_name`) to UTC epoch seconds."""
     if not isinstance(value, datetime):
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             f"Expected datetime value, got {type(value).__name__}"
         )
     if value.tzinfo is None:
@@ -62,7 +68,7 @@ def _datetime_to_utc_epoch(
 
 
 class BetonBatterijLogeesTotDateTime(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.DateTimeEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], DateTimeEntity
 ):
     """Timestamp control for automatic Guest mode (*Logees*) expiration."""
 
@@ -88,7 +94,7 @@ class BetonBatterijLogeesTotDateTime(
     async def async_set_value(self, value: datetime) -> None:
         """Enable Guest mode until a future timestamp, or clear it if in the past."""
         until_utc = _datetime_to_utc_epoch(value, self.coordinator.tz_name)
-        now_utc = int(ha.dt_util.utcnow().timestamp())
+        now_utc = int(dt_util.utcnow().timestamp())
         if until_utc <= now_utc:
             await self.coordinator.async_set_guests(enabled=False, until_utc=None)
         else:
@@ -96,7 +102,7 @@ class BetonBatterijLogeesTotDateTime(
 
 
 class BetonBatterijVakantieTerugkeerDateTime(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.DateTimeEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], DateTimeEntity
 ):
     """Timestamp control for planned vacation-return preheating."""
 
@@ -127,9 +133,9 @@ class BetonBatterijVakantieTerugkeerDateTime(
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register both BetonBatterij Hub datetime entities."""
     del hass

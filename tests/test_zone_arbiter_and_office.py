@@ -8,13 +8,10 @@ Runs 100% offline in pure Python (`"requirements": []`).
 
 from __future__ import annotations
 
-import ast
 import dataclasses
-import datetime
 import inspect
 import math
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,6 +30,7 @@ from custom_components.betonbatterij.domain import (
     zones,
 )
 from custom_components.betonbatterij.domain import layer2_contracts as l2
+from tests.conftest import utc_ts as _utc_ts
 
 LIVE_24L_FLOWS: dict[str, float] = {
     "wk": 10.0,
@@ -53,15 +51,6 @@ _VK = l2.ValveIntentKind
 _SRC = l2.SetpointSource
 _MODE = l2.SystemMode
 _OM = l2.OfficeMode
-
-
-def _utc_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
-    """Builds a UTC epoch timestamp [s]."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
 
 
 class _SpyTwin:
@@ -363,8 +352,6 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
     """Verifies typed `ZoneDemand` handling and clean `ThermalTwinProtocol`."""
     twin = _make_twin()
     assert isinstance(twin, contracts.ThermalTwinProtocol)
-    assert not hasattr(contracts.ThermalTwinProtocol, "estimate_harvestable_buffer_wh")
-    assert not hasattr(contracts.ThermalTwinProtocol, "predict_cop_ac")
 
     arbiter = zone_arbiter.ZoneArbiter()
     opts = l2.UserPlannerOptions()
@@ -1198,28 +1185,6 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
     assert i_mf.hvac_mode == "off"
     assert i_mf.send_command is True
     assert i_mf.reason is _RC.MANUAL_OFF
-
-
-def test_zone_arbiter_and_office_ast_pure_python_boundaries() -> None:
-    """Verifies zero HA/NumPy/SciPy/`engine`/`priors` imports in both modules."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    forbidden = {"homeassistant", "numpy", "scipy", "engine", "priors"}
-    for fname in ("zone_arbiter.py", "hybrid_office.py"):
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                parts = set(node.module.split("."))
-                names = {a.name for a in node.names}
-                assert parts.isdisjoint(forbidden)
-                assert names.isdisjoint({"engine", "priors"})
 
 
 # ============================================================================

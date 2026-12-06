@@ -9,11 +9,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.select import SelectEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import build_hub_device_info
 from .domain.layer2_contracts import SystemMode
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -29,7 +34,7 @@ _SYSTEM_MODE_OPTIONS: tuple[str, ...] = (
 
 
 class BetonBatterijSysteemModusSelect(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SelectEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SelectEntity
 ):
     """Top-level BetonBatterij operating-mode selector on the Hub device."""
 
@@ -78,16 +83,16 @@ class BetonBatterijSysteemModusSelect(
         try:
             system_mode = SystemMode(option)
         except ValueError as err:
-            raise ha.ServiceValidationError(
+            raise ServiceValidationError(
                 f"Unsupported BetonBatterij system mode: {option!r}"
             ) from err
         await self.coordinator.async_set_system_mode(system_mode)
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register the BetonBatterij system-mode select entity."""
     del hass

@@ -11,13 +11,13 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.util import dt as dt_util
 
 from custom_components.betonbatterij import house_config
 from custom_components.betonbatterij.domain import (
@@ -27,70 +27,14 @@ from custom_components.betonbatterij.domain import (
     planning_pipeline,
 )
 from custom_components.betonbatterij.ha_bridge import (
-    _ha_compat as ha,
-)
-from custom_components.betonbatterij.ha_bridge import (
     coordinator as coord_mod,
 )
+from tests.conftest import FakeHass, cancel_debounce
 
 pytestmark = pytest.mark.concurrency
 
 
-class _MiniStates:
-    """Minimal in-memory HA state store for concurrency tests."""
-
-    def __init__(self) -> None:
-        self._states: dict[str, ha.State] = {}
-
-    def set(
-        self,
-        entity_id: str,
-        state: str,
-        attributes: Mapping[str, Any] | None = None,
-        *,
-        last_reported: datetime | None = None,
-    ) -> None:
-        self._states[entity_id] = ha.State(
-            entity_id=entity_id,
-            state=str(state),
-            attributes=dict(attributes or {}),
-            last_reported=last_reported,
-        )
-
-    def get(self, entity_id: str) -> ha.State | None:
-        return self._states.get(entity_id)
-
-
-class _MiniHass:
-    """Minimal offline Home Assistant double with optional thread executor."""
-
-    def __init__(self, *, use_thread_executor: bool = False) -> None:
-        self.states = _MiniStates()
-        self.services = SimpleNamespace(
-            async_call=self._noop_service,
-            has_service=lambda _d, _s: False,
-        )
-        self.bus = SimpleNamespace(async_listen_once=lambda _ev, _cb: lambda: None)
-        self.config = SimpleNamespace(
-            latitude=51.4,
-            longitude=5.5,
-            time_zone="Europe/Amsterdam",
-            components=set(),
-        )
-        self._use_thread_executor = use_thread_executor
-
-    @staticmethod
-    async def _noop_service(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
-        if self._use_thread_executor:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, func, *args)
-        return func(*args)
-
-
-def _seed_house(hass: _MiniHass, now_utc: int) -> None:
+def _seed_house(hass: FakeHass, now_utc: int) -> None:
     """Populate a minimal healthy house snapshot at `now_utc`."""
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     e = house_config.HOUSE_ENTITIES
@@ -213,15 +157,13 @@ def _make_cv_and_ac_intent(now_utc: int) -> l2.ControlIntent:
 async def _setup_live_coord(
     now_utc: int, *, use_thread_executor: bool = False
 ) -> coord_mod.BetonBatterijCoordinator:
-    hass = _MiniHass(use_thread_executor=use_thread_executor)
+    hass = FakeHass(use_thread_executor=use_thread_executor)
     _seed_house(hass, now_utc)
-    entry = ha.ConfigEntry(entry_id="conc_entry", options={})
+    entry = ConfigEntry(entry_id="conc_entry", options={})
     coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
     await coord.async_setup()
     await coord.async_set_active_control(enabled=True)
-    if coord._plan_debounce_unsub is not None:
-        coord._plan_debounce_unsub()
-        coord._plan_debounce_unsub = None
+    cancel_debounce(coord)
     coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
     return coord
 
@@ -231,8 +173,8 @@ def test_r1_layer1_saves_serialized_and_atomic_snapshot() -> None:
 
     async def _run() -> None:
         now_utc = 1_770_026_400
-        hass = _MiniHass()
-        entry = ha.ConfigEntry(entry_id="r1_l1_entry", options={})
+        hass = FakeHass()
+        entry = ConfigEntry(entry_id="r1_l1_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         ts1 = now_utc
         ts2 = now_utc + 300
@@ -302,10 +244,10 @@ def test_r1_shutdown_waits_for_inflight_execution_rollback() -> None:
     """R1: shutdown waits for in-flight Phase 2->3 rollback before flushing."""
 
     async def _run() -> None:
-        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 60) * 60
+        now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
         ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
         e = house_config.HOUSE_ENTITIES
-        hass = _MiniHass()
+        hass = FakeHass()
         _seed_house(hass, now_utc)
         # Live CV run at Z1=26 °C so Phase 1 with target 29 °C writes `heat_ac`
         # EEPROM (`last_z1_target_c=29`, `eeprom_write_timestamps_24h`) + `mhi_ac`.
@@ -316,13 +258,11 @@ def test_r1_shutdown_waits_for_inflight_execution_rollback() -> None:
         )
         hass.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
 
-        entry = ha.ConfigEntry(entry_id="r1_shut_entry", options={})
+        entry = ConfigEntry(entry_id="r1_shut_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         await coord.async_setup()
         await coord.async_set_active_control(enabled=True)
-        if coord._plan_debounce_unsub is not None:
-            coord._plan_debounce_unsub()
-            coord._plan_debounce_unsub = None
+        cancel_debounce(coord)
         coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
 
         apply_entered = asyncio.Event()
@@ -367,7 +307,7 @@ def test_r2_active_control_toggle_serialized_with_inflight_execution() -> None:
     """R2: concurrent active_control False->True toggles serialize on execution lock."""
 
     async def _run() -> None:
-        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 60) * 60
+        now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
         coord = await _setup_live_coord(now_utc)
 
         apply_entered = asyncio.Event()
@@ -424,7 +364,7 @@ def test_r2_clear_all_overrides_serialized_with_inflight_mhi_call() -> None:
     """R2: clear_all_overrides waits for failing Phase 2 MHI rollback."""
 
     async def _run() -> None:
-        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 60) * 60
+        now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
         coord = await _setup_live_coord(now_utc)
         prev_cmd = l2.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
         coord.mhi_guard.restore_override(None, prev_cmd)
@@ -477,7 +417,7 @@ def test_t7_04_multi_rate_interleaving_keeps_processing_lock_free(
     """T7-04: 5m twin tick & UI edit run promptly while 1m I/O & 15m plan block."""
 
     async def _run() -> None:
-        now_utc = (int(ha.dt_util.utcnow().timestamp()) // 300) * 300
+        now_utc = (int(dt_util.utcnow().timestamp()) // 300) * 300
         coord = await _setup_live_coord(now_utc, use_thread_executor=True)
         assert coord.watchdog_manager.last_check is not None
 

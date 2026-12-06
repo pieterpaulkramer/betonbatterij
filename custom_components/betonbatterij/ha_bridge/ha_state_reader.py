@@ -14,10 +14,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from homeassistant.core import HomeAssistant
+
 from ..domain import contracts, priors, solar_weather, time_utils
 from ..domain import layer2_contracts as l2
 from ..house_config import HouseEntityConfig, RoomSensorConfig
-from ._ha_compat import HomeAssistant
 from .accumulator import convert_power_to_w
 
 if TYPE_CHECKING:

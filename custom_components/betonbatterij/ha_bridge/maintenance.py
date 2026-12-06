@@ -14,6 +14,9 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.util import dt as dt_util
+
 from ..const import DOMAIN, EXPORT_DIR_DEFAULT, RINGBUFFER_ROWS, STEPS_PER_DAY
 from ..domain.contracts import ZoneEvaluationReport
 from ..domain.engine import DigitalTwinEngine
@@ -27,7 +30,6 @@ from ..domain.reporting import (
     decode_telemetry_snapshot,
     encode_telemetry_snapshot,
 )
-from ._ha_compat import ServiceValidationError, dt_util
 from .backfill import async_run_cold_start_backfill
 from .persistence import capture_engine_snapshot
 from .row_utils import apply_engine_outputs_to_row

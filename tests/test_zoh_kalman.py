@@ -10,7 +10,6 @@ open-window gate, nocturnal anchoring, 48h replay, and restart gap bridging.
 from __future__ import annotations
 
 import dataclasses
-import datetime
 import decimal
 import math
 
@@ -24,21 +23,7 @@ from custom_components.betonbatterij.domain import (
     zoh_kalman,
 )
 from custom_components.betonbatterij.domain import priors as domain_priors
-
-
-def _utc_ts(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int = 0,
-) -> int:
-    """Creates a UTC Unix timestamp in seconds."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
+from tests.conftest import utc_ts as _utc_ts
 
 
 def _to_dec(val: float | int) -> decimal.Decimal:

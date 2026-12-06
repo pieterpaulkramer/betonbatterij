@@ -7,7 +7,6 @@ and Choice D2 frost-memory retention across warm spring weeks.
 
 from __future__ import annotations
 
-import datetime
 import itertools
 import math
 
@@ -20,21 +19,7 @@ from custom_components.betonbatterij.domain import (
     engine,
     priors,
 )
-
-
-def _utc_ts(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int = 0,
-) -> int:
-    """Creates a UTC Unix timestamp in seconds."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
+from tests.conftest import utc_ts as _utc_ts
 
 
 class TestCopPhysicsAndMonotonicity:

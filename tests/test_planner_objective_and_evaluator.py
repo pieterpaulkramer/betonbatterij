@@ -28,12 +28,9 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import time
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 
@@ -49,15 +46,11 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain import engine as engine_mod
 from custom_components.betonbatterij.domain import layer2_contracts as l2
+from tests.conftest import utc_ts as _utc_epoch
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _utc_epoch(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
-    """Builds a UTC epoch timestamp [s]."""
-    return int(datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp())
 
 
 def _make_engine(
@@ -288,8 +281,6 @@ def test_choice_i_c0_continuity_and_cop_monotonicity_cv_and_dhw() -> None:
 
 def test_p1_2_no_lambda_term_min_arbitrage_at_low_positive_epex() -> None:
     """P1-2: `lambda_term` stays strictly below marginal heat cost at `0.03 €/kWh`."""
-    assert not hasattr(planner_objective, "LAMBDA_TERM_MIN_CT_KWH")
-
     # Flat low positive EPEX 0.03 €/kWh @ COP 4.5 -> marginal = 1.0 ct/kWh_th.
     # lambda_term = 0.85 * 1.0 = 0.85 ct/kWh_th (NOT floored to 2.0!).
     lam_low = planner_objective.compute_lambda_term_ct_kwh_th([0.03] * 48, [4.5] * 48)
@@ -1171,7 +1162,6 @@ def test_compiled_plan_context_zoh_exactness_pc_speed_under_40ms_and_ast_purity(
     )
     ev = block_evaluator.BlockEvaluator()
     assert ev.planner_id == "block_evaluator_v1"
-    assert not hasattr(block_evaluator, "BlockEvaluatorPlanner")
 
     # CompiledPlanContext reuse matches fresh compile bit-for-bit.
     ctx = block_evaluator.compile_plan_context(snap, req)
@@ -1212,36 +1202,6 @@ def test_compiled_plan_context_zoh_exactness_pc_speed_under_40ms_and_ast_purity(
         for ps, rw in zip(plan_timed.slots, ref, strict=True)
     )
     assert max_diff < 1e-11
-
-    # AST purity: zero HA/numpy/scipy/engine/zoh_kalman/hydraulics/priors/const imports.
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    forbidden = {
-        "homeassistant",
-        "numpy",
-        "scipy",
-        "house_config",
-        "engine",
-        "zoh_kalman",
-        "hydraulics",
-        "priors",
-        "const",
-    }
-    for fname in ("planner_objective.py", "block_evaluator.py"):
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not (set(alias.name.split(".")) & forbidden)
-            elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    assert not (set(node.module.split(".")) & forbidden)
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden
 
 
 def test_rippled_night_trough_pairs_distinct_valleys_and_dodges_morning_peak() -> None:

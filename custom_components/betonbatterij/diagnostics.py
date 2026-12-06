@@ -11,10 +11,10 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.core import HomeAssistant
 
 from . import BetonBatterijConfigEntry
 from .domain.time_utils import to_jsonable
-from .ha_bridge._ha_compat import HomeAssistant
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 # Include `schedule_entity_id` so personal schedule entity names are redacted.

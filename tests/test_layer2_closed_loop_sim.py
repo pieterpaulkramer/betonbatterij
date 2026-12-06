@@ -36,7 +36,6 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import math
-import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -2556,7 +2555,6 @@ def run_closed_loop(
 
 def test_week1_cold_winter_epex_vs_kwh() -> None:
     """Week 1: Cold winter `EPEX` vs `kWh` (`OptimizationGoal`) benchmark."""
-    t0 = time.perf_counter()
     base = build_winter_scenario(duration_days=2)
     scenario = dataclasses.replace(base, duration_minutes=36 * 60)
 
@@ -2570,7 +2568,6 @@ def test_week1_cold_winter_epex_vs_kwh() -> None:
         mode=l2.SystemMode.SLIM,
         optimization_goal=l2.OptimizationGoal.KWH,
     )
-    elapsed_s = time.perf_counter() - t0
 
     # Every single 1-minute execution tick and 15-minute planning tick ran.
     assert slim_epex.exec_ticks == scenario.duration_minutes
@@ -2642,18 +2639,9 @@ def test_week1_cold_winter_epex_vs_kwh() -> None:
     assert slim_epex.kpi_snapshot.epex_weighted_7d_ct_kwh is not None
     assert slim_epex.kpi_snapshot.comfort_wk_7d_pct is not None
 
-    print(
-        f"\n[Week 1] {elapsed_s:.2f}s | cost_save={cost_saving_pct:.1f}% "
-        f"price_save={price_saving_pct:.1f}% "
-        f"| comfort_wk={slim_epex.comfort_wk_pct:.1f}% "
-        f"| starts/d={slim_epex.compressor_starts_per_day:.2f} "
-        f"| defrosts={slim_epex.defrost_events_triggered}"
-    )
-
 
 def test_week2_shoulder_negative_epex_solar_veto_and_sonoff_safety() -> None:
     """Week 2: Negative EPEX, Solar Veto, external 65 °C boost & P0-3/P0-4."""
-    t0_wall = time.perf_counter()
     # 1. Direct Solar Veto proof on identical outdoor temperature & flat EPEX:
     #    clear-sky sunny PV forecast suppresses morning CV vs overcast sky.
     sv_sunny = _build_scenario(
@@ -2883,16 +2871,10 @@ def test_week2_shoulder_negative_epex_solar_veto_and_sonoff_safety() -> None:
     assert latch_retrigger_seen is False
     assert leg_res.sonoff_mutex_violations == 0
     assert leg_res.total_sonoff_el_kwh > 0.5
-    print(
-        f"\n[Week 2] {time.perf_counter() - t0_wall:.2f}s | "
-        f"solar_veto={sunny_cv_12h} vs {cloudy_cv_12h} slots | "
-        f"neg_epex={res.el_at_negative_epex_kwh:.2f} kWh"
-    )
 
 
 def test_week3_epex_outage_faults_and_life_events() -> None:
     """Week 3a: 28h EPEX outage (P0-6), faults, MHI IR (P1-6), guests (P0-11)."""
-    t0_wall = time.perf_counter()
     base = build_faults_and_life_scenario(duration_days=2)
     scenario = dataclasses.replace(base, duration_minutes=32 * 60)
     t0 = scenario.t_start_utc  # Mon 2025-01-20 00:00 CET
@@ -3054,16 +3036,10 @@ def test_week3_epex_outage_faults_and_life_events() -> None:
     assert res.events["guest_target_restored_52_seen"] is True
     assert res.events["final_plant_wp_dhw_target_c"] == 52
     assert res.final_runtime.dhw.saved_dhw_target_c is None
-    print(
-        f"\n[Week 3a] {time.perf_counter() - t0_wall:.2f}s | "
-        f"outage_ticks={res.events['fallback_horizon_ticks']} | "
-        f"min_wk={res.min_t_air_wk_c:.2f} C"
-    )
 
 
 def test_week3_away_frost_guard_sink_bypass_and_vacation_return() -> None:
     """Week 3b: `-8 °C` Away frost guard (P0-8) & vacation return (P1-4d)."""
-    t0_wall = time.perf_counter()
     scenario = build_severe_frost_away_scenario(duration_hours=16)
     t0 = scenario.t_start_utc  # Sun 2025-01-26 22:00 CET
     # Return Mon 2025-01-27 12:00 CET (workday, inside kantoor schedule!).
@@ -3173,12 +3149,6 @@ def test_week3_away_frost_guard_sink_bypass_and_vacation_return() -> None:
         arb.zone_intents[l2.ZoneKey.WERKKAMER_1E].kind is l2.ValveIntentKind.FROST_GUARD
     )
     assert arb.zone_intents[l2.ZoneKey.WERKKAMER_1E].valve_open is True
-    print(
-        f"\n[Week 3b] {time.perf_counter() - t0_wall:.2f}s | "
-        f"min_wk={min_wk_away:.2f} C min_kt={min_kt_away:.2f} C | "
-        f"return wk={wk_at_return:.2f} C kt={kt_at_return:.2f} C "
-        f"dhw={dhw_at_return:.1f} C"
-    )
 
 
 def test_live_clear_mhi_override_releases_ir_override() -> None:

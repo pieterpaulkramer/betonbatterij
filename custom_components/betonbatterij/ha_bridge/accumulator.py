@@ -1659,7 +1659,8 @@ class HAWindowAccumulator:
 
     def start(self) -> None:
         """Seed current Home Assistant states and subscribe to state events."""
-        from ._ha_compat import async_track_state_change_event, callback
+        from homeassistant.core import callback
+        from homeassistant.helpers.event import async_track_state_change_event
 
         t_now = time.monotonic()
         self.core = WindowAccumulatorCore(

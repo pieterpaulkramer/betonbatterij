@@ -16,6 +16,9 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
+
 from ..const import (
     RUNTIME_STORE_KEY,
     RUNTIME_STORE_VERSION,
@@ -25,7 +28,6 @@ from ..const import (
 )
 from ..domain.layer2_contracts import RuntimePersistenceState
 from ..domain.time_utils import to_jsonable
-from ._ha_compat import HomeAssistant, Store
 from .storage_ring import ColumnarRingBuffer, HARingBufferStore
 
 _LOGGER = logging.getLogger(__name__)

@@ -22,6 +22,18 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal
 
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Context, Event, HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_change,
+    async_track_utc_time_change,
+)
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
+
 from .. import const, house_config
 from ..domain import (
     block_evaluator,
@@ -44,9 +56,6 @@ from ..domain import (
 )
 from ..domain import (
     layer2_contracts as l2,
-)
-from . import (
-    _ha_compat as ha,
 )
 from . import (
     accumulator,
@@ -195,10 +204,10 @@ def _remaining_slots(
     return math.ceil(remaining_s / const.DT_PLAN_S)
 
 
-class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
+class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij Layer 1 + Layer 2a."""
 
-    config_entry: ha.ConfigEntry
+    config_entry: ConfigEntry
     last_horizon: l2.HorizonForecast | None = None
     last_day_plan: l2.DayPlan | None = None
     last_dhw_plan: l2.DhwPlan | None = None
@@ -220,7 +229,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     _last_now_utc: int | None = None
     _prev_threeway_valve: str | None = None
 
-    def __init__(self, hass: ha.HomeAssistant, entry: ha.ConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize Layer 1 & Layer 2a stores, domain controllers, and locks."""
         super().__init__(
             hass,
@@ -332,7 +341,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             wp_cooling_active=cooling_active,
         )
 
-    @ha.callback
+    @callback
     def _build_snapshot(self) -> CoordinatorSnapshot:
         runtime = self.runtime_state
         effective_mode = self._resolve_effective_mode()
@@ -341,7 +350,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         if self._last_now_utc is not None:
             reference_utc = self._last_now_utc
         else:
-            reference_utc = int(ha.dt_util.utcnow().timestamp())
+            reference_utc = int(dt_util.utcnow().timestamp())
 
         active_zone_overrides: dict[l2.ZoneKey, l2.ZoneOverride] = {
             override.zone_key: override
@@ -474,7 +483,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             setattr(self, attr, None)
         if not self._is_shut_down:
 
-            @ha.callback
+            @callback
             def _fire(_now: datetime) -> None:
                 setattr(self, attr, None)
                 if not self._is_shut_down:
@@ -483,7 +492,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             setattr(
                 self,
                 attr,
-                ha.async_call_later(self.hass, max(0.0, float(delay_s)), _fire),
+                async_call_later(self.hass, max(0.0, float(delay_s)), _fire),
             )
 
     def _schedule_debounced_plan_tick(
@@ -697,8 +706,8 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         """Return True once HA startup has finished (defaults True for stubs)."""
         return bool(getattr(self.hass, "is_running", True))
 
-    @ha.callback
-    def _on_ha_started(self, _event: ha.Event) -> None:
+    @callback
+    def _on_ha_started(self, _event: Event) -> None:
         self._start_unsub = None
         if not self._is_shut_down:
             _LOGGER.debug("Home Assistant started; scheduling initial planning tick")
@@ -707,23 +716,23 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     def _register_listeners_and_timers(self) -> None:
         self._unsubs.extend(
             (
-                ha.async_track_utc_time_change(
+                async_track_utc_time_change(
                     self.hass, self._async_on_1m_tick, second=0
                 ),
-                ha.async_track_utc_time_change(
+                async_track_utc_time_change(
                     self.hass, self._async_on_5m_tick, minute=range(0, 60, 5), second=0
                 ),
-                ha.async_track_utc_time_change(
+                async_track_utc_time_change(
                     self.hass, self._async_on_15m_tick, minute=(0, 15, 30, 45), second=0
                 ),
-                ha.async_track_time_change(
+                async_track_time_change(
                     self.hass,
                     self._async_on_6h_maintenance,
                     hour=[0, 6, 12, 18],
                     minute=15,
                     second=0,
                 ),
-                ha.async_track_time_change(
+                async_track_time_change(
                     self.hass,
                     self._async_on_weekly_calibration_slot,
                     hour=3,
@@ -733,7 +742,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             )
         )
         if self.entities.presence_boolean:
-            self._presence_unsub = ha.async_track_state_change_event(
+            self._presence_unsub = async_track_state_change_event(
                 self.hass,
                 [self.entities.presence_boolean],
                 self._async_on_presence_change,
@@ -741,7 +750,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         event_bus = getattr(self.hass, "bus", None)
         if event_bus is not None and hasattr(event_bus, "async_listen_once"):
             self._stop_unsub = event_bus.async_listen_once(
-                ha.EVENT_HOMEASSISTANT_STOP, self._async_on_ha_stop
+                EVENT_HOMEASSISTANT_STOP, self._async_on_ha_stop
             )
         if (
             self.last_control_intent is None
@@ -757,7 +766,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                     "Deferring initial planning until Home Assistant has started"
                 )
                 self._start_unsub = event_bus.async_listen_once(
-                    ha.EVENT_HOMEASSISTANT_STARTED, self._on_ha_started
+                    EVENT_HOMEASSISTANT_STARTED, self._on_ha_started
                 )
             else:
                 self._schedule_debounced_plan_tick(delay_s=2.0, bypass_hysteresis=True)
@@ -772,7 +781,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         saved_ts_utc = await self._async_restore_layer1_state()
 
         t_mono = time.monotonic()
-        now_utc = int(ha.dt_util.utcnow().timestamp())
+        now_utc = int(dt_util.utcnow().timestamp())
         self._last_now_utc = now_utc
         self.clock_guard = clock.ClockJumpGuard(
             saved_wall_utc=max(saved_ts_utc, self.ringbuffer.latest_ts_utc),
@@ -1171,7 +1180,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                 if now_utc is not None:
                     utc_now = int(now_utc)
                 else:
-                    utc_now = int(ha.dt_util.utcnow().timestamp())
+                    utc_now = int(dt_util.utcnow().timestamp())
                 t_mono = float(mono_now) if mono_now is not None else time.monotonic()
                 if self._last_exec_mono is None:
                     dt_exec_s = 60
@@ -1558,7 +1567,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                 if now_utc is not None:
                     utc_now = int(now_utc)
                 else:
-                    utc_now = int(ha.dt_util.utcnow().timestamp())
+                    utc_now = int(dt_util.utcnow().timestamp())
                 t_mono = time.monotonic()
                 self._last_now_utc = utc_now
                 version_snap = self._planning_input_version
@@ -1787,7 +1796,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
 
     # --- 2-Way Presence Sync & UI Mutators ---
 
-    async def _async_on_presence_change(self, event: ha.Event) -> None:
+    async def _async_on_presence_change(self, event: Event) -> None:
         if (
             self._is_shut_down
             or time.monotonic() < self._presence_sync_suppress_until_mono
@@ -1816,7 +1825,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         async with self._processing_lock:
             if self._is_shut_down:
                 return
-            utc_now = int(ha.dt_util.utcnow().timestamp())
+            utc_now = int(dt_util.utcnow().timestamp())
             self._last_now_utc = utc_now
             current_mode = self.runtime_state.mode
             if (
@@ -1877,7 +1886,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             or ha_state_reader.read_bool_state(self.hass, entity_id) is present
         ):
             return
-        ha_context = ha.Context()
+        ha_context = Context()
         self._own_sync_context_ids.append(ha_context.id)
         self._presence_sync_suppress_until_mono = (
             time.monotonic() + _PRESENCE_SYNC_SUPPRESS_S
@@ -1920,13 +1929,13 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     ) -> None:
         if serialize_execution:
             async with self._execution_lock, self._processing_lock:
-                utc_now = int(ha.dt_util.utcnow().timestamp())
+                utc_now = int(dt_util.utcnow().timestamp())
                 self._last_now_utc = utc_now
                 mutator(utc_now)
                 self._mark_ui_changed(delay_s=delay_s)
         else:
             async with self._processing_lock:
-                utc_now = int(ha.dt_util.utcnow().timestamp())
+                utc_now = int(dt_util.utcnow().timestamp())
                 self._last_now_utc = utc_now
                 mutator(utc_now)
                 self._mark_ui_changed(delay_s=delay_s)
@@ -2041,7 +2050,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             elif not was_active and new_active:
                 self._pending_clear_ac_override = False
                 self.runtime_state = replace(self.runtime_state, active_control=True)
-                utc_now = int(ha.dt_util.utcnow().timestamp())
+                utc_now = int(dt_util.utcnow().timestamp())
                 self._last_now_utc = utc_now
                 t_mono = time.monotonic()
                 if getattr(self.hass, "states", None) is not None:
@@ -2252,7 +2261,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         await maintenance.async_refresh_14d_eval(self, flush=True)
 
     async def _async_on_weekly_calibration_slot(self, now: datetime) -> None:
-        if ha.dt_util.as_local(now).weekday() == 6 and self.auto_calibrate_enabled:
+        if dt_util.as_local(now).weekday() == 6 and self.auto_calibrate_enabled:
             effective_mode = self._resolve_effective_mode()
             if (
                 effective_mode.effective_mode is l2.SystemMode.ZOMER
@@ -2383,7 +2392,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         """Persist dirty weekly ringbuffer chunks, engine state, and episodes."""
         await self._async_flush_layer1_storage()
 
-    async def _async_on_ha_stop(self, _event: ha.Event) -> None:
+    async def _async_on_ha_stop(self, _event: Event) -> None:
         self._stop_unsub = None
         await self.async_shutdown()
 

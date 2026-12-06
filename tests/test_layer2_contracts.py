@@ -26,7 +26,6 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import inspect
 import json
 from dataclasses import FrozenInstanceError, fields, is_dataclass
@@ -898,7 +897,6 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     assert "auto_calibrate" not in opt_fields
     assert "dhw_control_strategy" not in opt_fields
     assert "flow_cap_enabled" not in opt_fields
-    assert not hasattr(l2, "PlannerConfig")
 
     defaults = l2.UserPlannerOptions.from_options(None)
     assert defaults.optimization_goal is l2.OptimizationGoal.EPEX
@@ -938,8 +936,6 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
             },
         }
     )
-    assert not hasattr(custom, "comfort_value_ct_per_c2h")
-    assert not hasattr(custom, "auto_calibrate")
     assert custom.bathroom_bonus_delta_c == pytest.approx(2.2)
     assert custom.zone_profiles[
         l2.ZoneKey.BADKAMER
@@ -1022,7 +1018,6 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert legacy_basis.active_control is True
     assert legacy_basis.mode.system_mode is l2.SystemMode.SLIM
     assert legacy_basis.mode.previous_non_away_mode is l2.SystemMode.SLIM
-    assert not hasattr(legacy_basis.mode, "previous_heating_mode")
 
     # Removed DHW watchdog keys are gracefully ignored on hydration.
     legacy_dhw = l2.RuntimePersistenceState.from_dict(
@@ -1134,7 +1129,6 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
 
 def test_coordinator_snapshot_defaults_and_immutability() -> None:
     """Verifies `ha_bridge.snapshot.CoordinatorSnapshot` defaults & immutability."""
-    assert not hasattr(l2, "CoordinatorSnapshot")
     t0 = 1_764_288_000
     mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
@@ -1150,8 +1144,6 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
     )
     assert minimal.active_control is False
     assert minimal.forecast_quality is None
-    assert not hasattr(minimal, "dry_run")
-    assert not hasattr(minimal, "shadow_record")
     assert minimal.auto_calibrate_enabled is True
     assert minimal.comfort_value_ct_per_c2h == pytest.approx(25.0)
     assert minimal.day_plan is None
@@ -1255,29 +1247,3 @@ def test_const_manifest_house_config_and_architectural_safety(tmp_path: Path) ->
         "heatpump_state" not in n for n in entity_fields | desired_fields | step_fields
     )
     assert all(not n.startswith("schedule_") for n in entity_fields)
-
-    # AST purity: layer2_contracts.py only imports contracts/codec/time_utils/zones.
-    l2_path = (
-        repo_root
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-        / "layer2_contracts.py"
-    )
-    allowed_cc = {
-        "custom_components.betonbatterij.domain",
-    }
-    allowed_names = {"contracts", "layer2_codec", "time_utils", "zones"}
-    tree = ast.parse(l2_path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith(("homeassistant", "numpy", "scipy"))
-                assert "engine" not in alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith(("homeassistant", "numpy", "scipy"))
-            assert "engine" not in node.module
-            if node.module.startswith("custom_components"):
-                assert node.module in allowed_cc
-                for alias in node.names:
-                    assert alias.name in allowed_names

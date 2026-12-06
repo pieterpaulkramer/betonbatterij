@@ -13,11 +13,9 @@ test. Runs 100% offline in pure Python (`"requirements": []`).
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -1729,28 +1727,3 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
     assert live_leg_off.step_plan.sonoff_cmd is False
     assert live_leg_off.dhw_runtime.legionella_session_latched is True
     assert _RC.ON_TARGET in live_leg_off.step_plan.reasons
-
-
-def test_execution_mhi_kpi_pipeline_ast_pure_python_boundaries() -> None:
-    """Verifies zero HA/NumPy/SciPy/`engine` imports in execution/KPI/pipeline."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    forbidden = {"homeassistant", "numpy", "scipy", "engine"}
-    for fname in (
-        "hp_execution_fsm.py",
-        "mhi_ac_guard.py",
-        "kpi_tracker.py",
-        "planning_pipeline.py",
-    ):
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert set(node.module.split(".")).isdisjoint(forbidden)
-                assert "engine" not in {a.name for a in node.names}

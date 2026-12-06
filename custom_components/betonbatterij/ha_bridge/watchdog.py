@@ -15,6 +15,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry
+from homeassistant.helpers.issue_registry import IssueSeverity
+
 from ..const import (
     DOMAIN,
     REPAIR_ISSUE_EEPROM_DAILY_CAP,
@@ -31,7 +35,6 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from ._ha_compat import HomeAssistant, IssueSeverity, issue_registry
 from .ha_state_reader import parse_state_float, state_timestamp_utc
 
 _LOGGER = logging.getLogger(__name__)

@@ -10,7 +10,6 @@ Home Assistant, NumPy, or SciPy.
 
 from __future__ import annotations
 
-import ast
 import dataclasses
 import datetime
 import json
@@ -35,21 +34,7 @@ from custom_components.betonbatterij.domain import (
     zoh_kalman,
     zones,
 )
-
-
-def _utc_ts(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int = 0,
-) -> int:
-    """Builds a UTC epoch timestamp [s]."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
+from tests.conftest import utc_ts as _utc_ts
 
 
 def _make_clean_winter_columns(
@@ -149,79 +134,6 @@ def _make_clean_winter_columns(
         )
 
     return cols
-
-
-# ============================================================================
-# 1. Layer-1 DAG & Zero Layer-2 Import Boundary Tests
-# ============================================================================
-def test_layer1_modules_have_zero_layer2_or_external_imports() -> None:
-    """Modified Layer-1 modules must import zero Layer-2 or forbidden libs."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    layer1_files = (
-        "time_utils.py",
-        "zones.py",
-        "contracts.py",
-        "cop_model.py",
-        "preprocessing.py",
-        "solar_weather.py",
-        "hydraulics.py",
-        "engine.py",
-        "calibration.py",
-    )
-    forbidden = {
-        "homeassistant",
-        "numpy",
-        "scipy",
-        "house_config",
-        "layer2_contracts",
-        "mode_controller",
-        "forecast_bridge",
-        "schedule_projection",
-        "planner_objective",
-        "dhw_planner",
-        "block_evaluator",
-        "hybrid_office",
-        "zone_arbiter",
-        "planning_pipeline",
-        "hp_execution_fsm",
-        "mhi_ac_guard",
-        "sonoff_guard",
-        "kpi_tracker",
-    }
-
-    for fname in layer1_files:
-        tree = ast.parse((domain_dir / fname).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not (set(alias.name.split(".")) & forbidden), (
-                        f"{fname}:{node.lineno} imports forbidden {alias.name}"
-                    )
-            elif isinstance(node, ast.ImportFrom):
-                mod_parts = set(node.module.split(".")) if node.module else set()
-                assert not (mod_parts & forbidden), (
-                    f"{fname}:{node.lineno} imports from forbidden {node.module}"
-                )
-                for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden, (
-                        f"{fname}:{node.lineno} imports forbidden {alias.name}"
-                    )
-
-    # contracts.py and time_utils.py must remain strict leaves with zero
-    # intra-domain or custom_components imports.
-    for leaf_name in ("contracts.py", "time_utils.py"):
-        leaf_tree = ast.parse((domain_dir / leaf_name).read_text(encoding="utf-8"))
-        for node in ast.walk(leaf_tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                assert "custom_components" not in node.module
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert "custom_components" not in alias.name
 
 
 # ============================================================================

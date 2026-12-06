@@ -27,8 +27,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install test & lint tools
-        run: python -m pip install --upgrade pip pytest ruff mypy
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group dev
       - name: Format check (Ruff)
         run: python -m ruff format --check custom_components tests local_ha_test/scripts
       - name: Lint (Ruff)
@@ -62,8 +66,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install pytest
-        run: python -m pip install --upgrade pip pytest
+        run: python -m pip install --upgrade pip pytest==9.2.0
       - name: Prepare writable export directory for Linux bind mount
         run: |
           mkdir -p local_ha_test/share/betonbatterij_export

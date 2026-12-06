@@ -9,6 +9,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import (
@@ -16,7 +24,6 @@ from .device_info import (
     build_hub_device_info,
     resolve_coordinator_hub_device_id,
 )
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -26,7 +33,7 @@ PARALLEL_UPDATES = 0
 
 
 class _BetonBatterijBinarySensorBase(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.BinarySensorEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], BinarySensorEntity
 ):
     """Shared base for Hub and Warmtapwater binary sensors."""
 
@@ -60,7 +67,7 @@ class _BetonBatterijBinarySensorBase(
 class BetonBatterijProbleemBinarySensor(_BetonBatterijBinarySensorBase):
     """Hub problem indicator backed by active Home Assistant Repair codes."""
 
-    _attr_device_class = ha.BinarySensorDeviceClass.PROBLEM
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
     _unrecorded_attributes = frozenset({"active_problem_codes", "count"})
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -124,7 +131,7 @@ class BetonBatterijOverrideActiefBinarySensor(_BetonBatterijBinarySensorBase):
 class BetonBatterijSwwActiefBinarySensor(_BetonBatterijBinarySensorBase):
     """Warmtapwater indicator active during heat-pump DHW tank heating."""
 
-    _attr_device_class = ha.BinarySensorDeviceClass.RUNNING
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
     _attr_icon = "mdi:water-boiler"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -143,7 +150,7 @@ class BetonBatterijSwwActiefBinarySensor(_BetonBatterijBinarySensorBase):
 class BetonBatterijLegionellaActiefBinarySensor(_BetonBatterijBinarySensorBase):
     """Warmtapwater indicator active while the external legionella heater runs."""
 
-    _attr_device_class = ha.BinarySensorDeviceClass.RUNNING
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
     _attr_icon = "mdi:water-thermometer"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -160,9 +167,9 @@ class BetonBatterijLegionellaActiefBinarySensor(_BetonBatterijBinarySensorBase):
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 4 BetonBatterij binary sensors (2 Hub + 2 Warmtapwater)."""
     del hass

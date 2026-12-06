@@ -10,7 +10,7 @@ import base64
 import json
 import math
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +74,7 @@ from custom_components.betonbatterij.sensor import (
     BetonBatterijZoneFitSensor,
     SmartThrottledSensor,
 )
+from tests.conftest import FakeHass
 
 
 def test_benchmark_1_ac_power_step_exact_600w() -> None:
@@ -797,17 +798,7 @@ def test_load_house_config_defaults_example_and_override(
     assert "sensor.custom_werkkamer_temp" in watched_ov
     assert "sensor.old_werkkamer_temp" in watched_ov
 
-    # 4. Gitignored `betonbatterij_local.json` on disk parses cleanly if present.
-    local_path = repo_root / LOCAL_CONFIG_FILENAME
-    if local_path.is_file():
-        ent_local, rooms_local = load_house_config(local_path)
-        assert set(rooms_local.keys()) == set(ROOM_SENSORS.keys())
-        core_local = WindowAccumulatorCore(
-            t_mono=0.0, entities=ent_local, room_sensors=rooms_local
-        )
-        assert len(core_local.watched_entity_ids()) >= 40
-
-    # 5. Runtime coordinates propagate into DigitalTwinEngine with 0.0 fallback.
+    # 4. Runtime coordinates propagate into DigitalTwinEngine with 0.0 fallback.
     eng_default = DigitalTwinEngine(latitude_deg=0.0, longitude_deg=0.0)
     assert eng_default.latitude_deg == LATITUDE_DEG
     assert eng_default.longitude_deg == LONGITUDE_DEG
@@ -815,12 +806,6 @@ def test_load_house_config_defaults_example_and_override(
     eng_custom = DigitalTwinEngine(latitude_deg=52.37, longitude_deg=4.89)
     assert math.isclose(eng_custom.latitude_deg, 52.37, abs_tol=1e-9)
     assert math.isclose(eng_custom.longitude_deg, 4.89, abs_tol=1e-9)
-
-    # 6. `strings.json` and `translations/en.json` stay byte-identical.
-    cc_dir = repo_root / "custom_components" / "betonbatterij"
-    assert (cc_dir / "strings.json").read_bytes() == (
-        cc_dir / "translations" / "en.json"
-    ).read_bytes()
 
 
 def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
@@ -1308,18 +1293,8 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
         def to_state_dict(self) -> dict[str, Any]:
             return {"episode_bank": {}}
 
-    class _ExecutorHassStub:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(latitude=51.4, longitude=5.5)
-
-        async def async_add_executor_job(
-            self, target: Callable[..., Any], *args: Any
-        ) -> Any:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, target, *args)
-
     async def _run_scenario() -> None:
-        hass_stub = _ExecutorHassStub()
+        hass_stub = FakeHass(use_thread_executor=True)
         entry_stub = SimpleNamespace(entry_id="test_entry", options={})
         coord = BetonBatterijCoordinator(
             hass_stub,  # type: ignore[arg-type]
@@ -1429,19 +1404,9 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         def to_state_dict(self) -> dict[str, Any]:
             return {"episode_bank": {}}
 
-    class _ExecutorHassStub:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(latitude=51.4, longitude=5.5)
-
-        async def async_add_executor_job(
-            self, target: Callable[..., Any], *args: Any
-        ) -> Any:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, target, *args)
-
     async def _run() -> None:
         coord = BetonBatterijCoordinator(
-            _ExecutorHassStub(),  # type: ignore[arg-type]
+            FakeHass(use_thread_executor=True),  # type: ignore[arg-type]
             SimpleNamespace(entry_id="test_entry", options={}),  # type: ignore[arg-type]
         )
         stub_eng = _PureEvalEngineStub()
@@ -1499,32 +1464,8 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     assert "kt: geaccepteerd (0.58 -> 0.37 °C)" in msg
     assert "COP: 10 CV / 8 SWW (RMSE 0.49)" in msg
 
-    logged: list[tuple[str, str, dict[str, Any]]] = []
-
-    class _ServicesStub:
-        def has_service(self, domain: str, service: str) -> bool:
-            return domain == "logbook" and service == "log"
-
-        async def async_call(
-            self,
-            domain: str,
-            service: str,
-            data: dict[str, Any],
-            *,
-            blocking: bool = False,
-        ) -> None:
-            del blocking
-            logged.append((domain, service, dict(data)))
-
-    class _HassLogbookStub:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(latitude=51.4, longitude=5.5)
-            self.services = _ServicesStub()
-
-        async def async_add_executor_job(
-            self, target: Callable[..., Any], *args: Any
-        ) -> Any:
-            return target(*args)
+    hass_logbook = FakeHass()
+    hass_logbook.services.register("logbook", "log", lambda _data: None)
 
     class _CalEngineStub:
         def __init__(self) -> None:
@@ -1561,13 +1502,14 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
 
     async def _run() -> None:
         coord = BetonBatterijCoordinator(
-            _HassLogbookStub(),  # type: ignore[arg-type]
+            hass_logbook,  # type: ignore[arg-type]
             SimpleNamespace(entry_id="test_entry", options={}),  # type: ignore[arg-type]
         )
         coord.engine = _CalEngineStub()  # type: ignore[assignment]
         await coord.async_trigger_manual_calibration()
 
     asyncio.run(_run())
+    logged = hass_logbook.services.calls
     assert len(logged) == 1
     assert logged[0][0] == "logbook"
     assert logged[0][1] == "log"

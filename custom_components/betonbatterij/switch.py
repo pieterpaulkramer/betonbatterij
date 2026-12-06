@@ -12,10 +12,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .device_info import build_hub_device_info
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
@@ -25,15 +31,15 @@ PARALLEL_UPDATES = 0
 
 
 class BetonBatterijAutoKalibratieSwitch(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"],
-    ha.RestoreEntity,
-    ha.SwitchEntity,
+    CoordinatorEntity["BetonBatterijCoordinator"],
+    RestoreEntity,
+    SwitchEntity,
 ):
     """Configuration switch gating weekly Sunday `03:15` MAP calibration."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "auto_kalibratie"
-    _attr_entity_category = ha.EntityCategory.CONFIG
+    _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:tune-variant"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -82,13 +88,13 @@ class BetonBatterijAutoKalibratieSwitch(
 
 
 class BetonBatterijActieveSturingSwitch(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SwitchEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SwitchEntity
 ):
     """Fail-safe Active control (`active_control`) switch (no `RestoreEntity`)."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "actieve_sturing"
-    _attr_entity_category = ha.EntityCategory.CONFIG
+    _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:shield-check-outline"
 
     def __init__(self, coordinator: BetonBatterijCoordinator, entry_id: str) -> None:
@@ -118,7 +124,7 @@ class BetonBatterijActieveSturingSwitch(
 
 
 class BetonBatterijLogeesSwitch(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SwitchEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SwitchEntity
 ):
     """Guest mode (`Logees`) switch on the Hub device."""
 
@@ -153,9 +159,9 @@ class BetonBatterijLogeesSwitch(
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 3 BetonBatterij switches (1 Layer 1 + 2 Layer 2a)."""
     del hass

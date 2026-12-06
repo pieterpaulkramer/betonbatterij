@@ -12,9 +12,18 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import DOMAIN, RINGBUFFER_DAYS
-from .ha_bridge import _ha_compat as ha
 
 if TYPE_CHECKING:
     from .ha_bridge.coordinator import BetonBatterijCoordinator
@@ -76,20 +85,20 @@ GET_TELEMETRY_SNAPSHOT_SCHEMA = vol.Schema(
         vol.Optional(BetonBatterijServiceArgument.DAYS): vol.Any(None, _validate_days),
         vol.Optional(
             BetonBatterijServiceArgument.INCLUDE_LTS, default=True
-        ): ha.config_validation.boolean,
+        ): config_validation.boolean,
         vol.Optional(
             BetonBatterijServiceArgument.INCLUDE_EPISODE_BANK, default=True
-        ): ha.config_validation.boolean,
+        ): config_validation.boolean,
     },
     extra=vol.PREVENT_EXTRA,
 )
 
 
-def _resolve_loaded_coordinator(hass: ha.HomeAssistant) -> BetonBatterijCoordinator:
+def _resolve_loaded_coordinator(hass: HomeAssistant) -> BetonBatterijCoordinator:
     """Return the active coordinator for the loaded config entry or raise."""
     loaded = hass.config_entries.async_loaded_entries(DOMAIN)
     if not loaded:
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
@@ -97,22 +106,22 @@ def _resolve_loaded_coordinator(hass: ha.HomeAssistant) -> BetonBatterijCoordina
         loaded[0], "runtime_data", None
     )
     if coordinator is None:
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
     return coordinator
 
 
-@ha.callback
-def async_setup_services(hass: ha.HomeAssistant) -> None:
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
     """Register integration-level BetonBatterij actions idempotently."""
     if hass.services.has_service(DOMAIN, BetonBatterijService.GET_TELEMETRY_SNAPSHOT):
         return
 
     async def async_handle_get_telemetry_snapshot(
-        call: ha.ServiceCall,
-    ) -> ha.ServiceResponse:
+        call: ServiceCall,
+    ) -> ServiceResponse:
         """Return a PII-free, compressed RingBuffer + engine state snapshot."""
         coordinator = _resolve_loaded_coordinator(hass)
         days: int | None = call.data.get(BetonBatterijServiceArgument.DAYS)
@@ -126,11 +135,11 @@ def async_setup_services(hass: ha.HomeAssistant) -> None:
             include_episode_bank=include_episode_bank,
         )
 
-    ha.async_register_admin_service(
+    async_register_admin_service(
         hass,
         DOMAIN,
         BetonBatterijService.GET_TELEMETRY_SNAPSHOT,
         async_handle_get_telemetry_snapshot,
         schema=GET_TELEMETRY_SNAPSHOT_SCHEMA,
-        supports_response=ha.SupportsResponse.ONLY,
+        supports_response=SupportsResponse.ONLY,
     )

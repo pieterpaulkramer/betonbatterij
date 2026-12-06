@@ -10,14 +10,14 @@ import math
 import struct
 import subprocess
 import sys
-import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import voluptuous as vol
+from homeassistant.core import ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.betonbatterij import async_setup, const, services
 from custom_components.betonbatterij.domain import (
@@ -26,68 +26,22 @@ from custom_components.betonbatterij.domain import (
     priors,
     reporting,
 )
-from custom_components.betonbatterij.ha_bridge import _ha_compat as ha
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
+from tests.conftest import FakeHass, make_entry
 
 
-class _MinimalHass:
-    """Minimal HomeAssistant double for registering and calling the action."""
-
-    def __init__(self, *, gated_executor: bool = False) -> None:
-        self.handlers: dict[tuple[str, str], dict[str, Any]] = {}
-        self.loaded_entries: list[Any] = []
-        self.config = SimpleNamespace(
-            latitude=51.4, longitude=5.5, time_zone="Europe/Amsterdam", components=set()
-        )
-        self.services = SimpleNamespace(
-            has_service=lambda d, s: (d, s) in self.handlers,
-            async_register=self._register,
-        )
-        self.config_entries = SimpleNamespace(
-            async_loaded_entries=lambda _d: list(self.loaded_entries)
-        )
-        self._gated = gated_executor
-        self.job_started = threading.Event()
-        self.allow_finish = threading.Event()
-
-    def _register(
-        self,
-        domain: str,
-        service: str,
-        handler: Callable[..., Any],
-        schema: Any = None,
-        supports_response: Any = None,
-        **_kwargs: Any,
-    ) -> None:
-        self.handlers[(domain, service)] = {
-            "handler": handler,
-            "schema": schema,
-            "supports_response": supports_response,
-        }
-
-    async def call_snapshot(self, data: Mapping[str, Any] | None = None) -> Any:
-        reg = self.handlers[
-            (const.DOMAIN, services.BetonBatterijService.GET_TELEMETRY_SNAPSHOT)
-        ]
-        validated = reg["schema"](dict(data or {}))
-        call = ha.ServiceCall(
-            const.DOMAIN,
-            services.BetonBatterijService.GET_TELEMETRY_SNAPSHOT,
-            validated,
-            return_response=True,
-        )
-        return await reg["handler"](call)
-
-    async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
-        if not self._gated:
-            return func(*args)
-
-        def _wrapped() -> Any:
-            self.job_started.set()
-            assert self.allow_finish.wait(timeout=5.0)
-            return func(*args)
-
-        return await asyncio.get_running_loop().run_in_executor(None, _wrapped)
+async def _call_snapshot(hass: FakeHass, data: Mapping[str, Any] | None = None) -> Any:
+    reg = hass.services.registered[
+        (const.DOMAIN, services.BetonBatterijService.GET_TELEMETRY_SNAPSHOT)
+    ]
+    validated = reg["schema"](dict(data or {}))
+    call = ServiceCall(
+        const.DOMAIN,
+        services.BetonBatterijService.GET_TELEMETRY_SNAPSHOT,
+        validated,
+        return_response=True,
+    )
+    return await reg["handler"](call)
 
 
 def _make_row(ts_utc: int, *, is_lts: bool = False, idx: int = 0) -> dict[str, Any]:
@@ -104,11 +58,11 @@ def _make_row(ts_utc: int, *, is_lts: bool = False, idx: int = 0) -> dict[str, A
     return row
 
 
-def _attach_coordinator(hass: _MinimalHass) -> coord_mod.BetonBatterijCoordinator:
-    entry = ha.ConfigEntry(entry_id="snap_entry", domain=const.DOMAIN, options={})
+def _attach_coordinator(hass: FakeHass) -> coord_mod.BetonBatterijCoordinator:
+    entry = make_entry("snap_entry")
     coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
     entry.runtime_data = coord
-    hass.loaded_entries = [entry]
+    hass.config_entries.add(const.DOMAIN, entry)
     return coord
 
 
@@ -129,22 +83,22 @@ def test_schema_validation_and_unloaded_or_shutdown_errors() -> None:
         schema({"unknown_option": 1})
 
     async def _run() -> None:
-        hass = _MinimalHass()
+        hass = FakeHass()
         assert await async_setup(hass, {}) is True  # type: ignore[arg-type]
-        reg = hass.handlers[
+        reg = hass.services.registered[
             (const.DOMAIN, services.BetonBatterijService.GET_TELEMETRY_SNAPSHOT)
         ]
-        assert reg["supports_response"] == ha.SupportsResponse.ONLY
+        assert reg["supports_response"] == SupportsResponse.ONLY
 
-        with pytest.raises(ha.ServiceValidationError) as exc1:
-            await hass.call_snapshot()
+        with pytest.raises(ServiceValidationError) as exc1:
+            await _call_snapshot(hass)
         assert exc1.value.translation_domain == const.DOMAIN
         assert exc1.value.translation_key == "entry_not_loaded"
 
         coord = _attach_coordinator(hass)
         await coord.async_shutdown()
-        with pytest.raises(ha.ServiceValidationError) as exc2:
-            await hass.call_snapshot()
+        with pytest.raises(ServiceValidationError) as exc2:
+            await _call_snapshot(hass)
         assert exc2.value.translation_key == "entry_not_loaded"
 
     asyncio.run(_run())
@@ -154,12 +108,12 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     """Round-trips IEEE-754 float32 + NaN, LTS/days/gap filters, & engine state."""
 
     async def _run() -> None:
-        hass = _MinimalHass()
+        hass = FakeHass()
         await async_setup(hass, {})  # type: ignore[arg-type]
         coord = _attach_coordinator(hass)
 
         # Empty RingBuffer round-trip first.
-        empty_resp = await hass.call_snapshot()
+        empty_resp = await _call_snapshot(hass)
         empty_dec = reporting.decode_telemetry_snapshot(
             json.loads(json.dumps(empty_resp, allow_nan=False))
         )
@@ -198,7 +152,7 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         coord.engine.episode_bank._cached_dict = None
 
         # Full default snapshot: strict JSON + bit-exact float32 & NaN check.
-        resp = await hass.call_snapshot()
+        resp = await _call_snapshot(hass)
         dec = reporting.decode_telemetry_snapshot(
             json.loads(json.dumps(resp, allow_nan=False))
         )
@@ -226,13 +180,13 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
         # Filter permutations: include_lts=False, days=2, include_episode_bank=False.
         dec_raw = reporting.decode_telemetry_snapshot(
-            await hass.call_snapshot({"include_lts": False})
+            await _call_snapshot(hass, {"include_lts": False})
         )
         assert dec_raw["ringbuffer_meta"]["row_count"] == n_raw
         assert dec_raw["ringbuffer_meta"]["lts_row_count"] == 0
 
         dec_2d = reporting.decode_telemetry_snapshot(
-            await hass.call_snapshot({"days": 2, "include_episode_bank": False})
+            await _call_snapshot(hass, {"days": 2, "include_episode_bank": False})
         )
         assert dec_2d["ringbuffer_meta"]["row_count"] == 2 * const.STEPS_PER_DAY
         assert dec_2d["episode_bank"] is None
@@ -244,7 +198,7 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
                 _make_row(gap_base + g * const.DT_STEP_S, idx=g)
             )
         dec_gap = reporting.decode_telemetry_snapshot(
-            await hass.call_snapshot({"days": 1, "include_episode_bank": False})
+            await _call_snapshot(hass, {"days": 1, "include_episode_bank": False})
         )
         assert dec_gap["ringbuffer_meta"]["row_count"] == 10
         assert dec_gap["ringbuffer_meta"]["oldest_ts_utc"] == gap_base
@@ -256,17 +210,17 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
     """Verifies lock release in executor, PII redaction, and CRC32 guards."""
 
     async def _run() -> None:
-        hass = _MinimalHass(gated_executor=True)
+        hass = FakeHass(gated_executor=True)
         await async_setup(hass, {})  # type: ignore[arg-type]
         coord = _attach_coordinator(hass)
         coord.ringbuffer.append_row(_make_row(1_795_000_200, idx=1))
 
-        task = asyncio.create_task(hass.call_snapshot())
+        task = asyncio.create_task(_call_snapshot(hass))
         assert await asyncio.get_running_loop().run_in_executor(
             None, hass.job_started.wait, 5.0
         )
         locked_in_exec = coord._processing_lock.locked()
-        hass.allow_finish.set()
+        hass.allow_job_finish.set()
         resp = await asyncio.wait_for(task, timeout=5.0)
         assert locked_in_exec is False
         assert resp["ringbuffer"]["row_count"] == 1
@@ -340,14 +294,14 @@ def test_services_yaml_translations_and_offline_domain_import() -> None:
     ):
         assert token in yaml_text
 
-    for fname in ("strings.json", "translations/en.json", "translations/nl.json"):
-        data = json.loads((pkg_dir / fname).read_text(encoding="utf-8"))
-        assert set(data["services"]["get_telemetry_snapshot"]["fields"]) == {
-            "days",
-            "include_lts",
-            "include_episode_bank",
-        }
-        assert data["exceptions"]["entry_not_loaded"]["message"]
+    # Service & exception keys present (full en/nl parity checked centrally).
+    strings_data = json.loads((pkg_dir / "strings.json").read_text(encoding="utf-8"))
+    assert set(strings_data["services"]["get_telemetry_snapshot"]["fields"]) == {
+        "days",
+        "include_lts",
+        "include_episode_bank",
+    }
+    assert strings_data["exceptions"]["entry_not_loaded"]["message"]
 
     # Hassfest config_schema rule: CONFIG_SCHEMA must be a top-level assignment.
     init_tree = ast.parse((pkg_dir / "__init__.py").read_text(encoding="utf-8"))

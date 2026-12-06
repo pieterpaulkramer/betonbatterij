@@ -18,6 +18,25 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfPower,
+    UnitOfTemperature,
+    UnitOfTime,
+)
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
+
 from . import (
     BetonBatterijConfigEntry,
     const,
@@ -31,7 +50,6 @@ from .domain import (
     priors,
     time_utils,
 )
-from .ha_bridge import _ha_compat as ha
 from .ha_bridge import row_utils, status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -115,9 +133,7 @@ def _serialize_plan_slots(
 # ---------------------------------------------------------------------------
 
 
-class SmartThrottledSensor(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SensorEntity
-):
+class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity):
     """Base sensor with deadband and heartbeat Recorder throttling."""
 
     _attr_has_entity_name = True
@@ -136,7 +152,7 @@ class SmartThrottledSensor(
         zero_clamp_threshold: float = 0.0,
         zero_transition_immediate: bool = False,
         unique_id: str | None = None,
-        device_info: ha.DeviceInfo | None = None,
+        device_info: DeviceInfo | None = None,
         unavailable_on_none: bool = True,
     ) -> None:
         """Initialize the smart-throttled sensor."""
@@ -250,7 +266,7 @@ class SmartThrottledSensor(
         await super().async_added_to_hass()
         self._handle_coordinator_update()
 
-    @ha.callback
+    @callback
     def _handle_coordinator_update(self) -> None:
         raw_value = self._read_raw_value()
         attributes = self._build_attributes()
@@ -334,7 +350,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         self._attr_builder = attr_builder
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
-        self._attr_state_class = ha.SensorStateClass.MEASUREMENT
+        self._attr_state_class = SensorStateClass.MEASUREMENT
 
     @classmethod
     def from_spec(
@@ -385,14 +401,14 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
 
 
 class BetonBatterijZoneFitSensor(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SensorEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
 ):
     """Diagnostic 14-day 6h-hindcast RMSE sensor (`4x/day` + on button)."""
 
     _attr_has_entity_name = True
-    _attr_entity_category = ha.EntityCategory.DIAGNOSTIC
-    _attr_native_unit_of_measurement = ha.UnitOfTemperature.CELSIUS
-    _attr_state_class = ha.SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 2
     _DICT_KEYS = (
         "parameters_active",
@@ -440,7 +456,7 @@ class BetonBatterijZoneFitSensor(
         await super().async_added_to_hass()
         self._refresh_from_engine(force=True)
 
-    @ha.callback
+    @callback
     def _handle_coordinator_update(self) -> None:
         self._refresh_from_engine(force=False)
 
@@ -485,14 +501,14 @@ class BetonBatterijZoneFitSensor(
 
 
 class BetonBatterijCopFitSensor(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SensorEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
 ):
     """Diagnostic Panasonic 9 kW T-CAP COP curve sensor on the Hub device."""
 
     _attr_has_entity_name = True
-    _attr_entity_category = ha.EntityCategory.DIAGNOSTIC
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = "COP"
-    _attr_state_class = ha.SensorStateClass.MEASUREMENT
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 2
     _unrecorded_attributes = frozenset(
         {
@@ -526,7 +542,7 @@ class BetonBatterijCopFitSensor(
         await super().async_added_to_hass()
         self._refresh_from_engine(force=True)
 
-    @ha.callback
+    @callback
     def _handle_coordinator_update(self) -> None:
         self._refresh_from_engine(force=False)
 
@@ -1064,7 +1080,7 @@ def _legionella_attrs(
     if snapshot.heartbeat_utc is not None:
         now_utc = snapshot.heartbeat_utc
     else:
-        now_utc = int(ha.dt_util.utcnow().timestamp())
+        now_utc = int(dt_util.utcnow().timestamp())
 
     if legionella_plan is not None and legionella_plan.block is not None:
         next_planned_utc: int | None = legionella_plan.block.start_utc
@@ -1090,7 +1106,7 @@ def _legionella_attrs(
 
 
 @dataclass(frozen=True, kw_only=True)
-class BetonBatterijL2SensorDescription(ha.SensorEntityDescription):
+class BetonBatterijL2SensorDescription(SensorEntityDescription):
     """Declarative specification for a Layer 2a Hub or DHW sensor."""
 
     object_id: str
@@ -1154,7 +1170,7 @@ L2_SENSOR_DESCRIPTIONS: tuple[BetonBatterijL2SensorDescription, ...] = (
         translation_key="kpi_epex_gewogen",
         object_id="betonbatterij_kpi_epex_gewogen",
         native_unit_of_measurement="ct/kWh",
-        state_class=ha.SensorStateClass.MEASUREMENT,
+        state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=1,
         icon="mdi:currency-eur",
         deadband=0.2,
@@ -1176,7 +1192,7 @@ L2_SENSOR_DESCRIPTIONS: tuple[BetonBatterijL2SensorDescription, ...] = (
         translation_key="kpi_starts_vandaag",
         object_id="betonbatterij_kpi_starts_vandaag",
         native_unit_of_measurement="starts",
-        state_class=ha.SensorStateClass.MEASUREMENT,
+        state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=0,
         icon="mdi:counter",
         value_fn=_kpi_starts_value,
@@ -1187,8 +1203,8 @@ L2_SENSOR_DESCRIPTIONS: tuple[BetonBatterijL2SensorDescription, ...] = (
         key="kpi_comfort_pct",
         translation_key="kpi_comfort_pct",
         object_id="betonbatterij_kpi_comfort_pct",
-        native_unit_of_measurement=ha.PERCENTAGE,
-        state_class=ha.SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=1,
         icon="mdi:emoticon-happy-outline",
         deadband=1.0,
@@ -1231,7 +1247,7 @@ L2_SENSOR_DESCRIPTIONS: tuple[BetonBatterijL2SensorDescription, ...] = (
         translation_key="sww_gepland_slot",
         object_id="betonbatterij_sww_gepland_slot",
         device_scope="dhw",
-        device_class=ha.SensorDeviceClass.TIMESTAMP,
+        device_class=SensorDeviceClass.TIMESTAMP,
         icon="mdi:clock-outline",
         value_fn=_sww_slot_value,
         attrs_fn=_sww_slot_attrs,
@@ -1244,7 +1260,7 @@ L2_SENSOR_DESCRIPTIONS: tuple[BetonBatterijL2SensorDescription, ...] = (
         translation_key="legionella_laatste_60c",
         object_id="betonbatterij_legionella_laatste_60c",
         device_scope="dhw",
-        device_class=ha.SensorDeviceClass.TIMESTAMP,
+        device_class=SensorDeviceClass.TIMESTAMP,
         icon="mdi:shield-check-outline",
         value_fn=_legionella_last_60c_value,
         attrs_fn=_legionella_attrs,
@@ -1260,7 +1276,7 @@ _ALL_L2_UNRECORDED: frozenset[str] = frozenset().union(
 
 
 class BetonBatterijL2Sensor(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SensorEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
 ):
     """Declarative Layer 2a sensor backed strictly by `CoordinatorSnapshot`."""
 
@@ -1300,7 +1316,7 @@ class BetonBatterijL2Sensor(
         await super().async_added_to_hass()
         self._refresh_state(force=True)
 
-    @ha.callback
+    @callback
     def _handle_coordinator_update(self) -> None:
         self._refresh_state(force=False)
 
@@ -1369,8 +1385,8 @@ class BetonBatterijL2Sensor(
 class BetonBatterijLadingSensor(SmartThrottledSensor):
     """BetonBatterij thermal charge readout (`%`, `1.0%` deadband)."""
 
-    _attr_native_unit_of_measurement = ha.PERCENTAGE
-    _attr_state_class = ha.SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:battery-charging-medium"
     _unrecorded_attributes = frozenset(
         {
@@ -1427,9 +1443,9 @@ class BetonBatterijLadingSensor(SmartThrottledSensor):
 class BetonBatterijAutonomieSensor(SmartThrottledSensor):
     """BetonBatterij thermal coasting autonomy sensor (`h`, `0.25 h` deadband)."""
 
-    _attr_native_unit_of_measurement = ha.UnitOfTime.HOURS
-    _attr_device_class = ha.SensorDeviceClass.DURATION
-    _attr_state_class = ha.SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTime.HOURS
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:timer-sand"
     _unrecorded_attributes = frozenset({"coast_horizon_capped", "peak_coast_t_air_c"})
 
@@ -1469,14 +1485,14 @@ class BetonBatterijAutonomieSensor(SmartThrottledSensor):
 
 
 class BetonBatterijHeartbeatSensor(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.SensorEntity
+    CoordinatorEntity["BetonBatterijCoordinator"], SensorEntity
 ):
     """Diagnostic UTC heartbeat sensor (`300 s` throttle = `288` rows/day)."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "heartbeat"
-    _attr_device_class = ha.SensorDeviceClass.TIMESTAMP
-    _attr_entity_category = ha.EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:heart-pulse"
 
     def __init__(
@@ -1526,7 +1542,7 @@ class BetonBatterijHeartbeatSensor(
         await super().async_added_to_hass()
         self._handle_coordinator_update()
 
-    @ha.callback
+    @callback
     def _handle_coordinator_update(self) -> None:
         snapshot = _get_coordinator_snapshot(self.coordinator)
         heartbeat_utc = snapshot.heartbeat_utc if snapshot is not None else None
@@ -1575,10 +1591,10 @@ def _hindcast_6h_attrs(
 def _zone_metric_specs(
     zone: contracts.ZoneId, prefix: str, power_deadband: float
 ) -> tuple[ZoneMetricSpec, ...]:
-    temp_unit = ha.UnitOfTemperature.CELSIUS
-    power_unit = ha.UnitOfPower.WATT
-    temp_device_class = ha.SensorDeviceClass.TEMPERATURE
-    power_device_class = ha.SensorDeviceClass.POWER
+    temp_unit = UnitOfTemperature.CELSIUS
+    power_unit = UnitOfPower.WATT
+    temp_device_class = SensorDeviceClass.TEMPERATURE
+    power_device_class = SensorDeviceClass.POWER
     return (
         ZoneMetricSpec(
             zone=zone,
@@ -1647,9 +1663,9 @@ ZONE_METRIC_SPECS: tuple[ZoneMetricSpec, ...] = (
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 13 Layer 1 + 11 Layer 2a BetonBatterij sensor entities."""
     del hass

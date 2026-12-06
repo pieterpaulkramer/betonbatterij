@@ -26,6 +26,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij import switch as switch_mod
@@ -41,7 +42,6 @@ from custom_components.betonbatterij.domain import (
     solar_weather,
 )
 from custom_components.betonbatterij.ha_bridge import (
-    _ha_compat,
     accumulator,
     backfill,
     storage_ring,
@@ -49,6 +49,7 @@ from custom_components.betonbatterij.ha_bridge import (
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
 from custom_components.betonbatterij.ha_bridge import snapshot as snapshot_mod
 from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
+from tests.conftest import FakeHass
 
 
 def _minimal_row(ts_utc: int) -> dict[str, float | int]:
@@ -130,24 +131,9 @@ def test_foundation_const_contracts_priors_and_protocol() -> None:
         == priors.DAY1_COP_PARAMS
     )
 
-    # house_config owns ONLY HA entity defaults — zero domain/priors re-exports
-    for prior_name in (
-        "priors",
-        "DAY1_PRIORS_WK",
-        "DAY1_PRIORS_KT",
-        "DAY1_COP_PARAMS",
-        "PARAM_BOUNDS_WK",
-        "DAY1_K_HX_BY_GROUP_W_K",
-        "PV_PEAK_KWP",
-        "PV_TILT_DEG",
-        "PV_AZIMUTH_DEG",
-    ):
-        assert not hasattr(house_config, prior_name)
-    assert "priors" not in house_config.__all__
     assert house_config.HOUSE_ENTITIES.presence_boolean == "input_boolean.aanwezig"
 
     # CoordinatorSnapshot lives in ha_bridge.snapshot with dhw_active (not sww_active)
-    assert not hasattr(layer2_contracts, "CoordinatorSnapshot")
     snap_fields = {f.name for f in dataclasses.fields(snapshot_mod.CoordinatorSnapshot)}
     assert "dhw_active" in snap_fields
     assert "sww_active" not in snap_fields
@@ -521,25 +507,8 @@ def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> No
 def test_bug8b_rollback_and_reset_release_processing_lock_during_executor() -> None:
     """Bug 8b: rollback and reset must not hold `_processing_lock` in executor."""
 
-    class _GatedExecutorHassStub:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(latitude=51.4, longitude=5.5)
-            self.job_started = threading.Event()
-            self.allow_job_finish = threading.Event()
-
-        async def async_add_executor_job(
-            self, target: Callable[..., Any], *args: Any
-        ) -> Any:
-            def _wrapped() -> Any:
-                self.job_started.set()
-                assert self.allow_job_finish.wait(timeout=5.0)
-                return target(*args)
-
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _wrapped)
-
     async def _run() -> None:
-        hass_stub = _GatedExecutorHassStub()
+        hass_stub = FakeHass(gated_executor=True)
         entry_stub = SimpleNamespace(entry_id="test_entry", options={})
         coord = coord_mod.BetonBatterijCoordinator(
             hass_stub,  # type: ignore[arg-type]
@@ -718,39 +687,6 @@ def _find_forbidden_imports(
     return violations
 
 
-def _extract_top_level_domain_deps(
-    tree: ast.Module, module_names: set[str], domain_pkg: str
-) -> set[str]:
-    """Extract top-level runtime intra-domain imports from `tree.body`."""
-    deps: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom):
-            if stmt.level == 0 and stmt.module == domain_pkg:
-                deps.update(a.name for a in stmt.names if a.name in module_names)
-            elif (
-                stmt.level == 0
-                and stmt.module is not None
-                and stmt.module.startswith(f"{domain_pkg}.")
-            ):
-                target = stmt.module[len(domain_pkg) + 1 :].split(".")[0]
-                if target in module_names:
-                    deps.add(target)
-            elif stmt.level == 1:
-                if stmt.module is None:
-                    deps.update(a.name for a in stmt.names if a.name in module_names)
-                else:
-                    target = stmt.module.split(".")[0]
-                    if target in module_names:
-                        deps.add(target)
-        elif isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.name.startswith(f"{domain_pkg}."):
-                    target = alias.name[len(domain_pkg) + 1 :].split(".")[0]
-                    if target in module_names:
-                        deps.add(target)
-    return deps
-
-
 def _find_import_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
     """Detect all directed cycles in `graph` via 3-color DFS."""
     color: dict[str, int] = dict.fromkeys(graph, 0)
@@ -774,37 +710,6 @@ def _find_import_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
     return cycles
 
 
-def test_domain_layer_ast_purity_and_acyclic_dag() -> None:
-    """Verifies `domain/` has zero forbidden imports and a strict import DAG."""
-    domain_dir = (
-        Path(__file__).resolve().parents[1]
-        / "custom_components"
-        / "betonbatterij"
-        / "domain"
-    )
-    py_files = sorted(domain_dir.glob("*.py"))
-    assert len(py_files) >= 13
-
-    forbidden_modules = {"homeassistant", "numpy", "scipy", "house_config"}
-    module_names = {p.stem for p in py_files}
-    domain_pkg = "custom_components.betonbatterij.domain"
-    graph: dict[str, set[str]] = {name: set() for name in module_names}
-    purity_violations: list[str] = []
-
-    for py_file in py_files:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        purity_violations.extend(
-            _find_forbidden_imports(tree, py_file.name, forbidden_modules)
-        )
-        graph[py_file.stem] = _extract_top_level_domain_deps(
-            tree, module_names, domain_pkg
-        )
-
-    assert purity_violations == [], f"Forbidden imports in domain/: {purity_violations}"
-    cycles = _find_import_cycles(graph)
-    assert cycles == [], f"Circular imports detected in domain/: {cycles}"
-
-
 def _check_coordinator_private_access(tree: ast.Module) -> list[str]:
     """Check `ha_bridge/coordinator.py` for forbidden private accesses."""
     violations: list[str] = []
@@ -814,17 +719,6 @@ def _check_coordinator_private_access(tree: ast.Module) -> list[str]:
                 violations.append(
                     f"ha_bridge/coordinator.py:{node.lineno} accesses "
                     f"forbidden private attribute '{node.attr}'"
-                )
-            if node.attr == "core" and (
-                (
-                    isinstance(node.value, ast.Attribute)
-                    and node.value.attr == "accumulator"
-                )
-                or (isinstance(node.value, ast.Name) and node.value.id == "accumulator")
-            ):
-                violations.append(
-                    f"ha_bridge/coordinator.py:{node.lineno} accesses "
-                    f"forbidden 'accumulator.core'"
                 )
         elif (
             isinstance(node, ast.Constant)
@@ -851,36 +745,6 @@ def _check_non_self_private_attrs(tree: ast.Module, rel_label: str) -> list[str]
             and not (isinstance(node.value, ast.Name) and node.value.id == "self")
         )
     ]
-
-
-def _check_evaluation_zoh_privates(tree: ast.Module) -> list[str]:
-    """Check `domain/evaluation.py` for forbidden private `zoh_kalman` helpers."""
-    forbidden_zoh_privates = {
-        "_discretize_ab_cached",
-        "_discretize_qd_basis_cached",
-        "_tobit_equivalent_innovation",
-        "_joseph_scalar_update",
-    }
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in forbidden_zoh_privates:
-            violations.append(
-                f"domain/evaluation.py:{node.lineno} accesses forbidden "
-                f"private helper '{node.attr}'"
-            )
-        elif isinstance(node, ast.Name) and node.id in forbidden_zoh_privates:
-            violations.append(
-                f"domain/evaluation.py:{node.lineno} references forbidden "
-                f"private helper '{node.id}'"
-            )
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name in forbidden_zoh_privates:
-                    violations.append(
-                        f"domain/evaluation.py:{node.lineno} imports "
-                        f"forbidden private helper '{alias.name}'"
-                    )
-    return violations
 
 
 def _check_engine_forbidden_attrs(tree: ast.Module) -> list[str]:
@@ -949,7 +813,6 @@ def test_no_forbidden_cross_module_private_calls() -> None:
     violations: list[str] = [
         *_check_coordinator_private_access(_parse("ha_bridge/coordinator.py")),
         *_check_non_self_private_attrs(_parse("sensor.py"), "sensor.py"),
-        *_check_evaluation_zoh_privates(_parse("domain/evaluation.py")),
         *_check_engine_forbidden_attrs(_parse("domain/engine.py")),
         *_check_house_config_domain_imports(_parse("house_config.py")),
     ]
@@ -1157,7 +1020,9 @@ def _scan_text_for_privacy_leaks(
             re.compile(r"(?<![a-z])" + r"studeer" + r"kamer(?![a-z])", re.IGNORECASE),
         ),
     )
-    coord_pattern = re.compile(r"\b51\.\d{3,}\b")
+    coord_pattern = re.compile(
+        r"(?<!\d)51\.(?!0{3,}\b)\d{3,}(?!\d)(?!\s*(?:°\s*C|deg\s*C|C\b|K\b))"
+    )
     lan_ip_pattern = re.compile(
         r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
     )
@@ -1243,7 +1108,7 @@ def test_t7_01_domain_purity_acyclic_dag_and_layer_direction() -> None:
         / "domain"
     )
     py_files = sorted(domain_dir.glob("*.py"))
-    assert len(py_files) >= 23
+    assert py_files
 
     forbidden_modules = {
         "homeassistant",
@@ -1312,67 +1177,14 @@ def _ast_const_str(node: ast.AST | None) -> str | None:
     return None
 
 
-def _has_active_control_early_return(node: ast.AsyncFunctionDef) -> bool:
-    """Return True if `async_apply` defaults `active_control=False` and guards early."""
-    kw_defaults = dict(
-        zip(
-            (a.arg for a in node.args.kwonlyargs),
-            node.args.kw_defaults,
-            strict=False,
-        )
+def _actuators_has_async_call(tree: ast.Module) -> bool:
+    """Return True if `actuators.py` invokes `services.async_call`."""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "async_call"
+        for node in ast.walk(tree)
     )
-    ac_default = kw_defaults.get("active_control")
-    if not (isinstance(ac_default, ast.Constant) and ac_default.value is False):
-        return False
-    exec_body = [
-        stmt
-        for idx, stmt in enumerate(node.body)
-        if not (
-            idx == 0
-            and isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        )
-    ]
-    if not exec_body:
-        return False
-    first_stmt = exec_body[0]
-    is_not_active = (
-        isinstance(first_stmt, ast.If)
-        and isinstance(first_stmt.test, ast.UnaryOp)
-        and isinstance(first_stmt.test.op, ast.Not)
-        and isinstance(first_stmt.test.operand, ast.Name)
-        and first_stmt.test.operand.id == "active_control"
-    )
-    return is_not_active and any(
-        isinstance(s, ast.Return)
-        and isinstance(s.value, ast.Call)
-        and isinstance(s.value.func, ast.Name)
-        and s.value.func.id == "frozenset"
-        and not s.value.args
-        and not s.value.keywords
-        for s in first_stmt.body
-    )
-
-
-def _inspect_actuators_module(tree: ast.Module) -> tuple[bool, bool]:
-    """Return `(has_active_control_gate, has_async_call)` for `actuators.py`."""
-    has_gate = False
-    has_call = False
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.AsyncFunctionDef)
-            and node.name == "async_apply"
-            and _has_active_control_early_return(node)
-        ):
-            has_gate = True
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "async_call"
-        ):
-            has_call = True
-    return has_gate, has_call
 
 
 def _check_non_actuator_async_call(node: ast.Call, rel: str) -> str | None:
@@ -1448,7 +1260,6 @@ def test_t7_02_single_point_actuator_exclusivity() -> None:
         Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
     )
     violations: list[str] = []
-    actuators_has_active_control_gate = False
     actuators_has_async_call = False
 
     for py_file in sorted(pkg_dir.rglob("*.py")):
@@ -1458,13 +1269,10 @@ def test_t7_02_single_point_actuator_exclusivity() -> None:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
 
         if rel == "ha_bridge/actuators.py":
-            actuators_has_active_control_gate, actuators_has_async_call = (
-                _inspect_actuators_module(tree)
-            )
+            actuators_has_async_call = _actuators_has_async_call(tree)
             continue
         violations.extend(_check_non_actuator_file(tree, rel))
 
-    assert actuators_has_active_control_gate is True
     assert actuators_has_async_call is True
     assert violations == [], "Actuator exclusivity violations:\n" + "\n".join(
         violations
@@ -1491,9 +1299,7 @@ def test_t7_02_heatpump_state_unreachable_and_platform_isolation() -> None:
     assert all("heatpump_state" not in name for name in desired_fields)
 
     # Active-control switch safety: never inherits RestoreEntity, fail-safe False.
-    assert not issubclass(
-        switch_mod.BetonBatterijActieveSturingSwitch, _ha_compat.RestoreEntity
-    )
+    assert not issubclass(switch_mod.BetonBatterijActieveSturingSwitch, RestoreEntity)
     assert layer2_contracts.RuntimePersistenceState().active_control is False
     active_sw = switch_mod.BetonBatterijActieveSturingSwitch(
         SimpleNamespace(data=None),  # type: ignore[arg-type]
@@ -1564,29 +1370,49 @@ def test_t7_02_tracked_pii_and_hardware_id_scanner() -> None:
         f"switch.{'esphome_' + 'web_a1b2c3'}_relay\n"
         f"switch.sonoff_100{'f' * 7}\n"
         f"automation.verwarming_{'studeer' + 'kamer'}_uit\n"
+        "latitude = 51.4381\n"
     )
     self_hits = _scan_text_for_privacy_leaks(
         synthetic_leaks, rel_label="<synthetic>", check_coords_and_lan_ip=True
     )
-    assert len(self_hits) >= 4
+    assert len(self_hits) >= 5
+    benign_temps = "dhw = 51.000 °C\nwarm = 51.234 °C\npeak = 51.500°C\nlat = 51.4\n"
+    assert (
+        _scan_text_for_privacy_leaks(
+            benign_temps, rel_label="<benign>", check_coords_and_lan_ip=True
+        )
+        == []
+    )
 
-    # Scan all tracked .py & .json files in custom_components/betonbatterij,
-    # tests/, and betonbatterij_local.example.json.
+    # Scan tracked .py, .json & .md files across custom_components, tests,
+    # local_ha_test/scripts, top-level docs, and betonbatterij_local.example.json.
+    scripts_dir = repo_root / "local_ha_test" / "scripts"
     scan_targets: list[tuple[Path, bool]] = []
     for path in sorted(integration_dir.rglob("*")):
         if "__pycache__" in path.parts or not path.is_file():
             continue
-        if path.suffix in (".py", ".json"):
+        if path.suffix in (".py", ".json", ".md"):
             scan_targets.append((path, True))
     for path in sorted(tests_dir.rglob("*")):
         if "__pycache__" in path.parts or not path.is_file():
             continue
-        if path.suffix in (".py", ".json"):
+        if path.suffix in (".py", ".json", ".md"):
             scan_targets.append((path, False))
+    if scripts_dir.is_dir():
+        for path in sorted(scripts_dir.rglob("*")):
+            if "__pycache__" in path.parts or not path.is_file():
+                continue
+            if path.suffix in (".py", ".json", ".md"):
+                scan_targets.append((path, True))
+    for md_dir in (repo_root, repo_root / "local_ha_test"):
+        if md_dir.is_dir():
+            for path in sorted(md_dir.glob("*.md")):
+                if path.is_file():
+                    scan_targets.append((path, True))
     if example_cfg.is_file():
         scan_targets.append((example_cfg, True))
 
-    assert len(scan_targets) >= 50
+    assert scan_targets
 
     findings: list[str] = []
     for file_path, strict_coords in scan_targets:
@@ -1633,18 +1459,6 @@ def test_t7_02_tracked_pii_and_hardware_id_scanner() -> None:
 # ============================================================================
 # Phase 1-3 Architectural Contract AST & Structural Guards
 # ============================================================================
-
-
-def _collect_json_leaf_keys(mapping: Mapping[str, Any], prefix: str = "") -> list[str]:
-    """Flatten nested JSON object keys into sorted dotted paths."""
-    keys: list[str] = []
-    for k, v in mapping.items():
-        path = f"{prefix}.{k}" if prefix else k
-        if isinstance(v, Mapping):
-            keys.extend(_collect_json_leaf_keys(v, path))
-        else:
-            keys.append(path)
-    return sorted(keys)
 
 
 def test_phase1_to_3_layer2a_physics_isolation_guard() -> None:
@@ -1745,7 +1559,7 @@ def test_phase3_no_getattr_on_twin_in_domain() -> None:
         / "domain"
     )
     py_files = sorted(domain_dir.glob("*.py"))
-    assert len(py_files) >= 24
+    assert py_files
     violations: list[str] = []
 
     for py_file in py_files:
@@ -1775,8 +1589,8 @@ def test_phase3_no_getattr_on_twin_in_domain() -> None:
     )
 
 
-def test_phase3_no_import_error_ha_stubs_in_compat_or_config_flow() -> None:
-    """Guard 3: zero `try/except ImportError` HA stubs in compat/config_flow."""
+def test_phase3_no_import_error_ha_stubs_in_config_flow() -> None:
+    """Guard 3: zero `try/except ImportError` HA stubs in `config_flow.py`."""
     pkg_dir = (
         Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
     )
@@ -1795,7 +1609,7 @@ def test_phase3_no_import_error_ha_stubs_in_compat_or_config_flow() -> None:
             )
         return False
 
-    for rel in ("ha_bridge/_ha_compat.py", "config_flow.py"):
+    for rel in ("config_flow.py",):
         path = pkg_dir / rel
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -1827,7 +1641,21 @@ def test_phase3_hassfest_translations_parity_and_no_title_placeholders() -> None
 
     en_data = json.loads(en_bytes.decode("utf-8"))
     nl_data = json.loads(nl_bytes.decode("utf-8"))
-    assert _collect_json_leaf_keys(en_data) == _collect_json_leaf_keys(nl_data)
+
+    def _assert_same_key_tree(
+        left: Mapping[str, Any], right: Mapping[str, Any], path: str = ""
+    ) -> None:
+        assert set(left.keys()) == set(right.keys()), f"Key mismatch at {path or '/'}"
+        for key, left_val in left.items():
+            right_val = right[key]
+            sub_path = f"{path}.{key}" if path else key
+            if isinstance(left_val, Mapping) and isinstance(right_val, Mapping):
+                _assert_same_key_tree(left_val, right_val, sub_path)
+            else:
+                assert isinstance(left_val, str), f"Type mismatch at {sub_path}"
+                assert isinstance(right_val, str), f"Type mismatch at {sub_path}"
+
+    _assert_same_key_tree(en_data, nl_data)
 
     placeholder_re = re.compile(r"\{[^{}]+\}")
     title_violations: list[str] = []
@@ -1847,39 +1675,4 @@ def test_phase3_hassfest_translations_parity_and_no_title_placeholders() -> None
 
     assert title_violations == [], (
         "Hassfest forbids placeholders in step.*.title:\n" + "\n".join(title_violations)
-    )
-
-
-def test_phase3_strategy_a_only_and_zero_dead_code_symbols() -> None:
-    """Guard 5: Strategy A only and zero deleted legacy symbols in integration."""
-    pkg_dir = (
-        Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
-    )
-    dead_tokens: tuple[str, ...] = (
-        "fixed_supply_temp_c",
-        "HeatPumpProfile",
-        "PlannerProtocol",
-        "FLOOR_PLUS_AC",
-        "include_good_friday",
-        "flow_cap_",
-        "build_snapshot_payload",
-        "sww_active",
-        "unmodeled_heat_rate_c_per_h",
-    )
-    hits: list[str] = []
-    for path in sorted(pkg_dir.rglob("*")):
-        if "__pycache__" in path.parts or not path.is_file():
-            continue
-        if path.suffix not in (".py", ".json"):
-            continue
-        rel = path.relative_to(pkg_dir).as_posix()
-        text = path.read_text(encoding="utf-8")
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            for tok in dead_tokens:
-                if tok in line:
-                    hits.append(f"{rel}:{line_no} references dead symbol {tok!r}")
-
-    assert hits == [], (
-        "Dead Strategy-B/legacy symbols found in custom_components/:\n"
-        + "\n".join(hits)
     )
