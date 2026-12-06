@@ -1,10 +1,10 @@
 """Pure-Python 15-minute UTC forecast normalization and exogenous bridge (Layer 2a).
 
 Owns EPEX normalization, hourly weather interpolation, solar Wh-to-W scaling
-with Kasten-Czeplak cloud fallback, fail-safe Basis horizon synthesis,
-timestamp-merged cache persistence, Dutch workday calendar, and time-based
-exogenous projection. Zero `homeassistant.*`, `numpy`, `scipy`, or `engine.py`
-imports (`"requirements": []`); zero setpoint projection.
+with Kasten-Czeplak cloud fallback, per-source EPEX/weather/solar fallback
+synthesis, timestamp-merged cache persistence, Dutch workday calendar, and
+time-based exogenous projection. Zero `homeassistant.*`, `numpy`, `scipy`, or
+`engine.py` imports (`"requirements": []`); zero setpoint projection.
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ HORIZON_MIN_SLOTS: int = layer2_contracts.HORIZON_MIN_SLOTS
 HORIZON_NOMINAL_MIN_SLOTS: int = layer2_contracts.HORIZON_NOMINAL_MIN_SLOTS
 HORIZON_MAX_SLOTS: int = layer2_contracts.HORIZON_MAX_SLOTS
 
-SYNTHESIZED_BASIS_SLOTS: int = 96  # 24 h fail-safe Basis horizon
-SYNTHESIZED_BASIS_PRICE_EUR_KWH: float = 0.10
-SYNTHESIZED_BASIS_TEMP_C: float = 8.0
+FALLBACK_HORIZON_SLOTS: int = 96  # 24 h fallback horizon when feeds lack coverage
+FLAT_REF_PRICE_EUR_KWH: float = 0.10
+FALLBACK_OUTDOOR_TEMP_C: float = 8.0
 
 WEATHER_MAX_CACHE_AGE_S: int = 86_400
 WEATHER_HEAD_ZOH_MAX_S: int = 2700
@@ -492,10 +492,12 @@ def kasten_czeplak_pv_fallback_w(
     if clear_sky_poa_wm2 <= 0.0:
         return 0.0
 
-    if time_utils.is_finite_float(pv_peak_kwp) and pv_peak_kwp > 0:
+    if time_utils.is_finite_float(pv_peak_kwp) and pv_peak_kwp >= 0.0:
         effective_peak_kwp = float(pv_peak_kwp)
     else:
         effective_peak_kwp = float(priors.PV_PEAK_KWP)
+    if effective_peak_kwp <= 0.0:
+        return 0.0
 
     parsed_cloud_frac = time_utils.parse_finite_float(cloud_cover_frac)
     if parsed_cloud_frac is None:
@@ -916,93 +918,27 @@ def merge_forecast_cache(
     )
 
 
-def _synthesize_basis_horizon(
-    horizon_start_utc: int,
+def _resolve_fallback_outdoor_temp_c(
     anchors: Sequence[layer2_contracts.WeatherAnchor],
     *,
     weather_expired: bool,
     t_out_live_c: float | None,
-    epex_resolution: layer2_contracts.PriceResolution,
-    covers_tomorrow: bool,
-) -> layer2_contracts.HorizonForecast:
-    """Synthesizes a valid 96-slot (24 h) Basis horizon during feed outages."""
+) -> float:
     live_temp_c = time_utils.parse_finite_float(t_out_live_c)
-    if anchors and not weather_expired:
-        last_anchor_temp_c: float | None = anchors[-1].t_out_c
-    else:
-        last_anchor_temp_c = None
-
     if live_temp_c is not None:
-        fallback_temp_c = live_temp_c
-    elif last_anchor_temp_c is not None:
-        fallback_temp_c = last_anchor_temp_c
-    else:
-        fallback_temp_c = SYNTHESIZED_BASIS_TEMP_C
-
-    slot_grid_utc = build_quarter_grid_utc(
-        horizon_start_utc,
-        SYNTHESIZED_BASIS_SLOTS,
-        cap_max=True,
-    )
-    weather_samples: list[_InterpolatedWeather | None] = []
-    outdoor_temp_series_c: list[float] = []
-    for slot_ts_utc in slot_grid_utc:
-        if weather_expired:
-            sample: _InterpolatedWeather | None = None
-        else:
-            sample = _interpolate_weather(anchors, slot_ts_utc)
-        weather_samples.append(sample)
-        if sample is not None:
-            outdoor_temp_series_c.append(sample.t_out_c)
-        else:
-            outdoor_temp_series_c.append(fallback_temp_c)
-
-    _apply_live_start_anchor(outdoor_temp_series_c, live_temp_c)
-
-    forecast_slots: list[layer2_contracts.ForecastSlot] = []
-    for slot_index, (slot_ts_utc, sample) in enumerate(
-        zip(slot_grid_utc, weather_samples, strict=True)
-    ):
-        if sample is not None:
-            wind_speed_ms = sample.v_wind_ms
-            humidity_pct = sample.rh_pct
-            humidity_source = sample.rh_source
-            cloud_cover_frac = sample.cloud_cover_frac
-        else:
-            wind_speed_ms = DEFAULT_WIND_MS
-            humidity_pct = DEFAULT_RH_PCT
-            humidity_source = "default"
-            cloud_cover_frac = DEFAULT_CLOUD_COVER_FRAC
-
-        forecast_slots.append(
-            layer2_contracts.ForecastSlot(
-                ts_utc=slot_ts_utc,
-                p_kaal_eur_kwh=SYNTHESIZED_BASIS_PRICE_EUR_KWH,
-                t_out_c=outdoor_temp_series_c[slot_index],
-                v_wind_ms=wind_speed_ms,
-                rh_out_pct=humidity_pct,
-                rh_source=humidity_source,
-                p_pv_forecast_w=0.0,
-                solar_source="clear_sky_cloud_fallback",
-                cloud_cover_frac=cloud_cover_frac,
-            )
-        )
-
-    return layer2_contracts.HorizonForecast(
-        t0_utc=horizon_start_utc,
-        slots=tuple(forecast_slots),
-        quality=layer2_contracts.ForecastQuality.FALLBACK_BASIS,
-        fallback_basis_required=True,
-        epex_resolution=epex_resolution,
-        covers_tomorrow=covers_tomorrow,
-        synthesized_basis=True,
-    )
+        return live_temp_c
+    if anchors and not weather_expired:
+        return float(anchors[-1].t_out_c)
+    return FALLBACK_OUTDOOR_TEMP_C
 
 
 def build_horizon_forecast(
     cache: layer2_contracts.ForecastCacheSnapshot,
     *,
     now_utc: int,
+    optimization_goal: layer2_contracts.OptimizationGoal = (
+        layer2_contracts.OptimizationGoal.EPEX
+    ),
     t_out_live_c: float | None = None,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
@@ -1011,7 +947,7 @@ def build_horizon_forecast(
     pv_azimuth_deg: float = priors.PV_AZIMUTH_DEG,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> layer2_contracts.HorizonForecast:
-    """Builds an aligned 15-min UTC `HorizonForecast` from `cache`."""
+    """Builds an aligned 15-min UTC `HorizonForecast` with per-source fallbacks."""
     horizon_start_utc = align_to_quarter_utc(now_utc)
     normalized_epex_prices, effective_resolution = normalize_epex_prices(
         cache.epex_prices_eur_kwh,
@@ -1031,12 +967,18 @@ def build_horizon_forecast(
     )
 
     contiguous_epex_slots = 0
-    while (
-        contiguous_epex_slots < HORIZON_MAX_SLOTS
-        and (horizon_start_utc + contiguous_epex_slots * DT_PLAN_S)
-        in normalized_epex_prices
-    ):
-        contiguous_epex_slots += 1
+    if optimization_goal is layer2_contracts.OptimizationGoal.KWH:
+        use_flat_epex = True
+        epex_is_fallback = False
+    else:
+        while (
+            contiguous_epex_slots < HORIZON_MAX_SLOTS
+            and (horizon_start_utc + contiguous_epex_slots * DT_PLAN_S)
+            in normalized_epex_prices
+        ):
+            contiguous_epex_slots += 1
+        epex_is_fallback = contiguous_epex_slots < HORIZON_MIN_SLOTS
+        use_flat_epex = epex_is_fallback
 
     weather_samples: list[_InterpolatedWeather] = []
     if not weather_expired:
@@ -1048,34 +990,47 @@ def build_horizon_forecast(
             if sample is None:
                 break
             weather_samples.append(sample)
+    weather_is_fallback = weather_expired or len(weather_samples) < HORIZON_MIN_SLOTS
 
-    slot_count = min(
-        contiguous_epex_slots,
-        len(weather_samples),
-        HORIZON_MAX_SLOTS,
-    )
-    if weather_expired or slot_count < HORIZON_MIN_SLOTS:
-        return _synthesize_basis_horizon(
-            horizon_start_utc,
-            sorted_anchors,
-            weather_expired=weather_expired,
-            t_out_live_c=t_out_live_c,
-            epex_resolution=effective_resolution,
-            covers_tomorrow=covers_tomorrow,
-        )
+    if not use_flat_epex and not weather_is_fallback:
+        slot_count = min(contiguous_epex_slots, len(weather_samples), HORIZON_MAX_SLOTS)
+    elif use_flat_epex and not weather_is_fallback:
+        slot_count = min(len(weather_samples), HORIZON_MAX_SLOTS)
+    elif not use_flat_epex and weather_is_fallback:
+        slot_count = min(contiguous_epex_slots, HORIZON_MAX_SLOTS)
+    else:
+        slot_count = FALLBACK_HORIZON_SLOTS
 
     slot_grid_utc = build_quarter_grid_utc(
         horizon_start_utc,
         slot_count,
         cap_max=True,
     )
-    outdoor_temp_series_c = [
-        weather_samples[slot_index].t_out_c for slot_index in range(slot_count)
-    ]
+
+    fallback_temp_c = _resolve_fallback_outdoor_temp_c(
+        sorted_anchors,
+        weather_expired=weather_expired,
+        t_out_live_c=t_out_live_c,
+    )
+    resolved_weather: list[_InterpolatedWeather | None] = []
+    outdoor_temp_series_c: list[float] = []
+    cloud_cover_series: list[float] = []
+    for slot_index, slot_ts_utc in enumerate(slot_grid_utc):
+        if not weather_is_fallback:
+            slot_weather: _InterpolatedWeather | None = weather_samples[slot_index]
+        elif weather_expired:
+            slot_weather = None
+        else:
+            slot_weather = _interpolate_weather(sorted_anchors, slot_ts_utc)
+        resolved_weather.append(slot_weather)
+        if slot_weather is not None:
+            outdoor_temp_series_c.append(slot_weather.t_out_c)
+            cloud_cover_series.append(slot_weather.cloud_cover_frac)
+        else:
+            outdoor_temp_series_c.append(fallback_temp_c)
+            cloud_cover_series.append(DEFAULT_CLOUD_COVER_FRAC)
+
     _apply_live_start_anchor(outdoor_temp_series_c, t_out_live_c)
-    cloud_cover_series = [
-        weather_samples[slot_index].cloud_cover_frac for slot_index in range(slot_count)
-    ]
     pv_power_series_w, solar_source_series = _resolve_solar_series(
         slot_grid_utc,
         cloud_cover_series,
@@ -1083,37 +1038,59 @@ def build_horizon_forecast(
         cache.solar_period_s,
         lat_deg=lat_deg,
         lon_deg=lon_deg,
-        pv_peak_kwp=pv_peak_kwp,
+        pv_peak_kwp=0.0 if weather_is_fallback else pv_peak_kwp,
         pv_tilt_deg=pv_tilt_deg,
         pv_azimuth_deg=pv_azimuth_deg,
     )
-    forecast_slots = tuple(
-        layer2_contracts.ForecastSlot(
-            ts_utc=slot_ts_utc,
-            p_kaal_eur_kwh=normalized_epex_prices[slot_ts_utc],
-            t_out_c=outdoor_temp_series_c[slot_index],
-            v_wind_ms=weather_samples[slot_index].v_wind_ms,
-            rh_out_pct=weather_samples[slot_index].rh_pct,
-            rh_source=weather_samples[slot_index].rh_source,
-            p_pv_forecast_w=pv_power_series_w[slot_index],
-            solar_source=solar_source_series[slot_index],
-            cloud_cover_frac=weather_samples[slot_index].cloud_cover_frac,
+
+    forecast_slots: list[layer2_contracts.ForecastSlot] = []
+    for slot_index, (slot_ts_utc, slot_weather) in enumerate(
+        zip(slot_grid_utc, resolved_weather, strict=True)
+    ):
+        if slot_weather is not None:
+            wind_speed_ms = slot_weather.v_wind_ms
+            humidity_pct = slot_weather.rh_pct
+            humidity_source = slot_weather.rh_source
+            cloud_cover_frac = slot_weather.cloud_cover_frac
+        else:
+            wind_speed_ms = DEFAULT_WIND_MS
+            humidity_pct = DEFAULT_RH_PCT
+            humidity_source = "default"
+            cloud_cover_frac = DEFAULT_CLOUD_COVER_FRAC
+
+        slot_price_eur_kwh = (
+            FLAT_REF_PRICE_EUR_KWH
+            if use_flat_epex
+            else normalized_epex_prices[slot_ts_utc]
         )
-        for slot_index, slot_ts_utc in enumerate(slot_grid_utc)
-    )
-    if slot_count < HORIZON_NOMINAL_MIN_SLOTS:
+        forecast_slots.append(
+            layer2_contracts.ForecastSlot(
+                ts_utc=slot_ts_utc,
+                p_kaal_eur_kwh=slot_price_eur_kwh,
+                t_out_c=outdoor_temp_series_c[slot_index],
+                v_wind_ms=wind_speed_ms,
+                rh_out_pct=humidity_pct,
+                rh_source=humidity_source,
+                p_pv_forecast_w=pv_power_series_w[slot_index],
+                solar_source=solar_source_series[slot_index],
+                cloud_cover_frac=cloud_cover_frac,
+            )
+        )
+
+    if epex_is_fallback or weather_is_fallback:
+        forecast_quality = layer2_contracts.ForecastQuality.FALLBACK
+    elif slot_count < HORIZON_NOMINAL_MIN_SLOTS:
         forecast_quality = layer2_contracts.ForecastQuality.SHORT_HORIZON
     else:
         forecast_quality = layer2_contracts.ForecastQuality.FULL
 
     return layer2_contracts.HorizonForecast(
         t0_utc=horizon_start_utc,
-        slots=forecast_slots,
+        slots=tuple(forecast_slots),
         quality=forecast_quality,
-        fallback_basis_required=False,
         epex_resolution=effective_resolution,
         covers_tomorrow=covers_tomorrow,
-        synthesized_basis=False,
+        has_live_epex_prices=not use_flat_epex,
     )
 
 
@@ -1260,6 +1237,9 @@ __all__ = [
     "DT_PLAN_S",
     "EPEX_NORMAL_REFRESH_S",
     "EPEX_RETRY_LOCAL_TIMES",
+    "FALLBACK_HORIZON_SLOTS",
+    "FALLBACK_OUTDOOR_TEMP_C",
+    "FLAT_REF_PRICE_EUR_KWH",
     "HALF_SLOT_S",
     "HORIZON_MAX_SLOTS",
     "HORIZON_MIN_SLOTS",
@@ -1271,9 +1251,6 @@ __all__ = [
     "SCREEN_RAMP_S",
     "START_ANCHOR_DECAY_SLOTS",
     "START_ANCHOR_MAX_DELTA_C",
-    "SYNTHESIZED_BASIS_PRICE_EUR_KWH",
-    "SYNTHESIZED_BASIS_SLOTS",
-    "SYNTHESIZED_BASIS_TEMP_C",
     "WEATHER_HEAD_ZOH_MAX_S",
     "WEATHER_MAX_CACHE_AGE_S",
     "WEATHER_TAIL_ZOH_MAX_S",

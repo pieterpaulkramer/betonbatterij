@@ -74,14 +74,10 @@ def _get_coordinator_snapshot(
 
 
 def _forecast_quality(snapshot: CoordinatorSnapshot) -> str | None:
-    """Derive the forecast quality enum value from the active day plan."""
-    if snapshot.mode.fallback_basis:
-        return str(layer2_contracts.ForecastQuality.FALLBACK_BASIS)
-    if snapshot.day_plan is None:
+    """Return the forecast quality enum value from snapshot."""
+    if snapshot.forecast_quality is None:
         return None
-    if len(snapshot.day_plan.slots) < const.HORIZON_NOMINAL_MIN_SLOTS:
-        return str(layer2_contracts.ForecastQuality.SHORT_HORIZON)
-    return str(layer2_contracts.ForecastQuality.FULL)
+    return str(snapshot.forecast_quality)
 
 
 def _serialize_plan_slots(

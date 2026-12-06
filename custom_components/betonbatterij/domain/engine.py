@@ -2736,7 +2736,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "overall_6h": overall_dict,
             "regime_rmses": regime_dict,
             "fisher_1sigma_std": fisher_std,
-            "posterior_std": fisher_std,
             "correlation_matrix": corr_matrix,
             "collinearity_warnings": collinear_warns,
             "bound_warnings": bound_warns,

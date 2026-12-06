@@ -5,7 +5,7 @@ hindcast evaluation, COP calibration, and batch parameter identification:
 - Local wall-clock conversion (`local_hour_minute`) with DST fallback,
 - Canonical zone-to-hydraulic-group normalization (`zone_to_hydraulic_group`),
 - Strict finite-number and raw 5-minute step parsing (`parse_raw_step`),
-- Legacy/current LTS backfill detection (`detect_lts_and_missing_prim_rows`),
+- LTS backfill detection (`detect_lts_and_missing_prim_rows`),
 - Chronological raw-aware train/holdout splitting (`compute_train_holdout_split`),
 - Shared 52-week Bayesian precision aging (`age_precision_memory`), and
 - Full/incremental columnar history preprocessing (`PreprocessedHistory`,
@@ -498,7 +498,7 @@ class PreprocessedHistory:
         hyd_k_hx_wk: Reference `K_hx` used for `wk` in hydraulic pass [W/K].
         hyd_k_hx_kt: Reference `K_hx` used for `kt` in hydraulic pass [W/K].
         p_wp_raw_el_w: Raw heat-pump electrical power [W].
-        is_lts_row: Per-step mask for `v0.1.1+` or legacy `v0.1.0` LTS rows.
+        is_lts_row: Per-step mask for `FLAG_LTS_BACKFILL` rows.
         missing_prim_th: Per-step mask where primary thermal power is missing.
         gamma_cal: Per-step 30-min telescoped calorimetric scale factor [-].
         buf_top_offset_c: Applied additive top 1-Wire buffer offset [°C].
@@ -603,7 +603,7 @@ def _detect_missing_prim_th_rows(
 def detect_lts_and_missing_prim_rows(
     columns: Mapping[str, Sequence[float | int]],
 ) -> tuple[list[bool], list[bool]]:
-    """Detects `v0.1.1+` / legacy `v0.1.0` LTS rows and missing `p_prim_th_w`.
+    """Detects `FLAG_LTS_BACKFILL` rows and missing `p_prim_th_w`.
 
     Args:
         columns: RingBuffer column sequences.

@@ -46,13 +46,11 @@ def _cet_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
 def _mode_snap(
     mode: l2.SystemMode = _MODE.SLIM,
     *,
-    fallback_basis: bool = False,
     cooling_active: bool = False,
 ) -> l2.EffectiveModeSnapshot:
     return l2.EffectiveModeSnapshot(
         configured_mode=mode,
         effective_mode=mode,
-        fallback_basis=fallback_basis,
         cooling_active=cooling_active,
         manual_summer_lock=(mode is _MODE.ZOMER),
         reason=_RC.SUMMER if mode is _MODE.ZOMER else _RC.EPEX_CHARGING,
@@ -196,7 +194,8 @@ def _make_horizon(
     default_price: float = 0.20,
     default_t_out: float = 7.0,
     default_rh: float = 75.0,
-    fallback_basis_required: bool = False,
+    has_live_epex_prices: bool = True,
+    quality: l2.ForecastQuality | None = None,
 ) -> l2.HorizonForecast:
     """Builds a deterministic aligned 15-minute `HorizonForecast`."""
     slots = tuple(
@@ -213,17 +212,18 @@ def _make_horizon(
         )
         for k in range(n_slots)
     )
+    resolved_quality = (
+        quality
+        if quality is not None
+        else (l2.ForecastQuality.FALLBACK if n_slots == 0 else l2.ForecastQuality.FULL)
+    )
     return l2.HorizonForecast(
         t0_utc=t0_utc,
         slots=slots,
-        quality=(
-            l2.ForecastQuality.FALLBACK_BASIS
-            if fallback_basis_required or n_slots == 0
-            else l2.ForecastQuality.FULL
-        ),
-        fallback_basis_required=fallback_basis_required,
+        quality=resolved_quality,
         epex_resolution="quarter",
         covers_tomorrow=n_slots >= 96,
+        has_live_epex_prices=has_live_epex_prices,
     )
 
 
@@ -1112,13 +1112,14 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     assert comb_hys.dhw_plan.block is not None
     assert comb_hys.dhw_plan.block.start_slot == 12
 
-    # Fix P1-1: Switching SLIM -> BASIS (or fallback_basis) MUST bypass hysteresis
-    # and snap to the 13:00 local anchor instead of sticking to an old cheap night plan!
+    # Fix P1-1: When prices are flat (`has_live_epex_prices=False`) AND outdoor
+    # temperature is flat, DHW MUST bypass hysteresis and snap to the 13:00
+    # local anchor instead of sticking to an old cheap night plan!
     t_night = _cet_ts(2026, 1, 12, 3, 0)  # 03:00 CET -> 13:00 CET is slot 40
     prices_night = [-0.05] * 8 + [0.35] * 48
     f_night = _make_horizon(t_night, 56, prices=prices_night)
     # 14 h since last DHW -> t_min=03:00 (slot 0), 28 h deadline=17:00 (slot 56),
-    # so both the 03:00 cheap night window and the 13:00 BASIS anchor are feasible.
+    # so both the 03:00 cheap night window and the 13:00 afternoon anchor are feasible.
     rt_night = l2.DhwRuntimeState(last_dhw_completed_utc=t_night - 14 * 3600)
     live_night = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
     comb_slim_night = dp.plan_dhw_and_cv(
@@ -1132,25 +1133,28 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         now_utc=t_night,
     )
     assert comb_slim_night.dhw_plan.block is not None
-    assert comb_slim_night.dhw_plan.block.start_slot < 8  # Cheap night slot in SLIM
+    assert comb_slim_night.dhw_plan.block.start_slot < 8  # Cheap night slot in EPEX
 
-    for basis_mode in (
-        _mode_snap(_MODE.BASIS),
-        _mode_snap(_MODE.SLIM, fallback_basis=True),
-    ):
-        comb_basis_switch = dp.plan_dhw_and_cv(
-            forecast=f_night,
-            twin=twin,
-            dhw_live=live_night,
-            dhw_rt=rt_night,
-            mode=basis_mode,
-            options=opts,
-            evaluate_cv=_MockCvEvaluator(f_night, preferred_block=(48, 52)),
-            now_utc=t_night,
-            previous_dhw_plan=comb_slim_night.dhw_plan,
-        )
-        assert comb_basis_switch.dhw_plan.block is not None
-        assert comb_basis_switch.dhw_plan.block.start_slot == 40  # 13:00 CET anchor!
+    f_flat_night = _make_horizon(
+        t_night,
+        56,
+        default_price=0.10,
+        has_live_epex_prices=False,
+        quality=l2.ForecastQuality.FALLBACK,
+    )
+    comb_anchor_switch = dp.plan_dhw_and_cv(
+        forecast=f_flat_night,
+        twin=twin,
+        dhw_live=live_night,
+        dhw_rt=rt_night,
+        mode=_mode_snap(_MODE.SLIM),
+        options=opts,
+        evaluate_cv=_MockCvEvaluator(f_flat_night, preferred_block=(48, 52)),
+        now_utc=t_night,
+        previous_dhw_plan=comb_slim_night.dhw_plan,
+    )
+    assert comb_anchor_switch.dhw_plan.block is not None
+    assert comb_anchor_switch.dhw_plan.block.start_slot == 40  # 13:00 CET anchor!
 
 
 def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
@@ -1257,8 +1261,8 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     assert leg_neg.block.start_slot == 0
 
 
-def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
-    """Tests hold_active_wp, skip_already_hot, cv_active_run_s, BASIS, & guards."""
+def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
+    """Tests hold_active_wp, skip_already_hot, cv_active_run_s, anchors & guards."""
     opts = l2.UserPlannerOptions(min_run_s=3600)
     twin = _StubTwin()
     t0 = _cet_ts(2026, 1, 11, 10, 0)  # Sunday 10:00 CET
@@ -1334,25 +1338,33 @@ def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
     )
     assert c_zom.buffer_harvesting_allowed is False
 
-    # BASIS anchors DHW near 13:00 (slot 12) and Legionella near Sun 14:00 (slot 16).
-    c_bas = dp.plan_dhw_and_cv(
-        forecast=f48,
+    # Flat prices + flat outdoor temp anchors DHW near 13:00 (slot 12) and
+    # Legionella near Sun 14:00 (slot 16).
+    f48_flat = _make_horizon(
+        t0,
+        48,
+        default_price=0.10,
+        has_live_epex_prices=False,
+        quality=l2.ForecastQuality.FALLBACK,
+    )
+    c_fb = dp.plan_dhw_and_cv(
+        forecast=f48_flat,
         twin=twin,
         dhw_live=_dhw_live(t_top=49.5, t_bot=47.0, t_ntc=48.5),
         dhw_rt=l2.DhwRuntimeState(
             last_dhw_completed_utc=t0 - 20 * 3600,
             last_legionella_60c_utc=t0 - 7 * 86400,
         ),
-        mode=_mode_snap(_MODE.BASIS),
+        mode=_mode_snap(_MODE.SLIM),
         options=opts,
-        evaluate_cv=_MockCvEvaluator(f48, preferred_block=(24, 28)),
+        evaluate_cv=_MockCvEvaluator(f48_flat, preferred_block=(24, 28)),
         now_utc=t0,
     )
-    assert c_bas.dhw_plan.block is not None
-    assert c_bas.dhw_plan.block.start_slot == 12
-    assert c_bas.legionella_plan.action == "schedule_sonoff"
-    assert c_bas.legionella_plan.block is not None
-    assert c_bas.legionella_plan.block.start_slot >= c_bas.dhw_plan.block.end_slot
+    assert c_fb.dhw_plan.block is not None
+    assert c_fb.dhw_plan.block.start_slot == 12
+    assert c_fb.legionella_plan.action == "schedule_sonoff"
+    assert c_fb.legionella_plan.block is not None
+    assert c_fb.legionella_plan.block.start_slot >= c_fb.dhw_plan.block.end_slot
 
     # Legionella guard states: wait_preheat_wp, hold_active_sonoff.
     no_dhw = l2.DhwPlan(
@@ -1385,6 +1397,89 @@ def test_dhw_and_legionella_guard_states_basis_and_active_holds() -> None:
         ).action
         == "hold_active_sonoff"
     )
+
+
+def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
+    """Verifies flat-price COP optimization vs 13:00 DHW and Sun-14:00 Legionella."""
+    opts = l2.UserPlannerOptions()
+    twin = _StubTwin()
+
+    # Sunday 02:00 CET: slots 0..51 (incl. 13:00 slot 44) cold/humid (-2 °C, 92%),
+    # slots 52..63 (15:00..18:00) warm/dry (14 °C, 65%), slots 64..79 cool (2 °C).
+    t0 = _cet_ts(2026, 1, 11, 2, 0)
+    n_slots = 80
+    t_outs = [-2.0] * 52 + [14.0] * 12 + [2.0] * 16
+    rhs = [92.0] * 52 + [65.0] * 12 + [86.0] * 16
+    live = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
+    rt = l2.DhwRuntimeState(last_dhw_completed_utc=t0 - 10 * 3600)  # 28h cap = 20:00
+
+    # (a) Flat price + varying t_out optimizes live COP_dhw -> picks warm 15:00-18:00
+    #     window (slots 52..63), NOT cold night and NOT the 13:00 anchor (slot 44).
+    f_varying = _make_horizon(
+        t0,
+        n_slots,
+        default_price=0.10,
+        t_outs=t_outs,
+        rhs=rhs,
+        has_live_epex_prices=False,
+    )
+    comb_cop = dp.plan_dhw_and_cv(
+        forecast=f_varying,
+        twin=twin,
+        dhw_live=live,
+        dhw_rt=rt,
+        mode=_mode_snap(_MODE.SLIM),
+        options=opts,
+        evaluate_cv=_MockCvEvaluator(f_varying, preferred_block=(4, 12)),
+        now_utc=t0,
+    )
+    assert comb_cop.dhw_plan.action == "schedule_wp"
+    assert comb_cop.dhw_plan.block is not None
+    assert 52 <= comb_cop.dhw_plan.block.start_slot <= 60
+    assert comb_cop.dhw_plan.block.end_slot <= 64
+
+    # (b) Flat price + flat t_out anchors DHW at 13:00 CET (slot 44).
+    f_flat = _make_horizon(
+        t0,
+        n_slots,
+        default_price=0.10,
+        has_live_epex_prices=False,
+        quality=l2.ForecastQuality.FALLBACK,
+    )
+    comb_anchor = dp.plan_dhw_and_cv(
+        forecast=f_flat,
+        twin=twin,
+        dhw_live=live,
+        dhw_rt=rt,
+        mode=_mode_snap(_MODE.SLIM),
+        options=opts,
+        evaluate_cv=_MockCvEvaluator(f_flat, preferred_block=(4, 12)),
+        now_utc=t0,
+    )
+    assert comb_anchor.dhw_plan.action == "schedule_wp"
+    assert comb_anchor.dhw_plan.block is not None
+    assert comb_anchor.dhw_plan.block.start_slot == 44  # 13:00 CET anchor
+
+    # (c) Legionella (Sonoff, COP=1) anchors at Sunday 14:00 (slot 48) whenever
+    #     `not has_live_epex_prices` — even when outdoor temperature varies!
+    no_dhw = l2.DhwPlan(
+        action="skip_min_interval",
+        reason=_RC.DHW_SKIPPED_INTERVAL,
+        target_temp_c=52.0,
+        guest_mode_active=False,
+    )
+    leg = dp.plan_legionella(
+        forecast=f_varying,
+        dhw_live=_dhw_live(t_top=51.0, t_bot=49.0, t_ntc=50.0),
+        dhw_rt=l2.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
+        mode=_mode_snap(_MODE.SLIM),
+        dhw_plan=no_dhw,
+        options=opts,
+        now_utc=t0,
+    )
+    assert leg.action == "schedule_sonoff"
+    assert leg.block is not None
+    assert leg.block.start_slot == 48  # Sunday 14:00 CET anchor
 
 
 def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> None:

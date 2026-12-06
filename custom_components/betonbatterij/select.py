@@ -1,6 +1,6 @@
 """Select platform for BetonBatterij (`select.betonbatterij_systeem_modus`).
 
-Exposes the top-level 4-mode selector (`slim`, `basis`, `afwezig`, `zomer`) on
+Exposes the top-level 3-mode selector (`slim`, `afwezig`, `zomer`) on
 the central Hub device, reading exclusively from `CoordinatorSnapshot` and
 delegating mutations to `BetonBatterijCoordinator.async_set_system_mode`.
 """
@@ -23,7 +23,6 @@ PARALLEL_UPDATES = 0
 
 _SYSTEM_MODE_OPTIONS: tuple[str, ...] = (
     str(SystemMode.SLIM),
-    str(SystemMode.BASIS),
     str(SystemMode.AFWEZIG),
     str(SystemMode.ZOMER),
 )
@@ -40,7 +39,6 @@ class BetonBatterijSysteemModusSelect(
     _unrecorded_attributes = frozenset(
         {
             "effective_mode",
-            "fallback_basis_active",
             "manual_summer_lock",
         }
     )
@@ -63,17 +61,15 @@ class BetonBatterijSysteemModusSelect(
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Expose effective mode, fallback-to-Basis status, and summer lock."""
+        """Expose effective mode and summer lock status."""
         snapshot: CoordinatorSnapshot | None = self.coordinator.data
         if snapshot is None:
             return {
                 "effective_mode": str(SystemMode.SLIM),
-                "fallback_basis_active": False,
                 "manual_summer_lock": False,
             }
         return {
             "effective_mode": str(snapshot.mode.effective_mode),
-            "fallback_basis_active": bool(snapshot.mode.fallback_basis),
             "manual_summer_lock": bool(snapshot.mode.manual_summer_lock),
         }
 

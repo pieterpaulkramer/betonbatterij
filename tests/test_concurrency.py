@@ -164,7 +164,6 @@ def _make_cv_and_ac_intent(now_utc: int) -> l2.ControlIntent:
     eff_mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
         effective_mode=l2.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=l2.ReasonCode.PRIMARY_DEMAND,

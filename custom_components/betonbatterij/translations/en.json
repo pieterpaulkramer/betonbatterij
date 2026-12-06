@@ -18,7 +18,7 @@
         "menu_options": {
           "zones": "Zones and schedules",
           "hydraulics": "Hydraulics and flow rates",
-          "comfort_and_seasons": "Comfort and seasons",
+          "comfort_and_seasons": "Optimization, comfort and seasons",
           "hardware_limits": "Hardware limits and hot water"
         }
       },
@@ -83,9 +83,10 @@
         }
       },
       "comfort_and_seasons": {
-        "title": "Comfort and seasons",
-        "description": "Tune upper-zone offsets and automatic 72-hour Summer mode hysteresis.",
+        "title": "Optimization, comfort and seasons",
+        "description": "Choose the optimization goal, upper-zone offsets, and automatic 72-hour Summer mode hysteresis.",
         "data": {
+          "optimization_goal": "Optimization goal",
           "bathroom_bonus_delta_c": "Bathroom piggyback offset (°C)",
           "solo_upper_deficit_c": "Solo upper-zone deficit threshold (°C)",
           "summer_enter_72h_c": "Summer mode enter threshold (72h avg °C)",
@@ -93,6 +94,7 @@
           "summer_exit_wk_deficit_c": "Living room deficit for Summer exit (°C)"
         },
         "data_description": {
+          "optimization_goal": "Choose whether BetonBatterij optimizes for dynamic EPEX electricity prices (lowest cost) or lowest electrical kWh consumption (highest heat-pump COP, ideal for fixed-rate tariffs).",
           "bathroom_bonus_delta_c": "Extra target temperature allowed in enabled bathrooms while the heat pump runs (0.0–3.0 °C).",
           "solo_upper_deficit_c": "Temperature deficit before an upper zone forces a solo heat-pump run (0.2–2.0 °C).",
           "summer_enter_72h_c": "72-hour mean outdoor temperature above which Summer mode activates automatically (12.0–22.0 °C).",
@@ -129,6 +131,12 @@
     }
   },
   "selector": {
+    "optimization_goal": {
+      "options": {
+        "epex": "EPEX price",
+        "kwh": "kWh consumption"
+      }
+    },
     "zone_key": {
       "options": {
         "wk": "Living room",
@@ -251,7 +259,6 @@
         "name": "System mode",
         "state": {
           "slim": "Smart",
-          "basis": "Basic",
           "afwezig": "Away",
           "zomer": "Summer"
         }
@@ -317,7 +324,7 @@
     },
     "forecast_outage_24h": {
       "title": "EPEX or weather forecast unavailable for 24 hours",
-      "description": "BetonBatterij has been running in Basic fallback mode for more than 24 hours because valid EPEX prices or weather forecasts could not be refreshed. Check your EnergyZero and weather integrations."
+      "description": "BetonBatterij has been running on fallback forecast data for more than 24 hours because valid EPEX prices or weather forecasts could not be refreshed. Check your EnergyZero and weather integrations."
     }
   }
 }

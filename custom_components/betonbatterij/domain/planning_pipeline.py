@@ -184,6 +184,7 @@ def run_planning_pipeline(
     horizon = forecast_bridge.build_horizon_forecast(
         forecast_cache,
         now_utc=inp.now_utc,
+        optimization_goal=inp.options.optimization_goal,
         t_out_live_c=inp.t_out_live_c,
         lat_deg=inp.lat_deg,
         lon_deg=inp.lon_deg,
@@ -195,7 +196,6 @@ def run_planning_pipeline(
     mode = mode_controller.resolve_effective_mode(
         inp.runtime.mode,
         wp_cooling_active=inp.wp_cooling_active,
-        fallback_basis_required=horizon.fallback_basis_required,
     )
 
     # 3. Project exogenous boundary conditions for living room and attic office.
@@ -337,7 +337,7 @@ def run_planning_pipeline(
     elif time_utils.is_finite_float(inp.t_out_live_c):
         outdoor_temp_now_c = float(inp.t_out_live_c)
     else:
-        outdoor_temp_now_c = forecast_bridge.SYNTHESIZED_BASIS_TEMP_C
+        outdoor_temp_now_c = forecast_bridge.FALLBACK_OUTDOOR_TEMP_C
 
     mhi_override_until_utc = inp.runtime.overrides.mhi_override_until_utc
     mhi_override_active = (
@@ -355,6 +355,7 @@ def run_planning_pipeline(
         t_out_c=outdoor_temp_now_c,
         dhw_active_now=dhw_active_now,
         was_solo_active=inp.was_solo_active,
+        has_live_epex_prices=horizon.has_live_epex_prices,
         ac_available=inp.ac_available,
         mhi_override_active=mhi_override_active,
     )

@@ -537,7 +537,7 @@ class HpExecutionFSM:
         utc_now: int | None = None,
         mono_now: float | None = None,
     ) -> layer2_contracts.ExecutionPersistenceState:
-        """Exports typed `ExecutionPersistenceState` for Store v2."""
+        """Exports typed `ExecutionPersistenceState` for runtime persistence."""
         if mono_now is not None and utc_now is not None:
             ref_mono_s: float | None = mono_now
             ref_utc: int | None = utc_now

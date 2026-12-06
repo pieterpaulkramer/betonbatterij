@@ -1,7 +1,7 @@
 """Pure-Python serialization and defensive hydration codec for Layer-2a contracts.
 
 Owns all reflection-based dataclass hydration, strict numeric/enum parsing,
-schedule parsing, override serialization/deserialization, and Store v2
+schedule parsing, override serialization/deserialization, and runtime store
 round-trip helpers. Depends strictly on `domain/time_utils.py` and
 `domain/zones.py` (strictly acyclic DAG with zero `layer2_contracts`,
 `homeassistant.*`, `numpy`, or `scipy` imports).
@@ -625,7 +625,7 @@ def hydrate_runtime_state[T](
     cls: type[T],
     raw: Mapping[str, Any] | None,
 ) -> T:
-    """Deserializes Store v2 state with fail-safe `active_control=False`."""
+    """Deserializes runtime store state with fail-safe `active_control=False`."""
     if not isinstance(raw, Mapping):
         return cls()
     state = hydrate_dataclass(cls, raw)

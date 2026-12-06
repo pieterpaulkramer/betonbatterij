@@ -326,13 +326,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             cooling_active = bool(
                 self.last_telemetry and self.last_telemetry.wp_cooling_active
             )
-        fallback_basis_required = bool(
-            self.last_horizon and self.last_horizon.fallback_basis_required
-        )
         return mode_controller.resolve_effective_mode(
             mode_state or self.runtime_state.mode,
             wp_cooling_active=cooling_active,
-            fallback_basis_required=fallback_basis_required,
         )
 
     @ha.callback
@@ -387,6 +383,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         mhi_override_until_utc = (
             runtime.overrides.mhi_override_until_utc if mhi_override_active else None
         )
+        forecast_quality = (
+            self.last_horizon.quality if self.last_horizon is not None else None
+        )
         status_summary_nl = status_formatting.format_hub_status_nl(
             effective_mode,
             self.last_day_plan,
@@ -400,6 +399,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
             wk=self.engine.get_zone_snapshot("wk"),
             kt=self.engine.get_zone_snapshot("kt"),
             mode=effective_mode,
+            forecast_quality=forecast_quality,
             fit_sensor_generation=self.fit_sensor_generation,
             auto_calibrate_enabled=self.auto_calibrate_enabled,
             ringbuffer_rows=self.ringbuffer.row_count,
@@ -622,8 +622,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         self._last_persisted_rt_fp = _persisted_runtime_fingerprint(loaded_runtime)
         self.last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
             loaded_runtime.kpi,
-            is_heating_mode=loaded_runtime.mode.system_mode
-            in (l2.SystemMode.SLIM, l2.SystemMode.BASIS),
+            is_heating_mode=loaded_runtime.mode.system_mode is l2.SystemMode.SLIM,
         )
         if getattr(self.hass, "states", None) is not None:
             _, boot_bundle = self._read_bundle(now_utc, t_mono)
@@ -1023,7 +1022,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
     def _read_live_epex_eur_kwh(self, now_utc: int) -> float | None:
         if (
             self.last_horizon is not None
-            and not self.last_horizon.synthesized_basis
+            and self.last_horizon.has_live_epex_prices
             and self.last_horizon.slots
         ):
             current_quarter_utc = (int(now_utc) // const.DT_PLAN_S) * const.DT_PLAN_S
@@ -1241,10 +1240,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                     and dhw_telemetry.threeway_valve == "Room"
                 )
                 self._prev_threeway_valve = dhw_telemetry.threeway_valve
-                is_heating_mode = effective_mode.effective_mode in (
-                    l2.SystemMode.SLIM,
-                    l2.SystemMode.BASIS,
-                )
+                is_heating_mode = effective_mode.effective_mode is l2.SystemMode.SLIM
                 active_control_now = runtime.active_control
 
                 if not active_control_now:
@@ -1377,8 +1373,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                     active_control=active_control_now,
                     is_summer=(effective_mode.effective_mode is l2.SystemMode.ZOMER),
                     suppress_forecast_outage=(
-                        effective_mode.configured_mode
-                        in (l2.SystemMode.BASIS, l2.SystemMode.ZOMER)
+                        effective_mode.effective_mode is l2.SystemMode.ZOMER
                     ),
                 )
 
@@ -1660,6 +1655,9 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                     existing_cache,
                     now_utc=utc_now,
                     schedule_entity_ids=schedule_entity_ids,
+                    fetch_epex=(
+                        options_snapshot.optimization_goal is l2.OptimizationGoal.EPEX
+                    ),
                 )
             else:
                 refreshed_cache = existing_cache
@@ -1824,17 +1822,10 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
                 new_state_str == "on"
                 and current_mode.system_mode is l2.SystemMode.AFWEZIG
             ):
-                restored_mode = next(
-                    (
-                        candidate_mode
-                        for candidate_mode in (
-                            current_mode.previous_non_away_mode,
-                            current_mode.previous_heating_mode,
-                            l2.SystemMode.SLIM,
-                        )
-                        if candidate_mode is not l2.SystemMode.AFWEZIG
-                    ),
-                    l2.SystemMode.SLIM,
+                restored_mode = (
+                    current_mode.previous_non_away_mode
+                    if current_mode.previous_non_away_mode is not l2.SystemMode.AFWEZIG
+                    else l2.SystemMode.SLIM
                 )
                 if self.last_telemetry is not None:
                     t_air_wk_c = self.last_telemetry.t_air_by_zone.get(l2.ZoneKey.WK)
@@ -1972,7 +1963,7 @@ class BetonBatterijCoordinator(ha.DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     async def async_set_system_mode(self, mode: l2.SystemMode | str) -> None:
-        """Switch top-level `SystemMode` (`slim`/`basis`/`afwezig`/`zomer`)."""
+        """Switch top-level `SystemMode` (`slim`/`afwezig`/`zomer`)."""
         target_mode = l2.SystemMode(mode)
         sync_present: bool | None = None
 

@@ -1212,7 +1212,7 @@ class SeasonalEpisodeBank:
             )
             by_reg = self._buckets[z_id]
 
-            # Prune expired (>365d) or legacy LTS-contaminated episodes
+            # Prune expired (>365d) or LTS-contaminated episodes
             for reg_key in list(by_reg.keys()):
                 old_list = by_reg[reg_key]
                 pruned = [

@@ -26,7 +26,7 @@ WARM_FREE_MARGIN_C: float = 0.3
 MAX_AIR_OVERSHOOT_C: float = 1.5
 T_AIR_ABS_MAX_C: float = 25.5
 BASELINE_RELAX_TOL_C: float = 0.02
-BASIS_REF_PRICE_EUR_KWH: float = 0.10
+FLAT_REF_PRICE_EUR_KWH: float = 0.10
 LAMBDA_TERM_ETA_OPS: float = 0.85
 LAMBDA_TERM_MAX_CT_KWH: float = 12.0
 LAMBDA_TERM_REF_T_SUP_C: float = 28.0
@@ -351,13 +351,13 @@ def compute_battery_charge_telemetry(
 
 __all__ = [
     "BASELINE_RELAX_TOL_C",
-    "BASIS_REF_PRICE_EUR_KWH",
     "COP_REF_CV",
     "COP_REF_DHW",
     "DT_PLAN_H",
     "D_EST_INIT_MAX_W",
     "D_EST_INIT_MIN_W",
     "EPS_COP_CT_KWH_EL",
+    "FLAT_REF_PRICE_EUR_KWH",
     "LAMBDA_TERM_ETA_OPS",
     "LAMBDA_TERM_MAX_CT_KWH",
     "LAMBDA_TERM_REF_T_SUP_C",

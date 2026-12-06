@@ -19,10 +19,6 @@ SUMMER_EXIT_WK_DEFICIT_DURATION_S: int = 1800  # 30 min continuous deficit
 SUMMER_EMERGENCY_UNLOCK_WK_C: float = layer2_contracts.EMERGENCY_MIN_AIR_C
 MANUAL_SUMMER_EXIT_COOLDOWN_S: int = 24 * 3600  # 24 h manual exit guard
 
-_HEATING_MODES: frozenset[layer2_contracts.SystemMode] = frozenset(
-    {layer2_contracts.SystemMode.SLIM, layer2_contracts.SystemMode.BASIS}
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ModeTransitionResult:
@@ -36,25 +32,15 @@ class ModeTransitionResult:
     reason: str
 
 
-def _normalize_heating_mode(
-    mode: layer2_contracts.SystemMode,
-) -> layer2_contracts.SystemMode:
-    if mode in _HEATING_MODES:
-        return mode
-    return layer2_contracts.SystemMode.SLIM
-
-
 def _build_summer_exit_state(
     mode_state: layer2_contracts.ModeState,
-    target_mode: layer2_contracts.SystemMode,
     *,
     manual_exit_utc: int | None = None,
 ) -> layer2_contracts.ModeState:
     return replace(
         mode_state,
-        system_mode=target_mode,
-        previous_non_away_mode=target_mode,
-        previous_heating_mode=target_mode,
+        system_mode=layer2_contracts.SystemMode.SLIM,
+        previous_non_away_mode=layer2_contracts.SystemMode.SLIM,
         manual_summer_lock=False,
         manual_summer_exit_utc=manual_exit_utc,
     )
@@ -137,19 +123,12 @@ def apply_manual_mode_selection(
     """
     now_ts_utc = int(now_utc)
     current_mode = mode_state.system_mode
-    if current_mode in _HEATING_MODES:
-        previous_heating_mode = _normalize_heating_mode(current_mode)
-    else:
-        previous_heating_mode = _normalize_heating_mode(
-            mode_state.previous_heating_mode
-        )
 
     if selected_mode is layer2_contracts.SystemMode.ZOMER:
         next_mode_state = replace(
             mode_state,
             system_mode=layer2_contracts.SystemMode.ZOMER,
             previous_non_away_mode=layer2_contracts.SystemMode.ZOMER,
-            previous_heating_mode=previous_heating_mode,
             manual_summer_lock=True,
             manual_summer_exit_utc=None,
             away_started_utc=None,
@@ -166,7 +145,6 @@ def apply_manual_mode_selection(
             mode_state,
             system_mode=layer2_contracts.SystemMode.AFWEZIG,
             previous_non_away_mode=previous_non_away_mode,
-            previous_heating_mode=previous_heating_mode,
             away_started_utc=mode_state.away_started_utc or now_ts_utc,
         )
         return next_mode_state, next_mode_state.manual_summer_exit_utc
@@ -179,9 +157,8 @@ def apply_manual_mode_selection(
 
     next_mode_state = replace(
         mode_state,
-        system_mode=selected_mode,
-        previous_non_away_mode=selected_mode,
-        previous_heating_mode=selected_mode,
+        system_mode=layer2_contracts.SystemMode.SLIM,
+        previous_non_away_mode=layer2_contracts.SystemMode.SLIM,
         manual_summer_lock=False,
         manual_summer_exit_utc=manual_exit_utc,
         away_started_utc=None,
@@ -211,7 +188,6 @@ def evaluate_mode_step(
         now_ts_utc,
         min_samples=min_samples,
     )
-    previous_heating_mode = _normalize_heating_mode(mode_state.previous_heating_mode)
     living_room_temp_c = time_utils.parse_finite_float(t_air_wk_c)
     living_room_target_c = time_utils.parse_finite_float(t_set_wk_c)
     if manual_summer_exit_utc is not None:
@@ -231,14 +207,9 @@ def evaluate_mode_step(
         )
 
     if wp_cooling_active:
-        if current_mode in _HEATING_MODES:
-            saved_heating_mode: layer2_contracts.SystemMode = current_mode
-        else:
-            saved_heating_mode = previous_heating_mode
         next_mode_state = replace(
             mode_state,
             system_mode=layer2_contracts.SystemMode.ZOMER,
-            previous_heating_mode=saved_heating_mode,
             previous_non_away_mode=layer2_contracts.SystemMode.ZOMER,
             manual_summer_exit_utc=None,
         )
@@ -251,7 +222,7 @@ def evaluate_mode_step(
             reason="wp_cooling",
         )
 
-    if current_mode in _HEATING_MODES:
+    if current_mode is layer2_contracts.SystemMode.SLIM:
         manual_exit_guard_utc = incoming_exit_guard_utc
         if manual_exit_guard_utc is not None:
             cooldown_expired = (
@@ -272,7 +243,6 @@ def evaluate_mode_step(
             next_mode_state = replace(
                 mode_state,
                 system_mode=layer2_contracts.SystemMode.ZOMER,
-                previous_heating_mode=current_mode,
                 previous_non_away_mode=layer2_contracts.SystemMode.ZOMER,
                 manual_summer_lock=False,
                 manual_summer_exit_utc=None,
@@ -317,7 +287,6 @@ def evaluate_mode_step(
         ):
             next_mode_state = _build_summer_exit_state(
                 mode_state,
-                previous_heating_mode,
                 manual_exit_utc=now_ts_utc,
             )
             return ModeTransitionResult(
@@ -344,7 +313,6 @@ def evaluate_mode_step(
     ):
         next_mode_state = _build_summer_exit_state(
             mode_state,
-            previous_heating_mode,
             manual_exit_utc=None,
         )
         return ModeTransitionResult(
@@ -359,7 +327,6 @@ def evaluate_mode_step(
     if updated_cold_streak_s >= SUMMER_EXIT_WK_DEFICIT_DURATION_S:
         next_mode_state = _build_summer_exit_state(
             mode_state,
-            previous_heating_mode,
             manual_exit_utc=now_ts_utc,
         )
         return ModeTransitionResult(
@@ -414,7 +381,6 @@ def resolve_effective_mode(
     mode_state: layer2_contracts.ModeState,
     *,
     wp_cooling_active: bool = False,
-    fallback_basis_required: bool = False,
 ) -> layer2_contracts.EffectiveModeSnapshot:
     """Resolves the single authoritative `EffectiveModeSnapshot`."""
     configured_mode = mode_state.system_mode
@@ -423,7 +389,6 @@ def resolve_effective_mode(
         return layer2_contracts.EffectiveModeSnapshot(
             configured_mode=configured_mode,
             effective_mode=layer2_contracts.SystemMode.ZOMER,
-            fallback_basis=False,
             cooling_active=True,
             manual_summer_lock=manual_summer_lock,
             reason=layer2_contracts.ReasonCode.WP_COOLING,
@@ -432,7 +397,6 @@ def resolve_effective_mode(
         return layer2_contracts.EffectiveModeSnapshot(
             configured_mode=configured_mode,
             effective_mode=layer2_contracts.SystemMode.ZOMER,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=manual_summer_lock,
             reason=layer2_contracts.ReasonCode.SUMMER,
@@ -441,33 +405,13 @@ def resolve_effective_mode(
         return layer2_contracts.EffectiveModeSnapshot(
             configured_mode=configured_mode,
             effective_mode=layer2_contracts.SystemMode.AFWEZIG,
-            fallback_basis=bool(fallback_basis_required),
             cooling_active=False,
             manual_summer_lock=manual_summer_lock,
             reason=layer2_contracts.ReasonCode.AWAY,
         )
-    if configured_mode is layer2_contracts.SystemMode.BASIS:
-        return layer2_contracts.EffectiveModeSnapshot(
-            configured_mode=configured_mode,
-            effective_mode=layer2_contracts.SystemMode.BASIS,
-            fallback_basis=False,
-            cooling_active=False,
-            manual_summer_lock=manual_summer_lock,
-            reason=layer2_contracts.ReasonCode.BASIC_MODE,
-        )
-    if fallback_basis_required:
-        return layer2_contracts.EffectiveModeSnapshot(
-            configured_mode=configured_mode,
-            effective_mode=layer2_contracts.SystemMode.BASIS,
-            fallback_basis=True,
-            cooling_active=False,
-            manual_summer_lock=manual_summer_lock,
-            reason=layer2_contracts.ReasonCode.BASIC_MODE,
-        )
     return layer2_contracts.EffectiveModeSnapshot(
         configured_mode=configured_mode,
         effective_mode=layer2_contracts.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=manual_summer_lock,
         reason=layer2_contracts.ReasonCode.EPEX_CHARGING,

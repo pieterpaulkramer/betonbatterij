@@ -15,9 +15,9 @@ Non-negotiable verification invariants:
   every 5 minutes updates `DigitalTwinEngine.process_5m_window()`, and every
   15 minutes runs the full `run_planning_pipeline()`.
 - Covers:
-  1. Week 1 — Cold winter `Slim` vs. `Basis` benchmark (`>= 12%` EPEX saving,
-     `>= 92%` occupied comfort in `wk`, `<= 4.0` starts/day, `0` safety
-     violations, finite bounded battery telemetry).
+  1. Week 1 — Cold winter `EPEX` vs. `kWh` (`OptimizationGoal`) benchmark
+     (`>= 12%` EPEX saving, `>= 92%` occupied comfort in `wk`, `<= 4.0`
+     starts/day, `0` safety violations, finite bounded battery telemetry).
   2. Week 2 — Shoulder / negative EPEX / Solar Veto / external `65 °C` Sonoff
      boost (`skip_already_hot`), plus live 2-phase Sonoff mutex (P0-3) and
      `62 °C` thermal session-latch (P0-4).
@@ -1721,8 +1721,8 @@ def _init_sim_events(events: dict[str, Any]) -> None:
     defaults: dict[str, Any] = {
         "dhw_actions": set(),
         "legionella_actions": set(),
-        "fallback_basis_ticks": 0,
-        "synthesized_basis_ticks": 0,
+        "fallback_horizon_ticks": 0,
+        "flat_price_ticks": 0,
         "recovered_slim_after_outage": False,
         "stale_lockouts": set(),
         "verdeler_1e_lockout_seen": False,
@@ -1974,17 +1974,18 @@ def _record_planning_diagnostics(
 
     ctrl.events["dhw_actions"].add(plan_out.dhw_plan.action)
     ctrl.events["legionella_actions"].add(plan_out.legionella_plan.action)
-    if plan_out.mode.fallback_basis:
-        ctrl.events["fallback_basis_ticks"] += 1
+    if plan_out.horizon.quality is l2.ForecastQuality.FALLBACK:
+        ctrl.events["fallback_horizon_ticks"] += 1
         metrics.outage_seen = True
     elif (
         metrics.outage_seen
         and not ctrl.epex_outage_active
         and plan_out.mode.effective_mode is l2.SystemMode.SLIM
+        and plan_out.horizon.has_live_epex_prices
     ):
         ctrl.events["recovered_slim_after_outage"] = True
-    if plan_out.horizon.synthesized_basis:
-        ctrl.events["synthesized_basis_ticks"] += 1
+    if not plan_out.horizon.has_live_epex_prices:
+        ctrl.events["flat_price_ticks"] += 1
 
     for zk, dem in plan_out.zone_demands.items():
         if isinstance(dem, l2.SensorLockout):
@@ -2252,10 +2253,7 @@ def _record_minute_accounting(
         metrics.el_neg_epex_kwh += e_wp_kwh + e_ac_kwh
 
     in_band: dict[l2.ZoneKey, bool] = {}
-    is_heat = plan_out.mode.effective_mode in (
-        l2.SystemMode.SLIM,
-        l2.SystemMode.BASIS,
-    )
+    is_heat = plan_out.mode.effective_mode is l2.SystemMode.SLIM
     if is_heat:
         for zk, dem in plan_out.zone_demands.items():
             if (
@@ -2298,6 +2296,7 @@ def _build_simulation_summary(
     *,
     scenario: SimScenario,
     mode: l2.SystemMode,
+    optimization_goal: l2.OptimizationGoal = l2.OptimizationGoal.EPEX,
     plant: SimulatedHousePlant,
     ctrl: SimControl,
     metrics: _LoopMetrics,
@@ -2331,7 +2330,7 @@ def _build_simulation_summary(
         else 100.0
     )
     return SimulationSummary(
-        strategy=str(mode),
+        strategy=f"{mode}:{optimization_goal}",
         duration_days=duration_days,
         exec_ticks=metrics.exec_ticks,
         plan_ticks=metrics.plan_ticks,
@@ -2357,7 +2356,7 @@ def _build_simulation_summary(
         comfort_active_pct=comfort_act_pct,
         kpi_snapshot=kpi_tracker.build_kpi_snapshot(
             metrics.kpi_state,
-            is_heating_mode=mode in (l2.SystemMode.SLIM, l2.SystemMode.BASIS),
+            is_heating_mode=(mode is l2.SystemMode.SLIM),
         ),
         defrost_events_triggered=plant.defrost_events_triggered,
         defrost_veto_violations=metrics.defrost_veto_violations,
@@ -2380,13 +2379,18 @@ def run_closed_loop(
     scenario: SimScenario,
     *,
     mode: l2.SystemMode = l2.SystemMode.SLIM,
+    optimization_goal: l2.OptimizationGoal = l2.OptimizationGoal.EPEX,
     options: l2.UserPlannerOptions | None = None,
     minute_hook: HookFn | None = None,
     initial_away_started_utc: int | None = None,
     initial_vacation_return_utc: int | None = None,
 ) -> SimulationSummary:
     """Runs unmodified Layer 1 + Layer 2a in exact 1-min/5-min/15-min loop."""
-    opts = options if options is not None else l2.UserPlannerOptions()
+    opts = (
+        dataclasses.replace(options, optimization_goal=optimization_goal)
+        if options is not None
+        else l2.UserPlannerOptions(optimization_goal=optimization_goal)
+    )
     t_start = scenario.t_start_utc
 
     plant = SimulatedHousePlant(
@@ -2422,9 +2426,6 @@ def run_closed_loop(
         mode=l2.ModeState(
             system_mode=mode,
             previous_non_away_mode=(
-                l2.SystemMode.SLIM if mode is l2.SystemMode.AFWEZIG else mode
-            ),
-            previous_heating_mode=(
                 l2.SystemMode.SLIM if mode is l2.SystemMode.AFWEZIG else mode
             ),
             away_started_utc=initial_away_started_utc,
@@ -2541,6 +2542,7 @@ def run_closed_loop(
     return _build_simulation_summary(
         scenario=scenario,
         mode=mode,
+        optimization_goal=opts.optimization_goal,
         plant=plant,
         ctrl=ctrl,
         metrics=metrics,
@@ -2552,88 +2554,100 @@ def run_closed_loop(
 # ---------------------------------------------------------------------------
 
 
-def test_week1_cold_winter_slim_vs_basis() -> None:
-    """Week 1: Cold winter `Slim` vs `Basis` closed-loop benchmark."""
+def test_week1_cold_winter_epex_vs_kwh() -> None:
+    """Week 1: Cold winter `EPEX` vs `kWh` (`OptimizationGoal`) benchmark."""
     t0 = time.perf_counter()
     base = build_winter_scenario(duration_days=2)
     scenario = dataclasses.replace(base, duration_minutes=36 * 60)
 
-    slim = run_closed_loop(scenario, mode=l2.SystemMode.SLIM)
-    basis = run_closed_loop(scenario, mode=l2.SystemMode.BASIS)
+    slim_epex = run_closed_loop(
+        scenario,
+        mode=l2.SystemMode.SLIM,
+        optimization_goal=l2.OptimizationGoal.EPEX,
+    )
+    slim_kwh = run_closed_loop(
+        scenario,
+        mode=l2.SystemMode.SLIM,
+        optimization_goal=l2.OptimizationGoal.KWH,
+    )
     elapsed_s = time.perf_counter() - t0
 
     # Every single 1-minute execution tick and 15-minute planning tick ran.
-    assert slim.exec_ticks == scenario.duration_minutes
-    assert basis.exec_ticks == scenario.duration_minutes
-    assert slim.plan_ticks == scenario.duration_minutes // 15
-    assert basis.plan_ticks == scenario.duration_minutes // 15
+    assert slim_epex.exec_ticks == scenario.duration_minutes
+    assert slim_kwh.exec_ticks == scenario.duration_minutes
+    assert slim_epex.plan_ticks == scenario.duration_minutes // 15
+    assert slim_kwh.plan_ticks == scenario.duration_minutes // 15
 
-    # 1. >= 12% EPEX electricity cost reduction vs Basis (both EUR & ct/kWh).
-    assert slim.total_el_kwh > 10.0
-    assert basis.total_cost_eur > 0.0
+    # 1. >= 12% EPEX electricity cost reduction vs kWh goal (both EUR & ct/kWh).
+    assert slim_epex.total_el_kwh > 10.0
+    assert slim_kwh.total_cost_eur > 0.0
     cost_saving_pct = (
-        (basis.total_cost_eur - slim.total_cost_eur) / basis.total_cost_eur
+        (slim_kwh.total_cost_eur - slim_epex.total_cost_eur) / slim_kwh.total_cost_eur
     ) * 100.0
     price_saving_pct = (
-        (basis.weighted_epex_ct_kwh - slim.weighted_epex_ct_kwh)
-        / basis.weighted_epex_ct_kwh
+        (slim_kwh.weighted_epex_ct_kwh - slim_epex.weighted_epex_ct_kwh)
+        / slim_kwh.weighted_epex_ct_kwh
     ) * 100.0
     assert cost_saving_pct >= 12.0, (
-        f"Slim cost saving vs Basis = {cost_saving_pct:.1f}% < 12% "
-        f"(Slim={slim.total_cost_eur:.2f} EUR, Basis={basis.total_cost_eur:.2f} EUR)"
+        f"EPEX cost saving vs kWh = {cost_saving_pct:.1f}% < 12% "
+        f"(EPEX={slim_epex.total_cost_eur:.2f} EUR, "
+        f"kWh={slim_kwh.total_cost_eur:.2f} EUR)"
     )
     assert price_saving_pct >= 12.0, (
-        f"Slim weighted EPEX saving vs Basis = {price_saving_pct:.1f}% < 12% "
-        f"(Slim={slim.weighted_epex_ct_kwh:.2f} ct, "
-        f"Basis={basis.weighted_epex_ct_kwh:.2f} ct)"
+        f"EPEX weighted price saving vs kWh = {price_saving_pct:.1f}% < 12% "
+        f"(EPEX={slim_epex.weighted_epex_ct_kwh:.2f} ct, "
+        f"kWh={slim_kwh.weighted_epex_ct_kwh:.2f} ct)"
     )
-    assert slim.weighted_epex_ct_kwh < slim.unweighted_epex_ct_kwh
+    assert slim_epex.weighted_epex_ct_kwh < slim_epex.unweighted_epex_ct_kwh
 
     # 2. >= 92% occupied comfort compliance in living room (`wk`).
-    assert slim.comfort_wk_pct >= 92.0, (
-        f"Slim wk comfort = {slim.comfort_wk_pct:.1f}% < 92%"
+    assert slim_epex.comfort_wk_pct >= 92.0, (
+        f"EPEX wk comfort = {slim_epex.comfort_wk_pct:.1f}% < 92%"
     )
-    assert basis.comfort_wk_pct >= 92.0, (
-        f"Basis wk comfort = {basis.comfort_wk_pct:.1f}% < 92%"
+    assert slim_kwh.comfort_wk_pct >= 92.0, (
+        f"kWh wk comfort = {slim_kwh.comfort_wk_pct:.1f}% < 92%"
     )
 
     # 3. <= 4.0 average compressor starts per day (no short-cycling).
-    assert slim.compressor_starts_per_day <= 4.0, (
-        f"Slim starts/day = {slim.compressor_starts_per_day:.2f} > 4.0"
+    assert slim_epex.compressor_starts_per_day <= 4.0, (
+        f"EPEX starts/day = {slim_epex.compressor_starts_per_day:.2f} > 4.0"
     )
-    assert basis.compressor_starts_per_day <= 4.0, (
-        f"Basis starts/day = {basis.compressor_starts_per_day:.2f} > 4.0"
+    assert slim_kwh.compressor_starts_per_day <= 4.0, (
+        f"kWh starts/day = {slim_kwh.compressor_starts_per_day:.2f} > 4.0"
     )
 
     # 4. Zero safety violations across all ticks (defrost, PVC, mutex, min-run).
-    assert slim.defrost_events_triggered >= 2
-    assert slim.defrost_veto_violations == 0
-    assert basis.defrost_veto_violations == 0
-    assert slim.pvc_overheat_violations == 0
-    assert basis.pvc_overheat_violations == 0
-    assert slim.max_t_surface_wk_c <= 27.10
-    assert slim.max_t_flow_cv_c <= 35.5
-    assert slim.max_z1_target_cmd_c <= 34
-    assert slim.sonoff_mutex_violations == 0
-    assert basis.sonoff_mutex_violations == 0
-    assert slim.min_run_violations == 0
-    assert basis.min_run_violations == 0
-    assert slim.pump_deadhead_violations == 0
-    assert basis.pump_deadhead_violations == 0
-    assert slim.max_eeprom_writes_24h <= 30
+    assert slim_epex.defrost_events_triggered >= 2
+    assert slim_epex.defrost_veto_violations == 0
+    assert slim_kwh.defrost_veto_violations == 0
+    assert slim_epex.pvc_overheat_violations == 0
+    assert slim_kwh.pvc_overheat_violations == 0
+    assert slim_epex.max_t_surface_wk_c <= 27.10
+    assert slim_epex.max_t_flow_cv_c <= 35.5
+    assert slim_epex.max_z1_target_cmd_c <= 34
+    assert slim_epex.sonoff_mutex_violations == 0
+    assert slim_kwh.sonoff_mutex_violations == 0
+    assert slim_epex.min_run_violations == 0
+    assert slim_kwh.min_run_violations == 0
+    assert slim_epex.pump_deadhead_violations == 0
+    assert slim_kwh.pump_deadhead_violations == 0
+    assert slim_epex.max_eeprom_writes_24h <= 30
 
     # 5. Battery SoC% and kWh telemetry stay finite & physically bounded.
-    assert slim.all_battery_finite is True
-    assert 0.0 <= slim.min_battery_soc_pct <= slim.max_battery_soc_pct <= 100.0
-    assert 0.0 <= slim.min_battery_kwh <= slim.max_battery_kwh <= 30.0
-    assert slim.kpi_snapshot.epex_weighted_7d_ct_kwh is not None
-    assert slim.kpi_snapshot.comfort_wk_7d_pct is not None
+    assert slim_epex.all_battery_finite is True
+    assert (
+        0.0 <= slim_epex.min_battery_soc_pct <= slim_epex.max_battery_soc_pct <= 100.0
+    )
+    assert 0.0 <= slim_epex.min_battery_kwh <= slim_epex.max_battery_kwh <= 30.0
+    assert slim_epex.kpi_snapshot.epex_weighted_7d_ct_kwh is not None
+    assert slim_epex.kpi_snapshot.comfort_wk_7d_pct is not None
 
     print(
         f"\n[Week 1] {elapsed_s:.2f}s | cost_save={cost_saving_pct:.1f}% "
-        f"price_save={price_saving_pct:.1f}% | comfort_wk={slim.comfort_wk_pct:.1f}% "
-        f"| starts/d={slim.compressor_starts_per_day:.2f} "
-        f"| defrosts={slim.defrost_events_triggered}"
+        f"price_save={price_saving_pct:.1f}% "
+        f"| comfort_wk={slim_epex.comfort_wk_pct:.1f}% "
+        f"| starts/d={slim_epex.compressor_starts_per_day:.2f} "
+        f"| defrosts={slim_epex.defrost_events_triggered}"
     )
 
 
@@ -3012,8 +3026,8 @@ def test_week3_epex_outage_faults_and_life_events() -> None:
     assert res.max_t_surface_wk_c <= 27.10
     assert res.min_t_air_wk_c >= 16.5
 
-    assert res.events["synthesized_basis_ticks"] >= 100
-    assert res.events["fallback_basis_ticks"] >= 100
+    assert res.events["fallback_horizon_ticks"] >= 100
+    assert res.events["flat_price_ticks"] >= 100
     assert res.events["recovered_slim_after_outage"] is True
 
     assert (
@@ -3042,7 +3056,7 @@ def test_week3_epex_outage_faults_and_life_events() -> None:
     assert res.final_runtime.dhw.saved_dhw_target_c is None
     print(
         f"\n[Week 3a] {time.perf_counter() - t0_wall:.2f}s | "
-        f"outage_ticks={res.events['synthesized_basis_ticks']} | "
+        f"outage_ticks={res.events['fallback_horizon_ticks']} | "
         f"min_wk={res.min_t_air_wk_c:.2f} C"
     )
 

@@ -53,7 +53,6 @@ def _mode_snap(
     return l2.EffectiveModeSnapshot(
         configured_mode=mode,
         effective_mode=mode,
-        fallback_basis=False,
         cooling_active=cooling_active,
         manual_summer_lock=(mode is _MODE.ZOMER),
         reason=_RC.SUMMER if mode is _MODE.ZOMER else _RC.EPEX_CHARGING,

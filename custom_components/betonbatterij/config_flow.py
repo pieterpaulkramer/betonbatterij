@@ -29,6 +29,7 @@ from homeassistant.helpers import selector
 from . import const
 from .domain import zones
 from .domain.layer2_contracts import (
+    OptimizationGoal,
     UserPlannerOptions,
     ZoneArchetype,
     ZoneKey,
@@ -124,8 +125,10 @@ def _num_range(
 def _fields_schema(
     planner_options: UserPlannerOptions,
     field_specs: tuple[_NumFieldSpec, ...],
+    *,
+    leading_fields: Mapping[Any, Any] | None = None,
 ) -> Any:
-    schema_fields: dict[Any, Any] = {}
+    schema_fields: dict[Any, Any] = dict(leading_fields) if leading_fields else {}
     for field_spec in field_specs:
         default_value = field_spec.coerce_type(
             getattr(planner_options, field_spec.attr_name)
@@ -288,9 +291,23 @@ def build_zone_edit_schema(
 def build_comfort_and_seasons_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build schema for the `comfort_and_seasons` submenu (5 options)."""
+    """Build schema for the `comfort_and_seasons` submenu (6 options)."""
+    planner_options = UserPlannerOptions.from_options(current_options)
     return _fields_schema(
-        UserPlannerOptions.from_options(current_options), _COMFORT_SPECS
+        planner_options,
+        _COMFORT_SPECS,
+        leading_fields={
+            vol.Required(
+                const.CONF_OPTIMIZATION_GOAL,
+                default=str(planner_options.optimization_goal),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[str(OptimizationGoal.EPEX), str(OptimizationGoal.KWH)],
+                    translation_key="optimization_goal",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            )
+        },
     )
 
 
@@ -439,11 +456,16 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         schema_fn: Callable[[Mapping[str, Any] | None], Any],
         validate_fn: Callable[[dict[str, Any]], dict[str, str]],
         user_input: dict[str, Any] | None,
+        *,
+        extra_updates: Mapping[str, Any] | None = None,
+        extra_suggested: Mapping[str, Any] | None = None,
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         current_options = self._current_options()
         if user_input is not None:
-            updated_options: dict[str, Any] = {}
+            updated_options: dict[str, Any] = (
+                dict(extra_updates) if extra_updates else {}
+            )
             for field_spec in field_specs:
                 raw_value = user_input[field_spec.option_key]
                 if field_spec.coerce_type is int:
@@ -461,10 +483,13 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             suggested_values: dict[str, Any] = dict(user_input)
         else:
             suggested_values = {
-                field_spec.option_key: field_spec.coerce_type(
-                    getattr(planner_options, field_spec.attr_name)
-                )
-                for field_spec in field_specs
+                **(dict(extra_suggested) if extra_suggested else {}),
+                **{
+                    field_spec.option_key: field_spec.coerce_type(
+                        getattr(planner_options, field_spec.attr_name)
+                    )
+                    for field_spec in field_specs
+                },
             }
         return self.async_show_form(
             step_id=step_id,
@@ -565,13 +590,24 @@ class BetonBatterijOptionsFlow(OptionsFlow):
     async def async_step_comfort_and_seasons(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage upper-zone offsets and 72-hour automatic Summer hysteresis."""
+        """Manage optimization goal, upper-zone offsets, and Summer hysteresis."""
+        planner_options = UserPlannerOptions.from_options(self._current_options())
+        extra_updates: dict[str, Any] | None = None
+        if user_input is not None:
+            raw_goal = str(user_input[const.CONF_OPTIMIZATION_GOAL])
+            extra_updates = {
+                const.CONF_OPTIMIZATION_GOAL: str(OptimizationGoal(raw_goal))
+            }
         return await self._async_step_numeric_submenu(
             "comfort_and_seasons",
             _COMFORT_SPECS,
             build_comfort_and_seasons_schema,
             _validate_comfort_and_seasons,
             user_input,
+            extra_updates=extra_updates,
+            extra_suggested={
+                const.CONF_OPTIMIZATION_GOAL: str(planner_options.optimization_goal)
+            },
         )
 
     async def async_step_hardware_limits(

@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.2.3"
+VERSION: str = "0.3.0"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",
@@ -173,7 +173,7 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
 RINGBUFFER_ALL_COLS: tuple[str, ...] = RINGBUFFER_INT_COLS + RINGBUFFER_FLOAT_COLS
 
 # ---------------------------------------------------------------------------
-# Layer 2a constants: zones, timing, atomic Store v2, Repairs & OptionsFlow
+# Layer 2a constants: zones, timing, atomic runtime store, Repairs & OptionsFlow
 # ---------------------------------------------------------------------------
 
 CANONICAL_ZONE_KEYS: tuple[str, ...] = (
@@ -237,6 +237,7 @@ REPAIR_ISSUE_CLASSES: tuple[str, ...] = (
 
 # OptionsFlow keys (4-menu OptionsFlow in config_flow.py)
 CONF_ZONE_SETTINGS: str = "zone_settings"
+CONF_OPTIMIZATION_GOAL: str = "optimization_goal"
 CONF_COMFORT_VALUE_CT_H: str = "comfort_value_ct_per_c2h"
 CONF_BATHROOM_BONUS_DELTA_C: str = "bathroom_bonus_delta_c"
 CONF_SOLO_UPPER_DEFICIT_C: str = "solo_upper_deficit_c"

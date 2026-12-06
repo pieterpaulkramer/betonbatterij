@@ -8,8 +8,9 @@ Covers:
    - R9 `compute_battery_charge_telemetry` (`21.55..25.01 °C = 27.70 kWh`,
      open-window `T_air`-dip invariance) & `clip_planner_initial_state`.
 2. `block_evaluator.py` on `PlanRequest` + `CompiledPlanContext`:
-   - Fix P1-1: `Basis` / `fallback_basis` anchors `J_warm` on daytime target,
-     not `17.5 °C`, plus Basis price invariance.
+   - Fix P1-1: flat-price (`has_live_epex_prices=False`: `OptimizationGoal.KWH`
+     / EPEX outage) horizons anchor `J_warm` on daytime target, not `17.5 °C`,
+     with KWH price invariance and live COP optimization.
    - Fix P1-3a: exact First-Law `0.0 Wh` phantom energy at `9000 W` cap (both
      buffer-fill cap & `e_bg > e_avail` floor scaling) + max 30m buffer harvest.
    - Fix P1-3b: `r_run == 0` smooth 1/2/3-quarter continuations (`active_cv_t_sup_c`).
@@ -89,7 +90,6 @@ def _make_mode(
     effective: l2.SystemMode = l2.SystemMode.SLIM,
     *,
     configured: l2.SystemMode | None = None,
-    fallback_basis: bool = False,
     cooling_active: bool = False,
 ) -> l2.EffectiveModeSnapshot:
     """Builds an `EffectiveModeSnapshot`."""
@@ -100,14 +100,11 @@ def _make_mode(
         if effective is l2.SystemMode.ZOMER
         else l2.ReasonCode.AWAY
         if effective is l2.SystemMode.AFWEZIG
-        else l2.ReasonCode.BASIC_MODE
-        if effective is l2.SystemMode.BASIS
         else l2.ReasonCode.EPEX_CHARGING
     )
     return l2.EffectiveModeSnapshot(
         configured_mode=configured or effective,
         effective_mode=effective,
-        fallback_basis=fallback_basis,
         cooling_active=cooling_active,
         manual_summer_lock=False,
         reason=reason,
@@ -131,6 +128,8 @@ def _make_request(
     wk_boost_active: bool = False,
     wk_heating_blocked: Sequence[bool] | None = None,
     mode: l2.EffectiveModeSnapshot | None = None,
+    has_live_epex_prices: bool = True,
+    quality: l2.ForecastQuality = l2.ForecastQuality.FULL,
     comfort_value: float = 25.0,
     options: l2.UserPlannerOptions | None = None,
     t_buf_top_cal_c: float | None = None,
@@ -161,10 +160,10 @@ def _make_request(
     horizon = l2.HorizonForecast(
         t0_utc=t0_utc,
         slots=fslots,
-        quality=l2.ForecastQuality.FULL,
-        fallback_basis_required=bool(mode and mode.fallback_basis),
+        quality=quality,
         epex_resolution="quarter",
         covers_tomorrow=n_slots >= 64,
+        has_live_epex_prices=has_live_epex_prices,
     )
     exog_wk, _ = forecast_bridge.project_horizon_exogenous(horizon, twin)
     t_set_t = (
@@ -404,8 +403,10 @@ def test_r9_battery_charge_telemetry_2155_to_2501_and_open_window_invariance() -
 # ============================================================================
 
 
-def test_p1_1_basis_and_fallback_basis_anchor_j_warm_on_daytime_target() -> None:
-    """P1-1: Basis/fallback_basis anchors `J_warm` on daytime target, not `17.5 °C`."""
+def test_p1_1_flat_price_kwh_and_epex_fallback_anchor_j_warm_on_daytime_target() -> (
+    None
+):
+    """P1-1: Flat-price KWH / EPEX fallback anchor `J_warm` on daytime target."""
     n = 48
     t0 = _utc_epoch(2026, 2, 4, 0, 0)
     t_set = [17.5] * 24 + [19.5] * 24
@@ -414,76 +415,101 @@ def test_p1_1_basis_and_fallback_basis_anchor_j_warm_on_daytime_target() -> None
     # Warm slab overnight (19.4 °C air > 17.5 + 0.3): must have ZERO warm penalty!
     eng_warm = _make_engine(t_air_c=19.4, t_floor_c=22.4)
     ev = block_evaluator.BlockEvaluator()
-    for mode in (
-        _make_mode(l2.SystemMode.BASIS),
-        _make_mode(
-            l2.SystemMode.BASIS, configured=l2.SystemMode.SLIM, fallback_basis=True
-        ),
-    ):
-        req = _make_request(
-            eng_warm,
-            t0_utc=t0,
-            n_slots=n,
-            epex=0.10,
-            t_out=4.0,
-            t_set=t_set,
-            t_warm=t_warm_day,
-            mode=mode,
-        )
-        plan = ev.plan(eng_warm, req)
-        assert plan.objective.feasible is True
-        assert plan.objective.warm_ct == pytest.approx(0.0, abs=1e-9)
+    req_warm = _make_request(
+        eng_warm,
+        t0_utc=t0,
+        n_slots=n,
+        epex=planner_objective.FLAT_REF_PRICE_EUR_KWH,
+        t_out=4.0,
+        t_set=t_set,
+        t_warm=t_warm_day,
+        mode=_make_mode(l2.SystemMode.SLIM),
+        has_live_epex_prices=False,
+        quality=l2.ForecastQuality.FALLBACK,
+    )
+    plan_warm = ev.plan(eng_warm, req_warm)
+    assert plan_warm.objective.feasible is True
+    assert plan_warm.objective.warm_ct == pytest.approx(0.0, abs=1e-9)
 
-    # Basis mode price invariance: opposite EPEX curves produce identical plans.
+    # KWH & EPEX-outage price invariance via `forecast_bridge.build_horizon_forecast`:
+    # opposite EPEX caches (KWH goal) and empty EPEX cache (EPEX outage) normalize
+    # to flat 0.10 €/kWh with live weather and produce identical plans.
     eng_cool = _make_engine(t_air_c=18.5, t_floor_c=20.8)
-    req_a = _make_request(
-        eng_cool,
-        t0_utc=t0,
-        n_slots=n,
-        epex=[-0.05] * 24 + [0.35] * 24,
-        t_out=3.0,
-        t_set=t_set,
-        t_warm=t_warm_day,
-        mode=_make_mode(l2.SystemMode.BASIS),
-    )
-    req_b = _make_request(
-        eng_cool,
-        t0_utc=t0,
-        n_slots=n,
-        epex=[0.35] * 24 + [-0.05] * 24,
-        t_out=3.0,
-        t_set=t_set,
-        t_warm=t_warm_day,
-        mode=_make_mode(l2.SystemMode.BASIS),
-    )
-    req_fb = replace(
-        req_b,
-        mode=_make_mode(
-            l2.SystemMode.BASIS, configured=l2.SystemMode.SLIM, fallback_basis=True
+    base_cache = l2.ForecastCacheSnapshot(
+        weather_anchors=tuple(
+            l2.WeatherAnchor(
+                ts_utc=t0 + h * 3600,
+                t_out_c=3.0,
+                v_wind_ms=3.0,
+                rh_pct=80.0,
+                rh_source="forecast",
+                cloud_cover_frac=0.5,
+                condition="cloudy",
+            )
+            for h in range(12)
         ),
+        weather_fetched_utc=t0,
     )
-    plan_a = ev.plan(eng_cool, req_a)
-    plan_b = ev.plan(eng_cool, req_b)
-    plan_fb = ev.plan(eng_cool, req_fb)
-    assert [(s.wp_active, s.t_sup_c) for s in plan_a.slots] == [
-        (s.wp_active, s.t_sup_c) for s in plan_b.slots
-    ]
-    assert [(s.wp_active, s.t_sup_c) for s in plan_fb.slots] == [
-        (s.wp_active, s.t_sup_c) for s in plan_a.slots
-    ]
+    epex_a = {t0 + k * l2.DT_PLAN_S: (-0.05 if k < 24 else 0.35) for k in range(n)}
+    epex_b = {t0 + k * l2.DT_PLAN_S: (0.35 if k < 24 else -0.05) for k in range(n)}
+
+    hf_kwh_a = forecast_bridge.build_horizon_forecast(
+        replace(base_cache, epex_prices_eur_kwh=epex_a),
+        now_utc=t0,
+        optimization_goal=l2.OptimizationGoal.KWH,
+    )
+    hf_kwh_b = forecast_bridge.build_horizon_forecast(
+        replace(base_cache, epex_prices_eur_kwh=epex_b),
+        now_utc=t0,
+        optimization_goal=l2.OptimizationGoal.KWH,
+    )
+    hf_epex_fb = forecast_bridge.build_horizon_forecast(
+        base_cache, now_utc=t0, optimization_goal=l2.OptimizationGoal.EPEX
+    )
+    assert len(hf_kwh_a.slots) == len(hf_kwh_b.slots) == len(hf_epex_fb.slots) == n
+    assert hf_kwh_a.has_live_epex_prices is False
+    assert hf_epex_fb.quality is l2.ForecastQuality.FALLBACK
+    assert hf_epex_fb.has_live_epex_prices is False
+
+    wk_sched = l2.WkHorizonSchedule(
+        t_set_c=tuple(t_set),
+        t_warm_anchor_c=tuple(t_warm_day),
+        vacation_preheat_slots=(False,) * n,
+        t_comfort_day_c=19.5,
+    )
+
+    def _plan_for(hf: l2.HorizonForecast) -> l2.DayPlan:
+        exog_wk, _ = forecast_bridge.project_horizon_exogenous(hf, eng_cool)
+        return ev.plan(
+            eng_cool,
+            l2.PlanRequest(
+                horizon=hf,
+                exog_wk=exog_wk,
+                wk_schedule=wk_sched,
+                mode=_make_mode(l2.SystemMode.SLIM),
+                comfort_value_ct_per_c2h=25.0,
+                options=l2.UserPlannerOptions(),
+            ),
+        )
+
+    plan_a, plan_b, plan_fb = (
+        _plan_for(hf_kwh_a),
+        _plan_for(hf_kwh_b),
+        _plan_for(hf_epex_fb),
+    )
+    sig_a = [(s.wp_active, s.t_sup_c) for s in plan_a.slots]
+    assert [(s.wp_active, s.t_sup_c) for s in plan_b.slots] == sig_a
+    assert [(s.wp_active, s.t_sup_c) for s in plan_fb.slots] == sig_a
     assert len(plan_a.blocks) >= 1
     assert all(b.n_slots >= 4 for b in plan_a.blocks)
 
 
-def test_p1_2_basis_and_fallback_basis_nighttime_preheat_via_schedule_projection() -> (
-    None
-):
-    """P1-2: BASIS/FALLBACK_BASIS night preheat via `build_wk_horizon_schedule`."""
+def test_p1_2_kwh_and_epex_fallback_nighttime_preheat_via_schedule_projection() -> None:
+    """P1-2: Flat-price night preheat via `build_wk_horizon_schedule`."""
     # Start at 01:00 local CET (00:00 UTC) with wk schedule active 07:00-23:00 (19.5 °C)
     # and inactive 23:00-07:00 (17.5 °C).
     t0 = time_utils.local_wall_to_utc(2026, 2, 4, 1, 0)
     n = 48  # 01:00..12:45 local CET (slots 0..23 night, 24..47 day)
-    opts = l2.UserPlannerOptions()
     wk_weekly = l2.WeeklySchedule(
         days={d: (l2.TimeBlock(420, 1380),) for d in range(7)}
     )
@@ -513,66 +539,55 @@ def test_p1_2_basis_and_fallback_basis_nighttime_preheat_via_schedule_projection
         for k in range(n)
     )
     ev = block_evaluator.BlockEvaluator()
+    mode = _make_mode(l2.SystemMode.SLIM)
+    opts = l2.UserPlannerOptions(optimization_goal=l2.OptimizationGoal.KWH)
+    horizon = l2.HorizonForecast(
+        t0_utc=t0,
+        slots=fslots,
+        quality=l2.ForecastQuality.FULL,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+        has_live_epex_prices=False,
+    )
+    exog_wk, _ = forecast_bridge.project_horizon_exogenous(horizon, eng)
+    ctx = schedule_projection.ScheduleContext(
+        now_utc=t0,
+        mode=mode,
+        options=opts,
+        live_states=live_wk,
+        schedules_by_entity=schedules,
+    )
+    wk_sched = schedule_projection.build_wk_horizon_schedule(ctx, horizon)
 
-    for mode in (
-        _make_mode(l2.SystemMode.BASIS),
-        _make_mode(
-            l2.SystemMode.BASIS,
-            configured=l2.SystemMode.SLIM,
-            fallback_basis=True,
-        ),
-    ):
-        horizon = l2.HorizonForecast(
-            t0_utc=t0,
-            slots=fslots,
-            quality=(
-                l2.ForecastQuality.FALLBACK_BASIS
-                if mode.fallback_basis
-                else l2.ForecastQuality.FULL
-            ),
-            fallback_basis_required=mode.fallback_basis,
-            epex_resolution="quarter",
-            covers_tomorrow=False,
-        )
-        exog_wk, _ = forecast_bridge.project_horizon_exogenous(horizon, eng)
-        ctx = schedule_projection.ScheduleContext(
-            now_utc=t0,
-            mode=mode,
-            options=opts,
-            live_states=live_wk,
-            schedules_by_entity=schedules,
-        )
-        wk_sched = schedule_projection.build_wk_horizon_schedule(ctx, horizon)
+    # Night slots (01:00..06:45) keep t_warm_anchor_c at daytime comfort (19.5 °C).
+    assert wk_sched.t_comfort_day_c == pytest.approx(19.5)
+    assert all(wk_sched.t_set_c[k] == pytest.approx(17.5) for k in range(24))
+    assert all(wk_sched.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(24))
+    assert all(
+        planner_objective.air_ceiling_c(wk_sched.t_warm_anchor_c[k])
+        == pytest.approx(21.0)
+        for k in range(24)
+    )
 
-        # Night slots (01:00..06:45) keep t_warm_anchor_c at daytime comfort (19.5 °C).
-        assert wk_sched.t_comfort_day_c == pytest.approx(19.5)
-        assert all(wk_sched.t_set_c[k] == pytest.approx(17.5) for k in range(24))
-        assert all(
-            wk_sched.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(24)
-        )
-        assert all(
-            planner_objective.air_ceiling_c(wk_sched.t_warm_anchor_c[k])
-            == pytest.approx(21.0)
-            for k in range(24)
-        )
-
-        req = l2.PlanRequest(
+    plan = ev.plan(
+        eng,
+        l2.PlanRequest(
             horizon=horizon,
             exog_wk=exog_wk,
             wk_schedule=wk_sched,
             mode=mode,
             comfort_value_ct_per_c2h=50.0,
             options=opts,
-        )
-        plan = ev.plan(eng, req)
-        assert plan.objective.feasible is True
-        # Morning preheat actively runs BEFORE 07:00 and climbs past the old buggy
-        # `17.5 + 1.5 = 19.0 °C` ceiling without being blocked or incurring warm_ct!
-        night_active = [plan.slots[k] for k in range(24) if plan.slots[k].wp_active]
-        assert len(night_active) >= 4
-        assert max(s.predicted_t_air_c for s in night_active) > 19.0
-        assert plan.slots[24].predicted_t_air_c > 19.0
-        assert plan.objective.warm_ct == pytest.approx(0.0, abs=1e-9)
+        ),
+    )
+    assert plan.objective.feasible is True
+    # Morning preheat actively runs BEFORE 07:00 and climbs past the old buggy
+    # `17.5 + 1.5 = 19.0 °C` ceiling without being blocked or incurring warm_ct!
+    night_active = [plan.slots[k] for k in range(24) if plan.slots[k].wp_active]
+    assert len(night_active) >= 4
+    assert max(s.predicted_t_air_c for s in night_active) > 19.0
+    assert plan.slots[24].predicted_t_air_c > 19.0
+    assert plan.objective.warm_ct == pytest.approx(0.0, abs=1e-9)
 
 
 def test_p1_3a_exact_first_law_9kw_cap_zero_phantom_energy_and_30m_harvest() -> None:
@@ -1268,8 +1283,8 @@ def test_rippled_night_trough_pairs_distinct_valleys_and_dodges_morning_peak() -
     )
 
 
-def test_h8_basis_flat_cop_ref_cost_preserves_live_cop_telemetry() -> None:
-    """H8: Basis/fallback/away use flat `COP_REF_CV` cost while keeping live COP."""
+def test_h8_away_flat_cop_ref_and_kwh_live_cop_optimization() -> None:
+    """H8: Away uses flat `COP_REF_CV`; flat-price SLIM optimizes live COP."""
     t0 = _utc_epoch(2026, 2, 7, 0, 0)
     eng = _make_engine(t_air_c=18.6, t_floor_c=20.8)
     n = 32
@@ -1277,37 +1292,41 @@ def test_h8_basis_flat_cop_ref_cost_preserves_live_cop_telemetry() -> None:
     t_out = [-3.0] * 16 + [12.0] * 16
     rh = [96.0] * 16 + [60.0] * 16
     expected_flat_ct = planner_objective.effective_heat_price_ct_kwh(
-        planner_objective.BASIS_REF_PRICE_EUR_KWH,
+        planner_objective.FLAT_REF_PRICE_EUR_KWH,
         planner_objective.COP_REF_CV,
     )
     expected_flat_lambda = planner_objective.compute_lambda_term_ct_kwh_th(
-        [planner_objective.BASIS_REF_PRICE_EUR_KWH],
+        [planner_objective.FLAT_REF_PRICE_EUR_KWH],
         [planner_objective.COP_REF_CV],
     )
 
-    for mode in (
-        _make_mode(l2.SystemMode.BASIS),
-        _make_mode(
-            l2.SystemMode.BASIS, configured=l2.SystemMode.SLIM, fallback_basis=True
-        ),
-        _make_mode(l2.SystemMode.AFWEZIG),
-    ):
-        req = _make_request(
-            eng, t0_utc=t0, n_slots=n, epex=0.10, t_out=t_out, rh=rh, mode=mode
-        )
-        ctx = block_evaluator.compile_plan_context(eng, req)
-        assert ctx.lambda_term == pytest.approx(expected_flat_lambda, abs=1e-12)
-        for slot_costs in ctx.c_th_eff:
-            assert all(
-                c == pytest.approx(expected_flat_ct, abs=1e-12) for c in slot_costs
-            )
-        # Live COP grid still reflects weather contrast for display telemetry.
-        assert ctx.cop_live_28[0] < ctx.cop_live_28[-1] - 0.5
-        plan = block_evaluator.BlockEvaluator().plan(eng, req, precompiled=ctx)
-        assert plan.slots[0].predicted_cop_cv < plan.slots[-1].predicted_cop_cv - 0.5
+    # 1. Non-vacation AFWEZIG keeps flat COP_REF_CV cost (never preheats an empty
+    #    house for COP arbitrage) while preserving live COP display telemetry.
+    req_away = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=n,
+        epex=0.10,
+        t_out=t_out,
+        rh=rh,
+        mode=_make_mode(l2.SystemMode.AFWEZIG),
+    )
+    ctx_away = block_evaluator.compile_plan_context(eng, req_away)
+    assert ctx_away.lambda_term == pytest.approx(expected_flat_lambda, abs=1e-12)
+    for slot_costs in ctx_away.c_th_eff:
+        assert all(c == pytest.approx(expected_flat_ct, abs=1e-12) for c in slot_costs)
+    assert ctx_away.cop_live_28[0] < ctx_away.cop_live_28[-1] - 0.5
+    plan_away = block_evaluator.BlockEvaluator().plan(
+        eng, req_away, precompiled=ctx_away
+    )
+    assert (
+        plan_away.slots[0].predicted_cop_cv < plan_away.slots[-1].predicted_cop_cv - 0.5
+    )
 
-    # Slim mode continues using slot-varying live COP thermal costs.
-    req_slim = _make_request(
+    # 2. In SLIM mode with flat 0.10 €/kWh (`has_live_epex_prices=False`),
+    #    `c_th_eff` STILL varies with live COP — cheaper during warmer/drier
+    #    hours and strictly cheaper at lower supply temperatures.
+    req_flat = _make_request(
         eng,
         t0_utc=t0,
         n_slots=n,
@@ -1315,9 +1334,38 @@ def test_h8_basis_flat_cop_ref_cost_preserves_live_cop_telemetry() -> None:
         t_out=t_out,
         rh=rh,
         mode=_make_mode(l2.SystemMode.SLIM),
+        has_live_epex_prices=False,
+        options=l2.UserPlannerOptions(optimization_goal=l2.OptimizationGoal.KWH),
     )
-    ctx_slim = block_evaluator.compile_plan_context(eng, req_slim)
-    assert ctx_slim.c_th_eff[0][0] > ctx_slim.c_th_eff[-1][0]
+    ctx_flat = block_evaluator.compile_plan_context(eng, req_flat)
+    assert ctx_flat.c_th_eff[0][0] > ctx_flat.c_th_eff[-1][0]
+    assert ctx_flat.c_th_eff[0][0] < ctx_flat.c_th_eff[0][-1]
+    assert ctx_flat.c_th_eff[-1][0] < ctx_flat.c_th_eff[-1][-1]
+
+    # 3. Behavioral KWH check: flat 0.10 €/kWh with cold foggy night vs warm dry
+    #    daytime schedules charging in the warmer high-COP hours and avoids 34 °C!
+    eng_kwh = _make_engine(t_air_c=19.6, t_floor_c=22.6)
+    req_kwh = _make_request(
+        eng_kwh,
+        t0_utc=_utc_epoch(2026, 2, 7, 2, 0),
+        n_slots=48,
+        epex=0.10,
+        t_out=[-2.0] * 24 + [11.0] * 16 + [4.0] * 8,
+        rh=[95.0] * 24 + [65.0] * 16 + [80.0] * 8,
+        t_set=[17.5] * 36 + [19.5] * 12,
+        mode=_make_mode(l2.SystemMode.SLIM),
+        has_live_epex_prices=False,
+        options=l2.UserPlannerOptions(optimization_goal=l2.OptimizationGoal.KWH),
+    )
+    plan_kwh = block_evaluator.BlockEvaluator().plan(eng_kwh, req_kwh)
+    assert plan_kwh.objective.feasible is True
+    assert sum(1 for k in range(24) if plan_kwh.slots[k].wp_active) == 0
+    assert sum(1 for k in range(24, 40) if plan_kwh.slots[k].wp_active) >= 4
+    active_tsups = [
+        int(s.t_sup_c) for s in plan_kwh.slots if s.wp_active and s.t_sup_c is not None
+    ]
+    assert active_tsups
+    assert min(active_tsups) < 34
 
 
 def test_first_law_buffer_temp_tracks_lower_supply_without_phantom_harvest() -> None:
@@ -1427,3 +1475,52 @@ def test_k3_wk_heating_blocked_prevents_planning_on_blocked_slots() -> None:
     )
     assert plan_full_blocked.blocks == ()
     assert all(not s.wp_active for s in plan_full_blocked.slots)
+
+
+def test_context_and_hysteresis_invalidate_on_goal_or_fallback_change() -> None:
+    """Compiled context reuse and plan hysteresis break on `has_live_epex_prices`."""
+    eng = _make_engine(t_air_c=19.2, t_floor_c=22.4)
+    t0 = _utc_epoch(2026, 2, 7, 6, 0)
+    ev = block_evaluator.BlockEvaluator()
+
+    req_flat = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=48,
+        epex=0.10,
+        t_out=4.0,
+        has_live_epex_prices=False,
+        quality=l2.ForecastQuality.FALLBACK,
+    )
+    ctx_flat = block_evaluator.compile_plan_context(eng, req_flat)
+    plan_flat = ev.plan(eng, req_flat, precompiled=ctx_flat)
+    assert plan_flat.has_live_epex_prices is False
+
+    # Same `has_live_epex_prices` reuses context and keeps previous plan via hysteresis.
+    req_same = replace(req_flat, previous_plan=plan_flat)
+    assert ev._resolve_context(eng, req_same, ctx_flat) is ctx_flat
+    assert ev.plan(eng, req_same, precompiled=ctx_flat).hysteresis_kept_previous is True
+
+    # Flipping False -> True MUST recompile context and drop hysteresis.
+    req_live = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=48,
+        epex=0.10,
+        t_out=4.0,
+        has_live_epex_prices=True,
+        previous_plan=plan_flat,
+    )
+    ctx_live = ev._resolve_context(eng, req_live, ctx_flat)
+    assert ctx_live is not ctx_flat
+    assert ctx_live.has_live_epex_prices is True
+    plan_live = ev.plan(eng, req_live, precompiled=ctx_flat)
+    assert plan_live.hysteresis_kept_previous is False
+    assert plan_live.has_live_epex_prices is True
+
+    # Flipping True -> False MUST also recompile context and drop hysteresis.
+    req_back_flat = replace(req_flat, previous_plan=plan_live)
+    assert ev._resolve_context(eng, req_back_flat, ctx_live) is not ctx_live
+    plan_back = ev.plan(eng, req_back_flat, precompiled=ctx_live)
+    assert plan_back.hysteresis_kept_previous is False
+    assert plan_back.has_live_epex_prices is False

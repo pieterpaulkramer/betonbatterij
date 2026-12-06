@@ -72,7 +72,7 @@ class CompiledPlanContext:
     t0_utc: int
     param_epoch: int
     effective_mode: layer2_contracts.SystemMode
-    fallback_basis: bool
+    has_live_epex_prices: bool
     stepper: contracts.CompiledHorizonStepper
     init_state: contracts.ThermalState
     k_hx_wk_eff: float
@@ -196,7 +196,6 @@ def compile_plan_context(
 
     effective_heat_price_fn = planner_objective.effective_heat_price_ct_kwh
     effective_mode = request.mode.effective_mode
-    is_fallback_basis = bool(request.mode.fallback_basis)
     vacation_preheat_slots = request.wk_schedule.vacation_preheat_slots
     warm_anchor_temps_c = request.wk_schedule.t_warm_anchor_c
 
@@ -210,15 +209,15 @@ def compile_plan_context(
     heat_price_prefix: list[float] = [0.0]
     outdoor_temp_prefix: list[float] = [0.0]
 
-    basis_ref_price_eur_kwh = planner_objective.BASIS_REF_PRICE_EUR_KWH
-    basis_cop_ref = planner_objective.COP_REF_CV
+    away_ref_price_eur_kwh = planner_objective.FLAT_REF_PRICE_EUR_KWH
+    away_cop_ref = planner_objective.COP_REF_CV
     flat_thermal_cost_ct = effective_heat_price_fn(
-        basis_ref_price_eur_kwh,
-        basis_cop_ref,
+        away_ref_price_eur_kwh,
+        away_cop_ref,
     )
     flat_slot_thermal_costs_ct = (flat_thermal_cost_ct,) * len(supply_temp_grid_c)
     flat_aux_cost_ct = planner_objective.compute_energy_cost_ct(
-        basis_ref_price_eur_kwh,
+        away_ref_price_eur_kwh,
         0.0,
         1.0,
         _DT_PLAN_H,
@@ -228,17 +227,13 @@ def compile_plan_context(
     for slot_idx, slot in enumerate(forecast_slots):
         is_vacation_slot = (
             effective_mode is layer2_contracts.SystemMode.AFWEZIG
-            and not is_fallback_basis
             and slot_idx < len(vacation_preheat_slots)
             and bool(vacation_preheat_slots[slot_idx])
         )
-        use_flat_basis_price = (
-            effective_mode is layer2_contracts.SystemMode.BASIS
-            or is_fallback_basis
-            or (
-                effective_mode is layer2_contracts.SystemMode.AFWEZIG
-                and not is_vacation_slot
-            )
+        # Keep non-vacation Away slots flat so an empty house never preheats.
+        use_flat_away_price = (
+            effective_mode is layer2_contracts.SystemMode.AFWEZIG
+            and not is_vacation_slot
         )
         outdoor_temp_c = float(slot.t_out_c)
         raw_cop_values = twin.predict_cop_cv_grid(
@@ -257,9 +252,9 @@ def compile_plan_context(
         else:
             cop_live_28c = max(1.0, raw_cop_values[-1])
 
-        if use_flat_basis_price:
-            effective_price_eur_kwh = basis_ref_price_eur_kwh
-            cop_eff_28c = basis_cop_ref
+        if use_flat_away_price:
+            effective_price_eur_kwh = away_ref_price_eur_kwh
+            cop_eff_28c = away_cop_ref
             slot_aux_cost_ct = flat_aux_cost_ct
             slot_thermal_costs_ct = flat_slot_thermal_costs_ct
         else:
@@ -320,7 +315,7 @@ def compile_plan_context(
         t0_utc=int(request.horizon.t0_utc),
         param_epoch=twin.param_epoch,
         effective_mode=effective_mode,
-        fallback_basis=is_fallback_basis,
+        has_live_epex_prices=bool(request.horizon.has_live_epex_prices),
         stepper=stepper,
         init_state=initial_state,
         k_hx_wk_eff=k_hx_living_w_k,
@@ -1406,7 +1401,6 @@ class CandidateGenerator:
         valleys = self._find_price_valleys(min_new_start_slot)
         is_vacation_preheat = (
             context.effective_mode is layer2_contracts.SystemMode.AFWEZIG
-            and not context.fallback_basis
             and any(wk_schedule.vacation_preheat_slots[:horizon_len])
         )
         if is_vacation_preheat:
@@ -2203,7 +2197,8 @@ class BlockEvaluator:
             and precompiled.t0_utc == int(request.horizon.t0_utc)
             and precompiled.param_epoch == twin.param_epoch
             and precompiled.effective_mode is request.mode.effective_mode
-            and precompiled.fallback_basis == bool(request.mode.fallback_basis)
+            and precompiled.has_live_epex_prices
+            == bool(request.horizon.has_live_epex_prices)
             and precompiled.t_sup_min == t_sup_min_c
             and precompiled.t_sup_max == t_sup_max_c
         ):
@@ -2235,6 +2230,7 @@ def _build_empty_day_plan(
         ),
         blocks=(),
         slots=(),
+        has_live_epex_prices=bool(request.horizon.has_live_epex_prices),
     )
 
 
@@ -2390,6 +2386,7 @@ def _build_day_plan(
         eff_heat_now_ct_kwh=eff_heat_now_ct_kwh,
         best_block_eff_heat_ct_kwh=best_block_eff_heat_ct_kwh,
         best_block_start_utc=best_block_start_utc,
+        has_live_epex_prices=context.has_live_epex_prices,
     )
 
 
@@ -2515,7 +2512,7 @@ def _apply_hysteresis(
         and prev_plan_intact
         and previous_plan.param_epoch == context.param_epoch
         and previous_plan.mode.effective_mode is context.effective_mode
-        and previous_plan.mode.fallback_basis == context.fallback_basis
+        and previous_plan.has_live_epex_prices == context.has_live_epex_prices
         and (len(context.slots) - len(previous_plan.slots)) < 48
         and prev_eval.valid
         and prev_eval.objective.emergency_violation_deg_h <= 0.0

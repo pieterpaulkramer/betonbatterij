@@ -22,6 +22,7 @@ class CoordinatorSnapshot:
     wk: contracts.ZoneSnapshot
     kt: contracts.ZoneSnapshot
     mode: l2.EffectiveModeSnapshot
+    forecast_quality: l2.ForecastQuality | None = None
     fit_sensor_generation: int = 0
     auto_calibrate_enabled: bool = True
     ringbuffer_rows: int = 0

@@ -463,6 +463,25 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
     assert res.forced_wp_run is False
     assert res.zone_intents[_ZK.WK].kind is _VK.PREHEAT_EPEX
     assert res.zone_intents[_ZK.WK].reason is _RC.EPEX_CHARGING
+
+    # Without live EPEX prices (kWh goal or EPEX fallback), planned CV on wk is
+    # labeled PRIMARY_DEMAND rather than EPEX_CHARGING / PREHEAT_EPEX.
+    res_no_epex = arbiter.arbitrate(
+        demands=dem,
+        live_zones=live_z,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=True,
+        planned_t_sup_c=28,
+        t_out_c=5.0,
+        has_live_epex_prices=False,
+    )
+    assert res_no_epex.cv_active_for_zones is True
+    assert res_no_epex.zone_intents[_ZK.WK].valve_open is True
+    assert res_no_epex.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
+    assert res_no_epex.zone_intents[_ZK.WK].reason is _RC.PRIMARY_DEMAND
+    assert res_no_epex.zone_intents[_ZK.WK].hvac_action == "heating"
     assert res.zone_intents[_ZK.SLAAPKAMER].kind is _VK.PIGGYBACK
     assert res.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_BUNDLED
     assert res.zone_intents[_ZK.WERKKAMER_1E].hvac_action == "preheating"
@@ -1225,7 +1244,6 @@ def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
     mode = l2.EffectiveModeSnapshot(
         configured_mode=_MODE.SLIM,
         effective_mode=_MODE.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=_RC.EPEX_CHARGING,
@@ -1292,7 +1310,6 @@ def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
     warm_ring = tuple((t0 - (199 - i) * 900, 17.5) for i in range(200))
     st_zomer = l2.ModeState(
         system_mode=_MODE.ZOMER,
-        previous_heating_mode=_MODE.SLIM,
         t_out_72h_ring=warm_ring,
     )
 
@@ -1354,7 +1371,6 @@ def test_h13_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback(
         mode=l2.EffectiveModeSnapshot(
             configured_mode=_MODE.AFWEZIG,
             effective_mode=_MODE.AFWEZIG,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=False,
             reason=_RC.AWAY,

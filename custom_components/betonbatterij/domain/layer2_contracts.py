@@ -62,9 +62,15 @@ class SystemMode(StrEnum):
     """Top-level BetonBatterij operating modes (HA select translation keys)."""
 
     SLIM = "slim"
-    BASIS = "basis"
     AFWEZIG = "afwezig"
     ZOMER = "zomer"
+
+
+class OptimizationGoal(StrEnum):
+    """Primary planner optimization objective (EPEX price vs. electrical kWh)."""
+
+    EPEX = "epex"
+    KWH = "kwh"
 
 
 class ForecastQuality(StrEnum):
@@ -72,7 +78,7 @@ class ForecastQuality(StrEnum):
 
     FULL = "full"
     SHORT_HORIZON = "short_horizon"
-    FALLBACK_BASIS = "fallback_basis"
+    FALLBACK = "fallback"
 
 
 class ReasonCode(StrEnum):
@@ -116,7 +122,6 @@ class ReasonCode(StrEnum):
     LEGIONELLA_SKIPPED_7D = "legionella_skipped_7d"
     ON_TARGET = "on_target"
     COASTING = "coasting"
-    BASIC_MODE = "basic_mode"
     SAFE_HOLD = "safe_hold"
     DEFROST_ACTIVE = "defrost_active"
     START_KICK = "start_kick"
@@ -348,7 +353,6 @@ class EffectiveModeSnapshot:
 
     configured_mode: SystemMode
     effective_mode: SystemMode
-    fallback_basis: bool
     cooling_active: bool
     manual_summer_lock: bool
     reason: ReasonCode
@@ -446,15 +450,14 @@ class ForecastCacheSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class HorizonForecast:
-    """Aligned 15-minute UTC exogenous horizon (`synthesized_basis` safe)."""
+    """Aligned 15-minute UTC exogenous planning horizon."""
 
     t0_utc: int
     slots: tuple[ForecastSlot, ...]
     quality: ForecastQuality
-    fallback_basis_required: bool
     epex_resolution: PriceResolution
     covers_tomorrow: bool
-    synthesized_basis: bool = False
+    has_live_epex_prices: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +537,7 @@ class WkHorizonSchedule:
 class UserPlannerOptions:
     """User-configurable Layer-2a options (excludes runtime SSOT entities)."""
 
+    optimization_goal: OptimizationGoal = OptimizationGoal.EPEX
     bathroom_bonus_delta_c: float = 1.5
     solo_upper_deficit_c: float = 0.6
     summer_enter_72h_c: float = 16.0
@@ -660,6 +664,7 @@ class DayPlan:
     eff_heat_now_ct_kwh: float = 0.0
     best_block_eff_heat_ct_kwh: float | None = None
     best_block_start_utc: int | None = None
+    has_live_epex_prices: bool = True
 
     @property
     def current_slot(self) -> PlanSlot | None:
@@ -875,7 +880,6 @@ class ModeState:
 
     system_mode: SystemMode = SystemMode.SLIM
     previous_non_away_mode: SystemMode = SystemMode.SLIM
-    previous_heating_mode: SystemMode = SystemMode.SLIM
     manual_summer_lock: bool = False
     manual_summer_exit_utc: int | None = None
     comfort_value_ct_per_c2h: float = 25.0
@@ -929,9 +933,8 @@ class ExecutionPersistenceState:
 
 @dataclass(frozen=True, slots=True)
 class RuntimePersistenceState:
-    """Atomic 5-part Store v2 state contract (fail-safe `active_control=False`)."""
+    """Atomic 5-part runtime store state contract (fail-safe `active_control=False`)."""
 
-    schema_version: int = 2
     active_control: bool = False
     mode: ModeState = field(default_factory=ModeState)
     overrides: OverrideState = field(default_factory=OverrideState)
@@ -951,7 +954,7 @@ class RuntimePersistenceState:
         cls,
         raw: Mapping[str, Any] | None,
     ) -> RuntimePersistenceState:
-        """Deserializes Store v2 payload with fail-safe `active_control=False`."""
+        """Deserializes runtime store payload with fail-safe `active_control=False`."""
         return layer2_codec.hydrate_runtime_state(cls, raw)
 
 
@@ -1001,6 +1004,7 @@ __all__ = [
     "ObjectiveBreakdown",
     "OfficeAcIntent",
     "OfficeMode",
+    "OptimizationGoal",
     "OverrideState",
     "PlanRequest",
     "PlanSlot",

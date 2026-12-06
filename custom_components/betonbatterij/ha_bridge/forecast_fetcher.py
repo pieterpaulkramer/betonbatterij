@@ -749,6 +749,7 @@ class ForecastFetcher:
         *,
         now_utc: int,
         schedule_entity_ids: Sequence[str] = (),
+        fetch_epex: bool = True,
         force_epex: bool = False,
         force_weather: bool = False,
         force_solar: bool = False,
@@ -765,8 +766,16 @@ class ForecastFetcher:
             previously_covered_tomorrow = False
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
 
+        async def _no_epex() -> tuple[dict[int, float], l2.PriceResolution] | None:
+            return None
+
         async def _no_schedules() -> dict[str, l2.WeeklySchedule] | None:
             return None
+
+        if fetch_epex:
+            epex_coro = self.async_fetch_epex(now_utc, force=force_epex, cache=existing)
+        else:
+            epex_coro = _no_epex()
 
         if schedule_entity_ids:
             schedules_coro = self.async_fetch_schedules(
@@ -780,7 +789,7 @@ class ForecastFetcher:
             schedules_coro = _no_schedules()
 
         raw_epex, raw_weather, raw_solar, raw_schedules = await asyncio.gather(
-            self.async_fetch_epex(now_utc, force=force_epex, cache=existing),
+            epex_coro,
             self.async_fetch_weather(
                 now_utc, force=force_weather, cache=existing, now_mono=current_mono_s
             ),

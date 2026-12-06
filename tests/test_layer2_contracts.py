@@ -1,7 +1,7 @@
 """Unit tests for Layer 2a domain contracts, options, persistence & safety.
 
 Covers:
-1. All 7 `StrEnum`s defined in `domain/layer2_contracts.py` (+ re-exported
+1. All 8 `StrEnum`s defined in `domain/layer2_contracts.py` (+ re-exported
    `ZoneKey` / `ZoneArchetype`).
 2. All 43 `@dataclass(frozen=True, slots=True)` contracts (immutability,
    `__slots__`, and `allow_nan=False` JSON serialization).
@@ -11,13 +11,14 @@ Covers:
 4. `WeeklySchedule.from_ha_schedule` and `WeatherAnchor` /
    `ForecastCacheSnapshot` hydration and clamping.
 5. `ControlIntent` Room XOR Tank `ValueError` and `ZoneIntent.hvac_action`.
-6. `UserPlannerOptions.from_options` (M6 bathroom delta propagation +
-   dual-SoT `comfort_value_ct_per_c2h`/`auto_calibrate` ignored).
+6. `UserPlannerOptions.from_options` (M6 bathroom delta propagation,
+   `optimization_goal` hydration & fallback, + dual-SoT
+   `comfort_value_ct_per_c2h`/`auto_calibrate` ignored).
 7. 5-part `RuntimePersistenceState` `to_dict -> json.dumps(allow_nan=False)
    -> from_dict` round-trip (incl. `manual_summer_exit_utc`,
    `mhi_last_sent_cmd`), `NaN`/`Inf` sanitization, legacy watchdog-key
-   ignoring, fail-safe `active_control=False` on empty or corrupt payloads, and
-   legacy `"dry_run"` backwards-compatible hydration.
+   ignoring, legacy `"basis"` system_mode migration to `SLIM`, and fail-safe
+   `active_control=False` on empty or corrupt payloads.
 8. `CoordinatorSnapshot` (`ha_bridge.snapshot`), `manifest.json`/`const.py`/
    `house_config.py` backward-compatibility, freeze-protection safety, and AST
    purity.
@@ -98,7 +99,6 @@ def _sample_all_dataclasses() -> list[Any]:
     eff_mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
         effective_mode=l2.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=l2.ReasonCode.EPEX_CHARGING,
@@ -165,9 +165,9 @@ def _sample_all_dataclasses() -> list[Any]:
         t0_utc=t0,
         slots=(fslot,),
         quality=l2.ForecastQuality.FULL,
-        fallback_basis_required=False,
         epex_resolution="quarter",
         covers_tomorrow=True,
+        has_live_epex_prices=True,
     )
     profile = l2.ZoneProfile(
         zone_key=l2.ZoneKey.WK,
@@ -370,7 +370,6 @@ def _sample_all_dataclasses() -> list[Any]:
     mode_state = l2.ModeState(
         system_mode=l2.SystemMode.SLIM,
         previous_non_away_mode=l2.SystemMode.SLIM,
-        previous_heating_mode=l2.SystemMode.SLIM,
         manual_summer_exit_utc=t0 - 1200,
         comfort_value_ct_per_c2h=30.0,
         away_started_utc=t0 - 86_400,
@@ -455,12 +454,12 @@ def _sample_all_dataclasses() -> list[Any]:
 
 
 # ============================================================================
-# 1. All 7 StrEnums & All 43 Dataclasses
+# 1. All 8 StrEnums & All 43 Dataclasses
 # ============================================================================
 
 
-def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
-    """Verifies all 7 `StrEnum`s in `layer2_contracts` and JSON round-trip."""
+def test_all_eight_strenums_exact_values_and_json_roundtrip() -> None:
+    """Verifies all 8 `StrEnum`s in `layer2_contracts` and JSON round-trip."""
     discovered = {
         obj
         for _, obj in inspect.getmembers(l2, inspect.isclass)
@@ -468,6 +467,7 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
     }
     expected_enums = {
         l2.SystemMode,
+        l2.OptimizationGoal,
         l2.ForecastQuality,
         l2.ReasonCode,
         l2.ValveIntentKind,
@@ -477,11 +477,12 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
     }
     assert discovered == expected_enums
 
-    assert [m.value for m in l2.SystemMode] == ["slim", "basis", "afwezig", "zomer"]
+    assert [m.value for m in l2.SystemMode] == ["slim", "afwezig", "zomer"]
+    assert [m.value for m in l2.OptimizationGoal] == ["epex", "kwh"]
     assert [m.value for m in l2.ForecastQuality] == [
         "full",
         "short_horizon",
-        "fallback_basis",
+        "fallback",
     ]
     assert [m.value for m in l2.ValveIntentKind] == [
         "off",
@@ -571,14 +572,13 @@ def test_all_seven_strenums_exact_values_and_json_roundtrip() -> None:
         "legionella_skipped_7d",
         "on_target",
         "coasting",
-        "basic_mode",
         "safe_hold",
         "defrost_active",
         "start_kick",
         "min_off_cooldown",
         "pvc_floor_cap",
     ]
-    assert len(l2.ReasonCode) == 44
+    assert len(l2.ReasonCode) == 43
     assert len(l2.ZoneKey) == 9
     assert len(l2.ZoneArchetype) == 4
 
@@ -819,7 +819,6 @@ def test_control_intent_room_xor_tank_and_zone_intent_hvac_action() -> None:
     mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
         effective_mode=l2.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=l2.ReasonCode.EPEX_CHARGING,
@@ -902,6 +901,7 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     assert not hasattr(l2, "PlannerConfig")
 
     defaults = l2.UserPlannerOptions.from_options(None)
+    assert defaults.optimization_goal is l2.OptimizationGoal.EPEX
     assert set(defaults.zone_profiles.keys()) == set(l2.CANONICAL_ZONE_KEYS)
     assert defaults.zone_profiles[l2.ZoneKey.WK].use_workday is False
     assert defaults.zone_profiles[l2.ZoneKey.KANTOOR].use_workday is True
@@ -967,6 +967,16 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
     # Strict JSON export works cleanly without NaN.
     json.dumps(custom.to_dict(), allow_nan=False)
 
+    # `optimization_goal` hydration: valid `"kwh"` -> KWH, invalid -> EPEX fallback.
+    kwh_opts = l2.UserPlannerOptions.from_options({"optimization_goal": "kwh"})
+    assert kwh_opts.optimization_goal is l2.OptimizationGoal.KWH
+    epex_opts = l2.UserPlannerOptions.from_options({"optimization_goal": "epex"})
+    assert epex_opts.optimization_goal is l2.OptimizationGoal.EPEX
+    invalid_opts = l2.UserPlannerOptions.from_options(
+        {"optimization_goal": "unknown_goal"}
+    )
+    assert invalid_opts.optimization_goal is l2.OptimizationGoal.EPEX
+
 
 # ============================================================================
 # 6. 5-Part RuntimePersistenceState Round-Trip, NaN/Inf & Fail-Safe active_control
@@ -974,9 +984,8 @@ def test_user_planner_options_from_options_m6_and_ignores_dual_sot() -> None:
 
 
 def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> None:
-    """Verifies atomic Store v2 round-trip, NaN/Inf guards, & `active_control=False`."""
+    """Verify atomic runtime store round-trip, NaN/Inf guards, & fail-safe off."""
     rt_default = l2.RuntimePersistenceState()
-    assert rt_default.schema_version == 2
     assert rt_default.active_control is False
     assert rt_default.mode.system_mode is l2.SystemMode.SLIM
     assert rt_default.execution.fsm_state is l2.ExecutionState.IDLE_OFF
@@ -999,7 +1008,23 @@ def test_runtime_persistence_5part_roundtrip_nan_sanitization_and_failsafe() -> 
     assert rt_restored.forecast_cache is not None
     assert len(rt_restored.forecast_cache.weather_anchors) == 1
 
-    # Legacy Store v2 DHW watchdog keys are gracefully ignored on hydration.
+    # Legacy `"basis"` mode & removed `previous_heating_mode` hydrate safely.
+    legacy_basis = l2.RuntimePersistenceState.from_dict(
+        {
+            "active_control": True,
+            "mode": {
+                "system_mode": "basis",
+                "previous_non_away_mode": "basis",
+                "previous_heating_mode": "basis",
+            },
+        }
+    )
+    assert legacy_basis.active_control is True
+    assert legacy_basis.mode.system_mode is l2.SystemMode.SLIM
+    assert legacy_basis.mode.previous_non_away_mode is l2.SystemMode.SLIM
+    assert not hasattr(legacy_basis.mode, "previous_heating_mode")
+
+    # Removed DHW watchdog keys are gracefully ignored on hydration.
     legacy_dhw = l2.RuntimePersistenceState.from_dict(
         {
             "active_control": True,
@@ -1114,7 +1139,6 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
     mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
         effective_mode=l2.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=l2.ReasonCode.EPEX_CHARGING,
@@ -1125,6 +1149,7 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
         mode=mode,
     )
     assert minimal.active_control is False
+    assert minimal.forecast_quality is None
     assert not hasattr(minimal, "dry_run")
     assert not hasattr(minimal, "shadow_record")
     assert minimal.auto_calibrate_enabled is True
@@ -1177,15 +1202,15 @@ def test_coordinator_snapshot_defaults_and_immutability() -> None:
 
 
 def test_const_manifest_house_config_and_architectural_safety(tmp_path: Path) -> None:
-    """Verifies v0.2.3 manifest, v0.1.4 house_config compat, safety & AST."""
+    """Verifies v0.3.0 manifest, v0.1.4 house_config compat, safety & AST."""
     repo_root = Path(__file__).resolve().parents[1]
     manifest = json.loads(
         (repo_root / "custom_components" / "betonbatterij" / "manifest.json").read_text(
             encoding="utf-8"
         )
     )
-    assert const.VERSION == "0.2.3"
-    assert manifest["version"] == "0.2.3"
+    assert const.VERSION == "0.3.0"
+    assert manifest["version"] == "0.3.0"
     assert manifest["requirements"] == []
     assert manifest["domain"] == const.DOMAIN
     assert const.RUNTIME_STORE_KEY == "betonbatterij.runtime_state"

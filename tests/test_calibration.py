@@ -863,7 +863,7 @@ def test_fast_tape_evaluator_matches_reference_kalman_and_zoh_rollout() -> None:
 
 
 def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop() -> None:
-    """Verifies LTS (`FLAG_LTS_BACKFILL` & legacy `v0.1.0`) filtering rules."""
+    """Verifies LTS (`FLAG_LTS_BACKFILL`) filtering rules."""
     true_wk = dataclasses.replace(
         priors.DAY1_PRIORS_WK, k_hx_w_k=222.0, h_loss_w_k=52.0
     )

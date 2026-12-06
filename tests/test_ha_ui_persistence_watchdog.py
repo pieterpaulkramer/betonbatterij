@@ -447,7 +447,6 @@ def _make_populated_snapshot(
     eff_mode = l2.EffectiveModeSnapshot(
         configured_mode=l2.SystemMode.SLIM,
         effective_mode=l2.SystemMode.SLIM,
-        fallback_basis=False,
         cooling_active=False,
         manual_summer_lock=False,
         reason=l2.ReasonCode.EPEX_CHARGING,
@@ -620,6 +619,7 @@ def _make_populated_snapshot(
         wk=coord.engine.get_zone_snapshot("wk"),
         kt=coord.engine.get_zone_snapshot("kt"),
         mode=eff_mode,
+        forecast_quality=l2.ForecastQuality.FULL,
         fit_sensor_generation=1,
         auto_calibrate_enabled=True,
         ringbuffer_rows=12,
@@ -950,7 +950,6 @@ def test_climate_p1_7d_summer_and_cool_off_rejects_ghost_overrides(
             mode=l2.EffectiveModeSnapshot(
                 configured_mode=eff_mode,
                 effective_mode=eff_mode,
-                fallback_basis=False,
                 cooling_active=cooling_active,
                 manual_summer_lock=(eff_mode is l2.SystemMode.ZOMER),
                 reason=reason,
@@ -1090,8 +1089,17 @@ def test_controls_actieve_sturing_logees_p1_7b_vakantie_p1_7c_and_buttons() -> N
 
         # Select (systeem_modus), Number (comfort_waarde), Button (terug_op_slim)
         sel_mode = select.BetonBatterijSysteemModusSelect(coord, "ctrl_entry")
-        await sel_mode.async_select_option("basis")
-        assert sel_mode.current_option == "basis"
+        assert sel_mode.options == ["slim", "afwezig", "zomer"]
+        assert set(sel_mode.extra_state_attributes.keys()) == {
+            "effective_mode",
+            "manual_summer_lock",
+        }
+        await sel_mode.async_select_option("afwezig")
+        assert sel_mode.current_option == "afwezig"
+        await sel_mode.async_select_option("slim")
+        assert sel_mode.current_option == "slim"
+        with pytest.raises(ha.ServiceValidationError):
+            await sel_mode.async_select_option("basis")
         with pytest.raises(ha.ServiceValidationError):
             await sel_mode.async_select_option("invalid_mode")
 
@@ -1187,9 +1195,11 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
             with pytest.raises(vol.Invalid):
                 wk_schema(below_min)
 
+        comfort_keys = _schema_keys(config_flow.build_comfort_and_seasons_schema())
+        assert const.CONF_OPTIMIZATION_GOAL in comfort_keys
         all_opt_keys = (
             _schema_keys(config_flow.build_hydraulics_options_schema())
-            | _schema_keys(config_flow.build_comfort_and_seasons_schema())
+            | comfort_keys
             | _schema_keys(config_flow.build_hardware_limits_schema())
             | wk_keys
             | bad_keys
@@ -1248,6 +1258,7 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         # Comfort & seasons validation (summer_exit >= summer_enter rejected)
         bad_sum = await oflow.async_step_comfort_and_seasons(
             {
+                const.CONF_OPTIMIZATION_GOAL: "epex",
                 const.CONF_BATHROOM_BONUS_DELTA_C: 1.5,
                 const.CONF_SOLO_UPPER_DEFICIT_C: 0.6,
                 const.CONF_SUMMER_ENTER_C: 15.0,
@@ -1258,6 +1269,21 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         assert bad_sum["errors"][const.CONF_SUMMER_EXIT_C] == (
             "summer_exit_must_be_below_enter"
         )
+
+        # Save comfort_and_seasons with optimization_goal="kwh" and verify persistence
+        ok_cs = await oflow.async_step_comfort_and_seasons(
+            {
+                const.CONF_OPTIMIZATION_GOAL: "kwh",
+                const.CONF_BATHROOM_BONUS_DELTA_C: 1.5,
+                const.CONF_SOLO_UPPER_DEFICIT_C: 0.6,
+                const.CONF_SUMMER_ENTER_C: 16.0,
+                const.CONF_SUMMER_EXIT_C: 14.0,
+                const.CONF_SUMMER_EXIT_WK_DEFICIT_C: 0.8,
+            }
+        )
+        assert ok_cs["type"] == "create_entry"
+        assert ok_cs["data"][const.CONF_OPTIMIZATION_GOAL] == "kwh"
+        entry.options = dict(ok_cs["data"])
 
         ok_hw = await oflow.async_step_hardware_limits(
             {
@@ -1271,13 +1297,14 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         )
         assert ok_hw["type"] == "create_entry"
         merged = ok_hw["data"]
-        # Sibling options from hydraulics & zones preserved intact
+        # Sibling options from hydraulics, zones & comfort_and_seasons preserved intact
         assert merged[const.CONF_ZONE_SETTINGS]["wk"]["comfort_temp_c"] == 21.0
         assert merged[const.OPT_FLOW_WK_L_MIN] == pytest.approx(5.0)
+        assert merged[const.CONF_OPTIMIZATION_GOAL] == "kwh"
         assert merged[const.CONF_DHW_GUEST_TARGET_C] == pytest.approx(58.0)
 
         # P1-7a: async_reload_options preserves UI SSOT
-        # (comfort, auto_cal, active_control)
+        # (comfort, auto_cal, active_control) and loads optimization_goal="kwh"
         hass = _FakeHass()
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
         await coord.async_set_comfort_value(75.0)
@@ -1287,6 +1314,7 @@ def test_config_and_options_flow_merge_archetypes_validation_and_p1_7a() -> None
         assert coord.runtime_state.mode.comfort_value_ct_per_c2h == pytest.approx(75.0)
         assert coord.auto_calibrate_enabled is False
         assert coord.runtime_state.active_control is True
+        assert coord.planner_options.optimization_goal is l2.OptimizationGoal.KWH
         assert coord.planner_options.dhw_guest_target_c == pytest.approx(58.0)
         await coord.async_shutdown()
 
@@ -1753,7 +1781,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
             watchdog.RepairSignals(
                 monotonic_s=300_200.0,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK_BASIS,
+                forecast_quality=l2.ForecastQuality.FALLBACK,
             )
         )
         codes_all = await wd.async_reconcile_repairs(
@@ -1762,7 +1790,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK_BASIS,
+                forecast_quality=l2.ForecastQuality.FALLBACK,
                 is_heating_season=True,
             )
         )
@@ -1781,7 +1809,7 @@ def test_watchdog_p1_8d_season_p1_8e_cleanup_p1_8f_monotonic_and_5_repairs() -> 
                 eeprom_writes_24h=40,
                 eeprom_daily_cap=40,
                 wp_heating_mode="compensation",
-                forecast_quality=l2.ForecastQuality.FALLBACK_BASIS,
+                forecast_quality=l2.ForecastQuality.FALLBACK,
                 is_heating_season=True,
                 active_control=False,
             )
@@ -2019,8 +2047,8 @@ def test_forecast_fetcher_p1_10a_solar_ratelimit_p1_10b_period_and_parsers() -> 
 # ============================================================================
 
 
-def test_runtime_state_store_p1_9d_migration_allow_nan_and_roundtrip() -> None:
-    """Verify v1->v2 migration, allow_nan=False, 5-part roundtrip & fail-safe."""
+def test_runtime_state_store_allow_nan_roundtrip_and_failsafe() -> None:
+    """Verify allow_nan=False, 5-part roundtrip, & fail-safe `active_control=False`."""
 
     async def _run() -> None:
         assert not hasattr(persistence, "build_snapshot_payload")
@@ -2037,7 +2065,6 @@ def test_runtime_state_store_p1_9d_migration_allow_nan_and_roundtrip() -> None:
 
         # Full 5-part round-trip (plus NaN sanitized cleanly via to_jsonable)
         rich = l2.RuntimePersistenceState(
-            schema_version=const.RUNTIME_STORE_VERSION,
             active_control=True,
             mode=l2.ModeState(
                 system_mode=l2.SystemMode.SLIM,
@@ -2483,10 +2510,12 @@ def test_diagnostics_p0_12_redaction_and_json_strictness() -> None:
         assert diag["entry_options"]["entity_id"] == "**REDACTED**"
         assert diag["entry_options"]["unique_id"] == "**REDACTED**"
         assert diag["layer2a"]["active_control"] is False
+        assert diag["layer2a"]["forecast_quality"] == "full"
+        assert diag["layer2a"]["day_plan_summary"]["has_live_epex_prices"] is True
         assert set(diag["layer2a"].keys()) == {
             "system_mode",
             "effective_mode",
-            "fallback_basis",
+            "forecast_quality",
             "cooling_active",
             "active_control",
             "dhw_active",
@@ -2518,12 +2547,34 @@ def test_diagnostics_p0_12_redaction_and_json_strictness() -> None:
 
 
 def test_translations_p1_7e_no_stuttering_prefixes_and_full_coverage() -> None:
-    """Fix P1-7e: zero stuttering sub-device prefixes + 100% key coverage."""
+    """Fix P1-7e: zero stuttering prefixes + 100% parity across strings/en/nl."""
     pkg_dir = (
         Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
     )
-    en = json.loads((pkg_dir / "strings.json").read_text(encoding="utf-8"))
+    strings_en = json.loads((pkg_dir / "strings.json").read_text(encoding="utf-8"))
+    en = json.loads((pkg_dir / "translations" / "en.json").read_text(encoding="utf-8"))
     nl = json.loads((pkg_dir / "translations" / "nl.json").read_text(encoding="utf-8"))
+
+    # Full structural key parity across strings.json, translations/en.json & nl.json
+    assert strings_en == en
+
+    def _assert_same_key_tree(
+        left: Mapping[str, Any], right: Mapping[str, Any], path: str = ""
+    ) -> None:
+        assert set(left.keys()) == set(right.keys()), (
+            f"Translation key mismatch at {path or '<root>'}: "
+            f"{sorted(set(left.keys()) ^ set(right.keys()))}"
+        )
+        for key, left_val in left.items():
+            right_val = right[key]
+            sub_path = f"{path}.{key}" if path else key
+            if isinstance(left_val, Mapping) and isinstance(right_val, Mapping):
+                _assert_same_key_tree(left_val, right_val, sub_path)
+            else:
+                assert isinstance(left_val, str), f"Type mismatch at {sub_path}"
+                assert isinstance(right_val, str), f"Type mismatch at {sub_path}"
+
+    _assert_same_key_tree(en, nl)
 
     async def _run() -> None:
         # Every platform entity's translation_key exists in both en and nl
@@ -2545,6 +2596,20 @@ def test_translations_p1_7e_no_stuttering_prefixes_and_full_coverage() -> None:
                 assert tkey in nl["entity"][plat_name], (
                     f"Missing NL translation for {plat_name}.{tkey}"
                 )
+
+        # 3-mode select options & optimization_goal selector (parity already verified)
+        assert set(en["entity"]["select"]["systeem_modus"]["state"].keys()) == {
+            "slim",
+            "afwezig",
+            "zomer",
+        }
+        assert set(en["selector"]["optimization_goal"]["options"].keys()) == {
+            "epex",
+            "kwh",
+        }
+        cs_step = en["options"]["step"]["comfort_and_seasons"]
+        assert const.CONF_OPTIMIZATION_GOAL in cs_step["data"]
+        assert const.CONF_OPTIMIZATION_GOAL in cs_step["data_description"]
 
         # All 5 Repair issue keys exist in both en and nl
         expected_issue_keys = {
@@ -2932,65 +2997,127 @@ def test_option_a_pause_and_cutover_transitions_sanitize_and_reconcile() -> None
     asyncio.run(_run())
 
 
-def test_wave3_p1_4b_forecast_outage_24h_suppressed_in_basis_and_zomer() -> None:
-    """P1-4b: `forecast_outage_24h` suppressed in BASIS/ZOMER, fires in SLIM."""
+def test_wave3_p1_4b_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
+    """P1-4b: ZOMER & KWH+no-EPEX suppress outage; EPEX-goal or weather outage fires."""
 
     async def _run() -> None:
         now_utc = 1_770_026_400
+        t_kwh = now_utc + 100 * 3600
         hass = _FakeHass()
         _seed_healthy_house(hass, now_utc)
+        hass.config_entries.add(
+            "energyzero",
+            SimpleNamespace(entry_id="ez_kwh_entry", state="loaded"),
+        )
+        ez_calls: list[dict[str, Any]] = []
+        hass.services.register(
+            "energyzero",
+            "get_energy_prices",
+            lambda payload: (ez_calls.append(dict(payload)), {"prices": {}})[1],
+        )
+        hass.states.set(
+            house_config.HOUSE_ENTITIES.weather_entity,
+            "cloudy",
+            {"wind_speed_unit": "m/s"},
+        )
+        hass.services.register(
+            "weather",
+            "get_forecasts",
+            lambda _p: {
+                house_config.HOUSE_ENTITIES.weather_entity: {
+                    "forecast": [
+                        {
+                            "datetime": datetime.fromtimestamp(
+                                t_kwh + h * 3600, tz=UTC
+                            ).isoformat(),
+                            "temperature": 6.5,
+                            "wind_speed": 3.0,
+                            "humidity": 80.0,
+                            "cloud_coverage": 60.0,
+                            "condition": "cloudy",
+                        }
+                        for h in range(25)
+                    ]
+                }
+            },
+        )
+
         entry = _make_entry("w3_p1_4b_entry")
         coord = coord_mod.BetonBatterijCoordinator(hass, entry)  # type: ignore[arg-type]
-        await coord.async_setup()
-        if coord._plan_debounce_unsub is not None:
-            coord._plan_debounce_unsub()
-            coord._plan_debounce_unsub = None
 
+        def _cancel_debounce() -> None:
+            if coord._plan_debounce_unsub is not None:
+                coord._plan_debounce_unsub()
+                coord._plan_debounce_unsub = None
+
+        await coord.async_setup()
+        _cancel_debounce()
         coord.last_horizon = l2.HorizonForecast(
             t0_utc=now_utc,
             slots=(),
-            quality=l2.ForecastQuality.FALLBACK_BASIS,
-            fallback_basis_required=True,
+            quality=l2.ForecastQuality.FALLBACK,
             epex_resolution="quarter",
             covers_tomorrow=False,
-            synthesized_basis=True,
+            has_live_epex_prices=False,
         )
 
-        # Manual BASIS suppresses forecast_outage_24h even after > 24 h.
-        await coord.async_set_system_mode(l2.SystemMode.BASIS)
-        if coord._plan_debounce_unsub is not None:
-            coord._plan_debounce_unsub()
-            coord._plan_debounce_unsub = None
+        # Manual ZOMER suppresses forecast_outage_24h even after > 24 h.
+        await coord.async_set_system_mode(l2.SystemMode.ZOMER)
+        _cancel_debounce()
         await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
         await coord.async_run_execution_tick(
             now_utc=now_utc + 25 * 3600, mono_now=1000.0 + 25 * 3600.0
         )
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
 
-        # Manual ZOMER suppresses forecast_outage_24h even after > 24 h.
-        await coord.async_set_system_mode(l2.SystemMode.ZOMER)
-        if coord._plan_debounce_unsub is not None:
-            coord._plan_debounce_unsub()
-            coord._plan_debounce_unsub = None
+        # In SLIM (EPEX goal), forecast_outage_24h fires once FALLBACK lasts >= 24 h.
+        await coord.async_set_system_mode(l2.SystemMode.SLIM)
+        _cancel_debounce()
         await coord.async_run_execution_tick(
             now_utc=now_utc + 30 * 3600, mono_now=200_000.0
         )
+        assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
         await coord.async_run_execution_tick(
-            now_utc=now_utc + 55 * 3600, mono_now=200_000.0 + 25 * 3600.0
+            now_utc=now_utc + 54 * 3600, mono_now=200_000.0 + 24 * 3600.0
+        )
+        assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H in coord.active_problem_codes
+
+        # KWH goal skips EnergyZero & stays FULL with live weather -> no warning.
+        await coord.async_reload_options(
+            {**entry.options, const.CONF_OPTIMIZATION_GOAL: "kwh"}
+        )
+        _cancel_debounce()
+        coord.runtime_state = replace(
+            coord.runtime_state,
+            forecast_cache=l2.ForecastCacheSnapshot(),
+        )
+        await coord.async_run_plan_tick(now_utc=t_kwh, refresh_forecasts=True)
+        assert ez_calls == []
+        assert coord.last_horizon is not None
+        assert coord.last_horizon.has_live_epex_prices is False
+        assert coord.last_horizon.quality is l2.ForecastQuality.FULL
+
+        await coord.async_run_execution_tick(now_utc=t_kwh, mono_now=500_000.0)
+        await coord.async_run_execution_tick(
+            now_utc=t_kwh + 25 * 3600, mono_now=500_000.0 + 25 * 3600.0
         )
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
 
-        # In SLIM, forecast_outage_24h fires once FALLBACK_BASIS lasts >= 24 h.
-        await coord.async_set_system_mode(l2.SystemMode.SLIM)
-        if coord._plan_debounce_unsub is not None:
-            coord._plan_debounce_unsub()
-            coord._plan_debounce_unsub = None
-        await coord.async_run_execution_tick(
-            now_utc=now_utc + 60 * 3600, mono_now=400_000.0
+        # KWH goal with missing weather STILL falls back and raises 24 h warning.
+        t_no_weather = t_kwh + 26 * 3600
+        coord.runtime_state = replace(
+            coord.runtime_state,
+            forecast_cache=l2.ForecastCacheSnapshot(),
         )
+        await coord.async_run_plan_tick(now_utc=t_no_weather, refresh_forecasts=False)
+        assert coord.last_horizon is not None
+        assert coord.last_horizon.has_live_epex_prices is False
+        assert coord.last_horizon.quality is l2.ForecastQuality.FALLBACK
+
+        await coord.async_run_execution_tick(now_utc=t_no_weather, mono_now=700_000.0)
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes
         await coord.async_run_execution_tick(
-            now_utc=now_utc + 84 * 3600, mono_now=400_000.0 + 24 * 3600.0
+            now_utc=t_no_weather + 24 * 3600, mono_now=700_000.0 + 24 * 3600.0
         )
         assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H in coord.active_problem_codes
         await coord.async_shutdown()
@@ -3031,7 +3158,6 @@ def test_wave3_p1_5_kantoor_stale_ac_stop_overrides_active_mhi_ir_override() -> 
         eff_mode = l2.EffectiveModeSnapshot(
             configured_mode=l2.SystemMode.SLIM,
             effective_mode=l2.SystemMode.SLIM,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=False,
             reason=l2.ReasonCode.ON_TARGET,
@@ -3214,7 +3340,6 @@ def test_wave3_p1_6_barrier2_stuck_pump_heattank_and_coordinator_rollback() -> N
         eff_mode = l2.EffectiveModeSnapshot(
             configured_mode=l2.SystemMode.SLIM,
             effective_mode=l2.SystemMode.SLIM,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=False,
             reason=l2.ReasonCode.ON_TARGET,
@@ -3601,7 +3726,6 @@ def test_pause_clears_mhi_last_sent_cmd_no_false_override_and_mid_tick_race() ->
         eff_mode = l2.EffectiveModeSnapshot(
             configured_mode=l2.SystemMode.SLIM,
             effective_mode=l2.SystemMode.SLIM,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=False,
             reason=l2.ReasonCode.ON_TARGET,
@@ -3835,7 +3959,6 @@ def test_pause_clears_run_started_utc_so_fresh_wp_run_honors_min_run_on_resume()
         eff_mode = l2.EffectiveModeSnapshot(
             configured_mode=l2.SystemMode.SLIM,
             effective_mode=l2.SystemMode.SLIM,
-            fallback_basis=False,
             cooling_active=False,
             manual_summer_lock=False,
             reason=l2.ReasonCode.ON_TARGET,
@@ -4149,8 +4272,8 @@ def test_h2_actuator_service_call_timeout_fails_cleanly(
     asyncio.run(_run())
 
 
-def test_read_live_epex_skips_synthesized_basis_fallback_prices() -> None:
-    """KPI 1 EPEX reader skips synthesized_basis fallback slots (dummy 0.10)."""
+def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
+    """KPI 1 EPEX reader skips flat/fallback horizon prices and reads live slots."""
     now_utc = 1_770_026_400
     hass = _FakeHass()
     e = house_config.HOUSE_ENTITIES
@@ -4165,29 +4288,32 @@ def test_read_live_epex_skips_synthesized_basis_fallback_prices() -> None:
         t_out_c=7.0,
         v_wind_ms=3.0,
         rh_out_pct=80.0,
-        rh_source="fallback",
+        rh_source="default",
         p_pv_forecast_w=0.0,
-        solar_source="fallback",
+        solar_source="clear_sky_cloud_fallback",
         cloud_cover_frac=0.5,
     )
+    # Without live EPEX prices (kWh goal or EPEX fallback), flat 0.10 is skipped.
     coord.last_horizon = l2.HorizonForecast(
         t0_utc=now_utc,
         slots=(slot,),
-        quality=l2.ForecastQuality.FALLBACK_BASIS,
-        fallback_basis_required=True,
+        quality=l2.ForecastQuality.FALLBACK,
         epex_resolution="quarter",
         covers_tomorrow=False,
-        synthesized_basis=True,
+        has_live_epex_prices=False,
     )
-    # Synthesized dummy 0.10 EUR/kWh is skipped; no live sensor -> None.
     assert coord._read_live_epex_eur_kwh(now_utc) is None
 
-    # Live HA EPEX sensor is still used when available.
+    # Live HA EPEX sensor is still used as fallback when available.
     hass.states.set(e.epex_price_eur_kwh, "0.24")
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
 
-    # Real (non-synthesized) horizon slot is used directly.
-    coord.last_horizon = replace(coord.last_horizon, synthesized_basis=False)
+    # Horizon with live EPEX prices reads directly from the horizon slot.
+    coord.last_horizon = replace(
+        coord.last_horizon,
+        quality=l2.ForecastQuality.FULL,
+        has_live_epex_prices=True,
+    )
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.10)
 
 
@@ -4413,7 +4539,6 @@ def test_h21_climate_immediate_overrides_boost_and_zomer_suppression() -> None:
             mode=l2.EffectiveModeSnapshot(
                 configured_mode=l2.SystemMode.ZOMER,
                 effective_mode=l2.SystemMode.ZOMER,
-                fallback_basis=False,
                 cooling_active=False,
                 manual_summer_lock=True,
                 reason=l2.ReasonCode.SUMMER,
@@ -4647,3 +4772,48 @@ def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
         await coord3.async_shutdown()
 
     asyncio.run(_run())
+
+
+def test_status_formatting_live_epex_vs_non_epex_labels() -> None:
+    """Verify dayplan & hub status labels with live vs non-live EPEX prices."""
+    now_utc = 1_770_026_400
+    coord = coord_mod.BetonBatterijCoordinator(
+        _FakeHass(),
+        _make_entry("fmt_entry"),  # type: ignore[arg-type]
+    )
+    pop = _make_populated_snapshot(coord, now_utc)
+    assert pop.day_plan is not None
+    assert pop.step_plan is not None
+    epex_plan = pop.day_plan
+    flat_plan = replace(pop.day_plan, has_live_epex_prices=False)
+
+    assert (
+        status_formatting.format_day_plan_state(epex_plan, pop.mode)
+        == "1 blok · 15,5 ct/kWh"
+    )
+    assert status_formatting.format_day_plan_state(flat_plan, pop.mode) == "1 blok"
+
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, epex_plan, None, None, pop.step_plan, active_control=True
+        )
+        == "Voorverwarmen op goedkope stroom (29 °C)"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, flat_plan, None, None, pop.step_plan, active_control=True
+        )
+        == "Verwarmt vloer op 29 °C"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, epex_plan, None, None, None, active_control=True
+        )
+        == "Op temperatuur — gepland dalblok om 11:00"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, flat_plan, None, None, None, active_control=True
+        )
+        == "Op temperatuur — gepland blok om 11:00"
+    )

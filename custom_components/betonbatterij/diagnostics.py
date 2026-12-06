@@ -62,6 +62,7 @@ def _build_layer2a_section(
             "eff_heat_now_ct_kwh": day_plan.eff_heat_now_ct_kwh,
             "best_block_eff_heat_ct_kwh": day_plan.best_block_eff_heat_ct_kwh,
             "best_block_start_utc": day_plan.best_block_start_utc,
+            "has_live_epex_prices": day_plan.has_live_epex_prices,
             "objective": day_plan.objective,
         }
     else:
@@ -77,7 +78,7 @@ def _build_layer2a_section(
     return {
         "system_mode": snapshot.mode.configured_mode,
         "effective_mode": snapshot.mode.effective_mode,
-        "fallback_basis": snapshot.mode.fallback_basis,
+        "forecast_quality": snapshot.forecast_quality,
         "cooling_active": snapshot.mode.cooling_active,
         "active_control": bool(snapshot.active_control),
         "dhw_active": bool(snapshot.dhw_active),

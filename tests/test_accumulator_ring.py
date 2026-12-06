@@ -1060,7 +1060,6 @@ def test_zone_fit_sensor_exposes_bound_warnings() -> None:
             assert zone == "kt"
             summary = base_eng.get_zone_fit_summary(zone)  # type: ignore[arg-type]
             summary["fisher_1sigma_std"] = {"h_loss_w_k": 2.1}
-            summary["posterior_std"] = {"h_loss_w_k": 2.1}
             summary["correlation_matrix"] = {"h_loss_w_k": {"h_loss_w_k": 1.0}}
             summary["collinearity_warnings"] = []
             summary["bound_warnings"] = ["h_loss_w_k at lower bound (25.0 W/K)"]

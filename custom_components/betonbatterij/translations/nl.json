@@ -18,7 +18,7 @@
         "menu_options": {
           "zones": "Kamers en schema's",
           "hydraulics": "Hydrauliek en rotameter-debieten",
-          "comfort_and_seasons": "Comfort en seizoen",
+          "comfort_and_seasons": "Optimalisatie, comfort en seizoen",
           "hardware_limits": "Hardware-limieten en warmtapwater"
         }
       },
@@ -83,9 +83,10 @@
         }
       },
       "comfort_and_seasons": {
-        "title": "Comfort en seizoen",
-        "description": "Stel de bovenkamer-drempels en automatische 72u Zomerstand-hysterese in.",
+        "title": "Optimalisatie, comfort en seizoen",
+        "description": "Kies het optimalisatiedoel en stel de bovenkamer-drempels en automatische 72u Zomerstand-hysterese in.",
         "data": {
+          "optimization_goal": "Optimalisatiedoel",
           "bathroom_bonus_delta_c": "Badkamer meelift-offset (°C)",
           "solo_upper_deficit_c": "Solo-boven onderschrijdingsdrempel (°C)",
           "summer_enter_72h_c": "Zomerstand in-drempel (72u gem. °C)",
@@ -93,6 +94,7 @@
           "summer_exit_wk_deficit_c": "Woonkamer tekort voor Zomer-uit (°C)"
         },
         "data_description": {
+          "optimization_goal": "Kies of BetonBatterij optimaliseert op dynamische EPEX-stroomprijzen (laagste kosten) of op het laagste elektrische kWh-verbruik (hoogste warmtepomp-COP, ideaal bij een vast energiecontract).",
           "bathroom_bonus_delta_c": "Extra doeltemperatuur voor ingeschakelde badkamers tijdens een CV-run (0,0–3,0 °C).",
           "solo_upper_deficit_c": "Temperatuurtekort voordat een bovenkamer zelfstandig een warmtepomprun start (0,2–2,0 °C).",
           "summer_enter_72h_c": "72-uurs gemiddelde buitentemperatuur waarboven Zomerstand automatisch inschakelt (12,0–22,0 °C).",
@@ -129,6 +131,12 @@
     }
   },
   "selector": {
+    "optimization_goal": {
+      "options": {
+        "epex": "EPEX-prijs",
+        "kwh": "kWh-verbruik"
+      }
+    },
     "zone_key": {
       "options": {
         "wk": "Woonkamer",
@@ -251,7 +259,6 @@
         "name": "Systeemmodus",
         "state": {
           "slim": "Slim",
-          "basis": "Basis",
           "afwezig": "Afwezig",
           "zomer": "Zomer"
         }
@@ -317,7 +324,7 @@
     },
     "forecast_outage_24h": {
       "title": "EPEX- of weersvoorspelling al 24 uur niet beschikbaar",
-      "description": "BetonBatterij draait al meer dan 24 uur in Basis-terugvalmodus omdat actuele EPEX-prijzen of weersvoorspellingen niet ververst konden worden. Controleer de EnergyZero- en weer-integraties."
+      "description": "BetonBatterij draait al meer dan 24 uur op fallback-voorspellingsdata omdat actuele EPEX-prijzen of weersvoorspellingen niet ververst konden worden. Controleer de EnergyZero- en weer-integraties."
     }
   }
 }

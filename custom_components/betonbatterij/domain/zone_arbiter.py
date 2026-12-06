@@ -582,6 +582,7 @@ class ZoneArbiter:
         prev_valve_open: Mapping[zones.ZoneKey, bool] | None = None,
         was_solo_active: Mapping[zones.ZoneKey, bool] | None = None,
         wk_is_epex_preheat: bool = False,
+        has_live_epex_prices: bool = True,
         ac_available: bool = True,
         mhi_override_active: bool = False,
     ) -> ArbitrationResult:
@@ -707,6 +708,7 @@ class ZoneArbiter:
                 system_mode,
                 planned_t_sup_c,
                 wk_is_epex_preheat=wk_is_epex_preheat,
+                has_live_epex_prices=has_live_epex_prices,
             )
         return self._arbitrate_solo_upper_demand(
             fixed_intents,
@@ -734,6 +736,7 @@ class ZoneArbiter:
         planned_t_sup_c: int | None,
         *,
         wk_is_epex_preheat: bool,
+        has_live_epex_prices: bool,
     ) -> ArbitrationResult:
         """Arbitrates valves when space-heating CV is planned (`wk` + piggyback)."""
         intents = dict(fixed_intents)
@@ -745,7 +748,8 @@ class ZoneArbiter:
 
             if zone_key is zones.ZoneKey.WK:
                 is_epex = wk_is_epex_preheat or (
-                    system_mode is layer2_contracts.SystemMode.SLIM
+                    has_live_epex_prices
+                    and system_mode is layer2_contracts.SystemMode.SLIM
                     and air_temp_c >= (setpoint_c - 0.05)
                     and not zone_demand.is_boost
                     and not zone_demand.is_override

@@ -1,6 +1,6 @@
 """Single owner of Dutch Home Assistant UI status strings (Layer 2a).
 
-Maps all 44 canonical `ReasonCode` values to concise Dutch text and formats Hub
+Maps all canonical `ReasonCode` values to concise Dutch text and formats Hub
 status, day-plan state, and per-zone thermostat reasons (`<= 255` chars).
 Zero `homeassistant.*` imports (`"requirements": []`).
 """
@@ -57,7 +57,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.LEGIONELLA_SKIPPED_7D: "Boiler afgelopen 7 dagen al ≥ 60 °C",
         ReasonCode.ON_TARGET: "Op temperatuur",
         ReasonCode.COASTING: "Uitdrijven op opgeslagen vloerwarmte",
-        ReasonCode.BASIC_MODE: "Basis-regeling actief",
         ReasonCode.SAFE_HOLD: "Veilige pauze — wacht op herstel",
         ReasonCode.DEFROST_ACTIVE: "Warmtepomp ontdooit — wacht op herstel",
         ReasonCode.START_KICK: "Warmtepomp start op (start-kick)",
@@ -130,7 +129,8 @@ def _format_active_heating_status_nl(
     current_slot = day_plan.current_slot if day_plan is not None else None
     is_epex_charging = (
         mode.effective_mode is SystemMode.SLIM
-        and not mode.fallback_basis
+        and day_plan is not None
+        and day_plan.has_live_epex_prices
         and current_slot is not None
         and current_slot.wp_active
         and not current_slot.dhw_reserved
@@ -159,7 +159,8 @@ def _format_idle_status_nl(
         local_block_dt = time_utils.utc_to_local_dt(
             day_plan.best_block_start_utc, tz_name
         )
-        return f"Op temperatuur — gepland dalblok om {local_block_dt:%H:%M}"
+        block_label = "dalblok" if day_plan.has_live_epex_prices else "blok"
+        return f"Op temperatuur — gepland {block_label} om {local_block_dt:%H:%M}"
     if (
         dhw_plan is not None
         and dhw_plan.action == "schedule_wp"
@@ -167,10 +168,6 @@ def _format_idle_status_nl(
     ):
         local_dhw_dt = time_utils.utc_to_local_dt(dhw_plan.block.start_utc, tz_name)
         return f"Op temperatuur — warmtapwater gepland om {local_dhw_dt:%H:%M}"
-    if mode.fallback_basis:
-        return "Basis-regeling actief (wacht op EPEX-prijzen)"
-    if mode.effective_mode is SystemMode.BASIS:
-        return REASON_CODE_NL[ReasonCode.BASIC_MODE]
     return "Op temperatuur — wacht op warmtevraag"
 
 
@@ -237,8 +234,6 @@ def format_day_plan_state(
         return "Zomerstand"
     if day_plan is None:
         return "Nog geen dagplan"
-    if mode.fallback_basis or mode.effective_mode is SystemMode.BASIS:
-        return "Basis"
     n_blocks = len(day_plan.blocks)
     if n_blocks == 0 and day_plan.slots:
         in_block = False
@@ -249,23 +244,24 @@ def format_day_plan_state(
             if is_cv_heating and not in_block:
                 n_blocks += 1
             in_block = is_cv_heating
-    prices_ct = [
-        float(current_slot.p_kaal_eur_kwh) * 100.0
-        for current_slot in day_plan.slots
-        if current_slot.wp_active
-        and not current_slot.dhw_reserved
-        and time_utils.is_finite_float(current_slot.p_kaal_eur_kwh)
-    ]
     if n_blocks == 0:
         if mode.effective_mode is SystemMode.AFWEZIG:
             return "Afwezig"
         return "Uitdrijven"
     block_unit_label = "blok" if n_blocks == 1 else "blokken"
-    if prices_ct:
-        avg_price_nl = f"{sum(prices_ct) / len(prices_ct):.1f}".replace(".", ",")
-        return (f"{n_blocks} {block_unit_label} · {avg_price_nl} ct/kWh")[
-            :MAX_HA_STATE_LEN
+    if day_plan.has_live_epex_prices:
+        prices_ct = [
+            float(current_slot.p_kaal_eur_kwh) * 100.0
+            for current_slot in day_plan.slots
+            if current_slot.wp_active
+            and not current_slot.dhw_reserved
+            and time_utils.is_finite_float(current_slot.p_kaal_eur_kwh)
         ]
+        if prices_ct:
+            avg_price_nl = f"{sum(prices_ct) / len(prices_ct):.1f}".replace(".", ",")
+            return (f"{n_blocks} {block_unit_label} · {avg_price_nl} ct/kWh")[
+                :MAX_HA_STATE_LEN
+            ]
     return f"{n_blocks} {block_unit_label}"[:MAX_HA_STATE_LEN]
 
 

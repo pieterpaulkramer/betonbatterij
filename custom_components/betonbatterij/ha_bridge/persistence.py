@@ -5,7 +5,7 @@ Encapsulates:
   (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
   and 14-chunk rotating ringbuffer store (`betonbatterij.ringbuffer_w00..13`).
 - Layer 2a atomic runtime state store behind `RuntimeStateStore`
-  (`betonbatterij.runtime_state`, schema v2), failing safe to
+  (`betonbatterij.runtime_state`), failing safe to
   `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
   corrupt.
 """
@@ -145,7 +145,7 @@ class BetonBatterijPersistence:
 
 
 class RuntimeStateStore:
-    """Atomic Home Assistant `Store` v2 wrapper for `RuntimePersistenceState`.
+    """Atomic Home Assistant `Store` wrapper for `RuntimePersistenceState`.
 
     Guarantees fail-safe recovery to
     `RuntimePersistenceState(active_control=False)` (paused) whenever the
@@ -162,7 +162,7 @@ class RuntimeStateStore:
         key: str = RUNTIME_STORE_KEY,
         version: int = RUNTIME_STORE_VERSION,
     ) -> None:
-        """Initialize the atomic Store v2 for Layer 2a runtime state."""
+        """Initialize the atomic store for Layer 2a runtime state."""
         self._store: Store[dict[str, Any]] = Store(
             hass,
             int(version),
@@ -175,7 +175,7 @@ class RuntimeStateStore:
 
     @property
     def store(self) -> Store[dict[str, Any]]:
-        """Underlying migrating Home Assistant `Store` instance."""
+        """Underlying Home Assistant `Store` instance."""
         return self._store
 
     @property

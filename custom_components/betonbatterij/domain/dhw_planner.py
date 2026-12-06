@@ -279,8 +279,7 @@ def _next_local_anchor_utc(
 
 def _resolve_tank_temps(
     dhw_live: layer2_contracts.DhwLiveState,
-    default_c: float,
-) -> tuple[float | None, float | None, float]:
+) -> tuple[float | None, float | None]:
     effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
     reference_tank_temp_c = sonoff_guard.resolve_dhw_ref_temp_c(
         dhw_live.t_top_c,
@@ -288,10 +287,7 @@ def _resolve_tank_temps(
         top_fresh=dhw_live.top_fresh,
         ntc_fresh=dhw_live.ntc_fresh,
     )
-    model_tank_temp_c = (
-        effective_tank_temp_c if effective_tank_temp_c is not None else default_c
-    )
-    return effective_tank_temp_c, reference_tank_temp_c, model_tank_temp_c
+    return effective_tank_temp_c, reference_tank_temp_c
 
 
 def _block_slots(
@@ -313,15 +309,13 @@ def _mean_price(
     return total_price / max(1, scheduled_block.n_slots)
 
 
-def _is_basis(
-    mode: layer2_contracts.EffectiveModeSnapshot,
-    forecast: layer2_contracts.HorizonForecast,
+def _is_flat_outdoor_temp(
+    slots: Sequence[layer2_contracts.ForecastSlot],
 ) -> bool:
-    return (
-        mode.effective_mode is layer2_contracts.SystemMode.BASIS
-        or mode.fallback_basis
-        or forecast.fallback_basis_required
-    )
+    if len(slots) < 2:
+        return True
+    temps = [float(slot.t_out_c) for slot in slots]
+    return (max(temps) - min(temps)) < 0.05
 
 
 def _collect_and_score_dhw(
@@ -615,9 +609,9 @@ def _select_legionella_window(
     t0_utc: int,
     earliest_start_utc: int,
     tz_name: str,
-    use_basis_anchor: bool,
+    use_afternoon_anchor: bool,
 ) -> tuple[layer2_contracts.ScheduledBlock, float]:
-    if use_basis_anchor:
+    if use_afternoon_anchor:
         target_anchor_utc = _next_local_anchor_utc(
             earliest_start_utc, 14, tz_name, weekday=6
         )
@@ -663,13 +657,7 @@ def plan_legionella(
     t0_utc = forecast.t0_utc if forecast.slots else now_utc - (now_utc % slot_dt_s)
     cutoff_temp_c = float(options.legionella_cutoff_c)
     last_60c_utc = dhw_rt.last_legionella_60c_utc
-    effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
-    reference_tank_temp_c = sonoff_guard.resolve_dhw_ref_temp_c(
-        dhw_live.t_top_c,
-        dhw_live.t_ntc_c,
-        top_fresh=dhw_live.top_fresh,
-        ntc_fresh=dhw_live.ntc_fresh,
-    )
+    effective_tank_temp_c, reference_tank_temp_c = _resolve_tank_temps(dhw_live)
     phase2_mutex_active = (
         dhw_live.threeway_valve == "Tank" or dhw_live.wp_internal_heater_on
     )
@@ -785,7 +773,9 @@ def plan_legionella(
         t0_utc=t0_utc,
         earliest_start_utc=earliest_start_utc,
         tz_name=tz_name,
-        use_basis_anchor=_is_basis(mode, forecast) and not is_vacation_mode,
+        use_afternoon_anchor=(
+            not forecast.has_live_epex_prices and not is_vacation_mode
+        ),
     )
     electrical_energy_kwh = SONOFF_SLOT_ENERGY_KWH * scheduled_block.n_slots
     est_cost_eur = electrical_energy_kwh * _mean_price(forecast.slots, scheduled_block)
@@ -986,9 +976,9 @@ def _select_dhw_and_cv_plan(
     evaluate_cv: Callable[[frozenset[int]], layer2_contracts.DayPlan],
     previous_dhw_plan: layer2_contracts.DhwPlan | None,
     tz_name: str,
-    is_basis: bool,
+    use_afternoon_anchor: bool,
 ) -> tuple[layer2_contracts.DayPlan, _DhwCandidate, int]:
-    if is_basis:
+    if use_afternoon_anchor:
         target_anchor_utc = _next_local_anchor_utc(earliest_start_utc, 13, tz_name)
         anchor_candidate = min(
             scored_candidates,
@@ -1024,7 +1014,9 @@ def _select_dhw_and_cv_plan(
         for slot_idx in range(cv_block.start_slot, cv_block.end_slot)
     }
     previous_block = (
-        None if is_basis or previous_dhw_plan is None else previous_dhw_plan.block
+        None
+        if use_afternoon_anchor or previous_dhw_plan is None
+        else previous_dhw_plan.block
     )
 
     def _matches_previous_block(candidate: _DhwCandidate) -> bool:
@@ -1115,8 +1107,9 @@ def plan_dhw_and_cv(
     )
 
     target_c = guests_resolution.effective_target_c
-    effective_tank_temp_c, reference_tank_temp_c, model_tank_temp_c = (
-        _resolve_tank_temps(dhw_live, 42.0)
+    effective_tank_temp_c, reference_tank_temp_c = _resolve_tank_temps(dhw_live)
+    model_tank_temp_c = (
+        effective_tank_temp_c if effective_tank_temp_c is not None else 42.0
     )
     buffer_harvesting_allowed = (
         mode.effective_mode is not layer2_contracts.SystemMode.ZOMER
@@ -1258,7 +1251,11 @@ def plan_dhw_and_cv(
         evaluate_cv=evaluate_cv,
         previous_dhw_plan=previous_dhw_plan,
         tz_name=tz_name,
-        is_basis=_is_basis(mode, forecast) and not is_vacation_mode,
+        use_afternoon_anchor=(
+            not forecast.has_live_epex_prices
+            and _is_flat_outdoor_temp(forecast.slots)
+            and not is_vacation_mode
+        ),
     )
     scheduled_block = selected_candidate.block
     plan_reason = (

@@ -307,6 +307,7 @@ def _build_hydraulics_payload(*, wk_flow: float | None = None) -> dict[str, Any]
 
 def _build_comfort_and_seasons_payload(
     *,
+    optimization_goal: str = "epex",
     bathroom_bonus_delta_c: float = 1.5,
     solo_upper_deficit_c: float = 0.6,
     summer_enter_c: float = 16.0,
@@ -315,6 +316,7 @@ def _build_comfort_and_seasons_payload(
 ) -> dict[str, Any]:
     """Build a complete valid payload for the `comfort_and_seasons` form."""
     return {
+        const.CONF_OPTIMIZATION_GOAL: str(optimization_goal),
         const.CONF_BATHROOM_BONUS_DELTA_C: float(bathroom_bonus_delta_c),
         const.CONF_SOLO_UPPER_DEFICIT_C: float(solo_upper_deficit_c),
         const.CONF_SUMMER_ENTER_C: float(summer_enter_c),
@@ -881,19 +883,19 @@ def _verify_layer2a_controls(
     )
     _LOGGER.info("  PASS: Terug op Slim button cleared active override.")
 
-    # 4. System mode select (`slim` -> `basis` -> `slim`).
+    # 4. System mode select (`slim` -> `afwezig` -> `slim`).
     mode_id = "select.betonbatterij_systeem_modus"
     client.call_service(
         "select",
         "select_option",
-        {"entity_id": mode_id, "option": "basis"},
+        {"entity_id": mode_id, "option": "afwezig"},
     )
     _wait_for_state(
         client,
         mode_id,
-        lambda st: st.get("state") == "basis",
+        lambda st: st.get("state") == "afwezig",
         timeout_s=5.0,
-        description="systeem_modus=='basis'",
+        description="systeem_modus=='afwezig'",
     )
     client.call_service(
         "select",
@@ -907,7 +909,7 @@ def _verify_layer2a_controls(
         timeout_s=5.0,
         description="systeem_modus restored to 'slim'",
     )
-    _LOGGER.info("  PASS: System mode select toggled slim -> basis -> slim.")
+    _LOGGER.info("  PASS: System mode select toggled slim -> afwezig -> slim.")
 
     # 5. Comfort-value slider (`25` -> `35` -> `25`).
     comfort_id = "number.betonbatterij_comfort_waarde"
@@ -975,7 +977,7 @@ def _verify_diagnostics(
         message=f"Unexpected legacy dry_run key in diagnostics['layer2a']: {l2_diag}",
     )
     _assert(
-        condition=l2_diag.get("system_mode") in ("slim", "basis", "afwezig", "zomer"),
+        condition=l2_diag.get("system_mode") in ("slim", "afwezig", "zomer"),
         message=f"Unexpected layer2a.system_mode in diagnostics: {l2_diag}",
     )
     _assert(

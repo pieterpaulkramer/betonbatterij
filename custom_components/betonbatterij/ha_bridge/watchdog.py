@@ -140,7 +140,7 @@ class WatchdogManager:
         self._hw_online_mono: dict[str, float] = {}
         self._heishamon_unavail_mono: float | None = None
         self._heating_mode_mismatch_mono: float | None = None
-        self._fallback_basis_mono: float | None = None
+        self._forecast_fallback_mono: float | None = None
         self._active_issues: set[str] = set()
         self._registry_synced: bool = False
         self._last_check: WatchdogCheckResult | None = None
@@ -553,19 +553,19 @@ class WatchdogManager:
             self._heating_mode_mismatch_mono = None
 
         if (
-            signals.forecast_quality is l2.ForecastQuality.FALLBACK_BASIS
+            signals.forecast_quality is l2.ForecastQuality.FALLBACK
             and not signals.suppress_forecast_outage
         ):
-            if self._fallback_basis_mono is None:
-                self._fallback_basis_mono = monotonic_s
-            if (monotonic_s - self._fallback_basis_mono) >= self.forecast_outage_s:
+            if self._forecast_fallback_mono is None:
+                self._forecast_fallback_mono = monotonic_s
+            if (monotonic_s - self._forecast_fallback_mono) >= self.forecast_outage_s:
                 desired[REPAIR_ISSUE_FORECAST_OUTAGE_24H] = (
                     IssueSeverity.WARNING,
                     REPAIR_ISSUE_FORECAST_OUTAGE_24H,
                     None,
                 )
         else:
-            self._fallback_basis_mono = None
+            self._forecast_fallback_mono = None
 
         for issue_id, (severity, translation_key, placeholders) in desired.items():
             if issue_id not in self._active_issues:
