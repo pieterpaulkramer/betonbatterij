@@ -82,12 +82,14 @@ def _validate_days(value: Any) -> int:
 
 GET_TELEMETRY_SNAPSHOT_SCHEMA = vol.Schema(
     {
-        vol.Optional(BetonBatterijServiceArgument.DAYS): vol.Any(None, _validate_days),
+        vol.Optional(BetonBatterijServiceArgument.DAYS.value): vol.Any(
+            None, _validate_days
+        ),
         vol.Optional(
-            BetonBatterijServiceArgument.INCLUDE_LTS, default=True
+            BetonBatterijServiceArgument.INCLUDE_LTS.value, default=True
         ): config_validation.boolean,
         vol.Optional(
-            BetonBatterijServiceArgument.INCLUDE_EPISODE_BANK, default=True
+            BetonBatterijServiceArgument.INCLUDE_EPISODE_BANK.value, default=True
         ): config_validation.boolean,
     },
     extra=vol.PREVENT_EXTRA,

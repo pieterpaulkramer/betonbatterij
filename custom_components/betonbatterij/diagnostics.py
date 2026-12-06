@@ -33,6 +33,8 @@ def _build_layer2a_section(
         return {
             "system_mode": None,
             "effective_mode": None,
+            "forecast_quality": None,
+            "cooling_active": False,
             "active_control": bool(active_control_fallback),
             "dhw_active": False,
             "legionella_active": False,

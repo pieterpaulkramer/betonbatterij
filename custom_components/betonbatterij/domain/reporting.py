@@ -117,6 +117,8 @@ def export_csv_and_report(
     fit_report: Mapping[str, Any],
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[str, str]:
     """Atomically writes 31-column `telemetry_5m.csv` and `fit_report.json`.
 
@@ -188,6 +190,7 @@ def export_csv_and_report(
         lat_deg=lat_deg,
         lon_deg=lon_deg,
         buffer_offsets=buf_offsets,
+        pv_geometry=pv_geometry,
     )
 
     n = hist.n_rows

@@ -78,7 +78,7 @@ class SolverResult:
 
     Attributes:
         theta: Final parameter vector clamped within `[lower, upper]`.
-        success: True when converged or completed at least one valid iteration.
+        success: True when the solver converged within tolerances.
         n_iter: Number of Levenberg-Marquardt outer iterations executed.
         n_fev: Total number of `residual_fn` evaluations.
         cost: Final Huber + Gaussian prior MAP objective value.
@@ -115,11 +115,10 @@ def _solve_linear_system(
 
     for col in range(n):
         pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[pivot_row][col]) < 1e-15:
-            aug[col][col] += 1e-12
-            pivot_row = col
         if pivot_row != col:
             aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
+        if not math.isfinite(aug[col][col]) or abs(aug[col][col]) < 1e-15:
+            aug[col][col] = 1e-12
 
         piv = aug[col][col]
         for row in range(col + 1, n):
@@ -406,6 +405,7 @@ def solve_b2_box_huber_lm(
     msg = "Maximum iterations reached"
     n_iter = 0
     jt_w_j = [[0.0] * p for _ in range(p)]
+    jt_w_j_current = False
 
     for it in range(1, max_iter + 1):
         n_iter = it
@@ -420,6 +420,7 @@ def solve_b2_box_huber_lm(
         jt_w_j, grad = _assemble_normal_equations(
             jac_cols, r, weights, theta, prior_mean, prior_prec_diag
         )
+        jt_w_j_current = True
 
         if _projected_kkt_grad_norm(theta, grad, lower, upper, spans) < 1e-6:
             converged = True
@@ -455,6 +456,8 @@ def solve_b2_box_huber_lm(
             )
             if max_rel_step < 1e-12:
                 accepted_step = True
+                converged = True
+                msg = "Converged (step tolerance)"
                 break
 
             th_trial = [
@@ -474,6 +477,7 @@ def solve_b2_box_huber_lm(
                 theta = th_trial
                 r = r_trial
                 cost = c_trial
+                jt_w_j_current = False
                 lam = max(1e-7, lam * 0.3)
                 accepted_step = True
                 if max_rel_step < tol or (
@@ -494,13 +498,25 @@ def solve_b2_box_huber_lm(
                 msg = "Stalled on damping increase"
             break
 
+    if not jt_w_j_current:
+        weights = [
+            1.0 if abs(rv) <= huber_delta else (huber_delta / abs(rv)) for rv in r
+        ]
+        jac_cols, fev_delta = _compute_finite_diff_jacobian(
+            residual_fn, theta, r, lower, upper, spans
+        )
+        n_fev += fev_delta
+        jt_w_j, _ = _assemble_normal_equations(
+            jac_cols, r, weights, theta, prior_mean, prior_prec_diag
+        )
+
     post_std, post_cov, fisher_diag, corr_mat, collinear = (
         _compute_posterior_diagnostics(jt_w_j, r, prior_prec_diag)
     )
 
     return SolverResult(
         theta=theta,
-        success=converged or n_iter >= 1,
+        success=converged,
         n_iter=n_iter,
         n_fev=n_fev,
         cost=cost,
@@ -1154,6 +1170,7 @@ class SeasonalEpisodeBank:
         *,
         precomputed_hist: preprocessing.PreprocessedHistory | None = None,
         buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
+        pv_geometry: contracts.PvGeometry | None = None,
     ) -> int:
         """Scans `columns` and retains top-K cleanest episodes over 365 days.
 
@@ -1191,6 +1208,7 @@ class SeasonalEpisodeBank:
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
                 buffer_offsets=buffer_offsets,
+                pv_geometry=pv_geometry,
             )
         min_spinup = (
             EPISODE_SPINUP_STEPS if n >= EPISODE_SPINUP_STEPS + 72 else max(96, n - 96)
@@ -1322,7 +1340,9 @@ class SeasonalEpisodeBank:
         pos_inf = math.inf
         neg_inf = -math.inf
         for col_name, seq in raw_columns.items():
-            if not isinstance(seq, Sequence):
+            if not isinstance(seq, Sequence) or isinstance(
+                seq, (str, bytes, bytearray)
+            ):
                 continue
             if col_name in const.RINGBUFFER_INT_COLS:
                 out[col_name] = [0 if v is None else int(v) for v in seq]
@@ -1386,8 +1406,10 @@ class SeasonalEpisodeBank:
                 continue
             for reg, ep_list in z_raw.items():
                 reg_bucket = "ac" if reg == "airco_heat" else reg
-                if reg_bucket not in bank._buckets[z_id] or not isinstance(
-                    ep_list, Sequence
+                if (
+                    reg_bucket not in bank._buckets[z_id]
+                    or not isinstance(ep_list, Sequence)
+                    or isinstance(ep_list, (str, bytes, bytearray))
                 ):
                     continue
                 restored: list[StoredEpisode] = []
@@ -1748,6 +1770,7 @@ def calibrate_k_hx_robust(
     *,
     precomputed_hist: preprocessing.PreprocessedHistory | None = None,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> dict[str, float]:
     """Calibrates `K_hx` [W/K] on steady `18..25 Hz` runs (`>= 40 min`, `dT >= 2 K`).
 
@@ -1798,6 +1821,7 @@ def calibrate_k_hx_robust(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buffer_offsets,
+            pv_geometry=pv_geometry,
         )
 
     st_wk = kalman_tape.reconstruct_states_tuples(
@@ -2087,6 +2111,8 @@ def _load_external_episode_tapes(
     lat_deg: float,
     lon_deg: float,
     buffer_offsets: contracts.BufferSensorOffsets,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> list[tuple[StoredEpisode, kalman_tape.PrecomputedZoneTape]]:
     """Loads non-overlapping seasonal episode tapes with zero holdout leakage."""
     ext_episodes: list[tuple[StoredEpisode, kalman_tape.PrecomputedZoneTape]] = []
@@ -2108,6 +2134,7 @@ def _load_external_episode_tapes(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buffer_offsets,
+            pv_geometry=pv_geometry,
         )
         if ep_hist.n_rows > ep.spinup_steps + 12:
             ext_episodes.append((ep, kalman_tape.get_zone_tape(ep_hist, zone)))
@@ -2131,6 +2158,8 @@ def _resolve_holdout_histories(
     precomputed_holdout_hist: preprocessing.PreprocessedHistory | None,
     precomputed_holdout_before_hist: preprocessing.PreprocessedHistory | None,
     precomputed_holdout_prior_hist: preprocessing.PreprocessedHistory | None,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[
     preprocessing.PreprocessedHistory,
     preprocessing.PreprocessedHistory,
@@ -2164,6 +2193,7 @@ def _resolve_holdout_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buffer_offsets,
+            pv_geometry=pv_geometry,
         )
 
     zone_hyd_group = preprocessing.zone_to_hydraulic_group(zone)
@@ -2208,6 +2238,7 @@ def _resolve_holdout_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=eff_old_buf_offsets,
+            pv_geometry=pv_geometry,
         )
 
     k_hx_prior_hold = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
@@ -2243,6 +2274,7 @@ def _resolve_holdout_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
+            pv_geometry=pv_geometry,
         )
 
     eval_cols_arg = holdout_cols_cache if holdout_cols_cache is not None else columns
@@ -2440,6 +2472,7 @@ def calibrate_zone_a2(
     is_lts_row: Sequence[bool] | None = None,
     khx_already_damped: bool = False,
     inhibit_reason: str | None = None,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[contracts.CalibrationZoneOutcome, contracts.ParameterPosteriorMemory]:
     """Runs Joint Multi-Horizon Trajectory MAP + Out-of-Sample Holdout Gate.
 
@@ -2505,6 +2538,7 @@ def calibrate_zone_a2(
             eff_old_khx,
             lat_deg=lat_deg,
             lon_deg=lon_deg,
+            pv_geometry=pv_geometry,
             buffer_offsets=eff_old_buf_offsets,
             precomputed_hist_eval=pre_eval,
             precomputed_hist_prior=pre_prior,
@@ -2584,6 +2618,7 @@ def calibrate_zone_a2(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buffer_offsets,
+            pv_geometry=pv_geometry,
         )
     states_init = kalman_tape.reconstruct_states_tuples(
         hist_train, zone, current_params
@@ -2605,6 +2640,7 @@ def calibrate_zone_a2(
         lat_deg,
         lon_deg,
         buffer_offsets,
+        pv_geometry=pv_geometry,
     )
 
     if not train_windows and not ext_episodes:
@@ -2777,6 +2813,7 @@ def calibrate_zone_a2(
             precomputed_holdout_hist,
             precomputed_holdout_before_hist,
             precomputed_holdout_prior_hist,
+            pv_geometry=pv_geometry,
         )
     )
     states_hold_before = kalman_tape.reconstruct_states_tuples(
@@ -2797,6 +2834,7 @@ def calibrate_zone_a2(
         k_hx_by_group=eff_old_khx,
         lat_deg=lat_deg,
         lon_deg=lon_deg,
+        pv_geometry=pv_geometry,
         buffer_offsets=eff_old_buf_offsets,
         _ref_d_act=ref_d_before,
         _ref_d_act_alt=ref_d_after,
@@ -2813,6 +2851,7 @@ def calibrate_zone_a2(
         k_hx_by_group=k_hx_by_group,
         lat_deg=lat_deg,
         lon_deg=lon_deg,
+        pv_geometry=pv_geometry,
         buffer_offsets=buffer_offsets,
         _ref_d_act=ref_d_before,
         _ref_d_act_alt=ref_d_after,

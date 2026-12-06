@@ -28,9 +28,12 @@ from custom_components.betonbatterij.const import (
     DT_STEP_S,
     FLAG_AC_COOL_KT,
     FLAG_DHW_TANK,
+    FLAG_FLOOR_COOL,
     FLAG_LTS_BACKFILL,
+    FLAG_SUMMER,
     FLAG_VALID_KT,
     FLAG_VALID_WK,
+    FLAG_Z1_OFF_HARVEST,
     RINGBUFFER_ALL_COLS,
     RINGBUFFER_CHUNK_ROWS,
     RINGBUFFER_NUM_CHUNKS,
@@ -59,6 +62,9 @@ from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
 from custom_components.betonbatterij.ha_bridge.coordinator import (
     BetonBatterijCoordinator,
 )
+from custom_components.betonbatterij.ha_bridge.ha_state_reader import (
+    is_wp_floor_cooling_active,
+)
 from custom_components.betonbatterij.ha_bridge.storage_ring import (
     ColumnarRingBuffer,
 )
@@ -66,6 +72,7 @@ from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
     LOCAL_CONFIG_FILENAME,
     ROOM_SENSORS,
+    HouseEntityConfig,
     RoomSensorConfig,
     load_house_config,
 )
@@ -1324,17 +1331,11 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
         )
         assert started is True
         assert coord._calibration_lock.locked() is True
-        assert coord._processing_lock.locked() is False
         assert cal_task.done() is False
 
-        # Simulate a live 5-minute tick acquiring _processing_lock immediately
+        # Simulate a live 5-minute tick appending while calibration runs off-loop
         ts_live_tick = t0 + 3 * DT_STEP_S
-
-        async def _concurrent_5m_tick() -> None:
-            async with coord._processing_lock:
-                coord.ringbuffer.append_row(_sample_row(ts_live_tick, 3))
-
-        await asyncio.wait_for(_concurrent_5m_tick(), timeout=0.5)
+        coord.ringbuffer.append_row(_sample_row(ts_live_tick, 3))
         assert cal_task.done() is False
 
         # Unblock solver and verify Phase 3 receives the live tick in recent_cols
@@ -1526,7 +1527,7 @@ def test_ringbuffer_store_keeps_slot_dirty_on_error_or_cancellation() -> None:
     slot = rb.append_row(_sample_row(1_763_670_000, 0))
     assert slot in rb.dirty_slots
 
-    ring_store = HARingBufferStore(SimpleNamespace(), rb)  # type: ignore[arg-type]
+    ring_store = HARingBufferStore(FakeHass(), rb)  # type: ignore[arg-type]
 
     async def _run() -> None:
         async def _fail_os(_payload: dict[str, Any]) -> None:
@@ -1632,3 +1633,69 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
         cop_fit._attr_extra_state_attributes["buffer_offsets"]["buf_top_offset_c"]
         is None
     )
+
+
+def test_accumulator_valve_overrides_auto_heat_cool_and_glitch_immunity() -> None:
+    """Verifies zone_valves_overrides, Auto(Heat+Cool) parity, & 1s glitch guard."""
+    # 1. Shared Auto(Heat+Cool) cooling detector parity.
+    assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "heat", "off") is False
+    assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "cool", "off") is True
+    assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "heat", "cool") is True
+    assert is_wp_floor_cooling_active("Cool", "heat", "off") is True
+
+    # 2. Custom zone_valves_overrides tracked by WindowAccumulatorCore.
+    custom_valve = "switch.custom_slaapkamer_override_valve"
+    custom_entities = HouseEntityConfig(
+        zone_valves_overrides=(("slaapkamer", (custom_valve,)),)
+    )
+    core = WindowAccumulatorCore(
+        t_mono=0.0,
+        entities=custom_entities,
+        room_sensors=ROOM_SENSORS,
+    )
+    core.ingest_state(custom_valve, "on", None, t_mono=0.0)
+    core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 0.0)
+    core.ingest_state(custom_entities.wp_z1_climate, "heat", None, 0.0)
+    core.ingest_state(custom_entities.wp_z1_cooling_climate, "off", None, 0.0)
+    # 1-second glitches right at end of window must NOT flip 5m mode flags.
+    core.ingest_state(custom_entities.wp_operating_mode, "Cool", None, 299.0)
+    core.ingest_state(custom_entities.wp_z1_climate, "off", None, 299.0)
+    row_glitch = core.close_window(ts_utc=1_765_000_300, t_mono=300.0).raw_row
+    assert row_glitch["u_eff_slaapkamer"] > 0.5
+    flags_glitch = int(row_glitch["flags"])
+    assert (flags_glitch & FLAG_FLOOR_COOL) == 0
+    assert (flags_glitch & FLAG_Z1_OFF_HARVEST) == 0
+    assert (flags_glitch & FLAG_SUMMER) == 0
+
+    # Sustained majority-window harvest + summer flags DO set in next 5m window.
+    core.ingest_state(custom_entities.pump_secondary_switch, "on", None, 300.0)
+    core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 300.0)
+    core.ingest_state(custom_entities.wp_z1_climate, "off", None, 300.0)
+    core.ingest_state(custom_entities.wp_operating_mode, "DHW only", None, 350.0)
+    row_sustained = core.close_window(ts_utc=1_765_000_600, t_mono=600.0).raw_row
+    flags_sustained = int(row_sustained["flags"])
+    assert (flags_sustained & FLAG_Z1_OFF_HARVEST) != 0
+    assert (flags_sustained & FLAG_SUMMER) != 0
+    # Full window Auto(Heat+Cool) + cooling climate "cool" sets FLAG_FLOOR_COOL.
+    core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 600.0)
+    core.ingest_state(custom_entities.wp_z1_climate, "heat", None, 600.0)
+    core.ingest_state(custom_entities.wp_z1_cooling_climate, "cool", None, 600.0)
+    row_cool = core.close_window(ts_utc=1_765_000_900, t_mono=900.0).raw_row
+    assert (int(row_cool["flags"]) & FLAG_FLOOR_COOL) != 0
+
+
+def test_ringbuffer_get_columns_max_rows_1_reads_last_written_directly() -> None:
+    """`get_columns` handles `max_rows=1` in O(1) and small tails with wraparound."""
+    rb = ColumnarRingBuffer(chunk_rows=4, num_chunks=2)
+    for i in range(10):
+        rb.append_row(
+            {"ts_utc": 1_765_000_000 + i * 300, "flags": i, "t_air_wk_c": 20.0 + i}
+        )
+    latest = rb.get_columns(max_rows=1)
+    assert latest["ts_utc"] == [1_765_002_700]
+    assert latest["flags"] == [9]
+    assert latest["t_air_wk_c"] == pytest.approx([29.0])
+
+    tail3 = rb.get_columns(max_rows=3)
+    assert tail3["ts_utc"] == [1_765_002_100, 1_765_002_400, 1_765_002_700]
+    assert tail3["flags"] == [7, 8, 9]

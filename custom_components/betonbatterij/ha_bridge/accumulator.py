@@ -624,6 +624,48 @@ class WindowCloseResult:
     dt_s: float
 
 
+_ZONE_TO_U_EFF_COL: tuple[tuple[str, str], ...] = (
+    ("wk", "u_eff_bg"),
+    ("slaapkamer", "u_eff_slaapkamer"),
+    ("badkamer", "u_eff_badkamer"),
+    ("werkkamer_1e", "u_eff_werkkamer_1e"),
+    ("kamer_1e_midden", "u_eff_kamer_1e_midden"),
+    ("kamer_1e_zuid", "u_eff_kamer_1e_zuid"),
+    ("kantoor", "u_eff_kantoor"),
+    ("badkamer_boven", "u_eff_badkamer_boven"),
+    ("logeerkamer", "u_eff_logeerkamer"),
+)
+
+
+def is_wp_summer_mode(wp_operating_mode: str | None) -> bool:
+    """Return True when the heat pump operating mode is DHW-only or cool-only."""
+    op_lower = (wp_operating_mode or "").strip().lower()
+    return op_lower in ("dhw", "dhw only") or (
+        "cool" in op_lower and "heat" not in op_lower
+    )
+
+
+def is_wp_floor_cooling_active(
+    wp_operating_mode: str | None,
+    wp_z1_mode: str | None,
+    wp_z1_cool_mode: str | None,
+) -> bool:
+    """Return True when the heat pump is actively in floor-cooling mode.
+
+    Excludes dual-capable Panasonic `"Auto(Heat+Cool)"` unless Zone 1 cooling
+    is explicitly active on `wp_z1_climate` or `wp_z1_cooling_climate`.
+    """
+    op_lower = (wp_operating_mode or "").strip().lower()
+    z1_lower = (wp_z1_mode or "").strip().lower()
+    z1_cool_lower = (wp_z1_cool_mode or "").strip().lower()
+    op_is_cool_only = "cool" in op_lower and "heat" not in op_lower
+    return bool(
+        op_is_cool_only
+        or z1_lower == "cool"
+        or z1_cool_lower in ("cool", "heat_cool", "auto")
+    )
+
+
 class WindowAccumulatorCore:
     """Pure-Python sub-5m event accumulator for all BetonBatterij input signals."""
 
@@ -638,18 +680,17 @@ class WindowAccumulatorCore:
         self.room_sensors = dict(room_sensors)
         self.window_start_t: float = float(t_mono)
 
-        self._valves: dict[str, WaxValveTracker] = {
-            "bg": WaxValveTracker(t_mono=t_mono),
-            "slaapkamer_voor": WaxValveTracker(t_mono=t_mono),
-            "slaapkamer_achter": WaxValveTracker(t_mono=t_mono),
-            "badkamer": WaxValveTracker(t_mono=t_mono),
-            "werkkamer_1e": WaxValveTracker(t_mono=t_mono),
-            "kamer_1e_midden": WaxValveTracker(t_mono=t_mono),
-            "kamer_1e_zuid": WaxValveTracker(t_mono=t_mono),
-            "kantoor": WaxValveTracker(t_mono=t_mono),
-            "badkamer_boven": WaxValveTracker(t_mono=t_mono),
-            "logeerkamer": WaxValveTracker(t_mono=t_mono),
+        self._zone_valve_entities: dict[str, tuple[str, ...]] = {
+            zone_key: tuple(
+                eid for eid in entities.zone_valves.get(zone_key, ()) if eid
+            )
+            for zone_key, _ in _ZONE_TO_U_EFF_COL
         }
+        self._valves: dict[str, WaxValveTracker] = {}
+        for valve_eids in self._zone_valve_entities.values():
+            for eid in valve_eids:
+                if eid not in self._valves:
+                    self._valves[eid] = WaxValveTracker(t_mono=t_mono)
 
         self.hydraulics = HydraulicPowerAccumulator(t_mono=t_mono)
 
@@ -692,6 +733,9 @@ class WindowAccumulatorCore:
                 "ac_mode_cool",
                 "ac_mode_dry",
                 "ac_mode_other",
+                "wp_summer_mode",
+                "wp_floor_cool_mode",
+                "wp_z1_off",
             )
         }
 
@@ -703,19 +747,6 @@ class WindowAccumulatorCore:
         self._wp_z1_cool_state: str = "off"
         self._wp_op_mode_state: str = "Heat+DHW"
         self._ac_mode_latest: float = AC_MODE_OFF
-
-        self._valve_by_entity: dict[str, str] = {
-            entities.valve_bg: "bg",
-            entities.valve_slaapkamer_voor: "slaapkamer_voor",
-            entities.valve_slaapkamer_achter: "slaapkamer_achter",
-            entities.valve_badkamer: "badkamer",
-            entities.valve_werkkamer_1e: "werkkamer_1e",
-            entities.valve_kamer_1e_midden: "kamer_1e_midden",
-            entities.valve_kamer_1e_zuid: "kamer_1e_zuid",
-            entities.valve_kantoor: "kantoor",
-            entities.valve_badkamer_boven: "badkamer_boven",
-            entities.valve_logeerkamer: "logeerkamer",
-        }
         self._temp_room_by_entity: dict[str, str] = {}
         self._preswap_room_by_entity: dict[str, tuple[str, int]] = {}
         self._hum_room_by_entity: dict[str, str] = {}
@@ -797,16 +828,7 @@ class WindowAccumulatorCore:
             e.dhw_top_temp,
             e.dhw_bot_temp,
             e.pump_secondary_switch,
-            e.valve_bg,
-            e.valve_slaapkamer_voor,
-            e.valve_slaapkamer_achter,
-            e.valve_badkamer,
-            e.valve_werkkamer_1e,
-            e.valve_kamer_1e_midden,
-            e.valve_kamer_1e_zuid,
-            e.valve_kantoor,
-            e.valve_badkamer_boven,
-            e.valve_logeerkamer,
+            *self._valves.keys(),
             e.outdoor_temp_dak,
             e.outdoor_humidity_dak,
             e.weather_entity,
@@ -873,12 +895,11 @@ class WindowAccumulatorCore:
         ):
             return
 
-        if entity_id in self._valve_by_entity:
-            v_key = self._valve_by_entity[entity_id]
+        if entity_id in self._valves:
             if not is_avail:
-                self._valves[v_key].set_switch(t_mono=t_mono, is_on=None)
+                self._valves[entity_id].set_switch(t_mono=t_mono, is_on=None)
             else:
-                self._valves[v_key].set_switch(
+                self._valves[entity_id].set_switch(
                     t_mono=t_mono, is_on=(norm_state == "on"), snap=is_initial_seed
                 )
             return
@@ -928,12 +949,15 @@ class WindowAccumulatorCore:
             return
         if entity_id == e.wp_z1_climate and is_avail:
             self._wp_z1_state = norm_state
+            self._sync_wp_mode_signals(t_mono, is_initial_seed=is_initial_seed)
             return
         if entity_id == e.wp_z1_cooling_climate and is_avail:
             self._wp_z1_cool_state = norm_state
+            self._sync_wp_mode_signals(t_mono, is_initial_seed=is_initial_seed)
             return
         if entity_id == e.wp_operating_mode and is_avail:
             self._wp_op_mode_state = (state_str or "").strip()
+            self._sync_wp_mode_signals(t_mono, is_initial_seed=is_initial_seed)
             return
         if e.bg_manifold_return_temp and entity_id == e.bg_manifold_return_temp:
             val = _parse_float(state_str)
@@ -1200,42 +1224,47 @@ class WindowAccumulatorCore:
             return mean_v
         return default
 
+    def _sync_wp_mode_signals(
+        self, t_mono: float, *, is_initial_seed: bool = False
+    ) -> None:
+        """Update time-weighted WP mode duty accumulators for 5m flag stability."""
+        summer = 1.0 if is_wp_summer_mode(self._wp_op_mode_state) else 0.0
+        floor_cool = (
+            1.0
+            if is_wp_floor_cooling_active(
+                self._wp_op_mode_state,
+                self._wp_z1_state,
+                self._wp_z1_cool_state,
+            )
+            else 0.0
+        )
+        z1_off = 1.0 if self._wp_z1_state == "off" else 0.0
+        for key, val in (
+            ("wp_summer_mode", summer),
+            ("wp_floor_cool_mode", floor_cool),
+            ("wp_z1_off", z1_off),
+        ):
+            acc = self._signals[key]
+            if not is_initial_seed and not acc.is_valid and t_mono > acc.window_start_t:
+                acc.update(0.0, acc.window_start_t, is_valid=True)
+            acc.update(val, t_mono, is_valid=True)
+
     def _close_valves(self, t_mono: float, dt_s: float) -> dict[str, float]:
         """Close all wax-valve trackers and compute effective group openings."""
-        u_bg = self._valves["bg"].close_window(t_mono, dt_s)
-        u_slk_voor = self._valves["slaapkamer_voor"].close_window(t_mono, dt_s)
-        u_slk_achter = self._valves["slaapkamer_achter"].close_window(t_mono, dt_s)
-        if (
-            self._valves["slaapkamer_voor"].has_state
-            and self._valves["slaapkamer_achter"].has_state
-        ):
-            u_slaapkamer = 0.5 * (u_slk_voor + u_slk_achter)
-        elif self._valves["slaapkamer_voor"].has_state:
-            u_slaapkamer = u_slk_voor
-        elif self._valves["slaapkamer_achter"].has_state:
-            u_slaapkamer = u_slk_achter
-        else:
-            u_slaapkamer = 0.0
-
-        return {
-            "u_eff_bg": u_bg,
-            "u_eff_slaapkamer": u_slaapkamer,
-            "u_eff_badkamer": self._valves["badkamer"].close_window(t_mono, dt_s),
-            "u_eff_werkkamer_1e": self._valves["werkkamer_1e"].close_window(
-                t_mono, dt_s
-            ),
-            "u_eff_kamer_1e_midden": self._valves["kamer_1e_midden"].close_window(
-                t_mono, dt_s
-            ),
-            "u_eff_kamer_1e_zuid": self._valves["kamer_1e_zuid"].close_window(
-                t_mono, dt_s
-            ),
-            "u_eff_kantoor": self._valves["kantoor"].close_window(t_mono, dt_s),
-            "u_eff_badkamer_boven": self._valves["badkamer_boven"].close_window(
-                t_mono, dt_s
-            ),
-            "u_eff_logeerkamer": self._valves["logeerkamer"].close_window(t_mono, dt_s),
+        closed_by_entity: dict[str, tuple[float, bool]] = {
+            eid: (tracker.close_window(t_mono, dt_s), tracker.has_state)
+            for eid, tracker in self._valves.items()
         }
+        out: dict[str, float] = {}
+        for zone_key, u_col in _ZONE_TO_U_EFF_COL:
+            vals = [
+                u_val
+                for eid in self._zone_valve_entities.get(zone_key, ())
+                for u_val, has_state in (closed_by_entity[eid],)
+                if has_state
+            ]
+            out[u_col] = (sum(vals) / len(vals)) if vals else 0.0
+        return out
 
     def _resolve_outdoor_and_weather(
         self, closed: Mapping[str, tuple[float | None, float]]
@@ -1331,21 +1360,18 @@ class WindowAccumulatorCore:
 
     def _compute_flags(
         self,
+        closed: Mapping[str, tuple[float | None, float]],
         *,
         t_air_wk_c: float,
         t_air_kt_c: float,
         stale_wk: bool,
         stale_kt: bool,
         any_outdoor_valid: bool,
-        presence_duty: float,
         ac_mode_code: float,
         dhw_duty: float,
         u_pump_sec: float,
         f_comp_hz: float,
         pv_fallback_used: bool,
-        defrost_wp_duty: float,
-        defrost_ac_duty: float,
-        internal_heater_duty: float,
     ) -> int:
         """Compute the uint32 RingBuffer status bitmask for the closed window."""
         flags = 0
@@ -1353,17 +1379,12 @@ class WindowAccumulatorCore:
             flags |= FLAG_VALID_WK
         if math.isfinite(t_air_kt_c) and not stale_kt and any_outdoor_valid:
             flags |= FLAG_VALID_KT
-        if presence_duty >= 0.5:
+        if self._signal_val_or(closed, "presence", 1.0) >= 0.5:
             flags |= FLAG_AANWEZIG
 
-        op_lower = self._wp_op_mode_state.lower()
-        if op_lower == "dhw" or ("cool" in op_lower and "heat" not in op_lower):
+        if self._signal_val_or(closed, "wp_summer_mode", 0.0) >= 0.5:
             flags |= FLAG_SUMMER
-        if (
-            ("cool" in op_lower and "auto" not in op_lower)
-            or self._wp_z1_state == "cool"
-            or self._wp_z1_cool_state in ("cool", "heat_cool", "auto")
-        ):
+        if self._signal_val_or(closed, "wp_floor_cool_mode", 0.0) >= 0.5:
             flags |= FLAG_FLOOR_COOL
         if ac_mode_code in (AC_MODE_COOL, AC_MODE_DRY):
             flags |= FLAG_AC_COOL_KT
@@ -1374,16 +1395,18 @@ class WindowAccumulatorCore:
         if (
             u_pump_sec > 0.01
             and not (flags & FLAG_DHW_TANK)
-            and (self._wp_z1_state == "off" or f_comp_hz < 0.5)
+            and (
+                self._signal_val_or(closed, "wp_z1_off", 0.0) >= 0.5 or f_comp_hz < 0.5
+            )
         ):
             flags |= FLAG_Z1_OFF_HARVEST
         if pv_fallback_used:
             flags |= FLAG_PV_FALLBACK
-        if defrost_wp_duty > 0.0:
+        if self._signal_val_or(closed, "defrost_wp", 0.0) > 0.0:
             flags |= FLAG_DEFROST_WP
-        if defrost_ac_duty > 0.0:
+        if self._signal_val_or(closed, "defrost_ac", 0.0) > 0.0:
             flags |= FLAG_DEFROST_AC
-        if internal_heater_duty > 0.0:
+        if self._signal_val_or(closed, "internal_heater", 0.0) > 0.0:
             flags |= FLAG_INTERNAL_HEATER
         return flags
 
@@ -1529,10 +1552,6 @@ class WindowAccumulatorCore:
         }
 
         u_pump_sec = min(1.0, max(0.0, self._signal_val_or(closed, "u_pump_sec", 0.0)))
-        presence_duty = self._signal_val_or(closed, "presence", 1.0)
-        defrost_wp_duty = self._signal_val_or(closed, "defrost_wp", 0.0)
-        internal_heater_duty = self._signal_val_or(closed, "internal_heater", 0.0)
-        defrost_ac_duty = self._signal_val_or(closed, "defrost_ac", 0.0)
 
         (
             t_out_dak_c,
@@ -1566,20 +1585,17 @@ class WindowAccumulatorCore:
         f_comp_hz = max(0.0, self._signal_val_or(closed, "f_comp_hz", 0.0))
 
         flags = self._compute_flags(
+            closed,
             t_air_wk_c=t_air_wk_c,
             t_air_kt_c=t_air_kt_c,
             stale_wk=stale_wk,
             stale_kt=stale_kt,
             any_outdoor_valid=any_outdoor_valid,
-            presence_duty=presence_duty,
             ac_mode_code=ac_mode_code,
             dhw_duty=hyd.dhw_duty,
             u_pump_sec=u_pump_sec,
             f_comp_hz=f_comp_hz,
             pv_fallback_used=pv_fallback_used,
-            defrost_wp_duty=defrost_wp_duty,
-            defrost_ac_duty=defrost_ac_duty,
-            internal_heater_duty=internal_heater_duty,
         )
 
         raw_row = self._assemble_raw_row(

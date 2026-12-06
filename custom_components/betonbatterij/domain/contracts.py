@@ -239,6 +239,21 @@ class BufferSensorOffsets:
 
 
 @dataclass(frozen=True, slots=True)
+class PvGeometry:
+    """Reference PV array geometry for solar irradiance inversion.
+
+    Attributes:
+        peak_kwp: Installed PV reference peak capacity [kWp].
+        tilt_deg: PV roof tilt angle [deg] (`0..90`).
+        azimuth_deg: PV roof azimuth angle [deg] (`180` = South).
+    """
+
+    peak_kwp: float
+    tilt_deg: float
+    azimuth_deg: float
+
+
+@dataclass(frozen=True, slots=True)
 class ZoneSnapshot:
     """Real-time O(1) readout of a modeled zone for HA sensors and Layer 2.
 

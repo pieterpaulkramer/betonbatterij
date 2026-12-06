@@ -264,15 +264,20 @@ class SmartThrottledSensor(CoordinatorEntity["BetonBatterijCoordinator"], Sensor
     async def async_added_to_hass(self) -> None:
         """Seed initial state immediately upon entity registration."""
         await super().async_added_to_hass()
-        self._handle_coordinator_update()
+        self._sync_from_coordinator(write_state=False)
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._sync_from_coordinator(write_state=True)
+
+    def _sync_from_coordinator(self, *, write_state: bool) -> None:
         raw_value = self._read_raw_value()
+        if not self.evaluate_update(raw_value, time.monotonic()):
+            return
         attributes = self._build_attributes()
         if attributes is not None:
             self._attr_extra_state_attributes = attributes
-        if self.evaluate_update(raw_value, time.monotonic()):
+        if write_state:
             self.async_write_ha_state()
 
 
@@ -291,6 +296,7 @@ class ZoneMetricSpec:
     idle_zero_max_interval_s: float | None = None
     zero_clamp_threshold: float = 0.0
     zero_transition_immediate: bool = False
+    unavailable_on_none: bool = True
     attr_builder: (
         Callable[[contracts.ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
         | None
@@ -301,7 +307,12 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
     """Zone-bound Layer 1 telemetry sensor (`wk` or `kt`) on Zone sub-device."""
 
     _unrecorded_attributes = frozenset(
-        {"t_floor_std_c", "stored_slab_energy_wh", "sensor_stale"}
+        {
+            "t_floor_std_c",
+            "stored_slab_energy_wh",
+            "sensor_stale",
+            "warmup_remaining_min",
+        }
     )
 
     def __init__(
@@ -320,6 +331,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
         idle_zero_max_interval_s: float | None = None,
         zero_clamp_threshold: float = 0.0,
         zero_transition_immediate: bool = False,
+        unavailable_on_none: bool = True,
         attr_builder: (
             Callable[[contracts.ZoneSnapshot, BetonBatterijCoordinator], dict[str, Any]]
             | None
@@ -340,6 +352,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
             idle_zero_max_interval_s=idle_zero_max_interval_s,
             zero_clamp_threshold=zero_clamp_threshold,
             zero_transition_immediate=zero_transition_immediate,
+            unavailable_on_none=unavailable_on_none,
             unique_id=f"{const.DOMAIN}_{object_id}",
             device_info=device_info_builder.build_zone_device_info(
                 entry_id, zone, via_device_id=hub_device_id
@@ -374,6 +387,7 @@ class ZoneMetricThrottledSensor(SmartThrottledSensor):
             idle_zero_max_interval_s=spec.idle_zero_max_interval_s,
             zero_clamp_threshold=spec.zero_clamp_threshold,
             zero_transition_immediate=spec.zero_transition_immediate,
+            unavailable_on_none=spec.unavailable_on_none,
             attr_builder=spec.attr_builder,
         )
 
@@ -454,13 +468,13 @@ class BetonBatterijZoneFitSensor(
     async def async_added_to_hass(self) -> None:
         """Populate initial diagnostic readout on startup."""
         await super().async_added_to_hass()
-        self._refresh_from_engine(force=True)
+        self._refresh_from_engine(force=True, write_state=False)
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._refresh_from_engine(force=False)
+        self._refresh_from_engine(force=False, write_state=True)
 
-    def _refresh_from_engine(self, *, force: bool) -> None:
+    def _refresh_from_engine(self, *, force: bool, write_state: bool = True) -> None:
         coordinator_snapshot = _get_coordinator_snapshot(self.coordinator)
         if coordinator_snapshot is not None:
             fit_generation = coordinator_snapshot.fit_sensor_generation
@@ -497,7 +511,8 @@ class BetonBatterijZoneFitSensor(
 
         self._attr_extra_state_attributes = time_utils.to_jsonable(attributes)
         self._attr_native_value = _round_finite(rmse, 2)
-        self.async_write_ha_state()
+        if write_state:
+            self.async_write_ha_state()
 
 
 class BetonBatterijCopFitSensor(
@@ -540,11 +555,11 @@ class BetonBatterijCopFitSensor(
     async def async_added_to_hass(self) -> None:
         """Populate initial COP readout on startup."""
         await super().async_added_to_hass()
-        self._refresh_from_engine(force=True)
+        self._refresh_from_engine(force=True, write_state=False)
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._refresh_from_engine(force=False)
+        self._refresh_from_engine(force=False, write_state=True)
 
     def _compute_live_expected_cop(self) -> float:
         """Delegate live space-heating COP prediction strictly to `domain/`."""
@@ -554,7 +569,7 @@ class BetonBatterijCopFitSensor(
             )
         )
 
-    def _refresh_from_engine(self, *, force: bool) -> None:
+    def _refresh_from_engine(self, *, force: bool, write_state: bool = True) -> None:
         coordinator_snapshot = _get_coordinator_snapshot(self.coordinator)
         if coordinator_snapshot is not None:
             fit_generation = coordinator_snapshot.fit_sensor_generation
@@ -617,7 +632,8 @@ class BetonBatterijCopFitSensor(
                 "buffer_offsets": self._cached_buf_offsets,
             }
         )
-        self.async_write_ha_state()
+        if write_state:
+            self.async_write_ha_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1305,7 +1321,6 @@ class BetonBatterijL2Sensor(
             )
         else:
             self._attr_device_info = device_info_builder.build_hub_device_info(entry_id)
-        self._unrecorded_attributes = description.unrecorded_attributes
         self._has_published = False
         self._last_mono = 0.0
         self._last_sig: Any = None
@@ -1314,13 +1329,13 @@ class BetonBatterijL2Sensor(
     async def async_added_to_hass(self) -> None:
         """Seed initial state immediately upon entity registration."""
         await super().async_added_to_hass()
-        self._refresh_state(force=True)
+        self._refresh_state(force=True, write_state=False)
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._refresh_state(force=False)
+        self._refresh_state(force=False, write_state=True)
 
-    def _refresh_state(self, *, force: bool) -> None:
+    def _refresh_state(self, *, force: bool, write_state: bool = True) -> None:
         snapshot = _get_coordinator_snapshot(self.coordinator)
         if snapshot is None:
             return
@@ -1374,7 +1389,8 @@ class BetonBatterijL2Sensor(
 
         if attributes is not None:
             self._attr_extra_state_attributes = attributes
-        self.async_write_ha_state()
+        if write_state:
+            self.async_write_ha_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1538,15 +1554,18 @@ class BetonBatterijHeartbeatSensor(
         return True
 
     async def async_added_to_hass(self) -> None:
-        """Publish initial heartbeat if already available."""
+        """Seed initial heartbeat if already available."""
         await super().async_added_to_hass()
-        self._handle_coordinator_update()
+        self._sync_heartbeat(write_state=False)
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._sync_heartbeat(write_state=True)
+
+    def _sync_heartbeat(self, *, write_state: bool) -> None:
         snapshot = _get_coordinator_snapshot(self.coordinator)
         heartbeat_utc = snapshot.heartbeat_utc if snapshot is not None else None
-        if self.evaluate_heartbeat(heartbeat_utc, time.monotonic()):
+        if self.evaluate_heartbeat(heartbeat_utc, time.monotonic()) and write_state:
             self.async_write_ha_state()
 
 
@@ -1651,6 +1670,7 @@ def _zone_metric_specs(
             max_interval_s=1800.0,
             precision=1,
             extractor=lambda zone_snapshot: zone_snapshot.t_hindcast_6h_c,
+            unavailable_on_none=False,
             attr_builder=_hindcast_6h_attrs,
         ),
     )

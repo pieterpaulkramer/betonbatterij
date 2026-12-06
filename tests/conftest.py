@@ -208,6 +208,7 @@ class FakeHass:
         tmp_path: Path | None = None,
         use_thread_executor: bool = False,
         gated_executor: bool = False,
+        language: str = "nl",
     ) -> None:
         self.states = FakeStates()
         self.services = FakeServices()
@@ -222,6 +223,7 @@ class FakeHass:
             latitude=51.4,
             longitude=5.5,
             time_zone="Europe/Amsterdam",
+            language=language,
             components=set(),
             path=(
                 (lambda name: str(tmp_path / name))

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -20,6 +21,7 @@ from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
+_ACTUATOR_APPLY_BUDGET_S: float = 20.0
 _OFFLINE_STATES: frozenset[str] = frozenset({"unavailable", "unknown"})
 _OP_MODE_MATCH: Mapping[l2.DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
@@ -54,6 +56,7 @@ class ActuatorAdapter:
         """Initialize the actuator adapter bound to `entities`."""
         self.hass = hass
         self.entities = entities
+        self._apply_deadline_mono: float | None = None
 
     def _state_obj(self, entity_id: str) -> Any:
         states = getattr(self.hass, "states", None)
@@ -303,11 +306,26 @@ class ActuatorAdapter:
         return steps
 
     async def _async_call(
-        self, domain: str, service: str, payload: dict[str, Any]
+        self,
+        domain: str,
+        service: str,
+        payload: dict[str, Any],
     ) -> bool:
+        timeout_s = _ACTUATOR_CALL_TIMEOUT_S
+        if self._apply_deadline_mono is not None:
+            remaining_s = self._apply_deadline_mono - time.monotonic()
+            if remaining_s <= 0.0:
+                _LOGGER.warning(
+                    "Actuator %s.%s skipped for %s: apply deadline exceeded",
+                    domain,
+                    service,
+                    payload.get("entity_id"),
+                )
+                return False
+            timeout_s = min(timeout_s, remaining_s)
         _LOGGER.debug("Dispatching actuator %s.%s: %s", domain, service, payload)
         try:
-            async with asyncio.timeout(_ACTUATOR_CALL_TIMEOUT_S):
+            async with asyncio.timeout(timeout_s):
                 await self.hass.services.async_call(
                     domain, service, payload, blocking=True
                 )
@@ -322,7 +340,10 @@ class ActuatorAdapter:
             )
             return False
 
-    async def _dispatch_all(self, step_calls: Sequence[_ServiceCall]) -> bool:
+    async def _dispatch_all(
+        self,
+        step_calls: Sequence[_ServiceCall],
+    ) -> bool:
         all_succeeded = True
         for domain, service, payload in step_calls:
             call_succeeded = await self._async_call(domain, service, payload)
@@ -468,25 +489,28 @@ class ActuatorAdapter:
 
         steps = self._build_steps(plan, live_telemetry)
         failed_steps: set[str] = set()
-
-        sonoff_off_failed, pump_off_failed = await self._async_apply_shutdowns(
-            steps, failed_steps
-        )
-        valve_open_failed = await self._async_apply_valves_open_and_pump(
-            plan, live_telemetry, steps, failed_steps
-        )
-        dhw_safe_failed = await self._async_apply_heat_sources(
-            steps, failed_steps, sonoff_off_failed=sonoff_off_failed
-        )
-        await self._async_apply_valves_close_and_sonoff(
-            plan,
-            live_telemetry,
-            steps,
-            failed_steps,
-            pump_off_failed=pump_off_failed,
-            valve_open_failed=valve_open_failed,
-            dhw_safe_failed=dhw_safe_failed,
-        )
+        self._apply_deadline_mono = time.monotonic() + _ACTUATOR_APPLY_BUDGET_S
+        try:
+            sonoff_off_failed, pump_off_failed = await self._async_apply_shutdowns(
+                steps, failed_steps
+            )
+            valve_open_failed = await self._async_apply_valves_open_and_pump(
+                plan, live_telemetry, steps, failed_steps
+            )
+            dhw_safe_failed = await self._async_apply_heat_sources(
+                steps, failed_steps, sonoff_off_failed=sonoff_off_failed
+            )
+            await self._async_apply_valves_close_and_sonoff(
+                plan,
+                live_telemetry,
+                steps,
+                failed_steps,
+                pump_off_failed=pump_off_failed,
+                valve_open_failed=valve_open_failed,
+                dhw_safe_failed=dhw_safe_failed,
+            )
+        finally:
+            self._apply_deadline_mono = None
         return frozenset(failed_steps)
 
 

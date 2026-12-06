@@ -43,7 +43,9 @@ def _datetime_to_utc_epoch(
     """Convert a `datetime` (naive localized to `tz_name`) to UTC epoch seconds."""
     if not isinstance(value, datetime):
         raise ServiceValidationError(
-            f"Expected datetime value, got {type(value).__name__}"
+            translation_domain=DOMAIN,
+            translation_key="invalid_datetime",
+            translation_placeholders={"type": type(value).__name__},
         )
     if value.tzinfo is None:
         tz = time_utils.get_zoneinfo(tz_name)

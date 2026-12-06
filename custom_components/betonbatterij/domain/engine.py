@@ -121,6 +121,7 @@ def _evaluate_both_zones_14d(
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     precomputed_hist_eval: preprocessing.PreprocessedHistory | None = None,
     precomputed_hist_prior: preprocessing.PreprocessedHistory | None = None,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
     """Computes 14d `ZoneEvaluationReport`s for `wk` and `kt` purely."""
     ts_all = columns.get("ts_utc", ())
@@ -167,6 +168,7 @@ def _evaluate_both_zones_14d(
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
                 buffer_offsets=buffer_offsets,
+                pv_geometry=pv_geometry,
             )
 
         if (
@@ -197,6 +199,7 @@ def _evaluate_both_zones_14d(
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
                 buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
+                pv_geometry=pv_geometry,
             )
 
     eval_wk = evaluation.evaluate_14d_hindcast(
@@ -208,6 +211,7 @@ def _evaluate_both_zones_14d(
         k_hx_by_group=k_hx_by_group,
         lat_deg=lat_deg,
         lon_deg=lon_deg,
+        pv_geometry=pv_geometry,
         buffer_offsets=buffer_offsets,
         precomputed_hist_eval=hist_eval_shared,
         precomputed_hist_prior=hist_prior_shared,
@@ -221,6 +225,7 @@ def _evaluate_both_zones_14d(
         k_hx_by_group=k_hx_by_group,
         lat_deg=lat_deg,
         lon_deg=lon_deg,
+        pv_geometry=pv_geometry,
         buffer_offsets=buffer_offsets,
         precomputed_hist_eval=hist_eval_shared,
         precomputed_hist_prior=hist_prior_shared,
@@ -347,6 +352,7 @@ def _build_calibration_split_histories(
     buf_offsets_in: contracts.BufferSensorOffsets,
     cand_buf_offsets: contracts.BufferSensorOffsets,
     hist_train_init: preprocessing.PreprocessedHistory | None,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[
     preprocessing.PreprocessedHistory,
     preprocessing.PreprocessedHistory,
@@ -372,6 +378,7 @@ def _build_calibration_split_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=cand_buf_offsets,
+            pv_geometry=pv_geometry,
         )
 
     holdout_slice_start = max(0, train_end - evaluation.SPINUP_48H_STEPS)
@@ -384,6 +391,7 @@ def _build_calibration_split_histories(
         lat_deg=lat_deg,
         lon_deg=lon_deg,
         buffer_offsets=cand_buf_offsets,
+        pv_geometry=pv_geometry,
     )
     kalman_tape.get_zone_tape(hist_hold_cand, "wk")
     kalman_tape.get_zone_tape(hist_hold_cand, "kt")
@@ -409,6 +417,7 @@ def _build_calibration_split_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buf_offsets_in,
+            pv_geometry=pv_geometry,
         )
         kalman_tape.get_zone_tape(hist_hold_before, "wk")
         kalman_tape.get_zone_tape(hist_hold_before, "kt")
@@ -436,6 +445,7 @@ def _build_calibration_split_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
+            pv_geometry=pv_geometry,
         )
     return hist_train_cand, hist_hold_cand, hist_hold_before, hist_hold_prior
 
@@ -458,6 +468,7 @@ def _resolve_post_calibration_eval_14d(
     lon_deg: float,
     hist_hold_cand: preprocessing.PreprocessedHistory | None,
     hist_hold_prior: preprocessing.PreprocessedHistory | None,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
     """Reuses qualifying holdout reports or evaluates 14d hindcasts."""
     can_reuse_14d = (
@@ -488,6 +499,7 @@ def _resolve_post_calibration_eval_14d(
             k_hx_by_group=next_khx,
             lat_deg=lat_deg,
             lon_deg=lon_deg,
+            pv_geometry=pv_geometry,
             buffer_offsets=next_buf_offsets,
             precomputed_hist_eval=hist_hold_cand,
             precomputed_hist_prior=hist_hold_prior,
@@ -503,6 +515,7 @@ def _resolve_post_calibration_eval_14d(
             k_hx_by_group=next_khx,
             lat_deg=lat_deg,
             lon_deg=lon_deg,
+            pv_geometry=pv_geometry,
             buffer_offsets=next_buf_offsets,
             precomputed_hist_eval=hist_hold_cand,
             precomputed_hist_prior=hist_hold_prior,
@@ -519,6 +532,7 @@ def _resolve_post_calibration_eval_14d(
         buffer_offsets=next_buf_offsets,
         precomputed_hist_eval=hist_hold_cand,
         precomputed_hist_prior=hist_hold_prior,
+        pv_geometry=pv_geometry,
     )
 
 
@@ -545,7 +559,7 @@ def _parse_nested_float_map(raw: Any) -> dict[str, dict[str, float]] | None:
 
 
 def _parse_str_list(raw: Any) -> list[str] | None:
-    if not isinstance(raw, Sequence):
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return None
     return [str(x) for x in raw]
 
@@ -1205,6 +1219,15 @@ class DigitalTwinEngine(_ThermalTwinBase):
         """Previous 1-Wire buffer tank sensor offsets prior to last update."""
         return self._prev_buffer_offsets
 
+    @property
+    def pv_geometry(self) -> contracts.PvGeometry:
+        """Active reference PV array geometry (peak kWp, tilt, azimuth)."""
+        return contracts.PvGeometry(
+            peak_kwp=self.pv_peak_kwp,
+            tilt_deg=self.pv_tilt_deg,
+            azimuth_deg=self.pv_azimuth_deg,
+        )
+
     def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
         """Returns a shallow-safe read-only view of the interfloor temp cache."""
         return types.MappingProxyType(dict(self._interfloor_cache))
@@ -1610,17 +1633,18 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lat_deg=self.latitude_deg,
             lon_deg=self.longitude_deg,
             buffer_offsets=self._buffer_offsets,
+            pv_geometry=self.pv_geometry,
         )
-        self.hydraulics.gamma_cal = float(getattr(hist, "final_gamma_cal", 1.0))
-        final_proxies = getattr(hist, "final_t_floor_proxy_c", None)
-        if isinstance(final_proxies, Mapping):
-            for g_name, val in final_proxies.items():
-                if (
-                    g_name in self.hydraulics.t_floor_proxy_c
-                    and preprocessing.is_finite_number(val)
-                ):
-                    self.hydraulics.t_floor_proxy_c[str(g_name)] = float(val)
-                    self.hydraulics._proxy_initialized.add(str(g_name))
+        self.hydraulics.gamma_cal = float(hist.final_gamma_cal)
+        for g_name, val in hist.final_t_floor_proxy_c.items():
+            if (
+                g_name in self.hydraulics.t_floor_proxy_c
+                and preprocessing.is_finite_number(val)
+            ):
+                self.hydraulics.t_floor_proxy_c[g_name] = float(val)
+                if g_name in hist.final_proxy_initialized:
+                    self.hydraulics._proxy_initialized.add(g_name)
+
         exog_wk = preprocessing.build_zone_exog_list(hist, "wk")
         exog_kt = preprocessing.build_zone_exog_list(hist, "kt")
 
@@ -1748,14 +1772,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self._last_collinear_wk = col_wk if col_wk is not None else []
         col_kt = _parse_str_list(snap.get("collinear_kt"))
         self._last_collinear_kt = col_kt if col_kt is not None else []
-        if isinstance(snap.get("bound_warnings_wk"), Sequence):
-            self._last_bound_warnings_wk = [str(x) for x in snap["bound_warnings_wk"]]
-        else:
-            self._last_bound_warnings_wk = []
-        if isinstance(snap.get("bound_warnings_kt"), Sequence):
-            self._last_bound_warnings_kt = [str(x) for x in snap["bound_warnings_kt"]]
-        else:
-            self._last_bound_warnings_kt = []
+        bw_wk = _parse_str_list(snap.get("bound_warnings_wk"))
+        self._last_bound_warnings_wk = bw_wk if bw_wk is not None else []
+        bw_kt = _parse_str_list(snap.get("bound_warnings_kt"))
+        self._last_bound_warnings_kt = bw_kt if bw_kt is not None else []
 
         self.estimator_wk.params = self._params_wk
         self.estimator_kt.params = self._params_kt
@@ -1787,6 +1807,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "snapshot_depth": len(self.snapshot_stack),
             "latitude_deg": float(self.latitude_deg),
             "longitude_deg": float(self.longitude_deg),
+            "pv_geometry": self.pv_geometry,
             "last_ts_utc": int(self._last_ts_utc),
         }
 
@@ -1833,6 +1854,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
         snapshot_depth = int(context.get("snapshot_depth", 0))
         lat_deg = float(context.get("latitude_deg", priors.LATITUDE_DEG))
         lon_deg = float(context.get("longitude_deg", priors.LONGITUDE_DEG))
+        raw_pv = context.get("pv_geometry")
+        pv_geometry = raw_pv if isinstance(raw_pv, contracts.PvGeometry) else None
         last_ts_utc = int(context.get("last_ts_utc", 0))
 
         ts_seq = columns.get("ts_utc", ())
@@ -1869,6 +1892,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                     lat_deg,
                     lon_deg,
                     buffer_offsets=buf_offsets_in,
+                    pv_geometry=pv_geometry,
                 )
                 return {
                     "param_epoch": param_epoch,
@@ -1956,6 +1980,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
                 buffer_offsets=cand_buf_offsets,
+                pv_geometry=pv_geometry,
             )
             local_bank.update_from_columns(
                 train_slice,
@@ -1965,6 +1990,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 lon_deg=lon_deg,
                 precomputed_hist=hist_train_init,
                 buffer_offsets=cand_buf_offsets,
+                pv_geometry=pv_geometry,
             )
 
         # 1. Calibrate steady-state K_hx on training split
@@ -1976,6 +2002,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lon_deg=lon_deg,
             precomputed_hist=hist_train_init,
             buffer_offsets=cand_buf_offsets,
+            pv_geometry=pv_geometry,
         )
         khx_damped_here = mode == "auto_weekly"
         if khx_damped_here:
@@ -2012,6 +2039,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 buf_offsets_in=buf_offsets_in,
                 cand_buf_offsets=cand_buf_offsets,
                 hist_train_init=hist_train_init,
+                pv_geometry=pv_geometry,
             )
 
         # 2. Calibrate `wk` and `kt` (Joint Trajectory MAP + Holdout Gate)
@@ -2035,6 +2063,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             precomputed_holdout_prior_hist=hist_hold_prior,
             is_lts_row=is_lts_all,
             khx_already_damped=khx_damped_here,
+            pv_geometry=pv_geometry,
         )
         out_kt, mem_kt = calibration.calibrate_zone_a2(
             columns,
@@ -2056,6 +2085,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             precomputed_holdout_prior_hist=hist_hold_prior,
             is_lts_row=is_lts_all,
             khx_already_damped=khx_damped_here,
+            pv_geometry=pv_geometry,
         )
 
         # 3. Calibrate heat pump COP model on `train_slice` once >=4d raw exist
@@ -2106,6 +2136,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lon_deg=lon_deg,
             hist_hold_cand=hist_hold_cand,
             hist_hold_prior=hist_hold_prior,
+            pv_geometry=pv_geometry,
         )
 
         hist_entry = {
@@ -2344,6 +2375,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 "snapshot_depth": len(self.snapshot_stack),
             }
         )
+        if len(self.calibration_history) > MAX_CALIBRATION_HISTORY:
+            self.calibration_history = self.calibration_history[
+                -MAX_CALIBRATION_HISTORY:
+            ]
         return True
 
     def reset_parameters(
@@ -2400,6 +2435,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 "snapshot_depth": len(self.snapshot_stack),
             }
         )
+        if len(self.calibration_history) > MAX_CALIBRATION_HISTORY:
+            self.calibration_history = self.calibration_history[
+                -MAX_CALIBRATION_HISTORY:
+            ]
 
     def reset_parameters_to_day1(
         self,
@@ -2440,6 +2479,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
             )
             lat = float(context.get("latitude_deg", self.latitude_deg))
             lon = float(context.get("longitude_deg", self.longitude_deg))
+            raw_pv = context.get("pv_geometry")
+            pv_geometry = (
+                raw_pv if isinstance(raw_pv, contracts.PvGeometry) else self.pv_geometry
+            )
         else:
             p_wk = self._params_wk
             p_kt = self._params_kt
@@ -2448,6 +2491,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             buf_offs = self._buffer_offsets
             lat = self.latitude_deg
             lon = self.longitude_deg
+            pv_geometry = self.pv_geometry
 
         return _evaluate_both_zones_14d(
             columns,
@@ -2458,6 +2502,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lat,
             lon,
             buffer_offsets=buf_offs,
+            pv_geometry=pv_geometry,
         )
 
     def apply_14d_evaluation_reports(
@@ -2587,6 +2632,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             fit_report,
             lat_deg=self.latitude_deg,
             lon_deg=self.longitude_deg,
+            pv_geometry=self.pv_geometry,
         )
 
     # ========================================================================
@@ -2914,6 +2960,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             for k, pair in data["interfloor_cache"].items():
                 if (
                     isinstance(pair, Sequence)
+                    and not isinstance(pair, (str, bytes, bytearray))
                     and len(pair) == 2
                     and preprocessing.is_finite_number(pair[0])
                     and preprocessing.is_finite_number(pair[1])
@@ -3022,14 +3069,18 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         if isinstance(data.get("cop_diagnostics"), Mapping):
             self.cop_diagnostics = dict(data["cop_diagnostics"])
-        if isinstance(data.get("calibration_history"), Sequence):
-            self.calibration_history = list(data["calibration_history"])[
-                -MAX_CALIBRATION_HISTORY:
-            ]
+        raw_cal_history = data.get("calibration_history")
+        if isinstance(raw_cal_history, Sequence) and not isinstance(
+            raw_cal_history, (str, bytes, bytearray)
+        ):
+            self.calibration_history = list(raw_cal_history)[-MAX_CALIBRATION_HISTORY:]
 
         self.snapshot_stack.clear()
-        if isinstance(data.get("snapshot_stack"), Sequence):
-            for snap in data["snapshot_stack"][-SNAPSHOT_STACK_MAX_DEPTH:]:
+        raw_snapshot_stack = data.get("snapshot_stack")
+        if isinstance(raw_snapshot_stack, Sequence) and not isinstance(
+            raw_snapshot_stack, (str, bytes, bytearray)
+        ):
+            for snap in raw_snapshot_stack[-SNAPSHOT_STACK_MAX_DEPTH:]:
                 if isinstance(snap, Mapping):
                     self.snapshot_stack.append(dict(snap))
 

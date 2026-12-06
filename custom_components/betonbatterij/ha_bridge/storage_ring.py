@@ -8,6 +8,7 @@ zero top-level `homeassistant.*` imports (`~6.46 MiB` (`6.77 MB`) flat RAM for
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import logging
@@ -95,8 +96,25 @@ class ColumnarRingBuffer:
         self._write_idx: int = 0
         self._last_written_idx: int | None = None
         self._row_count: int = 0
+        self._is_monotonic: bool = True
         self.dirty_slots: set[int] = set()
         self.corrupt_chunks_recovered: int = 0
+
+    def snapshot(self) -> ColumnarRingBuffer:
+        """Create an isolated shallow-C-buffer copy for off-loop extraction."""
+        snap = ColumnarRingBuffer.__new__(ColumnarRingBuffer)
+        snap.chunk_rows = self.chunk_rows
+        snap.num_chunks = self.num_chunks
+        snap.capacity = self.capacity
+        snap._int_cols = {k: array("I", v) for k, v in self._int_cols.items()}
+        snap._float_cols = {k: array("f", v) for k, v in self._float_cols.items()}
+        snap._write_idx = self._write_idx
+        snap._last_written_idx = self._last_written_idx
+        snap._row_count = self._row_count
+        snap._is_monotonic = self._is_monotonic
+        snap.dirty_slots = set()
+        snap.corrupt_chunks_recovered = self.corrupt_chunks_recovered
+        return snap
 
     @property
     def row_count(self) -> int:
@@ -142,6 +160,11 @@ class ColumnarRingBuffer:
         for col in RINGBUFFER_FLOAT_COLS:
             self._float_cols[col][idx] = _coerce_float32(row.get(col))
 
+        prev_last_ts = (
+            int(ts_arr[self._last_written_idx])
+            if self._last_written_idx is not None
+            else 0
+        )
         is_now_valid = ts_arr[idx] > 0
         if is_now_valid and not was_valid:
             self._row_count += 1
@@ -149,6 +172,8 @@ class ColumnarRingBuffer:
             self._row_count = max(0, self._row_count - 1)
 
         if is_now_valid:
+            if prev_last_ts > 0 and int(ts_arr[idx]) < prev_last_ts:
+                self._is_monotonic = False
             self._last_written_idx = idx
         self._write_idx = (idx + 1) % self.capacity
 
@@ -192,40 +217,45 @@ class ColumnarRingBuffer:
         cap = self.capacity
         w_idx = self._write_idx
 
-        valid_indices: list[int] = []
-        is_monotonic = True
-        prev_ts = 0
-        for step in range(cap):
-            pos = (w_idx + step) % cap
-            ts_val = ts_arr[pos]
-            if ts_val > 0:
-                if ts_val < prev_ts:
-                    is_monotonic = False
-                prev_ts = ts_val
-                valid_indices.append(pos)
+        if self._is_monotonic:
+            target = min(max_rows, self._row_count)
+            rev_indices: list[int] = []
+            for step in range(1, cap + 1):
+                pos = (w_idx - step) % cap
+                if ts_arr[pos] > 0:
+                    rev_indices.append(pos)
+                    if len(rev_indices) == target:
+                        break
+            rev_indices.reverse()
+            valid_indices = rev_indices
+        else:
+            valid_indices = []
+            is_monotonic = True
+            prev_ts = 0
+            for step in range(cap):
+                pos = (w_idx + step) % cap
+                ts_val = ts_arr[pos]
+                if ts_val > 0:
+                    if ts_val < prev_ts:
+                        is_monotonic = False
+                    prev_ts = ts_val
+                    valid_indices.append(pos)
+            if not is_monotonic:
+                valid_indices.sort(key=lambda i: ts_arr[i])
+            if len(valid_indices) > max_rows:
+                valid_indices = valid_indices[-max_rows:]
 
         if not valid_indices:
             return {col: [] for col in RINGBUFFER_ALL_COLS}
 
-        if not is_monotonic:
-            valid_indices.sort(key=lambda i: ts_arr[i])
-
-        if len(valid_indices) > max_rows:
-            valid_indices = valid_indices[-max_rows:]
-
         ranges = _coalesce_contiguous_ranges(valid_indices)
         result: dict[str, list[float | int]] = {}
         if len(ranges) <= 2:
-            for col, arr in self._int_cols.items():
-                out_i: list[float | int] = []
+            for col, arr in (*self._int_cols.items(), *self._float_cols.items()):
+                out: list[float | int] = []
                 for r_start, r_end in ranges:
-                    out_i.extend(arr[r_start:r_end].tolist())
-                result[col] = out_i
-            for col, arr in self._float_cols.items():
-                out_f: list[float | int] = []
-                for r_start, r_end in ranges:
-                    out_f.extend(arr[r_start:r_end].tolist())
-                result[col] = out_f
+                    out.extend(arr[r_start:r_end].tolist())
+                result[col] = out
         else:
             for col, arr in self._int_cols.items():
                 result[col] = [int(arr[i]) for i in valid_indices]
@@ -234,8 +264,8 @@ class ColumnarRingBuffer:
 
         return result
 
-    def encode_chunk(self, slot: int) -> dict[str, Any]:
-        """Compress and checksum one weekly chunk (`slot` in `0..num_chunks-1`)."""
+    def snapshot_chunk_bytes(self, slot: int) -> bytes:
+        """Copy one weekly chunk's raw little-endian bytes for off-loop encoding."""
         if not 0 <= slot < self.num_chunks:
             raise ValueError(f"Invalid chunk slot {slot}")
         start = slot * self.chunk_rows
@@ -256,7 +286,10 @@ class ColumnarRingBuffer:
                 sub.byteswap()
             parts.append(sub.tobytes())
 
-        raw_bytes = b"".join(parts)
+        return b"".join(parts)
+
+    def compress_chunk_bytes(self, slot: int, raw_bytes: bytes) -> dict[str, Any]:
+        """Compress and checksum raw chunk bytes into a Store payload."""
         compressed = zlib.compress(raw_bytes, level=ZLIB_COMPRESSION_LEVEL)
         crc32_val = zlib.crc32(compressed) & 0xFFFFFFFF
         raw_crc32_val = zlib.crc32(raw_bytes) & 0xFFFFFFFF
@@ -273,7 +306,17 @@ class ColumnarRingBuffer:
             "data_b64": base64.b64encode(compressed).decode("ascii"),
         }
 
-    def decode_chunk(self, slot: int, payload: Mapping[str, Any]) -> bool:
+    def encode_chunk(self, slot: int) -> dict[str, Any]:
+        """Compress and checksum one weekly chunk (`slot` in `0..num_chunks-1`)."""
+        return self.compress_chunk_bytes(slot, self.snapshot_chunk_bytes(slot))
+
+    def decode_chunk(
+        self,
+        slot: int,
+        payload: Mapping[str, Any],
+        *,
+        recompute_cursors: bool = True,
+    ) -> bool:
         """Decode one weekly chunk, zero-recovering gracefully on corruption.
 
         Args:
@@ -364,7 +407,8 @@ class ColumnarRingBuffer:
             self._zero_slot(slot)
             self.corrupt_chunks_recovered += 1
             self.dirty_slots.add(slot)
-            self._recompute_cursors()
+            if recompute_cursors:
+                self._recompute_cursors()
             return False
 
         for col, arr in decoded_ints.items():
@@ -372,7 +416,8 @@ class ColumnarRingBuffer:
         for col, arr in decoded_floats.items():
             self._float_cols[col][start:end] = arr
 
-        self._recompute_cursors()
+        if recompute_cursors:
+            self._recompute_cursors()
         return True
 
     def _zero_slot(self, slot: int) -> None:
@@ -400,6 +445,19 @@ class ColumnarRingBuffer:
         self._row_count = count
         self._last_written_idx = max_idx
         self._write_idx = 0 if max_idx is None else (max_idx + 1) % self.capacity
+        is_mono = True
+        if max_idx is not None:
+            prev_ts = 0
+            cap = self.capacity
+            w_idx = self._write_idx
+            for step in range(cap):
+                ts_val = ts_arr[(w_idx + step) % cap]
+                if ts_val > 0:
+                    if ts_val < prev_ts:
+                        is_mono = False
+                        break
+                    prev_ts = ts_val
+        self._is_monotonic = is_mono
 
 
 def _coalesce_contiguous_ranges(indices: list[int]) -> list[tuple[int, int]]:
@@ -440,35 +498,55 @@ class HARingBufferStore:
         ]
 
     async def async_load_all(self) -> int:
-        """Load all 14 weekly chunk files from `.storage` and return row count."""
-        for slot, store in enumerate(self._stores):
-            try:
-                payload = await store.async_load()
-            except Exception as err:
+        """Load all 14 weekly chunk files concurrently and decode off-loop."""
+        loaded = await asyncio.gather(
+            *(store.async_load() for store in self._stores),
+            return_exceptions=True,
+        )
+        to_decode: list[tuple[int, Mapping[str, Any]]] = []
+        for slot, item in enumerate(loaded):
+            if isinstance(item, BaseException):
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
                 _LOGGER.warning(
-                    "Failed loading ringbuffer store slot %02d: %s", slot, err
+                    "Failed loading ringbuffer store slot %02d: %s", slot, item
                 )
                 self.ringbuffer.corrupt_chunks_recovered += 1
                 self.ringbuffer.dirty_slots.add(slot)
                 continue
+            if item is not None:
+                to_decode.append((slot, item))
 
-            if payload is not None and self.ringbuffer.decode_chunk(slot, payload):
-                self.ringbuffer.dirty_slots.discard(slot)
+        if to_decode:
+
+            def _decode_all() -> None:
+                for slot, payload in to_decode:
+                    if self.ringbuffer.decode_chunk(
+                        slot, payload, recompute_cursors=False
+                    ):
+                        self.ringbuffer.dirty_slots.discard(slot)
+                self.ringbuffer._recompute_cursors()
+
+            await self._hass.async_add_executor_job(_decode_all)
         return self.ringbuffer.row_count
 
     async def async_save_dirty(self) -> int:
-        """Persist only modified weekly chunk slots to disk.
+        """Persist only modified weekly chunk slots to disk (compressing off-loop).
 
-        Discards each slot before awaiting disk I/O so concurrent appends
-        during the await re-mark the slot dirty, while restoring the dirty flag
-        on failure or cancellation so failed writes are retried on next flush.
+        Copies chunk bytes and clears each dirty flag synchronously before
+        offloading zlib/base64 compression and awaiting disk I/O so concurrent
+        appends re-mark the slot dirty, while restoring the dirty flag on error
+        or cancellation.
         """
         slots_to_save = sorted(self.ringbuffer.dirty_slots)
         saved_count = 0
         for slot in slots_to_save:
-            payload = self.ringbuffer.encode_chunk(slot)
+            raw_bytes = self.ringbuffer.snapshot_chunk_bytes(slot)
             self.ringbuffer.dirty_slots.discard(slot)
             try:
+                payload = await self._hass.async_add_executor_job(
+                    self.ringbuffer.compress_chunk_bytes, slot, raw_bytes
+                )
                 await self._stores[slot].async_save(payload)
             except BaseException:
                 self.ringbuffer.dirty_slots.add(slot)

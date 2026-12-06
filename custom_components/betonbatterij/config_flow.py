@@ -553,6 +553,12 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             suggested_values: dict[str, Any] = dict(user_input)
         else:
             suggested_values = _zone_suggested(resolved_zone_key.spec, zone_profile)
+        lang = self.hass.config.language if self.hass is not None else "nl"
+        display_names = (
+            const.ZONE_DISPLAY_NAMES_NL
+            if lang.lower().startswith("nl")
+            else const.ZONE_DISPLAY_NAMES_EN
+        )
         return self.async_show_form(
             step_id="zone_edit",
             data_schema=self._apply_suggested(
@@ -561,7 +567,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             ),
             errors=errors,
             description_placeholders={
-                "zone_name": const.ZONE_DISPLAY_NAMES_NL.get(zone_key, zone_key)
+                "zone_name": display_names.get(zone_key, zone_key)
             },
         )
 

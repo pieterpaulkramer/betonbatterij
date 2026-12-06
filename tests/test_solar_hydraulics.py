@@ -967,3 +967,109 @@ class TestChoiceC3Hydraulics:
         raw_in_holdout = (n_lts + n_raw) - train_end
         assert raw_in_train == n_raw - round(0.35 * n_raw)
         assert raw_in_holdout >= preprocessing.HORIZON_6H_STEPS + 24
+
+    def test_proxy_initialized_preserved_across_serialization_and_48h_replay(
+        self,
+    ) -> None:
+        """Uninitialized proxies stay uninitialized across dict roundtrip & replay."""
+        hyd = hydraulics.HydraulicModel()
+        hyd.step(
+            dt_s=300.0,
+            u_pump_sec=0.0,
+            u_valves={},
+            threeway_room=True,
+            wp_defrost=False,
+            v_prim_l_min=0.0,
+            p_prim_th_w=0.0,
+            f_comp_hz=0.0,
+            t_buf_top_start_c=25.0,
+            t_buf_top_end_c=25.0,
+            t_buf_bot_start_c=25.0,
+            t_buf_bot_end_c=25.0,
+            t_floor_wk_c=21.0,
+            t_floor_kt_c=20.0,
+            room_temps_c={"badkamer": 21.5},
+        )
+        assert "badkamer" in hyd._proxy_initialized
+        assert "slaapkamer" not in hyd._proxy_initialized
+
+        restored = hydraulics.HydraulicModel.from_dict(hyd.to_dict())
+        assert "badkamer" in restored._proxy_initialized
+        assert "slaapkamer" not in restored._proxy_initialized
+        # First real slaapkamer reading seeds immediately instead of sticking near 19 C.
+        restored.step(
+            dt_s=300.0,
+            u_pump_sec=0.0,
+            u_valves={},
+            threeway_room=True,
+            wp_defrost=False,
+            v_prim_l_min=0.0,
+            p_prim_th_w=0.0,
+            f_comp_hz=0.0,
+            t_buf_top_start_c=25.0,
+            t_buf_top_end_c=25.0,
+            t_buf_bot_start_c=25.0,
+            t_buf_bot_end_c=25.0,
+            t_floor_wk_c=21.0,
+            t_floor_kt_c=20.0,
+            room_temps_c={"slaapkamer": 16.5},
+        )
+        assert restored.t_floor_proxy_c["slaapkamer"] == pytest.approx(16.5, abs=0.05)
+
+        # 48h replay must also preserve uninitialized proxy set.
+        base_ts = 1_763_000_000
+        cols: dict[str, Sequence[float | int]] = {
+            "ts_utc": [base_ts + k * 300 for k in range(6)],
+            "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT] * 6,
+            "t_air_wk_c": [20.0] * 6,
+            "t_air_kantoor_c": [19.5] * 6,
+            "t_air_badkamer_c": [22.0] * 6,
+            "t_out_dak_c": [5.0] * 6,
+        }
+        eng = engine.DigitalTwinEngine()
+        eng.replay_48h_from_columns(cols)
+        assert "badkamer" in eng.hydraulics._proxy_initialized
+        assert "logeerkamer" not in eng.hydraulics._proxy_initialized
+
+    def test_preprocess_threads_user_pv_geometry_and_zoh_gap_decay(self) -> None:
+        """Threads user PV geometry into batch preprocessing & exact ZOH on gaps."""
+        # Midday sunny timestamps in March (UTC 12:00).
+        base_ts = 1_773_576_000
+        cols_pv: dict[str, Sequence[float | int]] = {
+            "ts_utc": [base_ts, base_ts + 300, base_ts + 600],
+            "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT] * 3,
+            "t_air_wk_c": [20.0] * 3,
+            "t_air_kantoor_c": [19.5] * 3,
+            "t_out_dak_c": [10.0] * 3,
+            "p_pv_w": [2500.0] * 3,
+        }
+        hist_default = preprocessing.preprocess_history_columns(cols_pv)
+        hist_double_kwp = preprocessing.preprocess_history_columns(
+            cols_pv,
+            pv_geometry=contracts.PvGeometry(
+                peak_kwp=priors.PV_PEAK_KWP * 2.0,
+                tilt_deg=priors.PV_TILT_DEG,
+                azimuth_deg=priors.PV_AZIMUTH_DEG,
+            ),
+        )
+        assert hist_default.i_sol_wk_wm2[1] > 0.0
+        assert hist_double_kwp.i_sol_wk_wm2[1] < hist_default.i_sol_wk_wm2[1]
+
+        eng = engine.DigitalTwinEngine(
+            pv_peak_kwp=8.0, pv_tilt_deg=40.0, pv_azimuth_deg=190.0
+        )
+        ctx = eng.capture_calibration_context()
+        assert ctx["pv_geometry"] == contracts.PvGeometry(
+            peak_kwp=8.0, tilt_deg=40.0, azimuth_deg=190.0
+        )
+
+        # 24h gap with exact ZOH decay stays bounded strictly inside (t_air, t_floor).
+        t_next = preprocessing._advance_slab_temp_zoh(
+            t_floor_c=26.0,
+            t_air_c=19.0,
+            q_w=0.0,
+            h_fh_w_k=500.0,
+            c_floor_j_k=10_000_000.0,
+            dt_s=86_400.0,
+        )
+        assert 19.0 < t_next < 26.0

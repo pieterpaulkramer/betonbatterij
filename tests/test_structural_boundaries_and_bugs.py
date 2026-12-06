@@ -484,8 +484,7 @@ def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> No
                 save_entered.set()
                 await allow_save_finish.wait()
 
-        ring_store = object.__new__(storage_ring.HARingBufferStore)
-        ring_store.ringbuffer = rb
+        ring_store = storage_ring.HARingBufferStore(FakeHass(), rb)  # type: ignore[arg-type]
         ring_store._stores = [  # type: ignore[assignment]
             _SuspendedStore() for _ in range(rb.num_chunks)
         ]
@@ -504,8 +503,8 @@ def test_bug8a_ring_store_preserves_dirty_slot_written_during_async_save() -> No
     asyncio.run(_run())
 
 
-def test_bug8b_rollback_and_reset_release_processing_lock_during_executor() -> None:
-    """Bug 8b: rollback and reset must not hold `_processing_lock` in executor."""
+def test_bug8b_rollback_and_reset_offload_eval_to_executor() -> None:
+    """Bug 8b: rollback/reset run 48h replay atomically & offload 14d eval."""
 
     async def _run() -> None:
         hass_stub = FakeHass(gated_executor=True)
@@ -547,22 +546,20 @@ def test_bug8b_rollback_and_reset_release_processing_lock_during_executor() -> N
             coord.engine._capture_snapshot(reason="test_snap")
         )
 
-        # 1. Rollback runs 48h replay in Phase 1 and releases lock during executor.
+        # 1. Rollback runs 48h replay atomically and offloads 14d eval off-loop.
         rb_task = asyncio.create_task(coord.async_trigger_rollback())
         started = await asyncio.get_running_loop().run_in_executor(
             None, hass_stub.job_started.wait, 5.0
         )
         assert started is True
-        locked_during_rollback = coord._processing_lock.locked()
-        replays_before_rb_exec_finish = len(replay_calls)
+        assert len(replay_calls) == 1
+        await asyncio.wait_for(coord.async_set_comfort_value(33.0), timeout=1.0)
         hass_stub.allow_job_finish.set()
         rolled_back = await asyncio.wait_for(rb_task, timeout=5.0)
         assert rolled_back is True
-        assert locked_during_rollback is False
-        assert replays_before_rb_exec_finish == 1
         assert len(replay_calls) == 1
 
-        # 2. Reset runs 48h replay in Phase 1 and releases lock during executor.
+        # 2. Reset runs 48h replay atomically and offloads 14d eval off-loop.
         hass_stub.job_started.clear()
         hass_stub.allow_job_finish.clear()
         reset_task = asyncio.create_task(coord.async_trigger_reset())
@@ -570,19 +567,17 @@ def test_bug8b_rollback_and_reset_release_processing_lock_during_executor() -> N
             None, hass_stub.job_started.wait, 5.0
         )
         assert started2 is True
-        locked_during_reset = coord._processing_lock.locked()
-        replays_before_reset_exec_finish = len(replay_calls)
+        assert len(replay_calls) == 2
+        await asyncio.wait_for(coord.async_set_comfort_value(35.0), timeout=1.0)
         hass_stub.allow_job_finish.set()
         await asyncio.wait_for(reset_task, timeout=5.0)
-        assert locked_during_reset is False
-        assert replays_before_reset_exec_finish == 2
         assert len(replay_calls) == 2
 
     asyncio.run(_run())
 
 
 def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> None:
-    """Shutdown cancels `_backfill_task` holding `_processing_lock` promptly."""
+    """Shutdown cancels `_backfill_task` holding `_calibration_lock` promptly."""
 
     async def _run() -> None:
         hass_stub = SimpleNamespace(
@@ -599,7 +594,7 @@ def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> None:
 
         async def _stuck_backfill() -> None:
             nonlocal backfill_cancelled
-            async with coord._processing_lock:
+            async with coord._calibration_lock:
                 backfill_locked.set()
                 try:
                     await asyncio.Event().wait()
@@ -609,20 +604,18 @@ def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> None:
 
         coord._backfill_task = asyncio.create_task(_stuck_backfill())
         await asyncio.wait_for(backfill_locked.wait(), timeout=2.0)
-        assert coord._processing_lock.locked() is True
+        assert coord._calibration_lock.locked() is True
 
         await asyncio.wait_for(coord.async_shutdown(), timeout=2.0)
         assert backfill_cancelled is True
         assert coord._is_shut_down is True
-        assert coord._processing_lock.locked() is False
+        assert coord._calibration_lock.locked() is False
 
     asyncio.run(_run())
 
 
-def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_processing_lock() -> (
-    None
-):
-    """Bug 8c: `async_set_auto_calibrate` & `async_shutdown` wait for lock."""
+def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_execution_lock() -> None:
+    """Bug 8c: `async_set_auto_calibrate` updates promptly & shutdown drains exec."""
 
     async def _run() -> None:
         hass_stub = SimpleNamespace(
@@ -634,18 +627,12 @@ def test_bug8c_coordinator_auto_calibrate_and_shutdown_acquire_processing_lock()
             entry_stub,  # type: ignore[arg-type]
         )
 
-        async with coord._processing_lock:
-            t_auto = asyncio.create_task(
-                coord.async_set_auto_calibrate(enabled=False, persist=True)
-            )
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            auto_bypassed_lock = t_auto.done()
-        await asyncio.wait_for(t_auto, timeout=2.0)
-        assert auto_bypassed_lock is False
+        await asyncio.wait_for(
+            coord.async_set_auto_calibrate(enabled=False, persist=True), timeout=2.0
+        )
         assert coord.auto_calibrate_enabled is False
 
-        async with coord._processing_lock:
+        async with coord._execution_lock:
             t_shut = asyncio.create_task(coord.async_shutdown())
             await asyncio.sleep(0)
             await asyncio.sleep(0)

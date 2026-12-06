@@ -650,8 +650,8 @@ class ForecastFetcher:
     ) -> tuple[dict[int, float], int] | None:
         """Fetch Forecast.Solar at `<= 1x/h` returning `(solar_wh_by_ts, period_s)`.
 
-        Records `_last_solar_poll_mono` in `finally` on every attempt (including
-        empty cache or error) and detects the true step period `[900|1800|3600]`.
+        Records `_last_solar_poll_mono` on completion or error (not on
+        `asyncio.CancelledError`) and detects the true step period `[900|1800|3600]`.
         """
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
         cached_solar_fetched_utc = (
@@ -691,10 +691,10 @@ class ForecastFetcher:
                     {"config_entry": entry_id, "resolution": "raw"},
                 )
         except Exception as err:
+            self._last_solar_poll_mono = current_mono_s
             _LOGGER.warning("Forecast.Solar fetch failed: %s", err)
             return None
-        finally:
-            self._last_solar_poll_mono = current_mono_s
+        self._last_solar_poll_mono = current_mono_s
         solar_wh, period_s = _parse_solar_response(service_response, entry_id)
         if not solar_wh:
             _LOGGER.debug("Forecast.Solar returned no valid energy/power points")

@@ -70,11 +70,10 @@ class BetonBatterijAutoKalibratieSwitch(
                 await self.coordinator.async_set_auto_calibrate(
                     enabled=previous_state.state == "on", persist=True
                 )
-            else:
+            elif not self.coordinator.auto_calibrate_enabled:
                 await self.coordinator.async_set_auto_calibrate(
                     enabled=True, persist=False
                 )
-        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable automatic weekly calibration."""

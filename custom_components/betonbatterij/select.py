@@ -84,7 +84,9 @@ class BetonBatterijSysteemModusSelect(
             system_mode = SystemMode(option)
         except ValueError as err:
             raise ServiceValidationError(
-                f"Unsupported BetonBatterij system mode: {option!r}"
+                translation_domain=DOMAIN,
+                translation_key="unsupported_system_mode",
+                translation_placeholders={"option": str(option)},
             ) from err
         await self.coordinator.async_set_system_mode(system_mode)
 

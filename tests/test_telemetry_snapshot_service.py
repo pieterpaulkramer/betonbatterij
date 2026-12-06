@@ -219,10 +219,10 @@ def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> 
         assert await asyncio.get_running_loop().run_in_executor(
             None, hass.job_started.wait, 5.0
         )
-        locked_in_exec = coord._processing_lock.locked()
+        # Concurrent mutation during executor encoding must not block or leak.
+        coord.ringbuffer.append_row(_make_row(1_795_000_500, idx=2))
         hass.allow_job_finish.set()
         resp = await asyncio.wait_for(task, timeout=5.0)
-        assert locked_in_exec is False
         assert resp["ringbuffer"]["row_count"] == 1
 
     asyncio.run(_run())

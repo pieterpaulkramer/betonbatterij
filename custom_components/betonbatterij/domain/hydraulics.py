@@ -1151,15 +1151,23 @@ class HydraulicModel:
             buffer_offsets=eff_offsets,
         )
 
+        raw_init = data.get("proxy_initialized")
+        init_list: Sequence[Any] | None = (
+            raw_init
+            if isinstance(raw_init, Sequence)
+            and not isinstance(raw_init, (str, bytes, bytearray))
+            else None
+        )
+
         saved_proxies = data.get("t_floor_proxy_c")
         if isinstance(saved_proxies, Mapping):
             for g in priors.UNMODELED_GROUP_THERMAL_PROPS:
                 if g in saved_proxies and _is_valid_num(saved_proxies[g]):
                     model.t_floor_proxy_c[g] = float(saved_proxies[g])
-                    model._proxy_initialized.add(g)
+                    if init_list is None:
+                        model._proxy_initialized.add(g)
 
-        init_list = data.get("proxy_initialized")
-        if isinstance(init_list, list):
+        if init_list is not None:
             for g in init_list:
                 if g in priors.UNMODELED_GROUP_THERMAL_PROPS:
                     model._proxy_initialized.add(str(g))

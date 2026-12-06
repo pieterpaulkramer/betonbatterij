@@ -562,6 +562,25 @@ class PreprocessedHistory:
     buf_bot_offset_c: float = priors.BUF_BOT_SENSOR_OFFSET_C
     final_gamma_cal: float = 1.0
     final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
+    final_proxy_initialized: frozenset[str] = frozenset()
+
+
+def _advance_slab_temp_zoh(
+    t_floor_c: float,
+    t_air_c: float,
+    q_w: float,
+    h_fh_w_k: float,
+    c_floor_j_k: float,
+    dt_s: float,
+) -> float:
+    """Advances slab core temperature over `dt_s` via exact ZOH decay."""
+    if c_floor_j_k <= 0.0 or dt_s <= 0.0:
+        return t_floor_c
+    if h_fh_w_k > 0.0:
+        t_eq = t_air_c + q_w / h_fh_w_k
+        alpha = math.exp(-dt_s * h_fh_w_k / c_floor_j_k)
+        return t_eq + (t_floor_c - t_eq) * alpha
+    return t_floor_c + (dt_s / c_floor_j_k) * q_w
 
 
 def _is_finite_entry(seq: Sequence[float | int] | None, k: int) -> bool:
@@ -856,6 +875,8 @@ def preprocess_history_columns(
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> PreprocessedHistory:
     """Preprocesses raw RingBuffer columns into step-aligned physical series.
 
@@ -892,6 +913,13 @@ def preprocess_history_columns(
         buffer_offsets=buffer_offsets,
     )
     eta_ref = priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
+    pv = (
+        pv_geometry
+        if pv_geometry is not None
+        else contracts.PvGeometry(
+            priors.PV_PEAK_KWP, priors.PV_TILT_DEG, priors.PV_AZIMUTH_DEG
+        )
+    )
 
     ts_utc: list[int] = [0] * n
     flags: list[int] = [0] * n
@@ -1125,6 +1153,9 @@ def preprocess_history_columns(
                 pv_stale=pv_fb_flag,
                 lat_deg=lat_deg,
                 lon_deg=lon_deg,
+                pv_peak_kwp=pv.peak_kwp,
+                pv_tilt_deg=pv.tilt_deg,
+                pv_azimuth_deg=pv.azimuth_deg,
             )
         i_sol_wk_wm2[k] = i_wk if i_wk > 0.0 else 0.0
         i_sol_kt_wm2[k] = i_kt if i_kt > 0.0 else 0.0
@@ -1232,11 +1263,11 @@ def preprocess_history_columns(
         f_flow_kt[k] = hyd_res.f_flow_kt
 
         dt_k = dt_s[k]
-        t_floor_wk_running = tf_wk_in + (dt_k / c_wk_j) * (
-            q_wk - (tf_wk_in - t_wk) * h_fh_wk
+        t_floor_wk_running = _advance_slab_temp_zoh(
+            tf_wk_in, t_wk, q_wk, h_fh_wk, c_wk_j, dt_k
         )
-        t_floor_kt_running = tf_kt_in + (dt_k / c_kt_j) * (
-            q_kt - (tf_kt_in - t_kt) * h_fh_kt
+        t_floor_kt_running = _advance_slab_temp_zoh(
+            tf_kt_in, t_kt, q_kt, h_fh_kt, c_kt_j, dt_k
         )
 
         t_up_w, t_dn_k = solar_weather.compute_interfloor_boundaries(
@@ -1346,6 +1377,7 @@ def preprocess_history_columns(
         buf_bot_offset_c=buf_bot_off,
         final_gamma_cal=hyd.gamma_cal,
         final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
+        final_proxy_initialized=frozenset(hyd._proxy_initialized),
     )
 
 
@@ -1559,11 +1591,11 @@ def recompute_history_for_khx(
         f_flow_kt[k] = hyd_res.f_flow_kt
 
         dt_k = dt_s[k]
-        t_floor_wk_running = tf_wk_in + (dt_k / c_wk_j) * (
-            q_wk - (tf_wk_in - t_wk) * h_fh_wk
+        t_floor_wk_running = _advance_slab_temp_zoh(
+            tf_wk_in, t_wk, q_wk, h_fh_wk, c_wk_j, dt_k
         )
-        t_floor_kt_running = tf_kt_in + (dt_k / c_kt_j) * (
-            q_kt - (tf_kt_in - t_kt) * h_fh_kt
+        t_floor_kt_running = _advance_slab_temp_zoh(
+            tf_kt_in, t_kt, q_kt, h_fh_kt, c_kt_j, dt_k
         )
         leak_w = hyd_res.q_leak_1e_to_wk_w
         q_int_wk_w[k] = baseload_wk + (leak_w if leak_w > 0.0 else 0.0)
@@ -1646,6 +1678,7 @@ def recompute_history_for_khx(
         buf_bot_offset_c=buf_bot_off,
         final_gamma_cal=hyd.gamma_cal,
         final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
+        final_proxy_initialized=frozenset(hyd._proxy_initialized),
     )
 
 

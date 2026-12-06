@@ -12,6 +12,7 @@ Encapsulates:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -89,9 +90,11 @@ class BetonBatterijPersistence:
         Returns:
             Tuple `(state_payload, episode_payload, ringbuffer_row_count)`.
         """
-        state_payload = await self.state_store.async_load()
-        episode_payload = await self.episode_store.async_load()
-        row_count = await self.ring_store.async_load_all()
+        state_payload, episode_payload, row_count = await asyncio.gather(
+            self.state_store.async_load(),
+            self.episode_store.async_load(),
+            self.ring_store.async_load_all(),
+        )
         return state_payload, episode_payload, row_count
 
     async def async_save_snapshot(

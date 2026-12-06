@@ -61,7 +61,7 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.DEFROST_ACTIVE: "Warmtepomp ontdooit — wacht op herstel",
         ReasonCode.START_KICK: "Warmtepomp start op (start-kick)",
         ReasonCode.MIN_OFF_COOLDOWN: "Minimale rusttijd warmtepomp actief",
-        ReasonCode.PVC_FLOOR_CAP: "Vloer op PVC-limiet (27 °C)",
+        ReasonCode.PVC_FLOOR_CAP: "Vloer op PVC-limiet",
     }
 )
 _CONTEXT_REASONS = frozenset(

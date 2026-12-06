@@ -4265,13 +4265,13 @@ def test_runtime_store_and_coordinator_keep_dirty_flags_when_save_fails() -> Non
             mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=45.0),
         )
         with pytest.raises(OSError, match="disk error"):
-            await coord._async_persist_runtime_state_unlocked()
+            await coord._async_persist_runtime_state()
         assert coord.runtime_store.is_dirty is True
         assert coord._last_persisted_rt_fp == fp_before
 
         # Once disk recovers, save succeeds and clears dirty + updates fp.
         coord.runtime_store.store.async_save = orig_store_save  # type: ignore[method-assign]
-        await coord._async_persist_runtime_state_unlocked()
+        await coord._async_persist_runtime_state()
         assert coord.runtime_store.is_dirty is False
         assert coord._last_persisted_rt_fp != fp_before
         await coord.async_shutdown()
@@ -4742,3 +4742,167 @@ def test_status_formatting_live_epex_vs_non_epex_labels() -> None:
         )
         == "Op temperatuur — gepland blok om 11:00"
     )
+    assert "27" not in status_formatting.reason_to_nl(l2.ReasonCode.PVC_FLOOR_CAP)
+
+
+@pytest.mark.anyio
+async def test_diagnostics_none_snapshot_matches_populated_layer2a_keys() -> None:
+    """None-snapshot diagnostics must retain exact 19-key layer2a parity."""
+    now_utc = 1_770_026_400
+    hass: Any = _FakeHass()
+    entry = _make_entry("diag_parity_entry")
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)
+    entry.runtime_data = coord
+    coord.async_set_updated_data(_make_populated_snapshot(coord, now_utc))
+
+    diag_pop = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    coord.data = None
+    diag_none = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+
+    assert set(diag_none["layer2a"]) == set(diag_pop["layer2a"])
+    assert len(diag_none["layer2a"]) == 19
+    assert diag_none["layer2a"]["forecast_quality"] is None
+    assert diag_none["layer2a"]["cooling_active"] is False
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_climate_manual_off_atomic_set_temp_and_translated_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ManualOff reports HVACAction.OFF, set_temperature is atomic, errors translate."""
+    now_utc = 1_770_026_400
+    hass: Any = _FakeHass()
+    entry = _make_entry("clim_atomic_entry")
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)
+    pop_snap = _make_populated_snapshot(coord, now_utc)
+    manual_off = l2.ManualOffOverride(l2.ZoneKey.WK, now_utc, now_utc + 3600)
+    coord.async_set_updated_data(
+        replace(
+            pop_snap,
+            zone_overrides=MappingProxyType({l2.ZoneKey.WK: manual_off}),
+        )
+    )
+
+    wk_clim = climate.BetonBatterijClimateEntity(coord, entry.entry_id, l2.ZoneKey.WK)
+    assert wk_clim.hvac_mode == HVACMode.OFF
+    assert wk_clim.hvac_action == HVACAction.OFF
+
+    calls: list[str] = []
+    orig_override = coord.async_set_zone_override
+    orig_hvac = coord.async_set_zone_hvac_mode
+
+    async def _spy_override(zk: l2.ZoneKey | str, temp_c: float) -> None:
+        calls.append(f"override:{temp_c}")
+        await orig_override(zk, temp_c)
+
+    async def _spy_hvac(zk: l2.ZoneKey | str, mode: Any) -> None:
+        calls.append(f"hvac:{mode}")
+        await orig_hvac(zk, mode)
+
+    monkeypatch.setattr(coord, "async_set_zone_override", _spy_override)
+    monkeypatch.setattr(coord, "async_set_zone_hvac_mode", _spy_hvac)
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await wk_clim.async_set_temperature(hvac_mode="heat", temperature="bad")
+    assert exc_info.value.translation_domain == const.DOMAIN
+    assert exc_info.value.translation_key == "invalid_temperature"
+    assert calls == []
+
+    await wk_clim.async_set_temperature(hvac_mode="heat", temperature=21.5)
+    assert calls == ["override:21.5"]
+
+    num_ent = number.BetonBatterijComfortWaardeNumber(coord, entry.entry_id)
+    assert num_ent._attr_native_unit_of_measurement == "ct/h"
+    with pytest.raises(ServiceValidationError) as num_err:
+        await num_ent.async_set_native_value(float("nan"))
+    assert num_err.value.translation_key == "invalid_comfort_value"
+
+    sel_ent = select.BetonBatterijSysteemModusSelect(coord, entry.entry_id)
+    with pytest.raises(ServiceValidationError) as sel_err:
+        await sel_ent.async_select_option("invalid_mode")
+    assert sel_err.value.translation_key == "unsupported_system_mode"
+
+    dt_ent = dt_platform.BetonBatterijVakantieTerugkeerDateTime(coord, entry.entry_id)
+    bad_dt: Any = "not-a-dt"
+    with pytest.raises(ServiceValidationError) as dt_err:
+        await dt_ent.async_set_value(bad_dt)
+    assert dt_err.value.translation_domain == const.DOMAIN
+    assert dt_err.value.translation_key == "invalid_datetime"
+
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_sensors_and_switch_skip_startup_write_and_preserve_throttle_attrs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Entities skip startup writes, keep class unrecorded attrs, & throttle safely."""
+    now_utc = 1_770_026_400
+    hass: Any = _FakeHass()
+    entry = _make_entry("sensor_throttle_entry")
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)
+    entry.runtime_data = coord
+    pop_snap = _make_populated_snapshot(coord, now_utc)
+    coord.async_set_updated_data(pop_snap)
+
+    by_plat, all_ents = await _collect_all_entities(hass, entry)
+    by_eid = {e.entity_id: e for e in all_ents}
+    write_counts: dict[str, int] = {}
+    for ent in by_plat["sensor"] + by_plat["switch"]:
+        eid = ent.entity_id
+        write_counts[eid] = 0
+
+        def _make_counter(key: str) -> Any:
+            def _count() -> None:
+                write_counts[key] += 1
+
+            return _count
+
+        monkeypatch.setattr(ent, "async_write_ha_state", _make_counter(eid))
+        await ent.async_added_to_hass()
+    assert all(cnt == 0 for cnt in write_counts.values()), write_counts
+
+    dagplan = by_eid["sensor.betonbatterij_dagplan"]
+    assert "_unrecorded_attributes" not in dagplan.__dict__
+    assert "slots" in type(dagplan)._unrecorded_attributes
+
+    for hind_eid in ("sensor.woonkamer_hindcast_6u", "sensor.kantoor_hindcast_6u"):
+        hind = by_eid[hind_eid]
+        assert hind.available is True
+        assert hind.native_value is None
+
+    lading = by_eid["sensor.betonbatterij_lading"]
+    lading._handle_coordinator_update()
+    prev_attrs = dict(lading.extra_state_attributes or {})
+    assert prev_attrs
+    assert pop_snap.battery_charge is not None
+    tiny_nudge = replace(
+        pop_snap,
+        battery_charge=replace(
+            pop_snap.battery_charge,
+            soc_pct=pop_snap.battery_charge.soc_pct + 0.1,
+            usable_kwh=pop_snap.battery_charge.usable_kwh + 0.42,
+        ),
+    )
+    coord.async_set_updated_data(tiny_nudge)
+    lading._handle_coordinator_update()
+    assert lading.extra_state_attributes == prev_attrs
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_options_flow_zone_edit_placeholder_respects_hass_language() -> None:
+    """Zone edit placeholder follows `hass.config.language` (`en` vs `nl`)."""
+    hass = _FakeHass(language="en")
+    entry = _make_entry("i18n_opt_entry")
+    flow = config_flow.BetonBatterijOptionsFlow(entry)
+    flow.hass = hass
+    flow._selected_zone = "wk"
+
+    form_en = await flow.async_step_zone_edit()
+    assert form_en["description_placeholders"]["zone_name"] == "Living room"
+
+    hass.config.language = "nl"
+    form_nl = await flow.async_step_zone_edit()
+    assert form_nl["description_placeholders"]["zone_name"] == "Woonkamer"

@@ -2045,3 +2045,96 @@ def test_symmetric_holdout_ref_d_and_episode_bank_window_length() -> None:
         assert ep.window_steps < calibration.EPISODE_WINDOW_STEPS
         tail_flags = ep.columns["flags"][ep.spinup_steps + 1 :]
         assert all((int(fl) & const.FLAG_OPEN_WIN_WK) == 0 for fl in tail_flags)
+
+
+def test_sequence_deserialization_rejects_strings() -> None:
+    """Rejects raw strings where sequences are expected in engine & episode bank."""
+    eng = engine.DigitalTwinEngine()
+    eng.load_state_dict(
+        {
+            "bound_warnings_wk": "h_loss_w_k",
+            "bound_warnings_kt": b"c_floor",
+            "interfloor_cache": "corrupt",
+            "calibration_history": "corrupt",
+            "snapshot_stack": "corrupt",
+            "collinearity_warnings_wk": "not_a_list",
+        }
+    )
+    assert eng.get_zone_fit_diagnostics("wk")["bound_warnings"] == []
+    assert eng.get_zone_fit_diagnostics("kt")["bound_warnings"] == []
+    assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == []
+    assert eng.calibration_history == []
+    assert list(eng.snapshot_stack) == []
+
+    bank = calibration.SeasonalEpisodeBank.from_dict(
+        {
+            "episodes": "not_a_list",
+            "zones": {"wk": {"night": "not_a_list"}},
+        }
+    )
+    assert bank.get_episodes("wk", "night") == []
+    assert (
+        calibration.SeasonalEpisodeBank._deserialize_episode_columns(
+            {"ts_utc": "12345"}
+        )
+        == {}
+    )
+
+
+def test_lm_solver_final_theta_jacobian_stall_success_and_pivot_sign() -> None:
+    """Verifies pivot regularization, honest stall success, & final Jacobian."""
+    # Degenerate pivots (zero, sub-1e-15 negative, and NaN) regularize to 1e-12.
+    for degenerate_pivot in (0.0, -1e-16, float("nan")):
+        sol = calibration._solve_linear_system([[degenerate_pivot]], [1.0])
+        assert len(sol) == 1
+        assert math.isfinite(sol[0])
+        assert math.isclose(sol[0], 1e12, rel_tol=1e-9)
+
+    # A residual function whose curvature shifts at the final accepted theta:
+    # fisher_diag must match the Jacobian at final theta (not the previous iterate).
+    def _curved_res(theta: Sequence[float]) -> list[float]:
+        x = theta[0]
+        return [x * x - 4.0]
+
+    res_ok = calibration.solve_b2_box_huber_lm(
+        _curved_res,
+        theta0=[1.0],
+        lower=[0.1],
+        upper=[5.0],
+        prior_mean=[2.0],
+        prior_prec_diag=[0.0],
+        max_iter=15,
+        tol=1e-6,
+    )
+    assert res_ok.success is True
+    assert abs(res_ok.theta[0] - 2.0) < 1e-5
+    # At theta=2.0, dr/dx = 2*x = 4.0 -> J^T J = 16.0.
+    assert math.isclose(res_ok.fisher_diag[0], 16.0, rel_tol=1e-3)
+
+    # Hitting max_iter before convergence must report success=False (not n_iter >= 1).
+    res_unconverged = calibration.solve_b2_box_huber_lm(
+        _curved_res,
+        theta0=[0.2],
+        lower=[0.1],
+        upper=[5.0],
+        prior_mean=[2.0],
+        prior_prec_diag=[0.0],
+        max_iter=1,
+        tol=1e-9,
+    )
+    assert res_unconverged.n_iter == 1
+    assert res_unconverged.success is False
+
+
+def test_calibration_history_capped_on_rollback_and_reset() -> None:
+    """Rollback and reset cap calibration_history at MAX_CALIBRATION_HISTORY."""
+    eng = engine.DigitalTwinEngine()
+    eng.calibration_history = [
+        {"event": f"seed_{i}"} for i in range(engine.MAX_CALIBRATION_HISTORY + 5)
+    ]
+    eng.snapshot_stack.append(eng._capture_snapshot("pre_rb"))
+    assert eng.rollback_parameters() is True
+    assert len(eng.calibration_history) == engine.MAX_CALIBRATION_HISTORY
+
+    eng.reset_parameters()
+    assert len(eng.calibration_history) == engine.MAX_CALIBRATION_HISTORY

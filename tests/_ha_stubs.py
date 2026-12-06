@@ -363,6 +363,8 @@ def _register_config_entries_stub() -> None:
     class OptionsFlow:
         """Offline stub mirroring `homeassistant.config_entries.OptionsFlow`."""
 
+        hass: Any = None
+
         def async_show_menu(
             self,
             *,

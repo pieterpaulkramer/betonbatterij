@@ -2,9 +2,8 @@
 
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator delegating pure
 domain logic to `domain/` and HA I/O to `ha_bridge/*`. Lock hierarchy:
-`_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2) >
-`_processing_lock` (R3, < 20 ms, zero I/O); leaf locks `_runtime_save_lock` and
-`_layer1_save_lock` are never nested inside `_processing_lock`.
+`_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2); leaf locks
+`_runtime_save_lock` and `_layer1_save_lock` serialize disk persistence.
 """
 
 from __future__ import annotations
@@ -305,11 +304,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._calibration_lock = asyncio.Lock()
         self._planner_lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
-        self._processing_lock = asyncio.Lock()
         self._runtime_save_lock = asyncio.Lock()
         self._layer1_save_lock = asyncio.Lock()
-        self._layer1_save_seq = 0
-        self._layer1_last_saved_seq = 0
         self._unsubs: list[Callable[[], None]] = []
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._own_sync_context_ids: deque[str] = deque(maxlen=16)
@@ -793,7 +789,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._setup_ringbuffer_and_eval_tasks(now_utc, t_mono)
         self._register_listeners_and_timers()
 
-    # --- Timescale 1: 1m Execution Tick (_execution_lock -> _processing_lock) ---
+    # --- Timescale 1: 1m Execution Tick (_execution_lock) ---
 
     def _build_startup_hold_intent(
         self,
@@ -1125,7 +1121,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             new_kpi, is_heating_mode=is_heating_mode
         )
 
-    def _apply_execution_rollback_unlocked(
+    def _apply_execution_rollback(
         self,
         failed_steps: frozenset[str],
         *,
@@ -1174,218 +1170,216 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     ) -> l2.ActuatorStepPlan | None:
         """Execute one 3-phase 1-minute (or 5 s drain) execution cycle."""
         async with self._execution_lock:
-            async with self._processing_lock:
-                if self._is_shut_down:
-                    return None
-                if now_utc is not None:
-                    utc_now = int(now_utc)
-                else:
-                    utc_now = int(dt_util.utcnow().timestamp())
-                t_mono = float(mono_now) if mono_now is not None else time.monotonic()
-                if self._last_exec_mono is None:
-                    dt_exec_s = 60
-                else:
-                    dt_exec_s = max(0, min(600, round(t_mono - self._last_exec_mono)))
-                self._last_exec_mono = t_mono
-                self._last_now_utc = utc_now
+            if self._is_shut_down:
+                return None
+            if now_utc is not None:
+                utc_now = int(now_utc)
+            else:
+                utc_now = int(dt_util.utcnow().timestamp())
+            t_mono = float(mono_now) if mono_now is not None else time.monotonic()
+            if self._last_exec_mono is None:
+                dt_exec_s = 60
+            else:
+                dt_exec_s = max(0, min(600, round(t_mono - self._last_exec_mono)))
+            self._last_exec_mono = t_mono
+            self._last_now_utc = utc_now
 
-                runtime = _prune_expired_runtime(self.runtime_state, utc_now)
-                self.runtime_state = runtime
-                watchdog_result, bundle = self._read_bundle(utc_now, t_mono)
-                current_quarter_utc = (utc_now // const.DT_PLAN_S) * const.DT_PLAN_S
-                updated_ring = mode_controller.update_t_out_72h_ring(
-                    runtime.mode.t_out_72h_ring,
-                    current_quarter_utc,
-                    bundle.t_out_live_c,
-                )
-                if updated_ring != runtime.mode.t_out_72h_ring:
-                    current_mode = replace(runtime.mode, t_out_72h_ring=updated_ring)
-                else:
-                    current_mode = runtime.mode
+            runtime = _prune_expired_runtime(self.runtime_state, utc_now)
+            self.runtime_state = runtime
+            watchdog_result, bundle = self._read_bundle(utc_now, t_mono)
+            current_quarter_utc = (utc_now // const.DT_PLAN_S) * const.DT_PLAN_S
+            updated_ring = mode_controller.update_t_out_72h_ring(
+                runtime.mode.t_out_72h_ring,
+                current_quarter_utc,
+                bundle.t_out_live_c,
+            )
+            if updated_ring != runtime.mode.t_out_72h_ring:
+                current_mode = replace(runtime.mode, t_out_72h_ring=updated_ring)
+            else:
+                current_mode = runtime.mode
 
-                wk_demand = (
-                    self._last_plan.zone_demands.get(l2.ZoneKey.WK)
-                    if self._last_plan is not None
-                    else None
-                )
-                wk_profile = self.planner_options.zone_profiles.get(
-                    l2.ZoneKey.WK, l2.default_zone_profiles()[l2.ZoneKey.WK]
-                )
-                if isinstance(wk_demand, l2.ActiveTarget):
-                    t_set_wk_c = wk_demand.t_set_c
-                else:
-                    t_set_wk_c = wk_profile.comfort_temp_c
+            wk_demand = (
+                self._last_plan.zone_demands.get(l2.ZoneKey.WK)
+                if self._last_plan is not None
+                else None
+            )
+            wk_profile = self.planner_options.zone_profiles.get(
+                l2.ZoneKey.WK, l2.default_zone_profiles()[l2.ZoneKey.WK]
+            )
+            if isinstance(wk_demand, l2.ActiveTarget):
+                t_set_wk_c = wk_demand.t_set_c
+            else:
+                t_set_wk_c = wk_profile.comfort_temp_c
 
-                mode_result = mode_controller.evaluate_mode_step(
-                    current_mode,
-                    self.planner_options,
-                    wp_cooling_active=bundle.telemetry.wp_cooling_active,
-                    t_air_wk_c=bundle.telemetry.t_air_by_zone.get(l2.ZoneKey.WK),
-                    t_set_wk_c=t_set_wk_c,
+            mode_result = mode_controller.evaluate_mode_step(
+                current_mode,
+                self.planner_options,
+                wp_cooling_active=bundle.telemetry.wp_cooling_active,
+                t_air_wk_c=bundle.telemetry.t_air_by_zone.get(l2.ZoneKey.WK),
+                t_set_wk_c=t_set_wk_c,
+                now_utc=utc_now,
+                wk_cold_streak_s=self._wk_cold_streak_s,
+                dt_s=dt_exec_s,
+            )
+            self._wk_cold_streak_s = mode_result.wk_cold_streak_s
+            mode_changed = (
+                mode_result.mode_state.system_mode is not current_mode.system_mode
+            )
+            current_mode = mode_result.mode_state
+            effective_mode = self._resolve_effective_mode(
+                mode_state=current_mode,
+                wp_cooling_active=bundle.telemetry.wp_cooling_active,
+            )
+            prev_saved_dhw = runtime.dhw.saved_dhw_target_c
+            guests_dhw = dhw_planner.resolve_guests_dhw_target(
+                bundle.dhw_live,
+                guests_active=current_mode.guests_active,
+                guests_until_utc=current_mode.guests_until_utc,
+                saved_dhw_target_c=prev_saved_dhw,
+                options=self.planner_options,
+                now_utc=utc_now,
+            )
+            dhw_telemetry = bundle.telemetry.dhw
+            tank_just_completed = (
+                self._prev_threeway_valve == "Tank"
+                and dhw_telemetry.threeway_valve == "Room"
+            )
+            self._prev_threeway_valve = dhw_telemetry.threeway_valve
+            is_heating_mode = effective_mode.effective_mode is l2.SystemMode.SLIM
+            active_control_now = runtime.active_control
+
+            if not active_control_now:
+                next_dhw = sonoff_guard.update_passive_dhw_streaks(
+                    runtime.dhw,
+                    wp_threeway_valve=dhw_telemetry.threeway_valve,
+                    t_dhw_top_c=dhw_telemetry.t_top_c,
+                    t_dhw_ntc_c=dhw_telemetry.t_ntc_c,
+                    top_fresh=dhw_telemetry.top_fresh,
+                    ntc_fresh=dhw_telemetry.ntc_fresh,
+                    dhw_target_c=guests_dhw.effective_target_c,
                     now_utc=utc_now,
-                    wk_cold_streak_s=self._wk_cold_streak_s,
-                    dt_s=dt_exec_s,
+                    dt_s=float(dt_exec_s),
+                    tank_just_completed=tank_just_completed,
                 )
-                self._wk_cold_streak_s = mode_result.wk_cold_streak_s
-                mode_changed = (
-                    mode_result.mode_state.system_mode is not current_mode.system_mode
+                next_execution = runtime.execution
+                next_overrides = runtime.overrides
+                step_plan: l2.ActuatorStepPlan | None = None
+                critical_save = mode_changed
+            else:
+                if self.last_control_intent is not None:
+                    base_intent = self.last_control_intent
+                else:
+                    base_intent = self._build_startup_hold_intent(
+                        utc_now, effective_mode, bundle.telemetry
+                    )
+                clear_ac_now = (
+                    self._pending_clear_ac_override or base_intent.clear_ac_override
                 )
-                current_mode = mode_result.mode_state
-                effective_mode = self._resolve_effective_mode(
-                    mode_state=current_mode,
-                    wp_cooling_active=bundle.telemetry.wp_cooling_active,
+                self._pending_clear_ac_override = False
+                if (
+                    self.last_control_intent is not None
+                    and self.last_control_intent.clear_ac_override
+                ):
+                    self.last_control_intent = replace(
+                        self.last_control_intent, clear_ac_override=False
+                    )
+                effective_intent = self._patch_1m_intent(
+                    base_intent,
+                    effective_mode,
+                    watchdog_result,
+                    guests_dhw.pending_target_write_c,
+                    clear_ac_now=clear_ac_now,
+                    live_ac_mode=bundle.telemetry.ac_hvac_mode,
                 )
-                prev_saved_dhw = runtime.dhw.saved_dhw_target_c
-                guests_dhw = dhw_planner.resolve_guests_dhw_target(
-                    bundle.dhw_live,
-                    guests_active=current_mode.guests_active,
-                    guests_until_utc=current_mode.guests_until_utc,
-                    saved_dhw_target_c=prev_saved_dhw,
-                    options=self.planner_options,
-                    now_utc=utc_now,
+                raw_buffer_offsets = getattr(
+                    self.engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS
                 )
-                dhw_telemetry = bundle.telemetry.dhw
-                tank_just_completed = (
-                    self._prev_threeway_valve == "Tank"
-                    and dhw_telemetry.threeway_valve == "Room"
-                )
-                self._prev_threeway_valve = dhw_telemetry.threeway_valve
-                is_heating_mode = effective_mode.effective_mode is l2.SystemMode.SLIM
-                active_control_now = runtime.active_control
-
-                if not active_control_now:
-                    next_dhw = sonoff_guard.update_passive_dhw_streaks(
+                if isinstance(raw_buffer_offsets, contracts.BufferSensorOffsets):
+                    buffer_offsets = raw_buffer_offsets
+                else:
+                    buffer_offsets = priors.DAY1_BUFFER_OFFSETS
+                execution_result = planning_pipeline.step_domain_execution(
+                    self.execution_fsm,
+                    self.mhi_guard,
+                    replace(
                         runtime.dhw,
-                        wp_threeway_valve=dhw_telemetry.threeway_valve,
-                        t_dhw_top_c=dhw_telemetry.t_top_c,
-                        t_dhw_ntc_c=dhw_telemetry.t_ntc_c,
-                        top_fresh=dhw_telemetry.top_fresh,
-                        ntc_fresh=dhw_telemetry.ntc_fresh,
-                        dhw_target_c=guests_dhw.effective_target_c,
-                        now_utc=utc_now,
-                        dt_s=float(dt_exec_s),
-                        tank_just_completed=tank_just_completed,
-                    )
-                    next_execution = runtime.execution
-                    next_overrides = runtime.overrides
-                    step_plan: l2.ActuatorStepPlan | None = None
-                    critical_save = mode_changed
-                else:
-                    if self.last_control_intent is not None:
-                        base_intent = self.last_control_intent
-                    else:
-                        base_intent = self._build_startup_hold_intent(
-                            utc_now, effective_mode, bundle.telemetry
-                        )
-                    clear_ac_now = (
-                        self._pending_clear_ac_override or base_intent.clear_ac_override
-                    )
-                    self._pending_clear_ac_override = False
-                    if (
-                        self.last_control_intent is not None
-                        and self.last_control_intent.clear_ac_override
-                    ):
-                        self.last_control_intent = replace(
-                            self.last_control_intent, clear_ac_override=False
-                        )
-                    effective_intent = self._patch_1m_intent(
-                        base_intent,
-                        effective_mode,
-                        watchdog_result,
-                        guests_dhw.pending_target_write_c,
-                        clear_ac_now=clear_ac_now,
-                        live_ac_mode=bundle.telemetry.ac_hvac_mode,
-                    )
-                    raw_buffer_offsets = getattr(
-                        self.engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS
-                    )
-                    if isinstance(raw_buffer_offsets, contracts.BufferSensorOffsets):
-                        buffer_offsets = raw_buffer_offsets
-                    else:
-                        buffer_offsets = priors.DAY1_BUFFER_OFFSETS
-                    execution_result = planning_pipeline.step_domain_execution(
-                        self.execution_fsm,
-                        self.mhi_guard,
-                        replace(
-                            runtime.dhw,
-                            saved_dhw_target_c=guests_dhw.saved_dhw_target_c,
-                        ),
-                        effective_intent,
-                        bundle.telemetry,
-                        self.planner_options,
-                        utc_now,
-                        t_mono,
-                        buffer_offsets=buffer_offsets,
-                        flow_rates_l_min=self.flow_rates_l_min,
-                        dhw_target_c=guests_dhw.effective_target_c,
-                        dt_s=float(dt_exec_s),
-                        tank_just_completed=tank_just_completed,
-                    )
-                    step_plan = execution_result.step_plan
-                    next_dhw = execution_result.dhw_runtime
-                    next_execution = execution_result.execution_state
-                    next_overrides = replace(
-                        runtime.overrides,
-                        mhi_override_until_utc=execution_result.mhi_override_until_utc,
-                        mhi_last_sent_cmd=execution_result.mhi_last_sent_cmd,
-                    )
-                    saved_dhw_changed = (
-                        execution_result.dhw_runtime.saved_dhw_target_c
-                        != prev_saved_dhw
-                    )
-                    has_eeprom_write = step_plan.wp_force_dhw_cmd or any(
-                        eeprom_cmd is not None
-                        for eeprom_cmd in (
-                            step_plan.wp_z1_mode_cmd,
-                            step_plan.wp_z1_target_cmd,
-                            step_plan.wp_operating_mode_cmd,
-                            step_plan.wp_dhw_target_cmd,
-                        )
-                    )
-                    critical_save = (
-                        has_eeprom_write
-                        or step_plan.sonoff_cmd is not None
-                        or saved_dhw_changed
-                        or mode_changed
-                    )
-
-                new_kpi, kpi_snapshot = self._step_kpi(
+                        saved_dhw_target_c=guests_dhw.saved_dhw_target_c,
+                    ),
+                    effective_intent,
+                    bundle.telemetry,
+                    self.planner_options,
                     utc_now,
-                    dt_exec_s,
-                    bundle,
-                    is_heating_mode=is_heating_mode,
+                    t_mono,
+                    buffer_offsets=buffer_offsets,
+                    flow_rates_l_min=self.flow_rates_l_min,
+                    dhw_target_c=guests_dhw.effective_target_c,
+                    dt_s=float(dt_exec_s),
+                    tank_just_completed=tank_just_completed,
                 )
-                self.runtime_state = replace(
-                    runtime,
-                    mode=current_mode,
-                    overrides=next_overrides,
-                    dhw=next_dhw,
-                    execution=next_execution,
-                    kpi=new_kpi,
+                step_plan = execution_result.step_plan
+                next_dhw = execution_result.dhw_runtime
+                next_execution = execution_result.execution_state
+                next_overrides = replace(
+                    runtime.overrides,
+                    mhi_override_until_utc=execution_result.mhi_override_until_utc,
+                    mhi_last_sent_cmd=execution_result.mhi_last_sent_cmd,
                 )
-                self.last_step_plan = step_plan
-                self.last_kpi_snapshot = kpi_snapshot
-                self.last_heartbeat_utc = utc_now
-                repair_signals = watchdog.RepairSignals(
-                    monotonic_s=t_mono,
-                    eeprom_writes_24h=(
-                        step_plan.eeprom_writes_24h if step_plan is not None else 0
-                    ),
-                    eeprom_daily_cap=self.planner_options.eeprom_daily_cap,
-                    wp_heating_mode=bundle.telemetry.wp_heating_mode,
-                    wp_cooling_active=bundle.telemetry.wp_cooling_active,
-                    forecast_quality=(
-                        self.last_horizon.quality
-                        if self.last_horizon is not None
-                        else l2.ForecastQuality.FULL
-                    ),
-                    is_heating_season=is_heating_mode,
-                    active_control=active_control_now,
-                    is_summer=(effective_mode.effective_mode is l2.SystemMode.ZOMER),
-                    suppress_forecast_outage=(
-                        effective_mode.effective_mode is l2.SystemMode.ZOMER
-                    ),
+                saved_dhw_changed = (
+                    execution_result.dhw_runtime.saved_dhw_target_c != prev_saved_dhw
                 )
+                has_eeprom_write = step_plan.wp_force_dhw_cmd or any(
+                    eeprom_cmd is not None
+                    for eeprom_cmd in (
+                        step_plan.wp_z1_mode_cmd,
+                        step_plan.wp_z1_target_cmd,
+                        step_plan.wp_operating_mode_cmd,
+                        step_plan.wp_dhw_target_cmd,
+                    )
+                )
+                critical_save = (
+                    has_eeprom_write
+                    or step_plan.sonoff_cmd is not None
+                    or saved_dhw_changed
+                    or mode_changed
+                )
+
+            new_kpi, kpi_snapshot = self._step_kpi(
+                utc_now,
+                dt_exec_s,
+                bundle,
+                is_heating_mode=is_heating_mode,
+            )
+            self.runtime_state = replace(
+                runtime,
+                mode=current_mode,
+                overrides=next_overrides,
+                dhw=next_dhw,
+                execution=next_execution,
+                kpi=new_kpi,
+            )
+            self.last_step_plan = step_plan
+            self.last_kpi_snapshot = kpi_snapshot
+            self.last_heartbeat_utc = utc_now
+            repair_signals = watchdog.RepairSignals(
+                monotonic_s=t_mono,
+                eeprom_writes_24h=(
+                    step_plan.eeprom_writes_24h if step_plan is not None else 0
+                ),
+                eeprom_daily_cap=self.planner_options.eeprom_daily_cap,
+                wp_heating_mode=bundle.telemetry.wp_heating_mode,
+                wp_cooling_active=bundle.telemetry.wp_cooling_active,
+                forecast_quality=(
+                    self.last_horizon.quality
+                    if self.last_horizon is not None
+                    else l2.ForecastQuality.FULL
+                ),
+                is_heating_season=is_heating_mode,
+                active_control=active_control_now,
+                is_summer=(effective_mode.effective_mode is l2.SystemMode.ZOMER),
+                suppress_forecast_outage=(
+                    effective_mode.effective_mode is l2.SystemMode.ZOMER
+                ),
+            )
 
             if active_control_now and step_plan is not None:
                 failed_steps: frozenset[str] = await self.actuator_adapter.async_apply(
@@ -1396,50 +1390,46 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             else:
                 failed_steps = frozenset()
 
+            if active_control_now and failed_steps:
+                self._apply_execution_rollback(
+                    failed_steps, utc_now=utc_now, mono_now=t_mono
+                )
             if self._is_shut_down:
-                if active_control_now and failed_steps:
-                    async with self._processing_lock:
-                        self._apply_execution_rollback_unlocked(
-                            failed_steps, utc_now=utc_now, mono_now=t_mono
-                        )
                 return step_plan
-            problem_codes = await self.watchdog_manager.async_reconcile_repairs(
-                repair_signals
-            )
-            async with self._processing_lock:
-                if active_control_now and failed_steps:
-                    self._apply_execution_rollback_unlocked(
-                        failed_steps, utc_now=utc_now, mono_now=t_mono
-                    )
-                if self._is_shut_down:
-                    return step_plan
+            if not critical_save:
+                self._schedule_rt_save_if_dirty()
+            if (
+                self.runtime_state.active_control
+                and active_control_now
+                and step_plan is not None
+                and step_plan.follow_up_delay_s
+                and step_plan.follow_up_delay_s > 0.0
+            ):
+                self._schedule_timer(
+                    "_drain_followup_unsub",
+                    max(0.05, step_plan.follow_up_delay_s),
+                    lambda: self._spawn_background_task(
+                        self.async_run_execution_tick(),
+                        f"{const.DOMAIN}_drain_followup_tick",
+                    ),
+                )
+            if mode_changed:
+                self._planning_input_version += 1
+                self._schedule_debounced_plan_tick(
+                    delay_s=_PLAN_DEBOUNCE_DEFAULT_S, bypass_hysteresis=True
+                )
+            self._notify_listeners()
+
+        problem_codes = await self.watchdog_manager.async_reconcile_repairs(
+            repair_signals
+        )
+        if not self._is_shut_down:
+            if problem_codes != self.active_problem_codes:
                 self.active_problem_codes = problem_codes
-                if not critical_save:
-                    self._schedule_rt_save_if_dirty()
-                if (
-                    self.runtime_state.active_control
-                    and active_control_now
-                    and step_plan is not None
-                    and step_plan.follow_up_delay_s
-                    and step_plan.follow_up_delay_s > 0.0
-                ):
-                    self._schedule_timer(
-                        "_drain_followup_unsub",
-                        max(0.05, step_plan.follow_up_delay_s),
-                        lambda: self._spawn_background_task(
-                            self.async_run_execution_tick(),
-                            f"{const.DOMAIN}_drain_followup_tick",
-                        ),
-                    )
-                if mode_changed:
-                    self._planning_input_version += 1
-                    self._schedule_debounced_plan_tick(
-                        delay_s=_PLAN_DEBOUNCE_DEFAULT_S, bypass_hysteresis=True
-                    )
                 self._notify_listeners()
-            if critical_save and not self._is_shut_down:
-                await self._async_persist_runtime_state_unlocked()
-            return step_plan
+            if critical_save:
+                await self._async_persist_runtime_state()
+        return step_plan
 
     # --- Timescale 2: 5-Minute Layer 1 Digital Twin Tick ---
 
@@ -1483,68 +1473,61 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         return raw_row
 
     async def _async_on_5m_tick(self, now: datetime) -> None:
-        async with self._processing_lock:
-            if self._is_shut_down:
-                return
-            t_mono = time.monotonic()
-            aligned_utc = round(now.timestamp() / const.DT_STEP_S) * const.DT_STEP_S
-            accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
-                aligned_utc, t_mono
+        if self._is_shut_down:
+            return
+        t_mono = time.monotonic()
+        aligned_utc = round(now.timestamp() / const.DT_STEP_S) * const.DT_STEP_S
+        accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
+            aligned_utc, t_mono
+        )
+        if not accepted:
+            self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
+            _LOGGER.warning(
+                "ClockJumpGuard skipped 5m tick (wall=%d, last=%d)",
+                ts_utc,
+                self.clock_guard.last_accepted_utc,
             )
-            if not accepted:
-                self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-                _LOGGER.warning(
-                    "ClockJumpGuard skipped 5m tick (wall=%d, last=%d)",
-                    ts_utc,
-                    self.clock_guard.last_accepted_utc,
-                )
-                return
-            closed_window = self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-            prev_ts_utc = self.ringbuffer.latest_ts_utc
-            if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
-                elapsed_utc_s = ts_utc - prev_ts_utc
-                if elapsed_utc_s <= 330:
-                    step_dt_s = float(const.DT_STEP_S)
-                else:
-                    step_dt_s = float(elapsed_utc_s)
-            elif dt_mono <= 330.0:
+            return
+        closed_window = self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
+        prev_ts_utc = self.ringbuffer.latest_ts_utc
+        if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
+            elapsed_utc_s = ts_utc - prev_ts_utc
+            if elapsed_utc_s <= 330:
                 step_dt_s = float(const.DT_STEP_S)
-            elif dt_mono <= const.MAX_RESTART_BRIDGE_GAP_S:
-                step_dt_s = float(round(dt_mono))
             else:
-                step_dt_s = dt_mono
+                step_dt_s = float(elapsed_utc_s)
+        elif dt_mono <= 330.0:
+            step_dt_s = float(const.DT_STEP_S)
+        elif dt_mono <= const.MAX_RESTART_BRIDGE_GAP_S:
+            step_dt_s = float(round(dt_mono))
+        else:
+            step_dt_s = dt_mono
 
-            raw_row = self._apply_closed_window(closed_window, step_dt_s)
-            if raw_row is not None:
-                t_dak_c = time_utils.parse_finite_float(raw_row.get("t_out_dak_c"))
-                t_weather_c = time_utils.parse_finite_float(
-                    raw_row.get("t_out_weather_c")
+        raw_row = self._apply_closed_window(closed_window, step_dt_s)
+        if raw_row is not None:
+            t_dak_c = time_utils.parse_finite_float(raw_row.get("t_out_dak_c"))
+            t_weather_c = time_utils.parse_finite_float(raw_row.get("t_out_weather_c"))
+            t_hm_c = time_utils.parse_finite_float(raw_row.get("t_out_hm_c"))
+            if t_dak_c is not None or t_weather_c is not None or t_hm_c is not None:
+                t_out_c = solar_weather.select_outdoor_temp(
+                    ts_utc=ts_utc,
+                    t_dak_c=t_dak_c,
+                    t_weather_c=t_weather_c,
+                    t_hm_ema_c=t_hm_c,
+                    lat_deg=getattr(self.engine, "latitude_deg", priors.LATITUDE_DEG),
+                    lon_deg=getattr(self.engine, "longitude_deg", priors.LONGITUDE_DEG),
                 )
-                t_hm_c = time_utils.parse_finite_float(raw_row.get("t_out_hm_c"))
-                if t_dak_c is not None or t_weather_c is not None or t_hm_c is not None:
-                    t_out_c = solar_weather.select_outdoor_temp(
-                        ts_utc=ts_utc,
-                        t_dak_c=t_dak_c,
-                        t_weather_c=t_weather_c,
-                        t_hm_ema_c=t_hm_c,
-                        lat_deg=getattr(
-                            self.engine, "latitude_deg", priors.LATITUDE_DEG
-                        ),
-                        lon_deg=getattr(
-                            self.engine, "longitude_deg", priors.LONGITUDE_DEG
-                        ),
-                    )
-                    current_quarter_utc = (ts_utc // const.DT_PLAN_S) * const.DT_PLAN_S
-                    new_ring = mode_controller.update_t_out_72h_ring(
-                        self.runtime_state.mode.t_out_72h_ring,
-                        current_quarter_utc,
-                        t_out_c,
-                    )
-                    if new_ring != self.runtime_state.mode.t_out_72h_ring:
-                        self._set_mode(t_out_72h_ring=new_ring)
-            self._notify_listeners()
+                current_quarter_utc = (ts_utc // const.DT_PLAN_S) * const.DT_PLAN_S
+                new_ring = mode_controller.update_t_out_72h_ring(
+                    self.runtime_state.mode.t_out_72h_ring,
+                    current_quarter_utc,
+                    t_out_c,
+                )
+                if new_ring != self.runtime_state.mode.t_out_72h_ring:
+                    self._set_mode(t_out_72h_ring=new_ring)
+        self._notify_listeners()
 
-    # --- Timescale 3: 15m Planning Tick (_planner_lock -> _processing_lock) ---
+    # --- Timescale 3: 15m Planning Tick (_planner_lock) ---
 
     async def _async_on_15m_tick(self, now: datetime) -> None:
         if not self._is_ha_running():
@@ -1561,111 +1544,106 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     ) -> l2.ControlIntent | None:
         """Run one 3-phase 15-minute receding-horizon planning cycle."""
         async with self._planner_lock:
-            async with self._processing_lock:
-                if self._is_shut_down:
-                    return None
-                if now_utc is not None:
-                    utc_now = int(now_utc)
-                else:
-                    utc_now = int(dt_util.utcnow().timestamp())
-                t_mono = time.monotonic()
-                self._last_now_utc = utc_now
-                version_snap = self._planning_input_version
-                if hasattr(self.engine, "capture_planning_snapshot"):
-                    twin_snap: contracts.ThermalTwinProtocol = (
-                        self.engine.capture_planning_snapshot()
-                    )
-                else:
-                    twin_snap = self.engine
-                captured_epoch = int(getattr(twin_snap, "param_epoch", 0))
-                runtime_snapshot = _prune_expired_runtime(self.runtime_state, utc_now)
-                self.runtime_state = runtime_snapshot
-                options_snapshot = self.planner_options
-                _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
-
-                raw_buffer_offsets = getattr(
-                    self.engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS
+            if self._is_shut_down:
+                return None
+            if now_utc is not None:
+                utc_now = int(now_utc)
+            else:
+                utc_now = int(dt_util.utcnow().timestamp())
+            t_mono = time.monotonic()
+            self._last_now_utc = utc_now
+            version_snap = self._planning_input_version
+            if hasattr(self.engine, "capture_planning_snapshot"):
+                twin_snap: contracts.ThermalTwinProtocol = (
+                    self.engine.capture_planning_snapshot()
                 )
-                buf_top_offset_c = float(
-                    getattr(raw_buffer_offsets, "buf_top_offset_c", 0.0)
+            else:
+                twin_snap = self.engine
+            captured_epoch = int(getattr(twin_snap, "param_epoch", 0))
+            runtime_snapshot = _prune_expired_runtime(self.runtime_state, utc_now)
+            self.runtime_state = runtime_snapshot
+            options_snapshot = self.planner_options
+            _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
+
+            raw_buffer_offsets = getattr(
+                self.engine, "buffer_offsets", priors.DAY1_BUFFER_OFFSETS
+            )
+            buf_top_offset_c = float(
+                getattr(raw_buffer_offsets, "buf_top_offset_c", 0.0)
+            )
+            if bundle.telemetry.t_buf_top_raw_c is not None:
+                t_buf_top_cal_c: float | None = (
+                    bundle.telemetry.t_buf_top_raw_c + buf_top_offset_c
                 )
-                if bundle.telemetry.t_buf_top_raw_c is not None:
-                    t_buf_top_cal_c: float | None = (
-                        bundle.telemetry.t_buf_top_raw_c + buf_top_offset_c
-                    )
+            else:
+                t_buf_top_cal_c = None
+
+            if runtime_snapshot.active_control:
+                wp_cv_running_now = bool(
+                    self.execution_fsm.state
+                    in (l2.ExecutionState.START_KICK, l2.ExecutionState.CV_RUNNING)
+                    or runtime_snapshot.execution.wp_currently_running
+                )
+                if bundle.telemetry.wp_z1_target_temp_c is not None:
+                    active_cv_t_sup: int | None = bundle.telemetry.wp_z1_target_temp_c
                 else:
-                    t_buf_top_cal_c = None
-
-                if runtime_snapshot.active_control:
-                    wp_cv_running_now = bool(
-                        self.execution_fsm.state
-                        in (l2.ExecutionState.START_KICK, l2.ExecutionState.CV_RUNNING)
-                        or runtime_snapshot.execution.wp_currently_running
+                    active_cv_t_sup = runtime_snapshot.execution.last_z1_target_c
+                remaining_min_run_slots = _remaining_slots(
+                    active=wp_cv_running_now,
+                    anchor_utc=runtime_snapshot.execution.run_started_utc,
+                    min_s=options_snapshot.min_run_s,
+                    now_utc=utc_now,
+                )
+                remaining_min_off_slots = _remaining_slots(
+                    active=not wp_cv_running_now,
+                    anchor_utc=runtime_snapshot.execution.run_stopped_utc,
+                    min_s=options_snapshot.min_off_s,
+                    now_utc=utc_now,
+                )
+            else:
+                wp_cv_running_now = bool(
+                    not bundle.telemetry.wp_cooling_active
+                    and bundle.telemetry.dhw.threeway_valve != "Tank"
+                    and time_utils.is_finite_float(
+                        bundle.telemetry.wp_compressor_freq_hz
                     )
-                    if bundle.telemetry.wp_z1_target_temp_c is not None:
-                        active_cv_t_sup: int | None = (
-                            bundle.telemetry.wp_z1_target_temp_c
-                        )
-                    else:
-                        active_cv_t_sup = runtime_snapshot.execution.last_z1_target_c
-                    remaining_min_run_slots = _remaining_slots(
-                        active=wp_cv_running_now,
-                        anchor_utc=runtime_snapshot.execution.run_started_utc,
-                        min_s=options_snapshot.min_run_s,
-                        now_utc=utc_now,
-                    )
-                    remaining_min_off_slots = _remaining_slots(
-                        active=not wp_cv_running_now,
-                        anchor_utc=runtime_snapshot.execution.run_stopped_utc,
-                        min_s=options_snapshot.min_off_s,
-                        now_utc=utc_now,
-                    )
+                    and float(bundle.telemetry.wp_compressor_freq_hz) >= 15.0
+                )
+                z1_target_c = bundle.telemetry.wp_z1_target_temp_c
+                if (
+                    bundle.telemetry.wp_heating_mode == "direct"
+                    and time_utils.is_finite_float(z1_target_c)
+                    and options_snapshot.t_sup_min_c
+                    <= z1_target_c
+                    <= options_snapshot.t_sup_max_c
+                ):
+                    active_cv_t_sup = int(z1_target_c)
+                elif wp_cv_running_now and time_utils.is_finite_float(
+                    bundle.telemetry.wp_outlet_temp_c
+                ):
+                    active_cv_t_sup = round(float(bundle.telemetry.wp_outlet_temp_c))
                 else:
-                    wp_cv_running_now = bool(
-                        not bundle.telemetry.wp_cooling_active
-                        and bundle.telemetry.dhw.threeway_valve != "Tank"
-                        and time_utils.is_finite_float(
-                            bundle.telemetry.wp_compressor_freq_hz
-                        )
-                        and float(bundle.telemetry.wp_compressor_freq_hz) >= 15.0
-                    )
-                    z1_target_c = bundle.telemetry.wp_z1_target_temp_c
-                    if (
-                        bundle.telemetry.wp_heating_mode == "direct"
-                        and time_utils.is_finite_float(z1_target_c)
-                        and options_snapshot.t_sup_min_c
-                        <= z1_target_c
-                        <= options_snapshot.t_sup_max_c
-                    ):
-                        active_cv_t_sup = int(z1_target_c)
-                    elif wp_cv_running_now and time_utils.is_finite_float(
-                        bundle.telemetry.wp_outlet_temp_c
-                    ):
-                        active_cv_t_sup = round(
-                            float(bundle.telemetry.wp_outlet_temp_c)
-                        )
-                    else:
-                        active_cv_t_sup = None
-                    remaining_min_run_slots = 0
-                    remaining_min_off_slots = 0
+                    active_cv_t_sup = None
+                remaining_min_run_slots = 0
+                remaining_min_off_slots = 0
 
-                default_profiles = l2.default_zone_profiles()
-                unique_schedule_ids: set[str] = set()
-                for zone_key in l2.CANONICAL_ZONE_KEYS:
-                    zone_profile = options_snapshot.zone_profiles.get(
-                        zone_key, default_profiles[zone_key]
-                    )
-                    if zone_profile.schedule_entity_id:
-                        unique_schedule_ids.add(zone_profile.schedule_entity_id)
-                schedule_entity_ids = tuple(sorted(unique_schedule_ids))
+            default_profiles = l2.default_zone_profiles()
+            unique_schedule_ids: set[str] = set()
+            for zone_key in l2.CANONICAL_ZONE_KEYS:
+                zone_profile = options_snapshot.zone_profiles.get(
+                    zone_key, default_profiles[zone_key]
+                )
+                if zone_profile.schedule_entity_id:
+                    unique_schedule_ids.add(zone_profile.schedule_entity_id)
+            schedule_entity_ids = tuple(sorted(unique_schedule_ids))
 
-                previous_plan_output = self._last_plan
-                existing_cache = runtime_snapshot.forecast_cache
-                workday_today = self.forecast_fetcher.read_workday_today()
-                previous_day_plan = self.last_day_plan
-                previous_dhw_plan = self.last_dhw_plan
-                lat_deg = self.forecast_fetcher.lat_deg
-                lon_deg = self.forecast_fetcher.lon_deg
+            previous_plan_output = self._last_plan
+            existing_cache = runtime_snapshot.forecast_cache
+            workday_today = self.forecast_fetcher.read_workday_today()
+            previous_day_plan = self.last_day_plan
+            previous_dhw_plan = self.last_dhw_plan
+            lat_deg = self.forecast_fetcher.lat_deg
+            lon_deg = self.forecast_fetcher.lon_deg
 
             if refresh_forecasts:
                 refreshed_cache: (
@@ -1732,67 +1710,60 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     )
                 )
             )
-            async with self._processing_lock:
-                if self._is_shut_down:
-                    return None
-                current_runtime = self.runtime_state
-                if self._planning_input_version != version_snap:
-                    # Concurrent UI edit invalidated this plan; keep fresh
-                    # cache only and trigger a replan.
-                    if refreshed_cache != current_runtime.forecast_cache:
-                        self.runtime_state = replace(
-                            current_runtime, forecast_cache=refreshed_cache
-                        )
-                        self._schedule_rt_save_if_dirty()
-                    self._schedule_debounced_plan_tick(
-                        delay_s=0.2, bypass_hysteresis=True
+            if self._is_shut_down:
+                return None
+            current_runtime = self.runtime_state
+            if self._planning_input_version != version_snap:
+                # Concurrent UI edit invalidated this plan; keep fresh
+                # cache only and trigger a replan.
+                if refreshed_cache != current_runtime.forecast_cache:
+                    self.runtime_state = replace(
+                        current_runtime, forecast_cache=refreshed_cache
                     )
-                    return None
+                    self._schedule_rt_save_if_dirty()
+                self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
+                return None
 
-                self._last_plan = plan_output
-                self.last_horizon = plan_output.horizon
-                self.last_day_plan = plan_output.day_plan
-                self.last_dhw_plan = plan_output.dhw_plan
-                self.last_control_intent = plan_output.control_intent
-                if plan_output.office_intent.hvac_mode == "heat":
-                    next_hybrid_fan_mode: l2.FanModeLiteral | None = (
-                        plan_output.office_intent.fan_mode
-                    )
-                else:
-                    next_hybrid_fan_mode = (
-                        current_runtime.overrides.hybrid_last_fan_mode
-                    )
-                next_overrides = replace(
-                    current_runtime.overrides,
-                    hybrid_office_mode=plan_output.office_intent.mode,
-                    hybrid_last_fan_mode=next_hybrid_fan_mode,
+            self._last_plan = plan_output
+            self.last_horizon = plan_output.horizon
+            self.last_day_plan = plan_output.day_plan
+            self.last_dhw_plan = plan_output.dhw_plan
+            self.last_control_intent = plan_output.control_intent
+            if plan_output.office_intent.hvac_mode == "heat":
+                next_hybrid_fan_mode: l2.FanModeLiteral | None = (
+                    plan_output.office_intent.fan_mode
                 )
-                if (
-                    current_runtime.active_control
-                    and current_runtime.dhw.saved_dhw_target_c
-                    == runtime_snapshot.dhw.saved_dhw_target_c
-                ):
-                    next_dhw = replace(
-                        current_runtime.dhw,
-                        saved_dhw_target_c=(
-                            plan_output.guests_dhw_resolution.saved_dhw_target_c
-                        ),
-                    )
-                else:
-                    next_dhw = current_runtime.dhw
-                self.runtime_state = replace(
-                    current_runtime,
-                    overrides=next_overrides,
-                    dhw=next_dhw,
-                    forecast_cache=refreshed_cache,
+            else:
+                next_hybrid_fan_mode = current_runtime.overrides.hybrid_last_fan_mode
+            next_overrides = replace(
+                current_runtime.overrides,
+                hybrid_office_mode=plan_output.office_intent.mode,
+                hybrid_last_fan_mode=next_hybrid_fan_mode,
+            )
+            if (
+                current_runtime.active_control
+                and current_runtime.dhw.saved_dhw_target_c
+                == runtime_snapshot.dhw.saved_dhw_target_c
+            ):
+                next_dhw = replace(
+                    current_runtime.dhw,
+                    saved_dhw_target_c=(
+                        plan_output.guests_dhw_resolution.saved_dhw_target_c
+                    ),
                 )
-                self._schedule_rt_save_if_dirty()
-                if int(getattr(self.engine, "param_epoch", 0)) != captured_epoch:
-                    self._schedule_debounced_plan_tick(
-                        delay_s=0.5, bypass_hysteresis=True
-                    )
-                self._notify_listeners()
-                return plan_output.control_intent
+            else:
+                next_dhw = current_runtime.dhw
+            self.runtime_state = replace(
+                current_runtime,
+                overrides=next_overrides,
+                dhw=next_dhw,
+                forecast_cache=refreshed_cache,
+            )
+            self._schedule_rt_save_if_dirty()
+            if int(getattr(self.engine, "param_epoch", 0)) != captured_epoch:
+                self._schedule_debounced_plan_tick(delay_s=0.5, bypass_hysteresis=True)
+            self._notify_listeners()
+            return plan_output.control_intent
 
     # --- 2-Way Presence Sync & UI Mutators ---
 
@@ -1822,58 +1793,56 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             return
 
         should_save = False
-        async with self._processing_lock:
-            if self._is_shut_down:
-                return
-            utc_now = int(dt_util.utcnow().timestamp())
-            self._last_now_utc = utc_now
-            current_mode = self.runtime_state.mode
-            if (
-                new_state_str == "off"
-                and current_mode.system_mode is not l2.SystemMode.AFWEZIG
-            ):
-                updated_mode, _ = mode_controller.apply_manual_mode_selection(
-                    current_mode, l2.SystemMode.AFWEZIG, utc_now
-                )
-                self.runtime_state = replace(self.runtime_state, mode=updated_mode)
-                should_save = True
-            elif (
-                new_state_str == "on"
-                and current_mode.system_mode is l2.SystemMode.AFWEZIG
-            ):
-                restored_mode = (
-                    current_mode.previous_non_away_mode
-                    if current_mode.previous_non_away_mode is not l2.SystemMode.AFWEZIG
-                    else l2.SystemMode.SLIM
-                )
-                if self.last_telemetry is not None:
-                    t_air_wk_c = self.last_telemetry.t_air_by_zone.get(l2.ZoneKey.WK)
-                else:
-                    t_air_wk_c = None
-                mode_result = mode_controller.evaluate_mode_step(
-                    replace(
-                        current_mode,
-                        system_mode=restored_mode,
-                        away_started_utc=None,
-                        vacation_return_utc=None,
-                    ),
-                    self.planner_options,
-                    wp_cooling_active=bool(
-                        self.last_telemetry and self.last_telemetry.wp_cooling_active
-                    ),
-                    t_air_wk_c=t_air_wk_c,
-                    t_set_wk_c=None,
-                    now_utc=utc_now,
-                    dt_s=0,
-                )
-                self.runtime_state = replace(
-                    self.runtime_state, mode=mode_result.mode_state
-                )
-                should_save = True
-            if should_save:
-                self._mark_ui_changed()
+        if self._is_shut_down:
+            return
+        utc_now = int(dt_util.utcnow().timestamp())
+        self._last_now_utc = utc_now
+        current_mode = self.runtime_state.mode
+        if (
+            new_state_str == "off"
+            and current_mode.system_mode is not l2.SystemMode.AFWEZIG
+        ):
+            updated_mode, _ = mode_controller.apply_manual_mode_selection(
+                current_mode, l2.SystemMode.AFWEZIG, utc_now
+            )
+            self.runtime_state = replace(self.runtime_state, mode=updated_mode)
+            should_save = True
+        elif (
+            new_state_str == "on" and current_mode.system_mode is l2.SystemMode.AFWEZIG
+        ):
+            restored_mode = (
+                current_mode.previous_non_away_mode
+                if current_mode.previous_non_away_mode is not l2.SystemMode.AFWEZIG
+                else l2.SystemMode.SLIM
+            )
+            if self.last_telemetry is not None:
+                t_air_wk_c = self.last_telemetry.t_air_by_zone.get(l2.ZoneKey.WK)
+            else:
+                t_air_wk_c = None
+            mode_result = mode_controller.evaluate_mode_step(
+                replace(
+                    current_mode,
+                    system_mode=restored_mode,
+                    away_started_utc=None,
+                    vacation_return_utc=None,
+                ),
+                self.planner_options,
+                wp_cooling_active=bool(
+                    self.last_telemetry and self.last_telemetry.wp_cooling_active
+                ),
+                t_air_wk_c=t_air_wk_c,
+                t_set_wk_c=None,
+                now_utc=utc_now,
+                dt_s=0,
+            )
+            self.runtime_state = replace(
+                self.runtime_state, mode=mode_result.mode_state
+            )
+            should_save = True
+        if should_save:
+            self._mark_ui_changed()
         if should_save and not self._is_shut_down:
-            await self._async_persist_runtime_state_unlocked()
+            await self._async_persist_runtime_state()
 
     async def _async_sync_presence_entity(self, *, present: bool) -> None:
         entity_id = self.entities.presence_boolean
@@ -1928,20 +1897,19 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         serialize_execution: bool = False,
     ) -> None:
         if serialize_execution:
-            async with self._execution_lock, self._processing_lock:
+            async with self._execution_lock:
                 utc_now = int(dt_util.utcnow().timestamp())
                 self._last_now_utc = utc_now
                 mutator(utc_now)
                 self._mark_ui_changed(delay_s=delay_s)
         else:
-            async with self._processing_lock:
-                utc_now = int(dt_util.utcnow().timestamp())
-                self._last_now_utc = utc_now
-                mutator(utc_now)
-                self._mark_ui_changed(delay_s=delay_s)
-        await self._async_persist_runtime_state_unlocked()
+            utc_now = int(dt_util.utcnow().timestamp())
+            self._last_now_utc = utc_now
+            mutator(utc_now)
+            self._mark_ui_changed(delay_s=delay_s)
+        await self._async_persist_runtime_state()
 
-    def _set_zone_override_unlocked(
+    def _set_zone_override(
         self,
         zone_key: l2.ZoneKey,
         new_override: l2.ZoneOverride | None,
@@ -2021,7 +1989,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_set_active_control(self, *, enabled: bool) -> None:
         """Toggle active hardware control; `False -> True` reconciles live FSM."""
         new_active = bool(enabled)
-        async with self._execution_lock, self._processing_lock:
+        async with self._execution_lock:
             was_active = self.runtime_state.active_control
             if was_active and not new_active:
                 if self._drain_followup_unsub is not None:
@@ -2077,7 +2045,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._mark_ui_changed(delay_s=0.5)
             else:
                 self._notify_listeners()
-        await self._async_persist_runtime_state_unlocked()
+        await self._async_persist_runtime_state()
 
     async def async_set_guests(
         self, *, enabled: bool, until_utc: int | None = None
@@ -2139,7 +2107,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             override = l2.ManualTempOverride(
                 resolved_zone, clamped_temp_c, utc_now, expires_at_utc
             )
-            self._set_zone_override_unlocked(
+            self._set_zone_override(
                 resolved_zone,
                 override,
                 clear_mhi=clear_mhi,
@@ -2173,7 +2141,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
             else:
                 boost_override = None
-            self._set_zone_override_unlocked(
+            self._set_zone_override(
                 resolved_zone,
                 boost_override,
                 clear_mhi=clear_mhi,
@@ -2201,7 +2169,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
             else:
                 off_override = None
-            self._set_zone_override_unlocked(
+            self._set_zone_override(
                 resolved_zone,
                 off_override,
                 clear_mhi=clear_mhi,
@@ -2228,7 +2196,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
         await self._async_ui_edit(_clear, delay_s=0.5, serialize_execution=True)
 
-    def _apply_flows_unlocked(self, flows: Mapping[str, float]) -> None:
+    def _apply_flows(self, flows: Mapping[str, float]) -> None:
         self.flow_rates_l_min = {
             group_key: float(
                 flows.get(group_key, const.DEFAULT_FLOW_RATES_L_MIN[group_key])
@@ -2244,11 +2212,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             SimpleNamespace(options=options_dict)
         )
         new_planner_options = l2.UserPlannerOptions.from_options(options_dict)
-        async with self._processing_lock:
-            self._apply_flows_unlocked(new_flow_rates)
-            self.planner_options = new_planner_options
-            self.execution_fsm.update_options(new_planner_options)
-            self._mark_ui_changed()
+        self._apply_flows(new_flow_rates)
+        self.planner_options = new_planner_options
+        self.execution_fsm.update_options(new_planner_options)
+        self._mark_ui_changed()
         if not self._is_shut_down:
             await self._async_save_layer1_state_only()
 
@@ -2278,10 +2245,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self, *, enabled: bool, persist: bool = True
     ) -> None:
         """Toggle automatic weekly Sunday `03:15` MAP calibration."""
-        async with self._processing_lock:
-            self.auto_calibrate_enabled = bool(enabled)
-            self.has_persisted_auto_cal_pref = True
-            self._notify_listeners()
+        self.auto_calibrate_enabled = bool(enabled)
+        self.has_persisted_auto_cal_pref = True
+        self._notify_listeners()
         if persist and not self._is_shut_down:
             await self._async_save_layer1_state_only()
 
@@ -2322,29 +2288,31 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self, flow_rates_l_min: Mapping[str, float]
     ) -> None:
         """Apply updated manifold rotameter flow rates."""
-        async with self._processing_lock:
-            self._apply_flows_unlocked(flow_rates_l_min)
-            self._notify_listeners()
+        self._apply_flows(flow_rates_l_min)
+        self._notify_listeners()
         if not self._is_shut_down:
             await self._async_save_layer1_state_only()
 
-    async def _async_persist_runtime_state_unlocked(self) -> None:
+    async def _async_persist_runtime_state(self) -> None:
         async with self._runtime_save_lock:
-            runtime_snapshot = self.runtime_state
-            runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
-            await self.runtime_store.async_save(runtime_snapshot)
-            self._last_persisted_rt_fp = runtime_fingerprint
+            while True:
+                runtime_snapshot = self.runtime_state
+                runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
+                await self.runtime_store.async_save(runtime_snapshot)
+                if self.runtime_state is runtime_snapshot:
+                    self._last_persisted_rt_fp = runtime_fingerprint
+                    return
+                if self._is_shut_down:
+                    return
 
-    def _capture_layer1_snapshot_unlocked(
+    def _capture_layer1_snapshot(
         self,
-    ) -> tuple[int, int, bool, dict[str, Any], Any]:
-        self._layer1_save_seq += 1
+    ) -> tuple[int, bool, dict[str, Any], Any]:
         last_ts_utc = max(
             self.clock_guard.last_accepted_utc, self.ringbuffer.latest_ts_utc
         )
         engine_state, episode_bank = persistence.capture_engine_snapshot(self.engine)
         return (
-            self._layer1_save_seq,
             last_ts_utc,
             self.auto_calibrate_enabled,
             engine_state,
@@ -2352,37 +2320,29 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     async def _async_save_layer1_state_only(self) -> None:
-        async with self._processing_lock:
-            seq, last_ts_utc, auto_cal, engine_state, episode_bank = (
-                self._capture_layer1_snapshot_unlocked()
-            )
         async with self._layer1_save_lock:
-            if seq < self._layer1_last_saved_seq:
-                return
+            last_ts_utc, auto_cal, engine_state, episode_bank = (
+                self._capture_layer1_snapshot()
+            )
             await self.persistence.async_save_snapshot(
                 last_ts_utc=last_ts_utc,
                 auto_calibrate_enabled=auto_cal,
                 engine_state=engine_state,
                 episode_bank=episode_bank,
             )
-            self._layer1_last_saved_seq = seq
 
     async def _async_flush_layer1_storage(self) -> None:
-        async with self._processing_lock:
-            seq, last_ts_utc, auto_cal, engine_state, episode_bank = (
-                self._capture_layer1_snapshot_unlocked()
-            )
         async with self._layer1_save_lock:
+            last_ts_utc, auto_cal, engine_state, episode_bank = (
+                self._capture_layer1_snapshot()
+            )
             await self.ring_store.async_save_dirty()
-            if seq < self._layer1_last_saved_seq:
-                return
             await self.persistence.async_save_snapshot(
                 last_ts_utc=last_ts_utc,
                 auto_calibrate_enabled=auto_cal,
                 engine_state=engine_state,
                 episode_bank=episode_bank,
             )
-            self._layer1_last_saved_seq = seq
 
     async def async_save_state_only(self) -> None:
         """Persist Layer 1 engine state, preferences, and episode bank."""
@@ -2439,8 +2399,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._background_tasks.clear()
 
         # Drain any in-flight Phase 2->3 execution tick (including rollback)
-        # before taking the final snapshot under `_processing_lock`.
-        async with self._execution_lock, self._processing_lock:
+        # before taking the final snapshot.
+        async with self._execution_lock:
             self._is_shut_down = True
             runtime_snapshot = self.runtime_state
             setup_done = self._is_setup_done

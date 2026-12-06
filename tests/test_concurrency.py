@@ -3,7 +3,7 @@
 Validates serialized atomic Layer 1 persistence (`_layer1_save_lock`), shutdown
 draining of in-flight Phase 2->3 execution rollback, `_execution_lock`
 serialization for `active_control` toggles and MHI override clears, and
-lock-free multi-rate interleaving under `_processing_lock`.
+non-blocking multi-rate interleaving during blocked Phase 2 I/O and planning.
 """
 
 from __future__ import annotations
@@ -25,6 +25,10 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain import (
     planning_pipeline,
+)
+from custom_components.betonbatterij.ha_bridge import (
+    actuators,
+    forecast_fetcher,
 )
 from custom_components.betonbatterij.ha_bridge import (
     coordinator as coord_mod,
@@ -210,13 +214,11 @@ def test_r1_layer1_saves_serialized_and_atomic_snapshot() -> None:
 
         flush_task = asyncio.create_task(coord.async_flush_storage())
         await asyncio.wait_for(ring_entered.wait(), timeout=1.0)
-        assert coord._processing_lock.locked() is False
 
         # Mutate Layer 1 state while first flush is awaiting ring chunks.
-        async with coord._processing_lock:
-            coord.clock_guard.record_bridged_utc(ts2, 400.0)
-            coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
-            coord.auto_calibrate_enabled = False
+        coord.clock_guard.record_bridged_utc(ts2, 400.0)
+        coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
+        coord.auto_calibrate_enabled = False
 
         save2_task = asyncio.create_task(coord.async_save_state_only())
         await asyncio.sleep(0)
@@ -467,10 +469,9 @@ def test_t7_04_multi_rate_interleaving_keeps_processing_lock_free(
         assert started is True
         assert watchdog_calls_during_plan == 0
 
-        # Both Phase 2 tasks are suspended, yet `_processing_lock` MUST be free!
+        # Both Phase 2 tasks are suspended; 5m tick and UI edits still proceed.
         assert coord._execution_lock.locked() is True
         assert coord._planner_lock.locked() is True
-        assert coord._processing_lock.locked() is False
 
         t0 = time.monotonic()
         await asyncio.wait_for(
@@ -488,3 +489,162 @@ def test_t7_04_multi_rate_interleaving_keeps_processing_lock_free(
         await coord.async_shutdown()
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+async def test_forecast_solar_cancelled_error_does_not_lock_out_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CancelledError during Forecast.Solar fetch must not set poll cooldown."""
+    hass: Any = FakeHass()
+    entities = house_config.HouseEntityConfig(
+        forecast_solar_config_entry_id="solar_entry_1"
+    )
+    fetcher = forecast_fetcher.ForecastFetcher(hass, entities=entities)
+
+    async def _raise_cancelled(*_args: Any, **_kwargs: Any) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(fetcher, "_async_call_service", _raise_cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await fetcher.async_fetch_solar(1_770_026_400, now_mono=500.0)
+    assert fetcher._last_solar_poll_mono is None
+
+
+@pytest.mark.anyio
+async def test_persist_runtime_state_retries_when_mutated_during_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent runtime_state mutation during save must not be clobbered."""
+    hass: Any = FakeHass()
+    entry = ConfigEntry(
+        entry_id="rt_race_entry",
+        data={},
+        options={},
+        title="BetonBatterij",
+    )
+    coord = coord_mod.BetonBatterijCoordinator(hass, entry)
+    first_save_entered = asyncio.Event()
+    allow_first_save = asyncio.Event()
+    saved_values: list[float] = []
+
+    async def _gated_save(state: l2.RuntimePersistenceState) -> None:
+        saved_values.append(state.mode.comfort_value_ct_per_c2h)
+        if len(saved_values) == 1:
+            first_save_entered.set()
+            await allow_first_save.wait()
+
+    monkeypatch.setattr(coord.runtime_store, "async_save", _gated_save)
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=30.0),
+    )
+    save_task = asyncio.create_task(coord._async_persist_runtime_state())
+    await asyncio.wait_for(first_save_entered.wait(), timeout=2.0)
+
+    # Mutate runtime_state while first save is still in flight.
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=55.0),
+    )
+    allow_first_save.set()
+    await asyncio.wait_for(save_task, timeout=2.0)
+
+    assert saved_values == [30.0, 55.0]
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_actuator_apply_enforces_overall_deadline_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hanging service calls abort once overall apply budget expires."""
+    hass: Any = FakeHass()
+    monkeypatch.setattr(actuators, "_ACTUATOR_APPLY_BUDGET_S", 0.08)
+    monkeypatch.setattr(actuators, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
+
+    calls = 0
+
+    async def _slow_call(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(hass.services, "async_call", _slow_call)
+    e = house_config.HOUSE_ENTITIES
+    for valve_ids in e.zone_valves.values():
+        for eid in valve_ids:
+            hass.states.set(eid, "off")
+    hass.states.set(e.pump_secondary_switch, "off")
+    hass.states.set(e.wp_heating_mode, "direct")
+    hass.states.set(e.wp_operating_mode, "Heat only")
+    hass.states.set(e.wp_z1_climate, "heat", {"temperature": 28.0})
+
+    adapter = actuators.ActuatorAdapter(hass, entities=e)
+    all_open = dict.fromkeys(l2.CANONICAL_ZONE_KEYS, True)
+    plan = l2.ActuatorStepPlan(
+        fsm_state=l2.ExecutionState.CV_RUNNING,
+        desired=l2.DesiredActuatorState(
+            wp_z1_mode="heat",
+            wp_z1_target_c=29,
+            wp_operating_mode="heat_only",
+            wp_force_dhw=False,
+            wp_dhw_target_c=None,
+            ec_pump_on=True,
+            valve_open_by_zone=all_open,
+            sonoff_heater_on=False,
+            mhi_ac=None,
+        ),
+        wp_z1_mode_cmd="heat",
+        wp_z1_target_cmd=29,
+        ec_pump_cmd=True,
+        valve_cmds=all_open,
+    )
+    telemetry = l2.ExecutionTelemetry(
+        ts_utc=1_770_026_400,
+        heishamon_online=True,
+        wp_heating_mode="direct",
+        wp_compressor_freq_hz=20.0,
+        wp_outlet_temp_c=28.0,
+        wp_inlet_temp_c=25.0,
+        wp_z1_hvac_mode="heat",
+        wp_z1_target_temp_c=28,
+        wp_operating_mode="Heat only",
+        wp_defrosting=False,
+        wp_cooling_active=False,
+        t_buf_top_raw_c=28.0,
+        t_buf_bot_raw_c=26.0,
+        dhw=l2.DhwLiveState(
+            t_top_c=50.0,
+            t_bot_c=45.0,
+            t_ntc_c=48.0,
+            top_fresh=True,
+            ntc_fresh=True,
+            threeway_valve="Room",
+            heishamon_dhw_target_c=50.0,
+            sonoff_heater_on=False,
+            wp_internal_heater_on=False,
+            sonoff_power_w=0.0,
+        ),
+        ec_pump_on=False,
+        valve_open_by_zone=dict.fromkeys(l2.CANONICAL_ZONE_KEYS, False),
+        offline_manifolds=frozenset(),
+        t_air_by_zone={},
+        t_surface_wk_c=22.0,
+        t_floor_wk_c=23.0,
+        t_floor_kt_c=21.0,
+        t_floor_proxies_c={},
+        ac_hvac_mode="off",
+        ac_target_temp_c=None,
+        ac_fan_mode=None,
+        ac_swing_mode=None,
+    )
+
+    t0 = time.monotonic()
+    failed = await adapter.async_apply(
+        plan, live_telemetry=telemetry, active_control=True
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert len(failed) >= 1
+    assert calls <= 3

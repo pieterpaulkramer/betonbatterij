@@ -51,7 +51,7 @@ class BetonBatterijComfortWaardeNumber(
     _attr_native_min_value = COMFORT_VALUE_MIN_CT_H
     _attr_native_max_value = COMFORT_VALUE_MAX_CT_H
     _attr_native_step = COMFORT_VALUE_STEP_CT_H
-    _attr_native_unit_of_measurement = "ct/u"
+    _attr_native_unit_of_measurement = "ct/h"
     _attr_mode = NumberMode.SLIDER
     _attr_entity_category = EntityCategory.CONFIG
     _unrecorded_attributes = frozenset({"presets", "active_preset"})
@@ -87,7 +87,11 @@ class BetonBatterijComfortWaardeNumber(
     async def async_set_native_value(self, value: float) -> None:
         """Persist a new comfort weighting and trigger immediate replanning."""
         if not time_utils.is_finite_float(value):
-            raise ServiceValidationError(f"Invalid comfort value: {value!r}")
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_comfort_value",
+                translation_placeholders={"value": repr(value)},
+            )
         await self.coordinator.async_set_comfort_value(float(value))
 
 

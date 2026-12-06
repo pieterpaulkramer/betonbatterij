@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from ..domain import contracts, priors, solar_weather, time_utils
 from ..domain import layer2_contracts as l2
 from ..house_config import HouseEntityConfig, RoomSensorConfig
-from .accumulator import convert_power_to_w
+from .accumulator import convert_power_to_w, is_wp_floor_cooling_active
 
 if TYPE_CHECKING:
     from .watchdog import WatchdogCheckResult
@@ -304,13 +304,10 @@ def read_live_bundle(
     wp_z1_mode = wp_z1_mode_raw.lower() if wp_z1_mode_raw is not None else None
     wp_z1_target_float_c = read_attr_float(hass, entities.wp_z1_climate, "temperature")
     wp_cooling_climate_raw = read_str_state(hass, entities.wp_z1_cooling_climate)
-    wp_cooling_active = bool(
-        wp_z1_mode == "cool"
-        or (
-            wp_cooling_climate_raw is not None
-            and wp_cooling_climate_raw.lower() == "cool"
-        )
-        or (wp_operating_mode is not None and "cool" in wp_operating_mode.lower())
+    wp_cooling_active = is_wp_floor_cooling_active(
+        wp_operating_mode,
+        wp_z1_mode,
+        wp_cooling_climate_raw,
     )
 
     threeway_raw = read_str_state(hass, entities.wp_threeway_valve)

@@ -1169,42 +1169,57 @@ def run_kalman_on_tape(
             ap10 = a10 * p00 + a11 * p01 + a12 * p02
             ap11 = a10 * p01 + a11 * p11 + a12 * p12
             ap12 = a10 * p02 + a11 * p12 + a12 * p22
+            ap20 = a22 * p02
+            ap21 = a22 * p12
+            ap22 = a22 * p22
             pm00 = (
                 ap00 * a00
                 + ap01 * a01
                 + ap02 * a02
                 + (qg0_00 + qc11 * g1_00 + qc22 * g2_00)
             )
-            pm01 = (
-                ap00 * a10
-                + ap01 * a11
-                + ap02 * a12
-                + (qg0_01 + qc11 * g1_01 + qc22 * g2_01)
+            pm01 = 0.5 * (
+                (ap00 * a10 + ap01 * a11 + ap02 * a12)
+                + (ap10 * a00 + ap11 * a01 + ap12 * a02)
+            ) + (qg0_01 + qc11 * g1_01 + qc22 * g2_01)
+            pm02 = 0.5 * (ap02 * a22 + (ap20 * a00 + ap21 * a01 + ap22 * a02)) + (
+                qg0_02 + qc11 * g1_02 + qc22 * g2_02
             )
-            pm02 = ap02 * a22 + (qg0_02 + qc11 * g1_02 + qc22 * g2_02)
             pm11 = (
                 ap10 * a10
                 + ap11 * a11
                 + ap12 * a12
                 + (qg0_11 + qc11 * g1_11 + qc22 * g2_11)
             )
-            pm12 = ap12 * a22 + (qg0_12 + qc11 * g1_12 + qc22 * g2_12)
+            pm12 = 0.5 * (ap12 * a22 + (ap20 * a10 + ap21 * a11 + ap22 * a12)) + (
+                qg0_12 + qc11 * g1_12 + qc22 * g2_12
+            )
             pm22 = a22_sq * p22 + (qg0_22 + qc11 * g1_22 + qc22 * g2_22)
             rv_eff = r_v_arr[k]
             e_innov = y_obs_arr[k] - xm0
-            inv_s = 1.0 / (pm00 + rv_eff)
+            inv_s = 1.0 / max(1e-12, pm00 + rv_eff)
             gk0 = pm00 * inv_s
             gk1 = pm01 * inv_s
             gk2 = pm02 * inv_s
             x0 = xm0 + gk0 * e_innov
             x1 = xm1 + gk1 * e_innov
             x2 = xm2 + gk2 * e_innov
-            p00 = rv_eff * gk0
-            p01 = rv_eff * gk1
-            p02 = rv_eff * gk2
-            p11 = pm11 - gk1 * pm01
-            p12 = pm12 - gk1 * pm02
-            p22 = pm22 - gk2 * pm02
+            w00 = 1.0 - gk0
+            wp00 = w00 * pm00
+            wp01 = w00 * pm01
+            wp02 = w00 * pm02
+            wp10 = -gk1 * pm00 + pm01
+            wp11 = -gk1 * pm01 + pm11
+            wp12 = -gk1 * pm02 + pm12
+            wp20 = -gk2 * pm00 + pm02
+            wp21 = -gk2 * pm01 + pm12
+            wp22 = -gk2 * pm02 + pm22
+            p00 = max(1e-14, wp00 * w00 + rv_eff * gk0 * gk0)
+            p01 = 0.5 * (-wp00 * gk1 + wp01 + wp10 * w00) + rv_eff * gk0 * gk1
+            p02 = 0.5 * (-wp00 * gk2 + wp02 + wp20 * w00) + rv_eff * gk0 * gk2
+            p11 = max(1e-14, -wp10 * gk1 + wp11 + rv_eff * gk1 * gk1)
+            p12 = 0.5 * (-wp10 * gk2 + wp12 - wp20 * gk1 + wp21) + rv_eff * gk1 * gk2
+            p22 = max(1e-14, -wp20 * gk2 + wp22 + rv_eff * gk2 * gk2)
         else:
             (
                 x0,

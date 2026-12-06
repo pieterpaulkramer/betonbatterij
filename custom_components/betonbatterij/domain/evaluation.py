@@ -584,6 +584,8 @@ def _resolve_eval_and_prior_histories(
     buffer_offsets: contracts.BufferSensorOffsets,
     precomputed_hist_eval: preprocessing.PreprocessedHistory | None,
     precomputed_hist_prior: preprocessing.PreprocessedHistory | None,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[preprocessing.PreprocessedHistory, preprocessing.PreprocessedHistory]:
     """Resolves parameter-consistent eval and Day-1 prior histories for a slice."""
     n_slice = n_total - start_slice
@@ -637,6 +639,7 @@ def _resolve_eval_and_prior_histories(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
             buffer_offsets=buffer_offsets,
+            pv_geometry=pv_geometry,
         )
 
     day1_offsets = priors.DAY1_BUFFER_OFFSETS
@@ -894,6 +897,7 @@ def evaluate_14d_hindcast(
     *,
     lat_deg: float = priors.LATITUDE_DEG,
     lon_deg: float = priors.LONGITUDE_DEG,
+    pv_geometry: contracts.PvGeometry | None = None,
     buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
     _ref_d_act: Sequence[float] | None = None,
     _ref_d_act_alt: Sequence[float] | None = None,
@@ -987,6 +991,7 @@ def evaluate_14d_hindcast(
         buffer_offsets,
         precomputed_hist_eval,
         precomputed_hist_prior,
+        pv_geometry=pv_geometry,
     )
 
     tape_eval = kalman_tape.get_zone_tape(hist_eval, zone)

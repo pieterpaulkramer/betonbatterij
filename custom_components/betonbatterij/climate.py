@@ -162,7 +162,12 @@ class BetonBatterijClimateEntity(
         else:
             stop_mode = str(snapshot.mode.effective_mode)
         raise ServiceValidationError(
-            f"Heating disabled for '{self._zone_key.value}' during {stop_mode} mode"
+            translation_domain=DOMAIN,
+            translation_key="heating_disabled",
+            translation_placeholders={
+                "zone": self._zone_key.value,
+                "mode": stop_mode,
+            },
         )
 
     @property
@@ -246,6 +251,9 @@ class BetonBatterijClimateEntity(
         """Return thermal action (`preheating`/`heating`/`idle`/`off`)."""
         snapshot = self._snapshot()
         if self._is_global_stop(snapshot):
+            return HVACAction.OFF
+        active_override = self._active_override(snapshot)
+        if isinstance(active_override, layer2_contracts.ManualOffOverride):
             return HVACAction.OFF
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
@@ -408,37 +416,53 @@ class BetonBatterijClimateEntity(
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Apply a manual room temperature override until local 23:00."""
         raw_hvac_mode = kwargs.get("hvac_mode")
+        parsed_mode: HVACMode | None = None
         if raw_hvac_mode is not None:
             mode_str = str(raw_hvac_mode)
-            try:
-                parsed_mode = HVACMode(mode_str)
-            except ValueError as err:
+            if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
                 raise ServiceValidationError(
-                    f"Unsupported HVAC mode '{mode_str}' for zone "
-                    f"'{self._zone_key.value}'"
-                ) from err
-            await self.async_set_hvac_mode(parsed_mode)
+                    translation_domain=DOMAIN,
+                    translation_key="unsupported_hvac_mode",
+                    translation_placeholders={
+                        "mode": mode_str,
+                        "zone": self._zone_key.value,
+                    },
+                )
+            parsed_mode = HVACMode(mode_str)
             if parsed_mode == HVACMode.OFF:
+                await self.async_set_hvac_mode(parsed_mode)
                 return
 
         raw_temperature = kwargs.get("temperature")
         if raw_temperature is None:
+            if parsed_mode is not None:
+                await self.async_set_hvac_mode(parsed_mode)
             return
+
         self._ensure_heating_allowed()
         target_temp_c = time_utils.parse_finite_float(raw_temperature)
         if target_temp_c is None:
             raise ServiceValidationError(
-                f"Invalid temperature for zone '{self._zone_key.value}': "
-                f"{raw_temperature!r}"
+                translation_domain=DOMAIN,
+                translation_key="invalid_temperature",
+                translation_placeholders={
+                    "temperature": repr(raw_temperature),
+                    "zone": self._zone_key.value,
+                },
             )
+        # Single atomic mutation: ManualTempOverride also supersedes ManualOffOverride.
         await self.coordinator.async_set_zone_override(self._zone_key, target_temp_c)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Toggle `"boost"` (*Nu warm*, until 23:00) or `"none"`."""
         if preset_mode not in ("none", "boost"):
             raise ServiceValidationError(
-                f"Unsupported preset mode '{preset_mode}' for zone "
-                f"'{self._zone_key.value}'"
+                translation_domain=DOMAIN,
+                translation_key="unsupported_preset_mode",
+                translation_placeholders={
+                    "preset": str(preset_mode),
+                    "zone": self._zone_key.value,
+                },
             )
         if self._is_global_stop(self._snapshot()):
             if preset_mode == "boost":
@@ -453,7 +477,12 @@ class BetonBatterijClimateEntity(
         mode_str = str(hvac_mode)
         if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
             raise ServiceValidationError(
-                f"Unsupported HVAC mode '{hvac_mode}' for zone '{self._zone_key.value}'"
+                translation_domain=DOMAIN,
+                translation_key="unsupported_hvac_mode",
+                translation_placeholders={
+                    "mode": mode_str,
+                    "zone": self._zone_key.value,
+                },
             )
         if mode_str == HVACMode.HEAT:
             self._ensure_heating_allowed()
