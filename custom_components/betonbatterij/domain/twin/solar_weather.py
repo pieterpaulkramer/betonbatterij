@@ -590,7 +590,7 @@ def compute_ac_heating_power_w(
     eta_ac: float,
     base_q_ac_w: float | None = None,
 ) -> float:
-    """Computes net split-AC thermal power delivered to the `kt` air node [W].
+    """Computes net split-AC thermal power delivered to `kantoor` air node [W].
 
     Single source of truth for split-AC heating, defrost heat extraction, and
     cooling/dry thermal loads across real-time processing, history replay,
@@ -607,7 +607,7 @@ def compute_ac_heating_power_w(
             (`-2.5 * P_net`) modes are computed directly.
 
     Returns:
-        Net convective thermal power delivered to `kt` air node [W] (negative
+        Net convective thermal power delivered to `kantoor` air node [W] (negative
         during defrost or cooling/dry modes).
     """
     p_ac = (
@@ -648,7 +648,7 @@ def compute_internal_and_ac_loads_kt(
     desk_state: dict[str, Any] | None = None,
     dt_s: float = float(const.DT_STEP_S),
 ) -> tuple[float, float]:
-    """Computes internal gains and split-AC thermal load for attic office `kt`.
+    """Computes internal gains and split-AC thermal load for attic `kantoor`.
 
     Mutates `desk_state` in place when provided to track Schmitt-trigger
     hysteresis and 10-min / 15-min occupancy hold timers.

@@ -73,7 +73,7 @@ class RawStepParsed:
         v_wind_ms: Non-negative outdoor wind speed [m/s].
         has_preproj_solar: True when pre-projected `i_sol_*` replace `p_pv_w`.
         i_sol_wk_preproj_wm2: Pre-projected `wk` irradiance if provided [W/m²].
-        i_sol_kt_preproj_wm2: Pre-projected `kt` irradiance if provided [W/m²].
+        i_sol_kt_preproj_wm2: Pre-projected `kantoor` irradiance if provided [W/m²].
         p_pv_w: Measured PV inverter AC power [W] (NaN if explicitly `None`).
         p_pv_forecast_w: Forecast.Solar power estimate [W].
         epex_eur_kwh: Day-ahead electricity price [EUR/kWh].
@@ -89,8 +89,8 @@ class RawStepParsed:
         v_prim_l_min: Primary heat-pump water flow rate [L/min].
         p_prim_th_w: Integrated primary thermal power [W].
         f_comp_hz: Compressor operating frequency [Hz].
-        t_buf_top_start_c: Buffer top temperature at step start [°C].
-        t_buf_top_end_c: Buffer top temperature at step end [°C].
+        t_buf_top_start_c: Raw buffer top temperature at step start [°C].
+        t_buf_top_end_c: Raw buffer top temperature at step end [°C].
         t_buf_bot_start_c: Raw buffer bottom temperature at step start [°C].
         t_buf_bot_end_c: Raw buffer bottom temperature at step end [°C].
         t_bg_sup_c: Optional clamp-on BG manifold supply sensor [°C].
@@ -313,40 +313,40 @@ class PreprocessedHistory:
         t_out_c: Selected outdoor temperature [°C].
         v_wind_ms: Wind speed [m/s].
         i_sol_wk_wm2: Projected solar irradiance on `wk` glazing + screens [W/m²].
-        i_sol_kt_wm2: Projected solar irradiance on `kt` roof [W/m²].
+        i_sol_kt_wm2: Projected solar irradiance on `kantoor` roof [W/m²].
         tau_screen_wk: Effective solar screen transmittance for `wk` [-].
         pv_fallback: Per-step flag indicating Forecast.Solar fallback usage.
         t_up_wk_c: Soft 1st-floor ceiling boundary temperature above `wk` [°C].
         t_down_wk_c: Ground temperature boundary below `wk` [°C].
-        t_down_kt_c: Soft 1st-floor boundary temperature below `kt` [°C].
+        t_down_kt_c: Soft 1st-floor boundary temperature below `kantoor` [°C].
         q_int_wk_w: Known internal heat gain in `wk` (baseload + 1e leak) [W].
-        q_int_kt_w: Known internal heat gain in `kt` (growlights + desk/PIR) [W].
-        q_ac_base_kt_w: Baseline AC power for non-heating modes in `kt` [W].
-        p_el_ac_kt_w: Electrical split-AC power in `kt` [W].
+        q_int_kt_w: Known internal heat gain in `kantoor` (growlights + desk/PIR) [W].
+        q_ac_base_kt_w: Baseline AC power for non-heating modes in `kantoor` [W].
+        p_el_ac_kt_w: Electrical split-AC power in `kantoor` [W].
         ac_mode_code: Numeric AC mode code per step.
-        p_desk_kt_w: Measured desk plug power in `kt` [W].
-        pir_occ_kt: Occupancy radar duty in `kt` [0..1].
+        p_desk_kt_w: Measured desk plug power in `kantoor` [W].
+        pir_occ_kt: Occupancy radar duty in `kantoor` [0..1].
         u_pump_sec: Secondary circulation pump duty [0..1].
         u_eff_wk: Effective BG valve opening [0..1].
         u_eff_kt: Effective `kantoor` valve opening [0..1].
-        t_buf_top_c: Top 200 L buffer temperature at window end [°C].
+        t_buf_top_c: Calibrated top 200 L buffer temp at window end [°C].
         t_buf_bot_cal_c: Calibrated bottom 200 L buffer temperature [°C].
         t_sup_sec_c: Effective midpoint secondary manifold supply temp [°C].
         f_comp_hz: Heat pump compressor frequency [Hz].
         p_prim_th_w: Primary heat pump thermal power [W].
         q_fh_wk_hyd_w: Hydraulic floor heating power in `wk` [W].
-        q_fh_kt_hyd_w: Hydraulic floor heating power in `kt` [W].
+        q_fh_kt_hyd_w: Hydraulic floor heating power in `kantoor` [W].
         q_sec_tot_w: Total secondary floor heating power across all groups [W].
         f_flow_wk: Flow share of `wk` [-].
-        f_flow_kt: Flow share of `kt` [-].
+        f_flow_kt: Flow share of `kantoor` [-].
         t_air_wk_c: Measured air temperature in `wk` [°C].
-        t_air_kt_c: Measured air temperature in `kt` [°C].
+        t_air_kt_c: Measured air temperature in `kantoor` [°C].
         t_surf_meas_wk_c: Optional PVC surface sensor reading in `wk` [°C].
         d_est_col_wk_w: Stored online disturbance column for `wk` [W].
-        d_est_col_kt_w: Stored online disturbance column for `kt` [W].
+        d_est_col_kt_w: Stored online disturbance column for `kantoor` [W].
         cooling_or_tail: Mask covering active cooling plus 2.0h post-cooling tail.
         hyd_k_hx_wk: Reference `K_hx` used for `wk` in hydraulic pass [W/K].
-        hyd_k_hx_kt: Reference `K_hx` used for `kt` in hydraulic pass [W/K].
+        hyd_k_hx_kt: Reference `K_hx` used for `kantoor` in hydraulic pass [W/K].
         p_wp_raw_el_w: Raw heat-pump electrical power [W].
         is_lts_row: Per-step mask for `FLAG_LTS_BACKFILL` rows.
         missing_prim_th: Per-step mask where primary thermal power is missing.

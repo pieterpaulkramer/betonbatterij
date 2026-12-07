@@ -4,7 +4,7 @@ Single owner of MHI defrost veto (`OFFICE_AC_DEFROST`), restart-safe IR-remote
 override detection until local `23:00`, case-normalized `fan_mode` comparison,
 and clean post-override reacquisition. Pure Python (`"requirements": []`) with
 zero `homeassistant.*`, `numpy`, `scipy`, `zoh_kalman`, `hydraulics`, or
-`domain/engine.py` imports.
+`domain/twin/engine.py` imports.
 """
 
 from __future__ import annotations
@@ -134,7 +134,13 @@ class MhiAcGuard:
         self._rollback_snapshot = None
 
     def clear_override(self) -> None:
-        """Explicitly releases an active MHI override without self-relatching."""
+        """Explicitly releases an active MHI override without self-relatching.
+
+        Sets `_reacquire_pending=True` because live AC telemetry still reflects
+        the user's IR setting right after release (at 23:00 or UI reset); the
+        flag suppresses override re-detection until BB issues a clean command
+        or observes `"off"` / matching state.
+        """
         self._override_until_utc = None
         self._last_sent_cmd = None
         self._sent_mono = None
@@ -216,6 +222,9 @@ class MhiAcGuard:
         if self._reacquire_pending and live_hvac_mode == "off":
             self._reacquire_pending = False
 
+        # 15 s echo-grace: the ESPHome/MQTT MHI bridge takes several seconds to
+        # echo back written mode/temp/fan changes; suppress IR-override triggers
+        # and duplicate re-sends during this window so BB never trips on itself.
         in_echo_grace = (
             self._sent_mono is not None
             and (monotonic_s - self._sent_mono) <= MHI_ECHO_GRACE_S + 1e-9

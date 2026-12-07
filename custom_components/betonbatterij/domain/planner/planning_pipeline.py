@@ -368,7 +368,7 @@ def run_planning_pipeline(
     """Executes the full 10-step pure-Python 15-minute planning pipeline."""
     forecast_cache = inp.runtime.forecast_cache or ForecastCacheSnapshot()
 
-    # 1-2. Build aligned 96-slot forecast horizon and resolve effective mode.
+    # 1-2. Build aligned 15-min forecast horizon (up to 144 slots) & resolve mode.
     horizon = forecast_bridge.build_horizon_forecast(
         forecast_cache,
         now_utc=inp.now_utc,

@@ -515,6 +515,10 @@ def _resolve_solar_series(
                     3600.0 / float(effective_period_s)
                 )
             else:
+                # Clear-sky POA disaggregation: weight multi-quarter (typically
+                # hourly) Wh buckets by geometric clear-sky POA at each 15-min
+                # midpoint so sunrise/sunset ramps stay realistic while exact
+                # bucket energy is conserved (`sum(P_q * 0.25 h) == energy_wh`).
                 clear_sky_weights = [
                     _clear_sky_poa_at(
                         period_start_utc + quarter_index * DT_PLAN_S + HALF_SLOT_S,
@@ -1001,6 +1005,12 @@ def build_horizon_forecast(
 
     contiguous_epex_slots = 0
     if optimization_goal is OptimizationGoal.KWH:
+        # KWH goal substitutes flat 0.10 €/kWh (`FLAT_REF_PRICE_EUR_KWH`) and
+        # sets `has_live_epex_prices=False` without triggering `FALLBACK`
+        # quality: effective heat cost becomes `(10 + eps) / COP`, reducing cost
+        # minimization strictly to electrical kWh minimization (highest COP),
+        # while downstream DHW/legionella planners use afternoon anchors on flat
+        # weather and suppress EPEX-charging labels.
         use_flat_epex = True
         epex_is_fallback = False
     else:

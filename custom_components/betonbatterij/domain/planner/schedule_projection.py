@@ -61,7 +61,7 @@ VACATION_KT_AC_POWER_W: float = primitives.AC_PREHEAT_POWER_W
 
 @dataclass(frozen=True, slots=True)
 class ScheduleContext:
-    """Immutable per-tick context for 6-priority demand and horizon projection."""
+    """Immutable per-tick context for 7-priority demand and horizon projection."""
 
     now_utc: int
     mode: EffectiveModeSnapshot
@@ -535,7 +535,7 @@ def resolve_zone_demand(
     override: ZoneOverride | None = None,
     ref_today: date | None = None,
 ) -> ZoneDemand:
-    """Resolves the 6-priority `ZoneDemand` sum-type for `(zone_key, ts_utc)`."""
+    """Resolves the 7-priority `ZoneDemand` sum-type for `(zone_key, ts_utc)`."""
     eval_ts_utc = ctx.now_utc if ts_utc is None else int(ts_utc)
     today_local_date = (
         ref_today
@@ -559,7 +559,7 @@ def resolve_zone_demand(
     if live_state.manifold_offline:
         return SensorLockout(reason=ReasonCode.MANIFOLD_OFFLINE)
 
-    # Priority 2b: Manual OFF (active until local 23:00; no frost guard).
+    # Priority 3: Manual OFF (active until local 23:00; no frost guard).
     zone_override: ZoneOverride | None = (
         override
         if override is not None
@@ -572,7 +572,7 @@ def resolve_zone_demand(
     zone_profile = ctx.options.zone_profiles[zone_key]
     day_comfort_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.comfort_temp_c))
 
-    # Priority 3: Away mode and vacation-return preheat window.
+    # Priority 4: Away mode and vacation-return preheat window.
     if ctx.mode.effective_mode is SystemMode.AFWEZIG:
         return _resolve_away_demand(
             ctx,
@@ -584,7 +584,7 @@ def resolve_zone_demand(
             vacation_lead_time_min=vacation_lead_time_min,
         )
 
-    # Priority 4: BoostOverride or ManualTempOverride (until local 23:00).
+    # Priority 5: BoostOverride or ManualTempOverride (until local 23:00).
     if (
         isinstance(
             zone_override,
@@ -596,7 +596,7 @@ def resolve_zone_demand(
             zone_key, zone_profile, zone_override, day_comfort_c
         )
 
-    # Priority 5: Guest mode.
+    # Priority 6: Guest mode.
     guests_active_at_slot = ctx.guests_active and (
         ctx.guests_until_utc is None or eval_ts_utc < ctx.guests_until_utc
     )
@@ -613,7 +613,7 @@ def resolve_zone_demand(
             bathroom_bonus_allowed=zone_profile.bathroom_bonus_enabled,
         )
 
-    # Priority 6: Fixed comfort or weekly schedule (+ unmodeled preheat windows).
+    # Priority 7: Fixed comfort or weekly schedule (+ unmodeled preheat windows).
     if not zone_profile.has_schedule:
         return ActiveTarget(
             t_set_c=day_comfort_c,

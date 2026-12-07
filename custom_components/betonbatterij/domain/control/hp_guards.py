@@ -79,7 +79,12 @@ def compute_start_kick_target_c(
     t_min_c: int = 24,
     t_max_c: int = 34,
 ) -> int:
-    """Computes `min(t_max, max(t_min, t_goal, ceil(t_inlet + 3.5)))` [°C]."""
+    """Computes Start-Kick target `min(t_max, max(t_min, t_goal, ceil(t_inlet + 3.5)))`.
+
+    Panasonic Aquarea T-CAP direct mode ignores start requests when `T_inlet` is
+    within ~3 °C of the Z1 target; the `+3.5 °C` ceiling lift creates enough
+    deadband headroom to reliably ignite the compressor on warm restarts.
+    """
     return min(
         t_max_c,
         max(t_min_c, t_sup_goal_c, math.ceil(t_inlet_c + START_KICK_INLET_BOOST_C)),
@@ -156,7 +161,14 @@ class FsmRollbackSnapshot:
 
 
 class EepromBudget:
-    """Rolling 24-hour Panasonic EEPROM write-cap tracker with per-tick rollback."""
+    """Rolling 24-hour Panasonic EEPROM write-cap tracker with per-tick rollback.
+
+    Every Z1 setpoint/mode and operating-mode write hits finite-endurance
+    Panasonic mainboard EEPROM (~100k cycles). Routine writes are capped at
+    `daily_cap` per rolling 24 h; stop/safety writes bypass the cap so shutdown
+    and frost actions never stall, and failed HA dispatches roll back their
+    consumed slots so transient bus errors do not burn budget.
+    """
 
     __slots__ = ("_tick_added", "_tick_utc", "_timestamps")
 
@@ -344,7 +356,14 @@ class BufferHarvestGuard:
         preopen_ready: bool = True,
         debounce: bool = False,
     ) -> bool:
-        """True when 200 L buffer heat exceeds `T_floor_ref + 1.5 °C` within limits."""
+        """True when 200 L buffer heat exceeds `T_floor_ref + 1.5 °C` within limits.
+
+        Running only the 15 W EC pump after CV stop or alongside DHW drains
+        residual buffer energy into safe open slabs without re-firing the
+        compressor. The `+1.5 °C` margin prevents chilling the slab with lukewarm
+        water; `BUFFER_HARVEST_MAX_S` (30 min) and `60 s` low-temp debounce avoid
+        indefinite pumping or chatter on sensor noise.
+        """
         if debounce and elapsed_at_least(
             monotonic_s, self._started_mono, BUFFER_HARVEST_MAX_S
         ):

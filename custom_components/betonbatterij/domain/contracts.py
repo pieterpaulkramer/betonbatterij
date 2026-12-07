@@ -59,7 +59,7 @@ class ThermalState:
     Attributes:
         t_air_c: Estimated or measured room air temperature [°C].
         t_floor_c: Estimated concrete slab core temperature [°C].
-        d_est_w: Unmodeled air heat disturbance [W] (OU decay `tau_d = 1.8 h`).
+        d_est_w: Unmodeled air heat disturbance [W] (OU decay `tau_d_h`).
     """
 
     t_air_c: float
@@ -494,8 +494,8 @@ class ThermalTwinProtocol(Protocol):
     """Read-only structural protocol defining the twin -> planner/control contract.
 
     Planner and control consumers interact with `DigitalTwinEngine`
-    exclusively through these side-effect-free query, rollout, and solver
-    export methods.
+    exclusively through these side-effect-free query, rollout, and
+    horizon-stepper methods.
     """
 
     @property

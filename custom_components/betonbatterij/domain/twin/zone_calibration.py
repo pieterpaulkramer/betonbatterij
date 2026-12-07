@@ -689,7 +689,15 @@ def _check_heating_regime_veto(
     j_before: float | None,
     j_after: float | None,
 ) -> str | None:
-    """Returns rejection reason if `heating_and_coast` degraded, else `None`."""
+    """Returns rejection reason if `heating_and_coast` degraded, else `None`.
+
+    Active heating/coasting errors directly mis-time EPEX charging, so this
+    regime enforces tighter `J_eval` (`+0.010 °C`) and `RMSE_end` (`+0.015 °C`)
+    caps than passive regimes (`+0.030 °C`), plus a 2-tier `|bias_end|` veto:
+    drift > +0.03 °C is rejected unconditionally above `0.35 °C`, and rejected
+    above `0.15 °C` unless `heating_and_coast` or overall `J_eval` improved by
+    at least `0.05 °C`.
+    """
     if (
         m_before.j_eval_c is not None
         and m_after.j_eval_c is not None

@@ -187,7 +187,13 @@ def _compute_local_time_and_cook_masks(
 
 
 def _extract_night_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
-    """Extracts passive cold night windows (`00:30-06:30`, Q_fh == 0, I_sol == 0)."""
+    """Extracts passive cold night windows (`00:30-06:30`, Q_fh == 0, I_sol == 0).
+
+    Conditional LTS exemption: 10..90 d LTS rows lack primary WP thermal power
+    and are banned in `heat`/`ac` windows, but remain valid here whenever all
+    active heat sources stay verified OFF (`active_off_ok`) for the 2 h (24-step)
+    pre-window and full rollout — where missing primary power is physically 0 W.
+    """
     out: list[TrainingWindow] = []
     hist = ctx.hist
     for k0 in range(ctx.min_k0, ctx.n - 30, 6):
@@ -286,7 +292,13 @@ def _extract_heat_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
 
 
 def _extract_solar_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
-    """Extracts sunny daytime windows (`08:00-12:00` start, zero pv_fallback)."""
+    """Extracts sunny daytime windows (`08:00-12:00` start, zero pv_fallback).
+
+    Uses the same conditional LTS exemption as `_extract_night_windows`: LTS
+    rows are allowed only if all active heat sources remain verified OFF across
+    the 2 h pre-window and full rollout, unlocking seasonal solar episodes for
+    `a_sol_m2` identification without active-heating bias.
+    """
     out: list[TrainingWindow] = []
     min_sol_wh = 550.0 if ctx.is_wk else 350.0
     hist = ctx.hist

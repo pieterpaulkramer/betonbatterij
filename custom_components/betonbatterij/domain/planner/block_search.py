@@ -140,6 +140,7 @@ class CandidateGenerator:
             1, end_slot - start_slot
         )
         for t_sup in range(min_delta_c, ctx.t_sup_max + 1):
+            # Include Panasonic's +1.0 °C min-load outlet float (matches rollout).
             sink_w = ctx.k_hx_bg_eff * max(0.0, float(t_sup) + 1.0 - floor_c)
             if sink_w >= TCAP_MIN_SINK_FACTOR * ctx.tcap_min(mean_tout, t_sup):
                 return t_sup

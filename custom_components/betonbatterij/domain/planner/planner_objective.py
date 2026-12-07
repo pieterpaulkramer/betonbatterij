@@ -207,7 +207,14 @@ def check_guardrails_step(  # noqa: PLR0913
     base_t_surf_c: float | None = None,
     air_max_passive_c: float | None = None,
 ) -> tuple[bool, bool]:
-    """Checks hard PVC (`<= 27.0 °C`) and baseline-relaxed air ceiling."""
+    """Checks hard PVC (`<= 27.0 °C`) and baseline-relaxed air ceiling.
+
+    When the passive no-heating baseline already exceeds nominal PVC or air
+    limits (e.g., strong solar gain or a warm initial slab), passive ceilings
+    are relaxed to `max(nominal_limit, baseline + 0.02 °C)` so non-worsening
+    schedules stay feasible within float/ZOH rounding while active heating is
+    still barred from pushing temperatures any higher.
+    """
     hard_air_ceiling_c = air_ceiling_c(t_warm_anchor_c)
     pvc_violated = wp_active and (
         t_surf_c > max_surface_temp_c or t_surf_before_c > max_surface_temp_c

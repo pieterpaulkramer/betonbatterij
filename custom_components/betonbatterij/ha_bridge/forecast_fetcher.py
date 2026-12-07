@@ -1,7 +1,7 @@
 """Async Home Assistant forecast service fetcher for BetonBatterij.
 
 Isolates Home Assistant service I/O (`energyzero`, `weather`, `forecast_solar`,
-`schedule`) and `workday` reads from `domain/forecast_bridge.py`: enforces
+`schedule`) and `workday` reads from `domain/planner/forecast_bridge.py`: enforces
 `incl_vat=False`/`price_type="market"` with `quarter -> hour` fallback, emits
 typed `WeatherAnchor` (`km/h -> m/s` & `m/s`) and `WeeklySchedule`, applies
 unconditional `<= 1x/h` Forecast.Solar monotonic rate-limiting, detects the

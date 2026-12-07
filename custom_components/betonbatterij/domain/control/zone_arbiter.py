@@ -734,7 +734,17 @@ def _arbitrate_solo_upper_demand(
     *,
     office_ac_available: bool,
 ) -> ArbitrationResult:
-    """Arbitrates solo upper-floor demand exceptions and 3-step Sink-Gate."""
+    """Arbitrates solo upper-floor demand via 3-step Sink-Gate & frost bypass.
+
+    Running the 9 kW T-CAP (~3.5 kW minimum at 19-20 Hz) into a single small
+    upper room causes destructive short-cycling, so solo launches escalate sink
+    capacity across three steps before deferring (`DEFERRED_NO_SINK`):
+    1. Bundle urgent + waiting upper zones + office floor piggyback.
+    2. Add eligible `BATHROOM_BONUS` rooms as extra sink.
+    3. Add `wk` as `ANTI_SHORT_CYCLE_SINK` (within air/PVC margins) and step
+       `T_sup` upward (`26..28 °C`, or up to `t_sup_max_c` if `wk` is urgent).
+    Any `< 15.0 °C` `FROST_GUARD` zone bypasses Sink-Gate deferral for safety.
+    """
     classified = _classify_solo_zone_demands(
         active_targets,
         was_open_by_zone,

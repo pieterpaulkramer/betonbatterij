@@ -1,12 +1,12 @@
 """Pure-Python DHW (300 L OSO) and coupled CV planner.
 
-Plans daily heat-pump DHW (`Heat only`/`Heat+DHW`/`DHW only` + `wp_force_dhw`)
-over a rolling `12..28 h` window with COP-monotone marginal heat pricing,
-1-pass (+ max 2 overlap re-evals) CV coupling, offline-safe guest
-`52 <-> 56 °C` save/restore, and 2-stage vacation return. Weekly resistive
-Sonoff legionella planning lives in `legionella_planner.py`, and real-time
-Sonoff safety lives in `domain/control/sonoff_guard.py`. Pure Python
-(`"requirements": []`).
+Plans daily heat-pump DHW runs (`DhwPlan` + `needs_dhw_force_pulse`; operating-
+mode writes are sequenced in `domain/control/hp_execution_fsm.py`) over a
+rolling `12..28 h` window with COP-monotone marginal heat pricing, 1-pass
+(+ max 2 overlap re-evals) CV coupling, offline-safe guest `52 <-> 56 °C`
+save/restore, and 2-stage vacation return. Weekly resistive Sonoff legionella
+planning lives in `legionella_planner.py`, and real-time Sonoff safety lives in
+`domain/control/sonoff_guard.py`. Pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -300,6 +300,11 @@ def _collect_and_score_dhw(
     if not raw_candidates:
         return []
 
+    # Anti-postponement rule under negative EPEX prices: freeze the scoring
+    # energy to the earliest feasible slot (`nominal_energy_kwh`). Multiplying a
+    # negative price by each candidate's larger standby-cooled energy would
+    # otherwise reward delaying DHW solely to burn standby heat; `est_cost_eur`
+    # still reports the candidate's actual projected energy cost.
     nominal_energy_kwh = raw_candidates[0].thermal_energy_kwh
     if not nominal_energy_kwh:
         max_candidate_energy_kwh = max(

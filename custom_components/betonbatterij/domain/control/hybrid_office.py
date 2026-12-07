@@ -1,9 +1,10 @@
 """Four-state hybrid attic office controller.
 
 Runs strictly AFTER `zone_arbiter.arbitrate` and coordinates the attic split-AC
-with the attic floor loop across `OFF`, `AC_PREHEAT`, `AC_MAINTAIN`, and strict
-floor-only `FLOOR_PIGGYBACK`. Pure Python (`"requirements": []`) with zero HA,
-NumPy, SciPy, `engine`, `priors`, or NL UI-string dependencies.
+with the attic floor loop across `OFF`, `AC_PREHEAT` (may piggyback active
+floor heat), `AC_MAINTAIN` (AC-only), and `FLOOR_PIGGYBACK` (floor-only, AC
+off). Pure Python (`"requirements": []`) with zero HA, NumPy, SciPy, `engine`,
+`priors`, or NL UI-string dependencies.
 """
 
 from __future__ import annotations
@@ -107,7 +108,7 @@ def _floor_piggyback(
     ac_available: bool,
     idle_reason: ReasonCode,
 ) -> OfficeAcIntent:
-    """Strict floor-only `FLOOR_PIGGYBACK` (zero combined floor + AC)."""
+    """Floor-only `FLOOR_PIGGYBACK` mode (keeps split-AC off while floor runs)."""
     needs_floor_heat = air_temp_c < setpoint_c or (
         was_floor_open and air_temp_c < (setpoint_c + FLOOR_PIGGYBACK_HYST_C)
     )

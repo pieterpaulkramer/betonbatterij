@@ -4,7 +4,7 @@ Owns resolution-aware Zigbee staleness with frozen-sensor latching,
 `last_reported`-preferred timestamps, missing-entity offline detection,
 explicit seasonal Repair thresholds, orphaned Repair cleanup, and monotonic
 timers immune to NTP boot jumps. 72-hour summer hysteresis lives exclusively
-in `domain/mode_controller.py`.
+in `domain/control/mode_controller.py`.
 """
 
 from __future__ import annotations

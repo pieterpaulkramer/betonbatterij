@@ -266,7 +266,7 @@ def _evaluate_both_zones_14d(
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     history_cache: preprocessing.HistoryCache | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
-    """Computes 14d `ZoneEvaluationReport`s for `wk` and `kt` purely."""
+    """Computes 14d `ZoneEvaluationReport`s for `wk` and `kantoor` purely."""
     cache = (
         history_cache
         if history_cache is not None
@@ -1979,7 +1979,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         columns: Mapping[str, Sequence[float | int]],
         context: CalibrationContext | None = None,
     ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
-        """Computes 14d `ZoneEvaluationReport`s for `wk` & `kt` purely."""
+        """Computes 14d `ZoneEvaluationReport`s for `wk` & `kantoor` purely."""
         if context is not None:
             return _evaluate_both_zones_14d(
                 columns,
@@ -2022,7 +2022,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self,
         columns: Mapping[str, Sequence[float | int]],
     ) -> dict[str, Any]:
-        """Re-evaluates 14-day multi-regime open-loop hindcast for `wk` & `kt`."""
+        """Re-evaluates 14-day multi-regime open-loop hindcast for `wk` & `kantoor`."""
         rep_wk, rep_kt = self.compute_14d_evaluation_reports(columns)
         self.apply_14d_evaluation_reports(rep_wk, rep_kt)
         return {

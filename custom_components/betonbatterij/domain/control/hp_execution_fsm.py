@@ -843,6 +843,9 @@ class HpExecutionFSM:
                 self._write_z1_target(ctx, target_c, is_safety=ctx.frost_guard_active)
             return
 
+        # Safe Step-Down: Panasonic trips its internal high-outlet cut-off
+        # (~target + 2 °C for ~3 min) if Z1 target drops while outlet water is
+        # still hot. Only step down 1 °C every 300 s once outlet <= applied + 0.50 °C.
         step_down_ready = self._step_down_mono is None or elapsed_at_least(
             ctx.monotonic_s, self._step_down_mono, STEP_DOWN_INTERVAL_S
         )
@@ -1073,6 +1076,9 @@ class HpExecutionFSM:
         self._set_outputs(ctx, pump=True)
         self._clear_transient()
 
+        # Warm-inlet Start-Kick: Panasonic direct mode keeps the compressor off
+        # when T_inlet is within ~3 °C of target; temporarily lift Z1 target to
+        # ceil(inlet + 3.5) until compressor holds >= 15 Hz for 120 s (900 s cap).
         if (
             ctx.compressor_freq_hz < COMPRESSOR_RUNNING_HZ
             and inlet_c is not None
@@ -1273,7 +1279,13 @@ class HpExecutionFSM:
     def _apply_valves_while_pump_on(
         self, ctx: _StepContext, desired_open: Sequence[zones.ZoneKey]
     ) -> None:
-        """Applies valve updates while preserving `>= 228 s` wax-valve overlap."""
+        """Applies valve updates while preserving `>= 228 s` wax-valve overlap.
+
+        Thermal wax actuators take ~228 s to stroke open. Closing departing
+        zones before at least one newly requested zone has reached full stroke
+        would deadhead the running secondary EC pump, so `wk` (or the oldest
+        safe non-PVC-tripped open zone) is held open during the hand-off.
+        """
         self._set_outputs(ctx, open_zones=desired_open)
         held_zone: zones.ZoneKey | None = None
         if (

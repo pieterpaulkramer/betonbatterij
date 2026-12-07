@@ -899,7 +899,11 @@ class ExecutionPersistenceState:
 
 @dataclass(frozen=True, slots=True)
 class RuntimePersistenceState:
-    """Atomic 5-part runtime store state contract (fail-safe `active_control=False`)."""
+    """Atomic runtime store contract (`active_control=False` fail-safe + 6 sub-states).
+
+    Persists `active_control` alongside `mode`, `overrides`, `dhw`,
+    `execution`, `forecast_cache`, and `kpi` in `betonbatterij.runtime_state`.
+    """
 
     active_control: bool = False
     mode: ModeState = field(default_factory=ModeState)

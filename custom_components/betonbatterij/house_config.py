@@ -3,7 +3,7 @@
 Owns generic placeholder `HouseEntityConfig` / `ROOM_SENSORS` mappings and
 `load_house_config()` for optional `/homeassistant/betonbatterij_local.json`
 overrides. Pure physical building constants, Day-1 priors, and calibration
-bounds live exclusively in `domain/priors.py`.
+bounds live exclusively in `domain/twin/priors.py`.
 
 Pure Python stdlib only — zero `homeassistant.*`, zero `voluptuous`, and zero
 `domain/` imports so offline scripts (`mock_house.py`) and bridge/config tests

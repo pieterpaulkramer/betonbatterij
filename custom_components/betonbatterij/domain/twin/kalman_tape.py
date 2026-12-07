@@ -471,6 +471,8 @@ def _predict_slow_step(
         bf1 = bd_k[1]
         g0_k, g1_k, g2_k = ctx.g0_std, ctx.g1_std, ctx.g2_std
     elif use_fast_vent:
+        # Mirror `ZoneKalmanEstimator.step` asymmetric vent-decay row split:
+        # accelerated `TAU_D_VENT_S` on air/disturbance/P, nominal on floor row.
         if ctx.vent_params is None:
             ctx.vent_params = dataclasses.replace(
                 ctx.params, tau_d_h=zoh_kalman.TAU_D_VENT_S / 3600.0
@@ -824,6 +826,12 @@ def run_kalman_on_tape(
 
     for k in range(1, limit_k + 1):
         if fast_arr[k] and open_window_hold_rem_s == 0.0 and x2 >= -150.0:
+            # Scalar covariance fast-path (algebraically equivalent to
+            # `zoh_kalman.joseph_scalar_update` for `H = [1, 0, 0]`):
+            # W = I - K*H leaves columns 1..2 of row 0 zero and columns 1..2 of
+            # rows 1..2 equal to identity, so unrolling `0.5*(W*P*W^T + sym) +
+            # R_v*K*K^T` with `max(1e-14, diag)` gives bit-consistent SPD
+            # updates with zero per-step tuple/list allocations across 25k rows.
             u4 = u4_fast[k]
             xm0 = (
                 a00 * x0

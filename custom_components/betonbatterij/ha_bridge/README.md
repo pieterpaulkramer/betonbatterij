@@ -1,211 +1,123 @@
-# Home Assistant Bridge (`ha_bridge/`)
+# Home Assistant Bridge (`custom_components/betonbatterij/ha_bridge/`)
 
-## Purpose & Layer Boundary
+## 1. Purpose & Layer Boundary
 
 `ha_bridge/` connects Home Assistant event streams, Recorder/Long-Term
-Statistics (LTS) history, and `.storage` persistence to the pure-Python
-`domain/` layer (`DigitalTwinEngine` and frozen contracts in
-`domain/contracts.py`).
+Statistics (LTS) history, forecast services, `.storage` persistence, and
+physical actuator services to the pure-Python `domain/` layer.
 
-- **Owns:** Home Assistant async I/O, state-change subscriptions, sub-5-minute
-  time-weighted signal integration, wax-valve ramp tracking, wall-clock jump
-  protection, 3-store persistence, cold-start Recorder/LTS backfill, coordinator
-  locking, and periodic task scheduling.
-- **Does NOT own:** Thermal RC physics, state-space discretization, Kalman
-  filtering, Carnot COP equations, MAP parameter optimization, 14-day hindcast
-  scoring, or PV curtailment heuristics. All domain calculations live strictly
-  in `domain/`.
+- **Owns:** Multi-rate coordinator scheduling (`1 min` execution, `5 min` twin
+  tick, `15 min` planning, `6 h` evaluation, weekly calibration), sub-5-minute
+  signal aggregation, wall-clock jump guarding, 4-store persistence, cold-start
+  Recorder/LTS backfill, forecast service fetching, staleness/Repairs watchdog,
+  executor-offloaded I/O, CSV/JSON/snapshot export, and single-point physical
+  actuator dispatch.
+- **Does NOT own:** Thermal RC discretization, Kalman/LM math, Carnot COP
+  curves, block search, or hardware FSM logic — all domain math lives in
+  `domain/`.
 
-Core pure-Python primitives (`ClockJumpGuard`, `ColumnarRingBuffer`,
-`StepSignalAccumulator`, `WaxValveTracker`, `HydraulicPowerAccumulator`,
-`WindowAccumulatorCore`, and `row_utils`) avoid top-level `homeassistant.*`
-imports so offline `pytest` suites run without Home Assistant Core installed.
-
-______________________________________________________________________
-
-## Module Responsibilities
-
-| Module            | Owns                                                                                                                                                                                                                                                                                                                                                                                           | Does NOT Own                                                                                                          |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `__init__.py`     | Public re-export surface for pure-Python bridge classes and row helpers only, with zero `homeassistant.*` import attempts at package import time (`BetonBatterijPersistence` is imported directly from `ha_bridge.persistence`).                                                                                                                                                               | Coordinator setup, HA persistence imports, HA event listeners, or domain physics.                                     |
-| `_ha_compat.py`   | Guarded `homeassistant.*` imports (`HA_AVAILABLE`) and minimal offline fallback stubs (`DataUpdateCoordinator`, `CoordinatorEntity`, `Store`, `SensorEntity`, `dt_util`, `callback`, event trackers, enum constants).                                                                                                                                                                          | Business logic, persistence policy, or runtime integration state.                                                     |
-| `clock.py`        | `ClockJumpGuard` and `MIN_PLAUSIBLE_UTC_EPOCH`: rejects pre-NTP boot epochs and backwards/duplicate UTC ticks on RTC-less hardware while measuring elapsed durations from `time.monotonic()`.                                                                                                                                                                                                  | Event scheduling, restart-gap engine stepping, or timezone formatting.                                                |
-| `row_utils.py`    | Canonical 60-column row creation (`make_empty_raw_row`, `2` uint32 + `58` float32), merging engine outputs + open-window flags (`apply_engine_outputs_to_row`), `orjson`-safe sanitization (`sanitize_json_value`, `to_plain_dict`), and rotameter flow-rate clamping (`extract_flow_rates_from_entry`).                                                                                       | RingBuffer storage layout, signal integration, or HA `ConfigEntry` mutation.                                          |
-| `storage_ring.py` | `ColumnarRingBuffer` (`array('I')`/`array('f')` C-arrays, `~6.46 MiB` (`6.77 MB`) RAM for `28,224 × 60 × 4 bytes`, `zlib` + dual `crc32` + `base64` chunk codec with zero-recovery on corruption) and `HARingBufferStore` (14 rotating weekly `Store` files).                                                                                                                                  | Engine state/episode storage, Recorder backfill, or coordinator locking.                                              |
-| `persistence.py`  | `BetonBatterijPersistence`: 3-store persistence lifecycle (`betonbatterij.state`, `betonbatterij.episode_bank`, `betonbatterij.ringbuffer_w00..13`), offline ring-store fallback stub, and immutable coordinator snapshot payload construction.                                                                                                                                                | Scheduling flushes, lock acquisition, or ringbuffer binary encoding.                                                  |
-| `accumulator.py`  | Sub-5m ZOH step integration (`StepSignalAccumulator`), analytical wax-valve stroke integration (`WaxValveTracker`), coupled primary hydraulic power + buffer boundary tracking (`HydraulicPowerAccumulator`), full signal aggregation (`WindowAccumulatorCore`), unit conversions (`W`/`kW`, wind to `m/s`), ZHA change/staleness detection, and HA event-bus adapter (`HAWindowAccumulator`). | Buffer sensor offset correction (`-0.33 °C`), PV curtailment detection, hydraulic flow sharing, or Kalman estimation. |
-| `backfill.py`     | Non-blocking cold-start Recorder & LTS backfill (`async_run_cold_start_backfill`), pure-Python replay onto a 300 s UTC grid (`replay_backfill_into_engine`), LTS interpolation (`_LtsSeriesLookup`), and 10-day raw state replay via `WindowAccumulatorCore`.                                                                                                                                  | Live state-change subscriptions, coordinator lock orchestration, or calibration execution.                            |
-| `coordinator.py`  | `BetonBatterijCoordinator`: local JSON override loading, store restoration, restart-gap bridging (`FLAG_GAP_BRIDGED`), UTC 5-minute tick loop, 6-hour 14d evaluation + flush, Sunday 03:15 auto-calibration, manual calibration/rollback/reset/export actions, lock discipline, and clean shutdown.                                                                                            | Thermal modeling, optimizer math, UI entity definitions, or direct Recorder SQL queries.                              |
+`ha_bridge/__init__.py` has zero eager barrel exports, and legacy
+`_ha_compat.py` has been removed (HA modules import `homeassistant.*` directly;
+offline unit tests supply lightweight stubs via `tests/_ha_stubs.py`).
 
 ______________________________________________________________________
 
-## Non-Obvious Cross-File Correlations & Invariants
+## 2. Module Map (17 Modules)
 
-### 1. Locking Hierarchy & Executor Discipline (`coordinator.py`)
+### Pure-Python / HA-Light Core Modules (8)
 
-`BetonBatterijCoordinator` enforces a strict two-lock ordering to prevent
-deadlocks while keeping the 5-minute tick loop responsive during multi-minute
-executor jobs:
+| Module                 | Owns                                                                                                                                                                                                                                                                                                    |
+| :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `row_utils.py`         | Canonical 60-column row factory (`make_empty_raw_row`: `2` uint32 + `58` float32), `OFFLINE_HA_STATES`, `parse_threeway_valve`, `apply_engine_outputs_to_row`, and rotameter flow clamping.                                                                                                             |
+| `clock.py`             | Pure-Python wall-clock jump guard (zero HA imports): `ClockJumpGuard` (`MIN_PLAUSIBLE_UTC_EPOCH`, NTP jump protection and `time.monotonic()` step durations), used by `coordinator.py`.                                                                                                                 |
+| `accumulator_core.py`  | Zero-HA-import sub-5-minute integrators and window core: `StepSignalAccumulator`, `WaxValveTracker` (`228 s` stroke), `HydraulicPowerAccumulator`, `WindowAccumulatorCore` (`entities.zone_valves`, glitch-resistant 5m mode flags), `collect_watched_entity_ids`, and unit/mode converters.            |
+| `execution_helpers.py` | Pure stateless 1-minute & planning helpers (zero HA imports, reused by `tests/sim_harness.py`): `prune_expired_runtime`, `patch_1m_intent`, `build_startup_hold_intent`, and `resolve_active_cv_state`.                                                                                                 |
+| `storage_ring.py`      | `ColumnarRingBuffer` (`array('I')`/`array('f')`, `~6.46 MiB` RAM for `28,224 × 60 × 4 bytes`, O(1) `get_columns(max_rows=1)` via `_last_written_idx`, `zlib` + dual `crc32` + `base64` chunks) and `HARingBufferStore` (14 rotating weekly `Store` files with executor-offloaded compression/decoding). |
+| `snapshot.py`          | Frozen `CoordinatorSnapshot` DTO read by all 8 HA platforms (including `MappingProxyType` on `zone_live_states` and `@property active_override_zones`).                                                                                                                                                 |
+| `status_formatting.py` | Dutch UI status summaries, plan-slot presentation, active-problem formatting, and dynamic `watchdog_fallback_t_sup_c` messaging extracted from `sensor.py`.                                                                                                                                             |
+| `telemetry_export.py`  | Atomic `.tmp -> flush -> fsync -> os.replace` export of 31-column `telemetry_5m.csv` + `fit_report.json` and PII-redacted gzip+base64 wire codec (`encode_telemetry_snapshot` / `decode_telemetry_snapshot`).                                                                                           |
 
-1. **Outer lock — `_calibration_lock`:** Serializes long-running batch jobs
-   (`_async_run_calibration`, `_async_refresh_14d_eval`,
-   `async_trigger_rollback`, `async_trigger_reset`).
-1. **Inner lock — `_processing_lock`:** Protects mutable coordinator/engine
-   state (`ringbuffer`, `engine`, `clock_guard`, `last_raw_row`,
-   `auto_calibrate_enabled`, `fit_sensor_generation`, and storage flushes).
+### Async Home Assistant Adapters & Orchestration (9)
 
-Key executor and lifecycle invariants:
+| Module                | Owns                                                                                                                                                                                                                                                                                                                                       |
+| :-------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accumulator.py`      | Thin (~138-LOC) HA event-bus adapter (`HAWindowAccumulator`) subscribing to watched entity state-change events and delegating pure sub-5-minute integration and 60-column row assembly to `WindowAccumulatorCore` in `accumulator_core.py`.                                                                                                |
+| `ha_state_reader.py`  | Single-pass O(1) event-loop reader (`read_live_bundle`) populating `ExecutionTelemetry`, `ZoneLiveState`, and `DhwLiveState` (`600 s` DHW sensor freshness).                                                                                                                                                                               |
+| `forecast_fetcher.py` | Concurrent HA service fetcher (`energyzero`, `weather`, `forecast_solar`, `schedule`, `workday`) with unconditional `<= 1x/h` Forecast.Solar rate-limiting (`CancelledError`-safe) and per-source error isolation.                                                                                                                         |
+| `persistence.py`      | `BetonBatterijPersistence` (parallel `asyncio.gather` load across `betonbatterij.state`, `betonbatterij.episode_bank`, and 14 weekly ringbuffer chunks) + `RuntimeStateStore` (`betonbatterij.runtime_state`, fail-safe `active_control=False`).                                                                                           |
+| `backfill.py`         | Non-blocking cold-start Recorder (10 d raw via `WindowAccumulatorCore`) and LTS (10..90 d statistics) backfill; snapshots `hass.states` units on the event loop before querying Recorder off-loop.                                                                                                                                         |
+| `watchdog.py`         | Resolution-aware Zigbee staleness & frozen-sensor latching, missing-entity offline detection, seasonal HA Repairs management, and NTP-safe monotonic timers.                                                                                                                                                                               |
+| `actuators.py`        | Single-point `ActuatorAdapter` gated on `active_control`, hard `[24, 34] °C` Z1 clamp, 20 s apply budget, 4 physical failure barriers, and failed-bucket rollback signals.                                                                                                                                                                 |
+| `maintenance.py`      | Off-loop twin maintenance jobs: cold-start backfill, 3-phase MAP calibration, 14-day hindcast refresh, parameter rollback/reset, isolated CSV/JSON export, and telemetry snapshot assembly.                                                                                                                                                |
+| `coordinator.py`      | `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle, timer registry, 1-minute execution (plus 5 s pump-drain follow-up), 5-minute twin ticks, 15-minute receding-horizon planning (`2.0 s` debounce, optimistic concurrency versioning), UI mutators, presence sync, snapshot publishing, and the 5-lock hierarchy. |
 
-- **Never hold `_processing_lock` across executor work:** Heavy operations
-  follow a 3-phase pattern:
-  1. Acquire `_processing_lock` briefly to snapshot columns and immutable
-     context (`capture_calibration_context` /
-     `_capture_eval_snapshot_unlocked`). For `async_trigger_rollback()` and
-     `async_trigger_reset()`, the fast 48-hour Kalman replay
-     (`replay_48h_from_columns`) runs immediately inside Phase 1 before
-     releasing `_processing_lock` so any 5-minute tick arriving during the
-     executor hindcast steps an already-replayed state under the new parameters
-     (and an empty-stack rollback exits early with `False` without flushing
-     storage or incrementing `fit_sensor_generation`).
-  1. Release `_processing_lock` and run the pure CPU solver/evaluator off the
-     event loop via `hass.async_add_executor_job(...)` so incoming 5-minute
-     ticks (`_async_on_5m_tick`) continue uninterrupted.
-  1. Re-acquire `_processing_lock`, verify `not self._is_shut_down`, apply
-     results (`apply_calibration_plan` + 48-hour replay or
-     `_apply_eval_reports`), flush storage, and bump `fit_sensor_generation`.
-- **Short mutations always acquire `_processing_lock`:** `_async_on_5m_tick`,
-  `async_set_auto_calibrate`, `async_update_flow_rates`, and
-  `_async_background_cold_start` run under `_processing_lock` (and
-  `async_trigger_export_csv` snapshots columns under `_processing_lock` before
-  exporting in the executor).
-- **Prompt background task cancellation on shutdown:** Startup background tasks
-  (`_backfill_task`, `_eval_init_task`) are stored on the coordinator.
-  `async_shutdown()` sets `_is_shut_down = True`, unsubscribes all listeners,
-  and cancels and awaits both tasks (suppressing `asyncio.CancelledError`)
-  **before** acquiring `_processing_lock` to flush storage, so shutdown promptly
-  cancels an active cold-start backfill holding `_processing_lock`.
+______________________________________________________________________
 
-### 2. Ring Buffer Persistence Safety (`storage_ring.py`)
+## 3. Five-Lock Hierarchy & Executor Discipline
 
-`HARingBufferStore.async_save_dirty()` encodes each modified weekly chunk and
-removes `slot` from `ringbuffer.dirty_slots` **before** awaiting
-`self._stores[slot].async_save(payload)`. If `async_save` raises, `slot` is
-re-added to `dirty_slots` before re-raising. Because `dirty_slots.discard(slot)`
-happens prior to the `await` suspension point, any concurrent row append or
-output update touching that same chunk during disk I/O marks `slot` dirty again
-and is guaranteed to be persisted on the next flush.
+`BetonBatterijCoordinator` enforces a strict **5-lock hierarchy** (zero
+`_processing_lock`!) to avoid deadlocks while keeping the HA event loop
+responsive and allowing non-conflicting UI edits to run without waiting on
+in-flight actuator I/O:
 
-On load, `ColumnarRingBuffer.decode_chunk()` validates `format_version`,
-`chunk_rows`, column counts, Base64 syntax, compressed `crc32`, decompressed
-byte length, and `raw_crc32`. Any mismatch zero-recovers only that single weekly
-slot, increments `corrupt_chunks_recovered`, marks the slot dirty, and
-recomputes ring cursors without failing integration startup.
+| Rank     | Lock                 | Protects / Serializes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| :------- | :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **R1**   | `_calibration_lock`  | Outermost batch lock serializing cold-start backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter rollback, and Day-1 reset (`maintenance.py`).                                                                                                                                                                                                                                                                                                                                                                                                    |
+| **R2**   | `_planner_lock`      | Serializes 15-minute receding-horizon planning ticks (`coordinator.py`). Independent of `_execution_lock` — never nested with it.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| **R2**   | `_execution_lock`    | Serializes 1-minute / 5 s drain execution ticks, active-control pause/cutover (`async_set_active_control`), MHI-clearing overrides (`serialize_execution=True`), and shutdown drain (`coordinator.py`). **Stays held** during `ActuatorAdapter.async_apply` (bounded by the 20 s total deadline budget) and failed-step rollback so overlapping ticks and active-control transitions serialize safely; non-conflicting UI edits run with `serialize_execution=False`, and `reconcile_repairs()` + `async_persist_runtime_state()` run **outside** `_execution_lock`. |
+| **Leaf** | `_runtime_save_lock` | Serializes coalesced atomic writes to `betonbatterij.runtime_state` (`async_persist_runtime_state()`, always acquired outside `_execution_lock` so disk I/O never blocks execution or UI edits).                                                                                                                                                                                                                                                                                                                                                                     |
+| **Leaf** | `_layer1_save_lock`  | Captures engine/episode snapshot inside the lock and serializes writes to `betonbatterij.state`, `betonbatterij.episode_bank`, and dirty weekly ringbuffer chunks.                                                                                                                                                                                                                                                                                                                                                                                                   |
 
-### 3. Ring Buffer Physical Capacity vs. Logical Query Window
+### Executor-Offloaded CPU & RingBuffer I/O
 
-- **Physical capacity:**
-  `RINGBUFFER_NUM_CHUNKS × RINGBUFFER_CHUNK_ROWS = 14 × 2,016 = 28,224` rows (98
-  days across `betonbatterij.ringbuffer_w00` through
-  `betonbatterij.ringbuffer_w13`).
-- **Logical query window:** `RINGBUFFER_ROWS = 25,920` rows (90 days), used as
-  the default `max_rows` in `ColumnarRingBuffer.get_columns()`.
+- **RingBuffer load & save (`storage_ring.py`, `persistence.py`):**
+  `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`, and
+  all 14 weekly chunk stores concurrently via `asyncio.gather()`, then decodes
+  all chunks and runs `recompute_cursors()` off the event loop in
+  `hass.async_add_executor_job()`. `HARingBufferStore.async_save_dirty()` copies
+  raw chunk bytes and clears `dirty_slots` synchronously before offloading
+  `zlib`/`base64` compression to the executor and awaiting `Store.async_save`
+  (restoring `dirty_slots` on error or `CancelledError`).
+- **Maintenance & planning (`maintenance.py`, `coordinator.py`):**
+  `get_columns(RINGBUFFER_ROWS)` (25,920 rows), 48-hour Kalman replay,
+  `DigitalTwinEngine.compute_calibration_plan()`, 14-day hindcast evaluation,
+  `export_engine_diagnostics()`, `encode_telemetry_snapshot()`, and
+  `planning_pipeline.run_planning_pipeline()` all execute off the event loop.
+  `get_columns(max_rows=1)` reads `_last_written_idx` in O(1) without scanning
+  the 28,224-row physical ring.
+- **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True`, cancels
+  registered timers and background startup tasks (allowing any in-flight drain
+  follow-up to finish), drains `_execution_lock` before snapshotting runtime
+  state, and then flushes dirty storage.
 
-The extra 14th weekly chunk provides a rolling active-week buffer so writing new
-5-minute rows never overwrites the oldest rows of the 90-day domain lookback
-window mid-week.
+______________________________________________________________________
 
-### 4. Recorder Executor Thread Safety (`backfill.py`)
+## 4. Key Operational Invariants
 
-Home Assistant's state machine (`hass.states`) is not thread-safe. In
-`async_run_cold_start_backfill()`, entity `unit_of_measurement` metadata
-(`lts_units`) is snapshotted via `hass.states.get(eid)` on the asyncio event
-loop **before** dispatching `_query_recorder_db()` to the Recorder executor
-(`get_instance(hass).async_add_executor_job`). The Recorder thread returns only
-pure-Python tuples and `HistoricalStateEvent` objects, which are then replayed
-via `replay_backfill_into_engine()` on a standard HA executor thread.
-
-### 5. Four-Way Room / Group / Valve Topology Mapping
-
-The integration intentionally maintains four distinct cardinalities across
-`const.py`, `house_config.py`, `accumulator.py`, and `row_utils.py`:
-
-| Representation                                   | Count  | Details & Mapping Rules                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ALL_HYDRAULIC_GROUPS` (`const.py`)              | **10** | `wk`, `gang`, `slaapkamer`, `badkamer`, `werkkamer_1e`, `kamer_1e_midden`, `kamer_1e_zuid`, `kantoor`, `badkamer_boven`, `logeerkamer`. Used for the 10 rotameter flow-rate options (`extract_flow_rates_from_entry()` clamps each to `[0.1, 25.0] L/min`).                                                                                          |
-| `ROOM_SENSORS` / `t_air_*_c` (`house_config.py`) | **9**  | Same keys as above **minus `gang`** (no dedicated hallway thermometer). Supports historical sensor swaps via `pre_swap_temp_entity_id` and `swap_timestamp_utc`.                                                                                                                                                                                     |
-| Physical wax valves (`accumulator.py`)           | **10** | `bg` (shared relay driving both `wk` and `gang`), 2 bedroom valves (`slaapkamer_voor`, `slaapkamer_achter`), plus 7 single-valve rooms (`badkamer`, `werkkamer_1e`, `kamer_1e_midden`, `kamer_1e_zuid`, `kantoor`, `badkamer_boven`, `logeerkamer`). Each valve integrates its `228 s` stroke analytically via `WaxValveTracker`. |
-| `u_eff_*` RingBuffer columns (`const.py`)        | **9**  | `u_eff_bg` drives both `wk` and `gang`; `_close_valves()` collapses the 2 `slaapkamer` valves into a single `u_eff_slaapkamer` (the mean of `slaapkamer_voor` and `slaapkamer_achter`, else whichever single valve has state, else `0.0`).                                                        |
-
-### 6. Asymmetric Raw Column Semantics (`accumulator.py`, `backfill.py`)
-
-Several columns in the 60-column RingBuffer schema (`2` uint32 + `58` float32)
-intentionally differ in calibration, aggregation, or gating semantics:
-
-- **`t_buf_bot_start_c` / `t_buf_bot_end_c` (raw/uncalibrated boundary):**
-  Stored strictly raw at window boundaries (`t_0` and `t_1`, carrying `t_1`
-  forward as the next window's `t_0`). The `-0.33 °C` sensor calibration offset
-  (`BUF_BOT_SENSOR_OFFSET_C`) is applied downstream in `domain/`.
-- **`t_bg_ret_c` (offset pre-applied):** Unlike the buffer bottom sensor,
-  `HouseEntityConfig.bg_manifold_return_offset_c` is added immediately on
-  ingestion in both `accumulator.py` and `backfill.py`.
-- **`t_dhw_top_c` / `t_dhw_bot_c` (end-of-window instantaneous):** Store the
-  latest valid instantaneous value at window close (falling back to the window
-  mean only if currently invalid) rather than a 5-minute average, preserving
-  sharp DHW charging-run temperature deltas.
-- **`p_prim_th_w` (DHW vs. CV gating switch):** `HydraulicPowerAccumulator`
-  integrates instantaneous `69.73 * V_prim(t) * (T_out(t) - T_in(t))` into both
-  Room-gated (`p_prim_th_w`) and ungated (`p_prim_raw_w`) totals. When
-  `FLAG_DHW_TANK` is set (`dhw_duty >= 0.5`), `_assemble_raw_row()` writes
-  `hyd.p_prim_raw_w` into `p_prim_th_w` so DHW thermal output is preserved for
-  COP analysis while `domain/hydraulics.py` zeroes buffer heat injection under
-  `FLAG_DHW_TANK`.
-- **`p_pv_w` (raw telemetry only):** Kept raw (`NaN` when unmeasured).
-  `FLAG_PV_FALLBACK` is raised solely for genuine PV sensor unavailability or
-  `< 50%` window coverage when `p_pv_forecast_w > 0`. Curtailment detection
-  lives exclusively in `domain/solar_weather.py`.
-
-### 7. Live vs. 10-Day Raw vs. 90-Day LTS Backfill Parity
-
-- **Live + 10-day raw Recorder backfill share one core:** Both
-  `HAWindowAccumulator` and the `[now - 10 d, now]` raw Recorder pass in
-  `replay_backfill_into_engine()` feed `WindowAccumulatorCore` (`ingest_state`
-  followed by `close_window`), guaranteeing identical wax-valve ramps, coupled
-  hydraulic integration, ZHA staleness/change tracking (`7,200 s` threshold),
-  and status bitmask derivation.
-- **10–90 day LTS backfill (`_build_lts_row_at()`):** Queries `hour` and
-  `5minute` Recorder statistics, interpolates via `_LtsSeriesLookup`
-  (`max_hold_s = 7,200 s`), and marks every row with `FLAG_LTS_BACKFILL`.
-  Because binary/transient sensors lack LTS series, it:
-  - Omits transient status flags (`FLAG_DEFROST_WP`, `FLAG_DEFROST_AC`,
-    `FLAG_DHW_TANK`, `FLAG_INTERNAL_HEATER`, `FLAG_Z1_OFF_HARVEST`,
-    `FLAG_SUMMER`, `FLAG_FLOOR_COOL`, `FLAG_PV_FALLBACK`).
-  - Infers `u_pump_sec = u_eff_bg = 1.0` whenever `p_prim_th_w > 250.0 W` (with
-    upper-floor valves defaulted to `0.0`).
-  - Infers attic split-AC mode when `p_el_ac_kt_w > 40.0 W`: `AC_MODE_COOL` (+
-    `FLAG_AC_COOL_KT`) if `t_air_kantoor_c >= 22.5 °C` or outdoor temp
-    `>= 17.0 °C`; `AC_MODE_HEAT` if outdoor temp `< 15.0 °C` and
-    `t_air_kantoor_c < 21.5 °C`; otherwise `AC_MODE_OTHER` (`AC_MODE_OFF` when
-    `<= 40.0 W`).
-  - Uses neutral defaults for unrecorded weather/screen signals
-    (`v_wind_ms = 3.0`, `rh_out_pct = 80.0`, `screen_*_pos = 100.0`).
-- **Schema synchronization (`row_utils.py`):** Every row producer initializes
-  dictionaries through `make_empty_raw_row()` and merges engine outputs
-  (`t_floor_*`, `d_est_*`, `q_fh_*`, `t_hind6h_*`, plus `FLAG_OPEN_WIN_WK` /
-  `FLAG_OPEN_WIN_KT`) through `apply_engine_outputs_to_row()`, ensuring strict
-  adherence to the 60-column schema (`2` uint32 + `58` float32) in `const.py`.
-
-### 8. Clock Jumps, Restart Bridging & Offline Testability
-
-- **Clock guard & gap bridging (`clock.py`, `coordinator.py`):**
-  `ClockJumpGuard` anchors `min_valid_utc` at
-  `max(MIN_PLAUSIBLE_UTC_EPOCH, saved_wall_utc)` and rejects pre-NTP or
-  non-monotonic ticks while computing step durations from `time.monotonic()`. On
-  restart, gaps in `[300 s, MAX_RESTART_BRIDGE_GAP_S]` (`10,800 s` / 3 h) are
-  bridged in one engine step tagged with `FLAG_GAP_BRIDGED`.
-- **Offline testability (`_ha_compat.py`):** When Home Assistant Core is not
-  installed (`HA_AVAILABLE == False`), `_ha_compat.py` supplies lightweight
-  drop-in stubs (`Store`, `DataUpdateCoordinator`, `CoordinatorEntity`,
-  `SensorEntity`, `dt_util`, `callback`, event trackers, and Core/Sensor enums)
-  and `BetonBatterijPersistence` substitutes `_OfflineRingStoreStub`. This
-  allows the full `ha_bridge` unit test suite to execute via `python -m pytest`
-  in seconds with zero HA Core runtime dependency.
+- **Physical capacity vs. logical lookback (`storage_ring.py`):** 14 rotating
+  weekly chunks (`14 × 2,016 = 28,224` rows = 98 days) guarantee that the active
+  write week never overwrites the oldest rows of the 90-day (`25,920`-row)
+  logical query window. Corrupt chunks are zero-recovered per slot without
+  blocking startup.
+- **Single-point actuator gate & 4 physical barriers (`actuators.py`):**
+  `ActuatorAdapter.async_apply(..., active_control=False)` performs strictly 0
+  HA service calls. Under `active_control=True`, `wp_z1_target_cmd` is hard
+  clamped to `[24, 34] °C` and four sequential barriers protect the hardware:
+  1. **Barrier 1 (`sonoff_off` -> `dhw_start`):** Aborts WP DHW start if turning
+     off the 2.8 kW Sonoff failed (Phase-2 breaker mutex).
+  1. **Barrier 2 (`pump_off` -> `valves_close`):** Aborts valve closures if the
+     EC pump failed to stop or still runs with no remaining open flow path.
+  1. **Barrier 3 (`valves_open` -> `pump_on`):** Aborts EC pump start if opening
+     valves failed and no online valve is already open.
+  1. **Barrier 4 (`dhw_safe` -> `sonoff_on`):** Aborts energizing the Sonoff
+     element if switching the WP away from DHW (`heat_only`) failed.
+- **Topology & raw column parity (`accumulator_core.py`, `accumulator.py`,
+  `backfill.py`):** Both live aggregation (`HAWindowAccumulator`) and 10-day raw
+  Recorder backfill run through `WindowAccumulatorCore` in
+  `accumulator_core.py`. Buffer top/bottom boundary columns
+  (`t_buf_top_start/end_c`, `t_buf_bot_start/end_c`) remain raw in the
+  ringbuffer so dynamic `BufferSensorOffsets` apply cleanly once downstream in
+  `domain/twin/`; `t_bg_ret_c` pre-applies `bg_manifold_return_offset_c` on
+  ingestion; `p_prim_th_w` records `hyd.p_prim_raw_w` under `FLAG_DHW_TANK` so
+  DHW COP fitting retains thermal output while `domain/twin/hydraulics.py`
+  zeroes CV buffer injection.

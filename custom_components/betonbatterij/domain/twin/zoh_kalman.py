@@ -4,8 +4,7 @@ Owns continuous-to-discrete 3x3 Zero-Order-Hold discretization (`A_d, B_d, Q_d`)
 with all 7 exogenous/actuator input couplings (`B_d = Psi(dt) @ B_c`),
 unit-basis Lyapunov-Taylor fast-doubling for `Q_d`, open-loop ZOH propagation,
 PVC floor surface temperature division (`estimate_surface_temp`,
-`estimate_zone_surface_temp`), 2R2C MILP/MPC solver export
-(`export_2r2c_solver_model`), ZHA resolution detection, Tobit deadband
+`estimate_zone_surface_temp`), ZHA resolution detection, Tobit deadband
 pseudo-updates, Joseph-form scalar updates, and `ZoneKalmanEstimator`.
 
 Does not own raw RingBuffer ETL (`preprocessing.py`), unrolled batch tape
@@ -1031,6 +1030,11 @@ class ZoneKalmanEstimator:
         )
 
         # 1. Prior state and covariance prediction.
+        # Asymmetric vent-decay row split: during open-window drafts or large
+        # negative disturbances (`d_est < -150 W`), accelerate `T_air` (row 0),
+        # `d_est` (row 2), and `P` to `TAU_D_VENT_S` (20 min) so post-vent air
+        # rebounds quickly, while keeping nominal `tau_d_h` on `T_floor` (row 1)
+        # so short cold drafts cannot corrupt heavy concrete-slab inertia.
         if use_fast_vent_decay:
             a_d_nom, b_d_nom, _, _, _ = discretize_ab_cached(self.params, step_s)
             a_d_floor_row = a_d_nom[1]

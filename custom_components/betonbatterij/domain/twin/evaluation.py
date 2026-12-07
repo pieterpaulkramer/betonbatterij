@@ -629,7 +629,7 @@ def _collect_kt_1h_ac_errors(
     reg_eval: dict[str, list[list[float]]],
     reg_prior: dict[str, list[list[float]]],
 ) -> None:
-    """Runs 1h split-AC heating rollouts for `kt` (`airco_heating_1h`)."""
+    """Runs 1h split-AC heating rollouts for `kantoor` (`airco_heating_1h`)."""
     hist_eval = ctx.hist_eval
     max_k0_ac = n_slice - 1 - HORIZON_AC_1H_STEPS
     cand_k0_set: set[int] = set(range(spinup_steps, max_k0_ac + 1, STRIDE_AC_1H_STEPS))

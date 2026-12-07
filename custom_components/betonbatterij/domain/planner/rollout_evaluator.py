@@ -149,7 +149,13 @@ class CandidateEval:
         return self.upper_guardrails_ok and self.sink_capacity_ok
 
     def rank_key(self) -> tuple[int, float, float, float, float]:
-        """Lexicographic key: valid before invalid, then violations, frost, cost."""
+        """Lexicographic key separating feasibility, PVC safety, air, frost, cost.
+
+        Feasible schedules (`0`) always beat guardrail/sink breaches (`1`).
+        Among infeasible fallbacks, `pvc_violation_deg_h` strictly precedes air
+        overshoot, frost deficit, and monetary cost so cheap/negative EPEX
+        prices can never trade off PVC floor adhesive safety.
+        """
         if self.valid:
             return (
                 0,
@@ -228,6 +234,9 @@ def compile_plan_context(
     k_hx_wk = (
         raw_k_hx_wk if raw_k_hx_wk > 0.0 else max(1.0, float(stepper.k_hx_eff_w_k))
     )
+    # `wk` and `gang` share the single ground-floor (`bg`) relay valve: the 2R2C
+    # model injects only `q_wk` into the living-room slab, while WP thermal load,
+    # 9 kW First-Law cap, buffer harvest, and T-CAP sink checks scale by `k_hx_bg`.
     k_hx_bg = k_hx_wk + max(0.0, float(k_hx_by_group.get("gang", 0.0)))
 
     total_loss_w_k = max(1.0, params.h_loss_w_k + params.h_up_w_k + params.h_down_w_k)
@@ -705,6 +714,9 @@ class RolloutEvaluator:
                 bg_to_wk_ratio,
             )
             if state.should_check_sink:
+                # At minimum compressor speed (19-20 Hz), Panasonic lets outlet
+                # water float ~1.0 °C above Z1 target before tripping cut-off
+                # (+2 °C for 3 min), so real sink uptake is evaluated at t_sup + 1.
                 state.block_sink_sum_w += ctx.k_hx_bg_eff * max(
                     0.0, (t_sup + 1.0) - state.floor_temp_c
                 )

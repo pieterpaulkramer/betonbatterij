@@ -1805,7 +1805,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_set_zone_override(
         self, zone_key: ZoneKey | str, temp_c: float
     ) -> None:
-        """Set manual temperature override until local 23:00 (clears MHI on kt)."""
+        """Set manual temperature override until local 23:00 (clears MHI on kantoor)."""
         if not primitives.is_finite_float(temp_c):
             raise ValueError(f"Invalid target temperature: {temp_c!r}")
         clamped = max(15.0, min(24.0, float(temp_c)))

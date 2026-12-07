@@ -258,6 +258,9 @@ def _select_legionella_window(
                 window[0].start_slot,
             ),
         )
+    # Anti-postponement rule under negative EPEX prices: fix the scoring energy
+    # to the earliest candidate so a negative price multiplied by standby-cooled
+    # extra slots cannot reward delaying sterilization (plus 0.05 ct/h tie-break).
     nominal_energy_kwh = SONOFF_SLOT_ENERGY_KWH * candidate_windows[0][0].n_slots
 
     def _legionella_window_key(
@@ -305,6 +308,10 @@ def plan_legionella(
         top_fresh=dhw_live.top_fresh,
         ntc_fresh=dhw_live.ntc_fresh,
     )
+    # Phase-2 breaker mutex: the 2.8 kW external Sonoff immersion element shares
+    # Phase 2 with the heat pump's 3 kW internal backup heater, so slot-0 starts
+    # and active Sonoff holds are blocked whenever the HP is in Tank/backup mode
+    # (and scheduled windows remain disjoint from `dhw_plan.block`).
     phase2_mutex_active = (
         dhw_live.threeway_valve == "Tank" or dhw_live.wp_internal_heater_on
     )

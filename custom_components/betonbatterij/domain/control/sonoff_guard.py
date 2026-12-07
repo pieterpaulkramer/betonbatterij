@@ -2,10 +2,11 @@
 
 Single owner of 2-phase WP/Sonoff hardware mutex (preventing concurrent WP
 Tank/backup heater and Sonoff operation), `62 °C` legionella target cutoff +
-`2 K` hysteresis, `600 s` stale-sensor deferral, and rising-edge `>= 60 °C`
-(15 min) / hot-hold (5 min) streaks. Overheating protection is handled natively
-by the immersion element's built-in ~70 °C hardware thermostat, not by this
-module. Pure Python (`"requirements": []`).
+`2 K` hysteresis, stale-sensor stop/deferral (gated on `DhwLiveState` sensor
+freshness from `ha_state_reader.py`), and rising-edge `>= 60 °C` (15 min) /
+hot-hold (5 min) streaks. Overheating protection is handled natively by the
+immersion element's built-in ~70 °C hardware thermostat, not by this module.
+Pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations

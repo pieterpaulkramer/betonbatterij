@@ -249,6 +249,8 @@ class ActuatorAdapter:
                 )
             )
         if plan.wp_z1_target_cmd is not None:
+            # Hard physical safety clamp: <= 34 °C protects concrete slab / PVC
+            # adhesive from overtemp; >= 24 °C avoids low-delta-T HP faults.
             clamped_target_c = max(24, min(34, int(plan.wp_z1_target_cmd)))
             steps["z1_heat"].append(
                 (
@@ -399,7 +401,20 @@ class ActuatorAdapter:
         live_telemetry: ExecutionTelemetry,
         active_control: bool = False,
     ) -> frozenset[str]:
-        """Apply `plan` via single-point `active_control` gate with hard barriers."""
+        """Apply `plan` via single-point `active_control` gate with 4 hard barriers.
+
+        Steps execute sequentially with four physical failure barriers:
+        - Barrier 1 (`sonoff_off` -> `dhw_start`): blocks WP DHW start if the
+          2.8 kW Sonoff failed to turn off (Phase-2 breaker mutex with 3 kW WP
+          backup heater).
+        - Barrier 2 (`pump_off` -> `valves_close`): blocks closing valves if the
+          EC pump failed to stop or remains running with no remaining flow path
+          (prevents deadheading the secondary pump).
+        - Barrier 3 (`valves_open` -> `pump_on`): blocks starting the EC pump if
+          opening valves failed and no online valve is already open (deadhead).
+        - Barrier 4 (`dhw_safe` -> `sonoff_on`): blocks energizing the Sonoff
+          element if switching WP out of DHW (`heat_only`) failed (Phase-2 mutex).
+        """
         if not active_control:
             return frozenset()  # Single-point gate: strictly 0 HA service calls!
 
