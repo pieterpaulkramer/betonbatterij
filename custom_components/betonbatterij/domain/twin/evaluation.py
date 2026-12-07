@@ -25,6 +25,7 @@ from custom_components.betonbatterij import const
 
 from .. import (
     contracts,
+    primitives,
     time_utils,
 )
 from . import (
@@ -149,6 +150,16 @@ def reconstruct_kalman_states(
     return states, q_fh_series, q_ac_series, est
 
 
+@dataclasses.dataclass(slots=True)
+class _HindcastEntry:
+    """In-flight open-loop hindcast trajectory entry in the FIFO queue."""
+
+    age_steps: int
+    t_air_c: float
+    t_floor_c: float
+    d_est_w: float
+
+
 class LiveHindcastTracker:
     """FIFO tracker of in-flight 72-step (6-hour) open-loop predictions."""
 
@@ -159,7 +170,7 @@ class LiveHindcastTracker:
             horizon_steps: Number of 5-minute ZOH steps to track (`72` = 6h).
         """
         self._horizon_steps: int = int(horizon_steps)
-        self._queue: collections.deque[list[float | int]] = collections.deque()
+        self._queue: collections.deque[_HindcastEntry] = collections.deque()
         self._last_published_c: float | None = None
         self._warmup_remaining_min: int = self._horizon_steps * 5
 
@@ -168,10 +179,9 @@ class LiveHindcastTracker:
         """Number of 5-minute steps in the hindcast horizon."""
         return self._horizon_steps
 
-    @property
-    def queue(self) -> collections.deque[list[float | int]]:
-        """FIFO queue of `[age_steps, t_air_ol, t_floor_ol, d_ol]` entries."""
-        return self._queue
+    def __len__(self) -> int:
+        """Number of in-flight hindcast trajectories currently queued."""
+        return len(self._queue)
 
     @property
     def last_published_c(self) -> float | None:
@@ -198,26 +208,12 @@ class LiveHindcastTracker:
         q_ac_realized_w: float = 0.0,
         dt_s: float = 300.0,
     ) -> tuple[float | None, int]:
-        """Advances queued states 1 ZOH step, pops at age 72, and seeds posterior.
-
-        Args:
-            posterior_state: Fresh closed-loop Kalman posterior at window end.
-            params: Active `ZoneParameters` for open-loop propagation.
-            exog_realized: Realized exogenous boundary inputs over the step.
-            q_fh_realized_w: Realized floor heating power over the step [W].
-            q_ac_realized_w: Realized split-AC thermal power over the step [W].
-            dt_s: Step duration [s].
-
-        Returns:
-            A tuple `(published_hindcast_c, warmup_remaining_min)`, where
-            `published_hindcast_c` is `round(t_air_ol, 2)` once warmed up (or
-            `None` during the initial 6-hour spin-up).
-        """
+        """Advances queued states 1 ZOH step, pops at age 72, and seeds posterior."""
         for entry in self._queue:
             st_prev = contracts.ThermalState(
-                t_air_c=float(entry[1]),
-                t_floor_c=float(entry[2]),
-                d_est_w=float(entry[3]),
+                t_air_c=entry.t_air_c,
+                t_floor_c=entry.t_floor_c,
+                d_est_w=entry.d_est_w,
             )
             st_next = zoh_kalman.propagate_open_loop_step(
                 state=st_prev,
@@ -227,24 +223,24 @@ class LiveHindcastTracker:
                 q_ac_w=q_ac_realized_w,
                 dt_s=dt_s,
             )
-            entry[0] = int(entry[0]) + 1
-            entry[1] = st_next.t_air_c
-            entry[2] = st_next.t_floor_c
-            entry[3] = st_next.d_est_w
+            entry.age_steps += 1
+            entry.t_air_c = st_next.t_air_c
+            entry.t_floor_c = st_next.t_floor_c
+            entry.d_est_w = st_next.d_est_w
 
         published_c: float | None = None
-        while self._queue and int(self._queue[0][0]) >= self._horizon_steps:
+        while self._queue and self._queue[0].age_steps >= self._horizon_steps:
             oldest = self._queue.popleft()
-            if int(oldest[0]) == self._horizon_steps or published_c is None:
-                published_c = round(float(oldest[1]), 2)
+            if oldest.age_steps == self._horizon_steps or published_c is None:
+                published_c = round(oldest.t_air_c, 2)
 
         self._queue.append(
-            [
-                0,
-                posterior_state.t_air_c,
-                posterior_state.t_floor_c,
-                posterior_state.d_est_w,
-            ]
+            _HindcastEntry(
+                age_steps=0,
+                t_air_c=posterior_state.t_air_c,
+                t_floor_c=posterior_state.t_floor_c,
+                d_est_w=posterior_state.d_est_w,
+            )
         )
 
         if published_c is not None:
@@ -252,7 +248,7 @@ class LiveHindcastTracker:
             self._warmup_remaining_min = 0
             return published_c, 0
 
-        oldest_age = int(self._queue[0][0]) if self._queue else 0
+        oldest_age = self._queue[0].age_steps if self._queue else 0
         rem_min = max(5, (self._horizon_steps - oldest_age) * 5)
         self._warmup_remaining_min = rem_min
         return None, rem_min
@@ -265,16 +261,7 @@ class LiveHindcastTracker:
         q_fh_avg_w: float,
         q_ac_avg_w: float = 0.0,
     ) -> None:
-        """Bridges a Home Assistant restart gap (`<= 3h`) via variable-`dt` ZOH.
-
-        Args:
-            dt_gap_s: Duration of the downtime gap [s]. Gaps exceeding
-                `MAX_RESTART_BRIDGE_GAP_S` clear the queue.
-            params: Active `ZoneParameters`.
-            exog_avg: Average exogenous inputs across the restart gap.
-            q_fh_avg_w: Average floor heating power across the gap [W].
-            q_ac_avg_w: Average split-AC thermal power across the gap [W].
-        """
+        """Bridges a Home Assistant restart gap (`<= 3h`) via variable-`dt` ZOH."""
         if dt_gap_s <= 0.0:
             return
         if dt_gap_s > const.MAX_RESTART_BRIDGE_GAP_S:
@@ -284,9 +271,9 @@ class LiveHindcastTracker:
         gap_steps = max(1, round(dt_gap_s / float(const.DT_STEP_S)))
         for entry in self._queue:
             st_prev = contracts.ThermalState(
-                t_air_c=float(entry[1]),
-                t_floor_c=float(entry[2]),
-                d_est_w=float(entry[3]),
+                t_air_c=entry.t_air_c,
+                t_floor_c=entry.t_floor_c,
+                d_est_w=entry.d_est_w,
             )
             st_next = zoh_kalman.propagate_open_loop_step(
                 state=st_prev,
@@ -296,19 +283,19 @@ class LiveHindcastTracker:
                 q_ac_w=q_ac_avg_w,
                 dt_s=dt_gap_s,
             )
-            entry[0] = int(entry[0]) + gap_steps
-            entry[1] = st_next.t_air_c
-            entry[2] = st_next.t_floor_c
-            entry[3] = st_next.d_est_w
+            entry.age_steps += gap_steps
+            entry.t_air_c = st_next.t_air_c
+            entry.t_floor_c = st_next.t_floor_c
+            entry.d_est_w = st_next.d_est_w
 
-        while self._queue and int(self._queue[0][0]) >= self._horizon_steps:
+        while self._queue and self._queue[0].age_steps >= self._horizon_steps:
             popped = self._queue.popleft()
-            if int(popped[0]) == self._horizon_steps:
-                self._last_published_c = round(float(popped[1]), 2)
+            if popped.age_steps == self._horizon_steps:
+                self._last_published_c = round(popped.t_air_c, 2)
                 self._warmup_remaining_min = 0
 
         if self._queue and self._last_published_c is None:
-            oldest_age = int(self._queue[0][0])
+            oldest_age = self._queue[0].age_steps
             self._warmup_remaining_min = max(5, (self._horizon_steps - oldest_age) * 5)
 
     def reseed_from_history(
@@ -316,17 +303,7 @@ class LiveHindcastTracker:
         steps_data: Sequence[dict[str, Any]],
         params: contracts.ZoneParameters,
     ) -> float | None:
-        """Rebuilds the 72-step FIFO queue after a parameter update or rollback.
-
-        Args:
-            steps_data: Chronological sequence of step dictionaries containing
-                `posterior_state`, `exog`, `q_fh_w`, `q_ac_w`, and `dt_s`.
-            params: Newly applied `ZoneParameters`.
-
-        Returns:
-            Immediate 6h hindcast temperature [°C] if `>= 73` history steps
-            were replayed, otherwise `None`.
-        """
+        """Rebuilds the 72-step FIFO queue after a parameter update or rollback."""
         self.clear()
         if not steps_data:
             return None
@@ -349,7 +326,7 @@ class LiveHindcastTracker:
         return {
             "horizon_steps": self._horizon_steps,
             "queue": [
-                [int(it[0]), float(it[1]), float(it[2]), float(it[3])]
+                [it.age_steps, it.t_air_c, it.t_floor_c, it.d_est_w]
                 for it in self._queue
             ],
             "last_published_c": self._last_published_c,
@@ -364,7 +341,12 @@ class LiveHindcastTracker:
         for row in data.get("queue", ()):
             if len(row) >= 4:
                 tracker._queue.append(
-                    [int(row[0]), float(row[1]), float(row[2]), float(row[3])]
+                    _HindcastEntry(
+                        age_steps=int(row[0]),
+                        t_air_c=float(row[1]),
+                        t_floor_c=float(row[2]),
+                        d_est_w=float(row[3]),
+                    )
                 )
         last_pub = data.get("last_published_c")
         tracker._last_published_c = float(last_pub) if last_pub is not None else None
@@ -519,125 +501,6 @@ def _truncate_on_unmodeled_event(
     return horizon_steps
 
 
-def _hist_matches_khx_and_offsets(
-    cand_h: preprocessing.PreprocessedHistory,
-    zone: contracts.ZoneId,
-    n_slice: int,
-    target_khx: float,
-    target_offsets: contracts.BufferSensorOffsets,
-) -> bool:
-    """Checks whether `cand_h` matches slice length, zone `K_hx`, and offsets."""
-    if cand_h.n_rows != n_slice:
-        return False
-    h_khx = cand_h.hyd_k_hx_wk if zone == "wk" else cand_h.hyd_k_hx_kt
-    top_h = float(getattr(cand_h, "buf_top_offset_c", priors.BUF_TOP_SENSOR_OFFSET_C))
-    bot_h = float(getattr(cand_h, "buf_bot_offset_c", priors.BUF_BOT_SENSOR_OFFSET_C))
-    return (
-        abs(h_khx - target_khx) <= 1e-9
-        and abs(top_h - target_offsets.buf_top_offset_c) <= 1e-9
-        and abs(bot_h - target_offsets.buf_bot_offset_c) <= 1e-9
-    )
-
-
-def _resolve_eval_and_prior_histories(
-    columns: Mapping[str, Sequence[float | int]],
-    start_slice: int,
-    n_total: int,
-    zone: contracts.ZoneId,
-    params_eval: contracts.ZoneParameters,
-    params_prior: contracts.ZoneParameters,
-    flow_rates_l_min: Mapping[str, float] | None,
-    k_hx_by_group: Mapping[str, float] | None,
-    lat_deg: float,
-    lon_deg: float,
-    buffer_offsets: contracts.BufferSensorOffsets,
-    precomputed_hist_eval: preprocessing.PreprocessedHistory | None,
-    precomputed_hist_prior: preprocessing.PreprocessedHistory | None,
-    *,
-    pv_geometry: contracts.PvGeometry | None = None,
-) -> tuple[preprocessing.PreprocessedHistory, preprocessing.PreprocessedHistory]:
-    """Resolves parameter-consistent eval and Day-1 prior histories for a slice."""
-    n_slice = n_total - start_slice
-    sub_cols_cache: Mapping[str, Sequence[float | int]] | None = None
-
-    def _get_sub_cols() -> Mapping[str, Sequence[float | int]]:
-        nonlocal sub_cols_cache
-        if sub_cols_cache is None:
-            sub_cols_cache = (
-                columns
-                if start_slice == 0
-                else preprocessing.slice_columns(columns, start_slice, n_total)
-            )
-        return sub_cols_cache
-
-    k_hx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    if k_hx_by_group is not None:
-        for group_name, val in k_hx_by_group.items():
-            k_hx_eval_map[group_name] = float(val)
-    k_hx_eval_map[zone] = params_eval.k_hx_w_k
-
-    k_hx_prior_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    k_hx_prior_map[zone] = params_prior.k_hx_w_k
-
-    target_eval_khx = k_hx_eval_map[zone]
-    if precomputed_hist_eval is not None and _hist_matches_khx_and_offsets(
-        precomputed_hist_eval, zone, n_slice, target_eval_khx, buffer_offsets
-    ):
-        hist_eval = precomputed_hist_eval
-    elif precomputed_hist_prior is not None and _hist_matches_khx_and_offsets(
-        precomputed_hist_prior, zone, n_slice, target_eval_khx, buffer_offsets
-    ):
-        hist_eval = precomputed_hist_prior
-    elif precomputed_hist_eval is not None and precomputed_hist_eval.n_rows == n_slice:
-        hist_eval = preprocessing.recompute_history_for_khx(
-            precomputed_hist_eval,
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_eval_map,
-            buffer_offsets=buffer_offsets,
-        )
-    else:
-        hist_eval = preprocessing.preprocess_history_columns(
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_eval_map,
-            eta_ac_ref=params_eval.eta_ac,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-            buffer_offsets=buffer_offsets,
-            pv_geometry=pv_geometry,
-        )
-
-    day1_offsets = priors.DAY1_BUFFER_OFFSETS
-    target_prior_khx = k_hx_prior_map[zone]
-    if precomputed_hist_prior is not None and _hist_matches_khx_and_offsets(
-        precomputed_hist_prior, zone, n_slice, target_prior_khx, day1_offsets
-    ):
-        hist_prior = precomputed_hist_prior
-    elif _hist_matches_khx_and_offsets(
-        hist_eval, zone, n_slice, target_prior_khx, day1_offsets
-    ):
-        hist_prior = hist_eval
-    else:
-        base_for_prior = (
-            precomputed_hist_prior
-            if (
-                precomputed_hist_prior is not None
-                and precomputed_hist_prior.n_rows == n_slice
-            )
-            else hist_eval
-        )
-        hist_prior = preprocessing.recompute_history_for_khx(
-            base_for_prior,
-            _get_sub_cols(),
-            flow_rates_l_min=flow_rates_l_min,
-            k_hx_by_group=k_hx_prior_map,
-            buffer_offsets=day1_offsets,
-        )
-
-    return hist_eval, hist_prior
-
-
 @dataclasses.dataclass(frozen=True, slots=True)
 class _RolloutContext:
     """Bundled precomputed tapes, states, and ZOH matrices for hindcast loops."""
@@ -650,18 +513,10 @@ class _RolloutContext:
     states_prior: Sequence[tuple[float, float, float]]
     params_eval: contracts.ZoneParameters
     params_prior: contracts.ZoneParameters
-    ad_eval: tuple[
-        tuple[float, float, float],
-        tuple[float, float, float],
-        tuple[float, float, float],
-    ]
-    bd_eval: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]
-    ad_prior: tuple[
-        tuple[float, float, float],
-        tuple[float, float, float],
-        tuple[float, float, float],
-    ]
-    bd_prior: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]
+    ad_eval: zoh_kalman.Mat3
+    bd_eval: zoh_kalman.Mat3x7
+    ad_prior: zoh_kalman.Mat3
+    bd_prior: zoh_kalman.Mat3x7
     eval_khx_ratio: float
     eval_khx_act: float
     prior_khx_ratio: float
@@ -852,47 +707,18 @@ def evaluate_14d_hindcast(
     flow_rates_l_min: Mapping[str, float] | None = None,
     k_hx_by_group: Mapping[str, float] | None = None,
     *,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
-    pv_geometry: contracts.PvGeometry | None = None,
-    buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
-    _ref_d_act: Sequence[float] | None = None,
-    _ref_d_act_alt: Sequence[float] | None = None,
-    precomputed_hist_eval: preprocessing.PreprocessedHistory | None = None,
-    precomputed_hist_prior: preprocessing.PreprocessedHistory | None = None,
+    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    ref_d_pair: tuple[Sequence[float], Sequence[float] | None] | None = None,
+    history_cache: preprocessing.HistoryCache | None = None,
     eval_steps: int = EVAL_14D_STEPS,
 ) -> contracts.ZoneEvaluationReport:
-    """Evaluates 14-day (or custom tail) 6h & `kt` 1h AC open-loop hindcast.
+    """Evaluates 14-day (or custom tail) 6h & `kantoor` 1h AC open-loop hindcast.
 
     Runs dual parameter-consistent forward Kalman reconstructions under
     `params_eval` and `params_prior` over up to `48h` spin-up + `eval_steps`
     evaluation so comparisons against Day-1 priors suffer zero initial-state
     enthalpy jump.
-
-    Args:
-        columns: RingBuffer column sequences.
-        zone: Target zone (`"wk"` or `"kantoor"`).
-        params_eval: Active or candidate `ZoneParameters` to score.
-        params_prior: Reference Day-1 prior `ZoneParameters` for Skill Score.
-        flow_rates_l_min: Optional manifold flow rates [L/min].
-        k_hx_by_group: Optional `K_hx` [W/K] mapping per group.
-        lat_deg: Observer latitude in degrees North.
-        lon_deg: Observer longitude in degrees East.
-        buffer_offsets: Active or candidate 1-Wire `BufferSensorOffsets` for
-            `params_eval` (`params_prior` always uses `DAY1_BUFFER_OFFSETS`).
-        _ref_d_act: Optional shared disturbance series used by the holdout gate
-            to guarantee identical window selection between two parameter sets.
-        _ref_d_act_alt: Optional second disturbance series paired symmetrically
-            with `_ref_d_act` so holdout filtering keeps windows valid under
-            either parameter set (eliminating selection bias toward old params).
-        precomputed_hist_eval: Optional precomputed history for `params_eval`.
-        precomputed_hist_prior: Optional precomputed history for `params_prior`.
-        eval_steps: Number of tail evaluation steps after 48h spin-up
-            (default `EVAL_14D_STEPS = 4032`).
-
-    Returns:
-        Complete `ZoneEvaluationReport` across `overall_6h` and all physical
-        regimes.
     """
     ts_all = columns.get("ts_utc", ())
     n_total = len(ts_all)
@@ -934,21 +760,35 @@ def evaluate_14d_hindcast(
         else max(288, n_slice - 2 * HORIZON_6H_STEPS)
     )
 
-    hist_eval, hist_prior = _resolve_eval_and_prior_histories(
-        columns,
+    cache = (
+        history_cache
+        if history_cache is not None
+        else preprocessing.HistoryCache(
+            columns,
+            flow_rates_l_min=flow_rates_l_min,
+            site_geometry=site_geometry,
+        )
+    )
+    k_hx_eval_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    if k_hx_by_group is not None:
+        for group_name, val in k_hx_by_group.items():
+            k_hx_eval_map[group_name] = float(val)
+    k_hx_eval_map[zone] = params_eval.k_hx_w_k
+
+    k_hx_prior_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    k_hx_prior_map[zone] = params_prior.k_hx_w_k
+
+    hist_eval = cache.get(
         start_slice,
         n_total,
-        zone,
-        params_eval,
-        params_prior,
-        flow_rates_l_min,
-        k_hx_by_group,
-        lat_deg,
-        lon_deg,
-        buffer_offsets,
-        precomputed_hist_eval,
-        precomputed_hist_prior,
-        pv_geometry=pv_geometry,
+        k_hx_by_group=k_hx_eval_map,
+        buffer_offsets=buffer_offsets,
+    )
+    hist_prior = cache.get(
+        start_slice,
+        n_total,
+        k_hx_by_group=k_hx_prior_map,
+        buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
     )
 
     tape_eval = kalman_tape.get_zone_tape(hist_eval, zone)
@@ -968,15 +808,15 @@ def evaluate_14d_hindcast(
         params_prior.k_hx_w_k, tape_prior.hyd_k_hx
     )
 
+    ref_main = ref_d_pair[0] if ref_d_pair is not None else None
+    ref_alt = ref_d_pair[1] if ref_d_pair is not None else None
     d_act = (
-        list(_ref_d_act)
-        if (_ref_d_act is not None and len(_ref_d_act) == n_slice)
+        list(ref_main)
+        if (ref_main is not None and len(ref_main) == n_slice)
         else [st[2] for st in states_eval]
     )
     d_act_alt = (
-        list(_ref_d_act_alt)
-        if (_ref_d_act_alt is not None and len(_ref_d_act_alt) == n_slice)
-        else None
+        list(ref_alt) if (ref_alt is not None and len(ref_alt) == n_slice) else None
     )
     ctx = _RolloutContext(
         hist_eval=hist_eval,
@@ -1045,21 +885,58 @@ def zone_eval_report_to_dict(
     }
 
 
+def _regime_metrics_from_dict(
+    raw: Mapping[str, Any],
+    default_regime: str,
+) -> contracts.RegimeHindcastMetrics:
+    """Deserializes `RegimeHindcastMetrics` ignoring unknown keys safely."""
+    regime_raw = raw.get("regime")
+    regime = str(regime_raw) if regime_raw is not None else default_regime
+    horizon_parsed = primitives.parse_finite_float(raw.get("horizon_steps"))
+    horizon_steps = (
+        int(horizon_parsed)
+        if horizon_parsed is not None
+        else (HORIZON_AC_1H_STEPS if regime == "airco_heating_1h" else HORIZON_6H_STEPS)
+    )
+    n_win_parsed = primitives.parse_finite_float(raw.get("n_windows"))
+    n_windows = max(0, int(n_win_parsed)) if n_win_parsed is not None else 0
+    return contracts.RegimeHindcastMetrics(
+        regime=regime,
+        horizon_steps=horizon_steps,
+        n_windows=n_windows,
+        rmse_end_c=primitives.parse_finite_float(raw.get("rmse_end_c")),
+        rmse_path_c=primitives.parse_finite_float(raw.get("rmse_path_c")),
+        mae_end_c=primitives.parse_finite_float(raw.get("mae_end_c")),
+        bias_end_c=primitives.parse_finite_float(raw.get("bias_end_c")),
+        j_eval_c=primitives.parse_finite_float(raw.get("j_eval_c")),
+        prior_rmse_end_c=primitives.parse_finite_float(raw.get("prior_rmse_end_c")),
+        skill_score_pct=primitives.parse_finite_float(raw.get("skill_score_pct")),
+    )
+
+
 def zone_eval_report_from_dict(
     data: Mapping[str, Any] | None,
 ) -> contracts.ZoneEvaluationReport | None:
-    """Reconstructs a `ZoneEvaluationReport` from a dictionary."""
-    if not data:
+    """Reconstructs a `ZoneEvaluationReport` from a dictionary safely."""
+    if not isinstance(data, Mapping) or not data:
         return None
-    overall_raw = data["overall_6h"]
-    overall = contracts.RegimeHindcastMetrics(**overall_raw)
-    by_reg = {
-        k: contracts.RegimeHindcastMetrics(**v)
-        for k, v in data.get("by_regime", {}).items()
-    }
+    overall_raw = data.get("overall_6h")
+    if not isinstance(overall_raw, Mapping):
+        return None
+    overall = _regime_metrics_from_dict(overall_raw, "overall_6h")
+    by_reg_raw = data.get("by_regime")
+    by_reg: dict[str, contracts.RegimeHindcastMetrics] = {}
+    if isinstance(by_reg_raw, Mapping):
+        for k, v in by_reg_raw.items():
+            if isinstance(v, Mapping):
+                reg_key = str(k)
+                by_reg[reg_key] = _regime_metrics_from_dict(v, reg_key)
+    ts_parsed = primitives.parse_finite_float(data.get("ts_evaluated_utc"))
+    ts_evaluated_utc = int(ts_parsed) if ts_parsed is not None else 0
+    zone_val: contracts.ZoneId = "wk" if data.get("zone") == "wk" else "kantoor"
     return contracts.ZoneEvaluationReport(
-        zone="wk" if data["zone"] == "wk" else "kantoor",
-        ts_evaluated_utc=int(data["ts_evaluated_utc"]),
+        zone=zone_val,
+        ts_evaluated_utc=ts_evaluated_utc,
         overall_6h=overall,
         by_regime=by_reg,
     )

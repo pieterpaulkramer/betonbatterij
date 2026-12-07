@@ -10,27 +10,29 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 from . import primitives
 
 type ZoneId = Literal["wk", "kantoor"]
 
-type CompiledZohRow = tuple[
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-]
+
+class CompiledZohRow(NamedTuple):
+    """Pre-discretized single-step 3x3 ZOH coefficients and exogenous terms."""
+
+    a00: float
+    a01: float
+    a02: float
+    a10: float
+    a11: float
+    a12: float
+    a22: float
+    b0_qfh: float
+    b1_qfh: float
+    b0_qac: float
+    b1_qac: float
+    ex_air: float
+    ex_fl: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,15 @@ class PvGeometry:
     peak_kwp: float
     tilt_deg: float
     azimuth_deg: float
+
+
+@dataclass(frozen=True, slots=True)
+class SiteGeometry:
+    """Geographic observer coordinates and optional reference PV geometry."""
+
+    latitude_deg: float
+    longitude_deg: float
+    pv_geometry: PvGeometry | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,8 +5,8 @@ Covers:
    `to_dict`/`from_dict`, `ZoneSnapshot.warmup_remaining_min`,
    `ThermalTwinProtocol`, `domain/priors.py` purity, and `house_config.py`
    isolation from `domain/`).
-2. Deterministic, fast (`< 50 ms`) TDD regression tests for Bugs 1, 3, 4, 5a,
-   6, 7, 8a, 8b, and 8c plus coordinator rollback/shutdown hardenings.
+2. Deterministic, fast (`< 50 ms`) TDD regression tests for Bugs 6, 7, 8a,
+   8b, and 8c plus coordinator rollback/shutdown hardenings.
 """
 
 from __future__ import annotations
@@ -35,13 +35,8 @@ from custom_components.betonbatterij.domain import (
     control_contracts,
 )
 from custom_components.betonbatterij.domain.twin import (
-    calibration,
-    cop_model,
     engine,
-    evaluation,
-    preprocessing,
     priors,
-    solar_weather,
 )
 from custom_components.betonbatterij.ha_bridge import (
     accumulator,
@@ -50,7 +45,6 @@ from custom_components.betonbatterij.ha_bridge import (
 )
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
 from custom_components.betonbatterij.ha_bridge import snapshot as snapshot_mod
-from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
 from tests.conftest import FakeHass
 
 
@@ -75,30 +69,6 @@ def _minimal_row(ts_utc: int) -> dict[str, float | int]:
     row["t_bg_ret_c"] = float("nan")
     row["t_floor_surf_meas_wk_c"] = float("nan")
     return row
-
-
-def _make_eval_report(
-    zone: contracts.ZoneId, j_eval_c: float, ts_utc: int
-) -> contracts.ZoneEvaluationReport:
-    """Builds a synthetic `ZoneEvaluationReport` with a target `j_eval_c`."""
-    metrics = contracts.RegimeHindcastMetrics(
-        regime="overall_6h",
-        horizon_steps=preprocessing.HORIZON_6H_STEPS,
-        n_windows=24,
-        rmse_end_c=j_eval_c,
-        rmse_path_c=j_eval_c,
-        mae_end_c=j_eval_c * 0.8,
-        bias_end_c=0.0,
-        j_eval_c=j_eval_c,
-        prior_rmse_end_c=0.60,
-        skill_score_pct=20.0,
-    )
-    return contracts.ZoneEvaluationReport(
-        zone=zone,
-        ts_evaluated_utc=ts_utc,
-        overall_6h=metrics,
-        by_regime={"overall_6h": metrics},
-    )
 
 
 # ============================================================================
@@ -180,174 +150,8 @@ def test_house_config_optional_entity_field_validation_errors(
 
 
 # ============================================================================
-# TDD Regression Tests for Bugs 1, 3, 4, 5a, 6, 7, 8a, 8b, 8c
+# TDD Regression Tests for Bugs 6, 7, 8a, 8b, 8c (ha_bridge / coordinator)
 # ============================================================================
-def test_bug1_auto_weekly_khx_single_damping_consistency(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bug 1: `auto_weekly` must damp `k_hx` ONCE (0.20) for wk, kt, & gang."""
-    eng = engine.DigitalTwinEngine()
-    ctx = eng.capture_calibration_context()
-    old_khx = dict(ctx["k_hx_by_group_w_k"])
-    old_wk = old_khx["wk"]
-    old_kt = old_khx["kantoor"]
-    old_gang = old_khx["gang"]
-
-    # Minimal 4-day + 10-step dataset so train/holdout split activates quickly.
-    n_rows = 4 * const.STEPS_PER_DAY + 10
-    base_ts = 1_763_000_000
-    cols: dict[str, list[float | int]] = {
-        "ts_utc": [base_ts + i * const.DT_STEP_S for i in range(n_rows)],
-        "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG]
-        * n_rows,
-        "t_air_wk_c": [20.0] * n_rows,
-        "t_air_kantoor_c": [19.0] * n_rows,
-        "t_out_dak_c": [5.0] * n_rows,
-        "v_wind_ms": [3.0] * n_rows,
-        "p_pv_w": [0.0] * n_rows,
-    }
-
-    monkeypatch.setattr(
-        calibration,
-        "calibrate_k_hx_robust",
-        lambda *args, **kwargs: {
-            g: old_khx[g] + 100.0 for g in const.ALL_HYDRAULIC_GROUPS
-        },
-    )
-    monkeypatch.setattr(
-        calibration,
-        "check_seasonal_calibration_gate",
-        lambda *args, **kwargs: (True, "ok"),
-    )
-    monkeypatch.setattr(
-        calibration,
-        "extract_clean_regime_windows",
-        lambda *args, **kwargs: [
-            calibration.TrainingWindow(
-                regime="night", k0=100, length_steps=36, quality_score=1.0
-            )
-        ],
-    )
-
-    def _stub_solver(
-        residual_fn: Callable[[Sequence[float]], list[float]],
-        theta0: Sequence[float],
-        *args: Any,
-        **kwargs: Any,
-    ) -> calibration.SolverResult:
-        del residual_fn, args, kwargs
-        p = len(theta0)
-        return calibration.SolverResult(
-            theta=list(theta0),
-            success=True,
-            n_iter=1,
-            n_fev=1,
-            cost=0.1,
-            posterior_std=[1.0] * p,
-            posterior_cov=[
-                [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-            ],
-            fisher_diag=[1.0] * p,
-            correlation_matrix=[
-                [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-            ],
-            collinearity_pairs=[],
-            message="stubbed",
-        )
-
-    monkeypatch.setattr(calibration, "solve_box_huber_lm", _stub_solver)
-
-    def _stub_eval(
-        columns: Mapping[str, Sequence[float | int]],
-        zone: contracts.ZoneId,
-        params_eval: contracts.ZoneParameters,
-        *args: Any,
-        **kwargs: Any,
-    ) -> contracts.ZoneEvaluationReport:
-        del columns, args, kwargs
-        ref_khx = old_wk if zone == "wk" else old_kt
-        is_before = abs(params_eval.k_hx_w_k - ref_khx) <= 1e-6
-        return _make_eval_report(
-            zone, j_eval_c=0.50 if is_before else 0.30, ts_utc=base_ts
-        )
-
-    monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _stub_eval)
-    monkeypatch.setattr(
-        cop_model,
-        "fit_cop_parameters",
-        lambda columns, current_params, **kwargs: (current_params, {}),
-    )
-
-    plan = eng.compute_calibration_plan(cols, ctx, mode="auto_weekly")
-    assert plan["accepted_wk"] is True
-    assert plan["accepted_kantoor"] is True
-    assert plan["next_k_hx"]["wk"] == pytest.approx(old_wk + 20.0)
-    assert plan["next_k_hx"]["kantoor"] == pytest.approx(old_kt + 20.0)
-    assert plan["next_k_hx"]["gang"] == pytest.approx(old_gang + 20.0)
-
-
-def test_bug3_p_desk_kt_w_negative_glitch_rejected_in_engine() -> None:
-    """Bug 3: negative `p_desk_kt_w` glitch must trigger PIR fallback."""
-    row = _minimal_row(1_763_670_300)
-    row["p_desk_kt_w"] = -50.0
-    row["pir_occ_kt"] = 1.0
-    row["p_growlights_kt_w"] = 0.0
-    row["p_el_ac_kt_w"] = 0.0
-
-    cols = {k: [v] for k, v in row.items()}
-    hist = preprocessing.preprocess_history_columns(cols)
-    assert hist.q_int_kt_w[0] == pytest.approx(solar_weather.PIR_WORKPLACE_GAIN_W)
-
-    eng = engine.DigitalTwinEngine()
-    eng.process_5m_window(row)
-    assert eng._desk_state_kt.get("pir_hold_s", 0.0) > 0.0
-
-
-def test_bug4_preprocess_and_recompute_use_midpoint_t_sup_sec() -> None:
-    """Bug 4: `t_sup_sec_c` must use midpoint `(start+end)/2` in both paths."""
-    row = _minimal_row(1_763_670_300)
-    row["flags"] = const.FLAG_VALID_WK
-    row["t_buf_top_start_c"] = 25.0
-    row["t_buf_top_end_c"] = 35.0
-    row["t_buf_bot_start_c"] = 23.0
-    row["t_buf_bot_end_c"] = 33.0
-    row["u_pump_sec"] = 1.0
-    row["u_eff_bg"] = 1.0
-    row["v_prim_l_min"] = 15.0
-
-    cols = {k: [v] for k, v in row.items()}
-    hist = preprocessing.preprocess_history_columns(cols)
-    assert hist.t_sup_sec_c[0] == pytest.approx(30.0)
-
-    hist_recomp = preprocessing.recompute_history_for_khx(
-        hist,
-        cols,
-        k_hx_by_group={"wk": priors.DAY1_K_HX_BY_GROUP_W_K["wk"] + 10.0},
-    )
-    assert hist_recomp.t_sup_sec_c[0] == pytest.approx(30.0)
-
-
-def test_bug5a_cop_fit_sensor_matches_domain_cop_model() -> None:
-    """Bug 5a: COP sensor delegates directly to `DigitalTwinEngine`."""
-    eng = engine.DigitalTwinEngine(cop_params=priors.DAY1_COP_PARAMS)
-    coord_stub = SimpleNamespace(
-        fit_sensor_generation=1,
-        engine=eng,
-        last_raw_row={
-            "t_out_dak_c": 1.0,
-            "t_wp_out_c": 28.0,
-            "rh_out_pct": 95.0,
-        },
-    )
-    sensor = BetonBatterijCopFitSensor(
-        coordinator=coord_stub,  # type: ignore[arg-type]
-        entry_id="test_entry",
-    )
-    got = sensor._compute_live_expected_cop()
-    expected = cop_model.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
-    assert got == pytest.approx(expected, abs=1e-9)
-
-
 def test_bug6_accumulator_preserves_raw_pv_and_defers_domain_curtailment() -> None:
     """Bug 6: accumulator preserves raw `p_pv_w` and defers curtailment."""
     # (a) Small PV during negative EPEX with forecast=200 W (< 350 W domain

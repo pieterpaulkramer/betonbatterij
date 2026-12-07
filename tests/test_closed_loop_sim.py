@@ -2413,12 +2413,12 @@ def run_closed_loop(
     acc.reset(plant)
     acc.add_step(plant, float(DT_SIM_S))
     twin.process_5m_window(acc.close_row(t_start, plant, w0, mode), dt_s=300.0)
-    twin.estimator_wk.state = contracts.ThermalState(
+    twin.zone_runtime("wk").estimator.state = contracts.ThermalState(
         t_air_c=plant.state_wk.t_air_c,
         t_floor_c=plant.state_wk.t_floor_c,
         d_est_w=0.0,
     )
-    twin.estimator_kt.state = contracts.ThermalState(
+    twin.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
         t_air_c=plant.state_kt.t_air_c,
         t_floor_c=plant.state_kt.t_floor_c,
         d_est_w=0.0,
@@ -3118,7 +3118,7 @@ def test_week3_away_frost_guard_sink_bypass_and_vacation_return() -> None:
     # anti-pendel sink and a single small upper zone drops below 15.0 °C
     # (`FROST_GUARD`), ZoneArbiter MUST still force WP run (never deferred).
     twin = engine.DigitalTwinEngine()
-    twin.estimator_wk.state = contracts.ThermalState(22.5, 28.0, 0.0)
+    twin.zone_runtime("wk").estimator.state = contracts.ThermalState(22.5, 28.0, 0.0)
     opts = cc.UserPlannerOptions()
     live_zones = {
         zk: cc.ZoneLiveState(

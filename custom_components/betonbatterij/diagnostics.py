@@ -152,8 +152,8 @@ async def async_get_config_entry_diagnostics(
         "cop_params": engine.cop_params,
         "cop_diagnostics": engine.cop_diagnostics,
         "evaluation_14d": {
-            "wk": engine.eval_report_wk,
-            "kantoor": engine.eval_report_kt,
+            "wk": engine.get_zone_eval_report("wk"),
+            "kantoor": engine.get_zone_eval_report("kantoor"),
         },
         "calibration_history_count": len(engine.calibration_history),
         "layer2a": _build_layer2a_section(

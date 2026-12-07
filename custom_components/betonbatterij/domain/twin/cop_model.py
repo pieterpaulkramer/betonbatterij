@@ -18,6 +18,7 @@ W, compressor frequency in Hz, COP dimensionless (`>= 1.0`).
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import statistics
 from collections.abc import Mapping, Sequence
@@ -46,8 +47,47 @@ TCAP_MIN_TH_MIN_W: float = 3100.0
 TCAP_MIN_TH_MAX_W: float = 4300.0
 _COP_SKIP_FLAGS: int = const.FLAG_GAP_BRIDGED | const.FLAG_SUMMER
 
-type _CvRunSample = tuple[int, float, float, float, float]
-type _DhwRunSample = tuple[int, float, float, float, float, float]
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CvRunSample:
+    """Aggregated qualifying space-heating run observation for COP fitting."""
+
+    ts_end_utc: int
+    t_out_c: float
+    t_sup_c: float
+    rh_out_pct: float
+    cop_obs: float
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _DhwRunSample:
+    """Aggregated qualifying DHW compressor run observation for COP fitting."""
+
+    ts_end_utc: int
+    t_out_c: float
+    t_start_c: float
+    t_end_c: float
+    rh_out_pct: float
+    cop_obs: float
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _CopExtractContext:
+    """Shared column references and parameters for CV/DHW run extraction."""
+
+    columns: Mapping[str, Sequence[float | int]]
+    n: int
+    f_comp: Sequence[float | int]
+    p_raw: Sequence[float | int]
+    ts_col: Sequence[float | int] | None
+    flags_col: Sequence[float | int] | None
+    is_lts_row: Sequence[bool]
+    missing_prim_th: Sequence[bool]
+    t_sup_key: str
+    bias_ref_params: contracts.CopParameters
+    dt_h: float
+    lat_deg: float
+    lon_deg: float
 
 
 def frost_penalty_factor(t_out_c: float, rh_out_pct: float = 80.0) -> float:
@@ -672,30 +712,22 @@ def _is_cop_row_skipped(
 
 
 def _extract_single_cv_run(
-    columns: Mapping[str, Sequence[float | int]],
+    ctx: _CopExtractContext,
     start_i: int,
-    n: int,
-    f_comp: Sequence[float | int],
-    p_raw: Sequence[float | int],
-    ts_col: Sequence[float | int] | None,
-    flags_col: Sequence[float | int] | None,
-    is_lts_row: Sequence[bool],
-    missing_prim_th: Sequence[bool],
-    t_sup_key: str,
-    bias_ref_params: contracts.CopParameters,
-    dt_h: float,
-    lat_deg: float,
-    lon_deg: float,
 ) -> tuple[int, _CvRunSample | None]:
     """Scans and aggregates one continuous CV run starting at `start_i`."""
     end_i = start_i + 1
-    while end_i < n:
-        fl_e = _row_flags_at(flags_col, end_i)
-        if _is_cop_row_skipped(end_i, fl_e, is_lts_row, missing_prim_th):
+    while end_i < ctx.n:
+        fl_e = _row_flags_at(ctx.flags_col, end_i)
+        if _is_cop_row_skipped(end_i, fl_e, ctx.is_lts_row, ctx.missing_prim_th):
             break
         if (fl_e & (const.FLAG_DHW_TANK | const.FLAG_FLOOR_COOL)) != 0:
             break
-        f_e = float(f_comp[end_i]) if primitives.is_finite_float(f_comp[end_i]) else 0.0
+        f_e = (
+            float(ctx.f_comp[end_i])
+            if primitives.is_finite_float(ctx.f_comp[end_i])
+            else 0.0
+        )
         if f_e > 5.0 or (fl_e & const.FLAG_DEFROST_WP) != 0:
             end_i += 1
         else:
@@ -710,26 +742,28 @@ def _extract_single_cv_run(
     t_sups: list[float] = []
     rhs: list[float] = []
     for k in range(start_i + 3, end_i):
-        ts_k = int(ts_col[k]) if ts_col is not None else k * const.DT_STEP_S
-        fl_k = _row_flags_at(flags_col, k)
-        e_th_wh += _step_primary_th_w(columns, k) * dt_h
+        ts_k = int(ctx.ts_col[k]) if ctx.ts_col is not None else k * const.DT_STEP_S
+        fl_k = _row_flags_at(ctx.flags_col, k)
+        e_th_wh += _step_primary_th_w(ctx.columns, k) * ctx.dt_h
         e_el_wh += (
             corrected_wp_electrical_power_w(
-                bias_ref_params,
-                float(p_raw[k]),
-                float(f_comp[k]),
+                ctx.bias_ref_params,
+                float(ctx.p_raw[k]),
+                float(ctx.f_comp[k]),
                 internal_heater_on=(fl_k & const.FLAG_INTERNAL_HEATER) != 0,
             )
-            * dt_h
+            * ctx.dt_h
         )
         t_outs.append(
-            _step_outdoor_temp(columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg)
+            _step_outdoor_temp(
+                ctx.columns, k, ts_k, lat_deg=ctx.lat_deg, lon_deg=ctx.lon_deg
+            )
         )
         if (fl_k & const.FLAG_DEFROST_WP) == 0:
-            sup_k = _optional_float_at(columns, t_sup_key, k)
+            sup_k = _optional_float_at(ctx.columns, ctx.t_sup_key, k)
             if sup_k is not None:
                 t_sups.append(sup_k)
-        rh_k = _optional_float_at(columns, "rh_out_pct", k)
+        rh_k = _optional_float_at(ctx.columns, "rh_out_pct", k)
         rhs.append(rh_k if rh_k is not None else 80.0)
 
     if e_el_wh <= 80.0 or e_th_wh <= 80.0 or not t_outs:
@@ -739,35 +773,34 @@ def _extract_single_cv_run(
         return end_i, None
 
     ts_end = (
-        int(ts_col[end_i - 1]) if ts_col is not None else (end_i - 1) * const.DT_STEP_S
+        int(ctx.ts_col[end_i - 1])
+        if ctx.ts_col is not None
+        else (end_i - 1) * const.DT_STEP_S
     )
     t_sup_mean = (sum(t_sups) / len(t_sups)) if t_sups else 28.0
-    return end_i, (
-        ts_end,
-        sum(t_outs) / len(t_outs),
-        t_sup_mean,
-        sum(rhs) / len(rhs),
-        cop_obs,
+    return end_i, _CvRunSample(
+        ts_end_utc=ts_end,
+        t_out_c=sum(t_outs) / len(t_outs),
+        t_sup_c=t_sup_mean,
+        rh_out_pct=sum(rhs) / len(rhs),
+        cop_obs=cop_obs,
     )
 
 
-def _find_dhw_run_end(
-    start_i: int,
-    n: int,
-    f_comp: Sequence[float | int],
-    flags_col: Sequence[float | int] | None,
-    is_lts_row: Sequence[bool],
-    missing_prim_th: Sequence[bool],
-) -> int:
+def _find_dhw_run_end(ctx: _CopExtractContext, start_i: int) -> int:
     """Finds the exclusive end index of a continuous DHW run starting at `start_i`."""
     end_i = start_i + 1
-    while end_i < n:
-        fl_e = _row_flags_at(flags_col, end_i)
-        if _is_cop_row_skipped(end_i, fl_e, is_lts_row, missing_prim_th):
+    while end_i < ctx.n:
+        fl_e = _row_flags_at(ctx.flags_col, end_i)
+        if _is_cop_row_skipped(end_i, fl_e, ctx.is_lts_row, ctx.missing_prim_th):
             break
         if (fl_e & const.FLAG_DHW_TANK) == 0:
             break
-        f_e = float(f_comp[end_i]) if primitives.is_finite_float(f_comp[end_i]) else 0.0
+        f_e = (
+            float(ctx.f_comp[end_i])
+            if primitives.is_finite_float(ctx.f_comp[end_i])
+            else 0.0
+        )
         if (
             f_e > 5.0
             or (fl_e & (const.FLAG_DEFROST_WP | const.FLAG_INTERNAL_HEATER)) != 0
@@ -793,35 +826,21 @@ def _resolve_dhw_tank_temp(
 
 
 def _extract_single_dhw_run(
-    columns: Mapping[str, Sequence[float | int]],
+    ctx: _CopExtractContext,
     start_i: int,
-    n: int,
-    f_comp: Sequence[float | int],
-    p_raw: Sequence[float | int],
-    ts_col: Sequence[float | int] | None,
-    flags_col: Sequence[float | int] | None,
-    is_lts_row: Sequence[bool],
-    missing_prim_th: Sequence[bool],
-    t_sup_key: str,
-    bias_ref_params: contracts.CopParameters,
-    dt_h: float,
-    lat_deg: float,
-    lon_deg: float,
 ) -> tuple[int, _DhwRunSample | None]:
     """Scans and aggregates one continuous DHW compressor run starting at `start_i`."""
-    end_i = _find_dhw_run_end(
-        start_i, n, f_comp, flags_col, is_lts_row, missing_prim_th
-    )
+    end_i = _find_dhw_run_end(ctx, start_i)
     comp_steps: list[int] = []
     dhw_temps: list[float] = []
     for k in range(start_i, end_i):
-        fl_k = _row_flags_at(flags_col, k)
+        fl_k = _row_flags_at(ctx.flags_col, k)
         if (fl_k & const.FLAG_INTERNAL_HEATER) != 0:
             continue
-        f_k = float(f_comp[k]) if primitives.is_finite_float(f_comp[k]) else 0.0
+        f_k = float(ctx.f_comp[k]) if primitives.is_finite_float(ctx.f_comp[k]) else 0.0
         if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
             continue
-        t_tank = _resolve_dhw_tank_temp(columns, k, t_sup_key)
+        t_tank = _resolve_dhw_tank_temp(ctx.columns, k, ctx.t_sup_key)
         if t_tank <= DHW_FIT_MAX_TEMP_C:
             comp_steps.append(k)
             dhw_temps.append(t_tank)
@@ -837,21 +856,23 @@ def _extract_single_dhw_run(
     t_outs_d: list[float] = []
     rhs_d: list[float] = []
     for k in comp_steps:
-        ts_k = int(ts_col[k]) if ts_col is not None else k * const.DT_STEP_S
-        e_th_wh += _step_primary_th_w(columns, k) * dt_h
+        ts_k = int(ctx.ts_col[k]) if ctx.ts_col is not None else k * const.DT_STEP_S
+        e_th_wh += _step_primary_th_w(ctx.columns, k) * ctx.dt_h
         e_el_wh += (
             corrected_wp_electrical_power_w(
-                bias_ref_params,
-                float(p_raw[k]),
-                float(f_comp[k]),
+                ctx.bias_ref_params,
+                float(ctx.p_raw[k]),
+                float(ctx.f_comp[k]),
                 internal_heater_on=False,
             )
-            * dt_h
+            * ctx.dt_h
         )
         t_outs_d.append(
-            _step_outdoor_temp(columns, k, ts_k, lat_deg=lat_deg, lon_deg=lon_deg)
+            _step_outdoor_temp(
+                ctx.columns, k, ts_k, lat_deg=ctx.lat_deg, lon_deg=ctx.lon_deg
+            )
         )
-        rh_k = _optional_float_at(columns, "rh_out_pct", k)
+        rh_k = _optional_float_at(ctx.columns, "rh_out_pct", k)
         rhs_d.append(rh_k if rh_k is not None else 80.0)
 
     if e_el_wh <= 50.0 or e_th_wh <= 50.0:
@@ -861,19 +882,19 @@ def _extract_single_dhw_run(
         return end_i, None
 
     ts_end = (
-        int(ts_col[comp_steps[-1]])
-        if ts_col is not None
+        int(ctx.ts_col[comp_steps[-1]])
+        if ctx.ts_col is not None
         else comp_steps[-1] * const.DT_STEP_S
     )
     t_s = dhw_temps[0]
     t_e = max(t_s + 1.0, min(DHW_FIT_MAX_TEMP_C, dhw_temps[-1]))
-    return end_i, (
-        ts_end,
-        sum(t_outs_d) / len(t_outs_d),
-        t_s,
-        t_e,
-        sum(rhs_d) / len(rhs_d),
-        cop_obs,
+    return end_i, _DhwRunSample(
+        ts_end_utc=ts_end,
+        t_out_c=sum(t_outs_d) / len(t_outs_d),
+        t_start_c=t_s,
+        t_end_c=t_e,
+        rh_out_pct=sum(rhs_d) / len(rhs_d),
+        cop_obs=cop_obs,
     )
 
 
@@ -897,10 +918,24 @@ def _extract_cop_runs(
     is_lts_row, missing_prim_th = preprocessing.detect_lts_and_missing_prim_rows(
         columns
     )
+    ctx = _CopExtractContext(
+        columns=columns,
+        n=n,
+        f_comp=f_comp,
+        p_raw=p_raw,
+        ts_col=ts_col,
+        flags_col=flags_col,
+        is_lts_row=is_lts_row,
+        missing_prim_th=missing_prim_th,
+        t_sup_key=t_sup_key,
+        bias_ref_params=bias_ref_params,
+        dt_h=const.DT_STEP_S / 3600.0,
+        lat_deg=lat_deg,
+        lon_deg=lon_deg,
+    )
 
     cv_runs: list[_CvRunSample] = []
     dhw_runs: list[_DhwRunSample] = []
-    dt_h = const.DT_STEP_S / 3600.0
     idx = 0
     while idx < n:
         fl = _row_flags_at(flags_col, idx)
@@ -913,43 +948,13 @@ def _extract_cop_runs(
         f_val = float(f_comp[idx]) if primitives.is_finite_float(f_comp[idx]) else 0.0
 
         if not is_dhw and not is_cool and f_val > 5.0:
-            idx, cv_sample = _extract_single_cv_run(
-                columns,
-                idx,
-                n,
-                f_comp,
-                p_raw,
-                ts_col,
-                flags_col,
-                is_lts_row,
-                missing_prim_th,
-                t_sup_key,
-                bias_ref_params,
-                dt_h,
-                lat_deg,
-                lon_deg,
-            )
+            idx, cv_sample = _extract_single_cv_run(ctx, idx)
             if cv_sample is not None:
                 cv_runs.append(cv_sample)
             continue
 
         if is_dhw and (f_val > 5.0 or is_defrost):
-            idx, dhw_sample = _extract_single_dhw_run(
-                columns,
-                idx,
-                n,
-                f_comp,
-                p_raw,
-                ts_col,
-                flags_col,
-                is_lts_row,
-                missing_prim_th,
-                t_sup_key,
-                bias_ref_params,
-                dt_h,
-                lat_deg,
-                lon_deg,
-            )
+            idx, dhw_sample = _extract_single_dhw_run(ctx, idx)
             if dhw_sample is not None:
                 dhw_runs.append(dhw_sample)
             continue
@@ -1038,13 +1043,13 @@ def _fit_cv_carnot_huber(
         f_e = 0.0
         f_b = 0.0
 
-        for _, t_out_r, t_sup_r, rh_r, y_obs in cv_runs:
-            t_evap_c = t_out_r - 4.0
-            lift_k = max(14.0, (t_sup_r + 3.0) - t_evap_c)
+        for sample in cv_runs:
+            t_evap_c = sample.t_out_c - 4.0
+            lift_k = max(14.0, (sample.t_sup_c + 3.0) - t_evap_c)
             c_carnot = ((t_evap_c + 273.15) + lift_k) / lift_k
-            phi = frost_penalty_factor(t_out_r, rh_r)
+            phi = frost_penalty_factor(sample.t_out_c, sample.rh_out_pct)
             y_hat = eta_cv * c_carnot * (1.0 - beta_def * phi)
-            err = y_hat - y_obs
+            err = y_hat - sample.cop_obs
             z = abs(err) / sigma_cop
             w = 1.0 if z <= huber_delta else huber_delta / z
             w_eff = w * inv_var
@@ -1100,15 +1105,20 @@ def _fit_dhw_carnot_huber(
         h_d = tau_prior_dhw
         g_d = tau_prior_dhw * (eta_dhw - mu_prior_dhw)
         f_d = 0.0
-        for _, t_out_r, t_s_r, t_e_r, rh_r, y_obs in dhw_runs:
-            t_evap_c = t_out_r - 4.0
-            t_cond_mean_c = 0.5 * (t_s_r + min(t_e_r, DHW_COMP_MAX_TEMP_C)) + 8.5
+        for sample in dhw_runs:
+            t_evap_c = sample.t_out_c - 4.0
+            t_cond_mean_c = (
+                0.5 * (sample.t_start_c + min(sample.t_end_c, DHW_COMP_MAX_TEMP_C))
+                + 8.5
+            )
             lift_k = max(14.0, t_cond_mean_c - t_evap_c)
             c_carnot = ((t_evap_c + 273.15) + lift_k) / lift_k
-            frost_m = 1.0 - beta_def * frost_penalty_factor(t_out_r, rh_r)
+            frost_m = 1.0 - beta_def * frost_penalty_factor(
+                sample.t_out_c, sample.rh_out_pct
+            )
             j_d = c_carnot * frost_m
             y_hat = eta_dhw * j_d
-            err = y_hat - y_obs
+            err = y_hat - sample.cop_obs
             z = abs(err) / sigma_cop
             w = 1.0 if z <= huber_delta else huber_delta / z
             w_eff = w * inv_var
@@ -1253,7 +1263,9 @@ def fit_cop_parameters(
             eval_src, bias_ref_params, lat_deg=lat_deg, lon_deg=lon_deg
         )
 
-    all_end_ts = [r[0] for r in eval_cv_runs] + [r[0] for r in eval_dhw_runs]
+    all_end_ts = [r.ts_end_utc for r in eval_cv_runs] + [
+        r.ts_end_utc for r in eval_dhw_runs
+    ]
     ts_eval_col = eval_src.get("ts_utc")
     if ts_eval_col:
         cutoff_14d = int(ts_eval_col[-1]) - 14 * 86400
@@ -1263,21 +1275,49 @@ def fit_cop_parameters(
     sq_err_fit: list[float] = []
     sq_err_prior: list[float] = []
     day1 = priors.DAY1_COP_PARAMS
-    for ts_e, t_out_r, t_sup_r, rh_r, y_obs in eval_cv_runs:
-        if ts_e >= cutoff_14d:
+    for cv_r in eval_cv_runs:
+        if cv_r.ts_end_utc >= cutoff_14d:
             sq_err_fit.append(
-                (predict_cop_cv(fitted, t_out_r, t_sup_r, rh_r) - y_obs) ** 2
+                (
+                    predict_cop_cv(fitted, cv_r.t_out_c, cv_r.t_sup_c, cv_r.rh_out_pct)
+                    - cv_r.cop_obs
+                )
+                ** 2
             )
             sq_err_prior.append(
-                (predict_cop_cv(day1, t_out_r, t_sup_r, rh_r) - y_obs) ** 2
+                (
+                    predict_cop_cv(day1, cv_r.t_out_c, cv_r.t_sup_c, cv_r.rh_out_pct)
+                    - cv_r.cop_obs
+                )
+                ** 2
             )
-    for ts_e, t_out_r, t_s_r, t_e_r, rh_r, y_obs in eval_dhw_runs:
-        if ts_e >= cutoff_14d:
+    for dhw_r in eval_dhw_runs:
+        if dhw_r.ts_end_utc >= cutoff_14d:
             sq_err_fit.append(
-                (predict_cop_dhw(fitted, t_out_r, t_s_r, t_e_r, rh_r) - y_obs) ** 2
+                (
+                    predict_cop_dhw(
+                        fitted,
+                        dhw_r.t_out_c,
+                        dhw_r.t_start_c,
+                        dhw_r.t_end_c,
+                        dhw_r.rh_out_pct,
+                    )
+                    - dhw_r.cop_obs
+                )
+                ** 2
             )
             sq_err_prior.append(
-                (predict_cop_dhw(day1, t_out_r, t_s_r, t_e_r, rh_r) - y_obs) ** 2
+                (
+                    predict_cop_dhw(
+                        day1,
+                        dhw_r.t_out_c,
+                        dhw_r.t_start_c,
+                        dhw_r.t_end_c,
+                        dhw_r.rh_out_pct,
+                    )
+                    - dhw_r.cop_obs
+                )
+                ** 2
             )
 
     rmse_cop_14d = math.sqrt(sum(sq_err_fit) / len(sq_err_fit)) if sq_err_fit else None

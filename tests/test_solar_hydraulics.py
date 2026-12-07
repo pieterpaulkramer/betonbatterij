@@ -1,8 +1,8 @@
-"""Offline verification suite for Component 1 solar, weather, and C3 hydraulics.
+"""Offline verification suite for solar, weather, and floor-heating hydraulics.
 
 Verifies NOAA solar angles, Fresnel IAM ratios, seasonal 30°->90° direct/diffuse
 split, exterior screen attenuation, negative-EPEX curtailment fallback, summer
-morning sun-guard, 12h soft interfloor hold, and Choice C3 hydraulics across
+morning sun-guard, 12h soft interfloor hold, and two-zone hydraulics across
 Regimes 1, 2, and 3.
 """
 
@@ -473,29 +473,31 @@ class TestOutdoorInterfloorAndInternalLoads:
         assert t_surf_wk < t_surf_kt < 23.8
 
 
-class TestChoiceC3Hydraulics:
-    """Verifies Choice C3 mixed-zone split, Regimes 1/2/3, and defrost."""
+class TestHydraulicsModel:
+    """Verifies mixed-zone split, Regimes 1/2/3, buffer offsets, and defrost."""
 
-    def test_mixed_cold_kt_and_warm_wk_eliminates_c1_flow_bias(self) -> None:
-        """Cold `kt` (18°C) alongside warm `wk` (23.5°C) avoids -43% C1 bias."""
+    def test_mixed_cold_kt_and_warm_wk_avoids_flow_weighted_bias(self) -> None:
+        """Cold `kt` (18°C) alongside warm `wk` (23.5°C) splits power by dT."""
         hyd = hydraulics.HydraulicModel()
         rooms = {g: 19.0 for g in const.ALL_HYDRAULIC_GROUPS}
         res = hyd.step(
-            dt_s=300.0,
-            u_pump_sec=1.0,
-            u_valves={"bg": 1.0, "kantoor": 1.0},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=14.0,
-            p_prim_th_w=2400.0,
-            f_comp_hz=20.0,
-            t_buf_top_start_c=27.5,
-            t_buf_top_end_c=27.5,
-            t_buf_bot_start_c=24.0,
-            t_buf_bot_end_c=24.0,
-            t_floor_wk_c=23.5,
-            t_floor_kt_c=18.0,
-            room_temps_c=rooms,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=1.0,
+                u_valves={"bg": 1.0, "kantoor": 1.0},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=14.0,
+                p_prim_th_w=2400.0,
+                f_comp_hz=20.0,
+                t_buf_top_start_c=27.5,
+                t_buf_top_end_c=27.5,
+                t_buf_bot_start_c=24.0,
+                t_buf_bot_end_c=24.0,
+                t_floor_wk_c=23.5,
+                t_floor_kt_c=18.0,
+                room_temps_c=rooms,
+            )
         )
         assert res.f_flow_kt == pytest.approx(0.125)
         assert res.q_fh_kt_w == pytest.approx(65.0 * 9.5)
@@ -528,42 +530,46 @@ class TestChoiceC3Hydraulics:
         res_last = None
         for _ in range(6):
             res_last = hyd.step(
-                dt_s=300.0,
-                u_pump_sec=1.0,
-                u_valves={"bg": 1.0},
-                threeway_room=True,
-                wp_defrost=False,
-                v_prim_l_min=15.0,
-                p_prim_th_w=p_true,
-                f_comp_hz=21.0,
-                t_buf_top_start_c=28.0,
-                t_buf_top_end_c=28.0,
-                t_buf_bot_start_c=25.0,
-                t_buf_bot_end_c=25.0,
-                t_floor_wk_c=22.0,
-                t_floor_kt_c=19.0,
-                room_temps_c=rooms,
+                hydraulics.HydraulicStepInput(
+                    dt_s=300.0,
+                    u_pump_sec=1.0,
+                    u_valves={"bg": 1.0},
+                    threeway_room=True,
+                    wp_defrost=False,
+                    v_prim_l_min=15.0,
+                    p_prim_th_w=p_true,
+                    f_comp_hz=21.0,
+                    t_buf_top_start_c=28.0,
+                    t_buf_top_end_c=28.0,
+                    t_buf_bot_start_c=25.0,
+                    t_buf_bot_end_c=25.0,
+                    t_floor_wk_c=22.0,
+                    t_floor_kt_c=19.0,
+                    room_temps_c=rooms,
+                )
             )
         assert res_last is not None
         assert res_last.gamma_cal == pytest.approx(1.15, rel=0.02)
 
         gamma_held = hyd.gamma_cal
         res_harvest = hyd.step(
-            dt_s=300.0,
-            u_pump_sec=1.0,
-            u_valves={"bg": 1.0},
-            threeway_room=False,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=27.8,
-            t_buf_top_end_c=27.2,
-            t_buf_bot_start_c=24.8,
-            t_buf_bot_end_c=24.2,
-            t_floor_wk_c=22.0,
-            t_floor_kt_c=19.0,
-            room_temps_c=rooms,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=1.0,
+                u_valves={"bg": 1.0},
+                threeway_room=False,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=27.8,
+                t_buf_top_end_c=27.2,
+                t_buf_bot_start_c=24.8,
+                t_buf_bot_end_c=24.2,
+                t_floor_wk_c=22.0,
+                t_floor_kt_c=19.0,
+                room_temps_c=rooms,
+            )
         )
         assert res_harvest.gamma_cal == pytest.approx(gamma_held)
         assert res_harvest.q_sec_calorimetric_w > 1200.0
@@ -575,24 +581,26 @@ class TestChoiceC3Hydraulics:
         rooms = {g: 18.0 for g in const.ALL_HYDRAULIC_GROUPS}
 
         res_def = hyd.step(
-            dt_s=300.0,
-            u_pump_sec=1.0,
-            u_valves={"bg": 1.0, "slaapkamer": 1.0, "kamer_1e_zuid": 1.0},
-            threeway_room=True,
-            wp_defrost=True,
-            v_prim_l_min=18.0,
-            p_prim_th_w=-4500.0,
-            f_comp_hz=45.0,
-            t_buf_top_start_c=27.0,
-            t_buf_top_end_c=25.0,
-            t_buf_bot_start_c=25.0,
-            t_buf_bot_end_c=23.0,
-            t_floor_wk_c=22.0,
-            t_floor_kt_c=18.5,
-            room_temps_c=rooms,
-            t_bg_sup_c=26.0,
-            t_bg_ret_c=23.1,
-            bg_ret_offset_c=-0.1,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=1.0,
+                u_valves={"bg": 1.0, "slaapkamer": 1.0, "kamer_1e_zuid": 1.0},
+                threeway_room=True,
+                wp_defrost=True,
+                v_prim_l_min=18.0,
+                p_prim_th_w=-4500.0,
+                f_comp_hz=45.0,
+                t_buf_top_start_c=27.0,
+                t_buf_top_end_c=25.0,
+                t_buf_bot_start_c=25.0,
+                t_buf_bot_end_c=23.0,
+                t_floor_wk_c=22.0,
+                t_floor_kt_c=18.5,
+                room_temps_c=rooms,
+                t_bg_sup_c=26.0,
+                t_bg_ret_c=23.1,
+                bg_ret_offset_c=-0.1,
+            )
         )
         assert res_def.gamma_cal == pytest.approx(1.0)
         q_bg_expected = priors.WATER_POWER_FACTOR_W_PER_LMIN_K * 7.0 * 3.0
@@ -643,21 +651,23 @@ class TestChoiceC3Hydraulics:
         hyd_idle = hydraulics.HydraulicModel()
         rooms_init = {g: 18.0 for g in const.ALL_HYDRAULIC_GROUPS}
         res_seed = hyd_idle.step(
-            dt_s=300.0,
-            u_pump_sec=0.0,
-            u_valves={},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=24.0,
-            t_buf_top_end_c=25.0,
-            t_buf_bot_start_c=22.0,
-            t_buf_bot_end_c=23.0,
-            t_floor_wk_c=21.0,
-            t_floor_kt_c=19.0,
-            room_temps_c=rooms_init,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=0.0,
+                u_valves={},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=24.0,
+                t_buf_top_end_c=25.0,
+                t_buf_bot_start_c=22.0,
+                t_buf_bot_end_c=23.0,
+                t_floor_wk_c=21.0,
+                t_floor_kt_c=19.0,
+                room_temps_c=rooms_init,
+            )
         )
         assert res_seed.q_fh_wk_w == 0.0
         assert res_seed.t_sup_sec_c == pytest.approx(24.5)
@@ -665,21 +675,23 @@ class TestChoiceC3Hydraulics:
 
         rooms_warm = {g: 22.0 for g in const.ALL_HYDRAULIC_GROUPS}
         hyd_idle.step(
-            dt_s=300.0,
-            u_pump_sec=0.0,
-            u_valves={},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=24.0,
-            t_buf_top_end_c=24.0,
-            t_buf_bot_start_c=22.0,
-            t_buf_bot_end_c=22.0,
-            t_floor_wk_c=21.0,
-            t_floor_kt_c=19.0,
-            room_temps_c=rooms_warm,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=0.0,
+                u_valves={},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=24.0,
+                t_buf_top_end_c=24.0,
+                t_buf_bot_start_c=22.0,
+                t_buf_bot_end_c=22.0,
+                t_floor_wk_c=21.0,
+                t_floor_kt_c=19.0,
+                room_temps_c=rooms_warm,
+            )
         )
         assert 18.0 < hyd_idle.t_floor_proxy_c["slaapkamer"] < 22.0
 
@@ -694,7 +706,7 @@ class TestChoiceC3Hydraulics:
         assert eng.get_zone_snapshot("wk").params.k_hx_w_k == pytest.approx(
             k_doubled_flow, rel=1e-9
         )
-        assert eng.estimator_wk.params.k_hx_w_k == pytest.approx(
+        assert eng.zone_runtime("wk").estimator.params.k_hx_w_k == pytest.approx(
             k_doubled_flow, rel=1e-9
         )
         expected_kt = hydraulics.scale_k_hx_eps_ntu(
@@ -703,7 +715,9 @@ class TestChoiceC3Hydraulics:
         assert eng.get_zone_snapshot("kantoor").params.k_hx_w_k == pytest.approx(
             expected_kt, rel=1e-9
         )
-        assert eng.estimator_kt.params.k_hx_w_k == pytest.approx(expected_kt, rel=1e-9)
+        assert eng.zone_runtime("kantoor").estimator.params.k_hx_w_k == pytest.approx(
+            expected_kt, rel=1e-9
+        )
 
     def test_calibrate_buffer_sensor_offsets_0hz_sniffing_and_gates(
         self,
@@ -805,42 +819,46 @@ class TestChoiceC3Hydraulics:
 
         # step() passes raw top/bot into compute_effective_supply_temp ONCE.
         res_active = hyd.step(
-            dt_s=300.0,
-            u_pump_sec=1.0,
-            u_valves={"wk": 1.0, "gang": 1.0},  # 5 + 2 = 7 L/min
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=3.5,  # alpha_mix = 0.5
-            p_prim_th_w=2000.0,
-            f_comp_hz=20.0,
-            t_buf_top_start_c=31.13,
-            t_buf_top_end_c=31.13,
-            t_buf_bot_start_c=25.63,
-            t_buf_bot_end_c=25.63,
-            t_floor_wk_c=22.0,
-            t_floor_kt_c=19.0,
-            room_temps_c=rooms,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=1.0,
+                u_valves={"wk": 1.0, "gang": 1.0},  # 5 + 2 = 7 L/min
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=3.5,  # alpha_mix = 0.5
+                p_prim_th_w=2000.0,
+                f_comp_hz=20.0,
+                t_buf_top_start_c=31.13,
+                t_buf_top_end_c=31.13,
+                t_buf_bot_start_c=25.63,
+                t_buf_bot_end_c=25.63,
+                t_floor_wk_c=22.0,
+                t_floor_kt_c=19.0,
+                room_temps_c=rooms,
+            )
         )
         assert res_active.t_sup_sec_c == pytest.approx(27.0, abs=1e-9)
         assert res_active.q_fh_wk_w == pytest.approx(245.0 * (27.0 - 22.0), rel=1e-9)
 
         # Pump-off fast path also applies buf_top_offset_c once.
         res_idle = hyd.step(
-            dt_s=300.0,
-            u_pump_sec=0.0,
-            u_valves={},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=28.38,
-            t_buf_top_end_c=28.38,
-            t_buf_bot_start_c=28.88,
-            t_buf_bot_end_c=28.88,
-            t_floor_wk_c=22.0,
-            t_floor_kt_c=19.0,
-            room_temps_c=rooms,
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=0.0,
+                u_valves={},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=28.38,
+                t_buf_top_end_c=28.38,
+                t_buf_bot_start_c=28.88,
+                t_buf_bot_end_c=28.88,
+                t_floor_wk_c=22.0,
+                t_floor_kt_c=19.0,
+                room_temps_c=rooms,
+            )
         )
         assert res_idle.t_sup_sec_c == pytest.approx(27.25, abs=1e-9)
 
@@ -945,7 +963,7 @@ class TestChoiceC3Hydraulics:
             khx_scale_act=1.0,
         )
         res_eval = kalman_tape.evaluate_windows_on_tape(
-            tape_wk, params_wk, [(5, 6, [3, 6], 1.0)]
+            tape_wk, params_wk, [kalman_tape.WindowSpec(5, 6, (3, 6), 1.0)]
         )
         assert res_eval[0] == pytest.approx(errs_fast[2], abs=1e-11)
         assert res_eval[1] == pytest.approx(errs_fast[5], abs=1e-11)
@@ -955,7 +973,7 @@ class TestChoiceC3Hydraulics:
         )
         assert q_fh_ref[8] > 0.0
 
-        # F1 Case C: 80d LTS + 2d raw -> ~65% of raw in train_slice (never 0).
+        # 80d LTS + 2d raw -> ~65% of raw in train_slice (never 0).
         n_lts = 80 * const.STEPS_PER_DAY
         n_raw = 2 * const.STEPS_PER_DAY
         cols_split: dict[str, Sequence[float | int]] = {
@@ -974,21 +992,23 @@ class TestChoiceC3Hydraulics:
         """Uninitialized proxies stay uninitialized across dict roundtrip & replay."""
         hyd = hydraulics.HydraulicModel()
         hyd.step(
-            dt_s=300.0,
-            u_pump_sec=0.0,
-            u_valves={},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=25.0,
-            t_buf_top_end_c=25.0,
-            t_buf_bot_start_c=25.0,
-            t_buf_bot_end_c=25.0,
-            t_floor_wk_c=21.0,
-            t_floor_kt_c=20.0,
-            room_temps_c={"badkamer": 21.5},
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=0.0,
+                u_valves={},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=25.0,
+                t_buf_top_end_c=25.0,
+                t_buf_bot_start_c=25.0,
+                t_buf_bot_end_c=25.0,
+                t_floor_wk_c=21.0,
+                t_floor_kt_c=20.0,
+                room_temps_c={"badkamer": 21.5},
+            )
         )
         assert "badkamer" in hyd._proxy_initialized
         assert "slaapkamer" not in hyd._proxy_initialized
@@ -998,21 +1018,23 @@ class TestChoiceC3Hydraulics:
         assert "slaapkamer" not in restored._proxy_initialized
         # First real slaapkamer reading seeds immediately instead of sticking near 19 C.
         restored.step(
-            dt_s=300.0,
-            u_pump_sec=0.0,
-            u_valves={},
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=0.0,
-            p_prim_th_w=0.0,
-            f_comp_hz=0.0,
-            t_buf_top_start_c=25.0,
-            t_buf_top_end_c=25.0,
-            t_buf_bot_start_c=25.0,
-            t_buf_bot_end_c=25.0,
-            t_floor_wk_c=21.0,
-            t_floor_kt_c=20.0,
-            room_temps_c={"slaapkamer": 16.5},
+            hydraulics.HydraulicStepInput(
+                dt_s=300.0,
+                u_pump_sec=0.0,
+                u_valves={},
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=0.0,
+                p_prim_th_w=0.0,
+                f_comp_hz=0.0,
+                t_buf_top_start_c=25.0,
+                t_buf_top_end_c=25.0,
+                t_buf_bot_start_c=25.0,
+                t_buf_bot_end_c=25.0,
+                t_floor_wk_c=21.0,
+                t_floor_kt_c=20.0,
+                room_temps_c={"slaapkamer": 16.5},
+            )
         )
         assert restored.t_floor_proxy_c["slaapkamer"] == pytest.approx(16.5, abs=0.05)
 
@@ -1059,7 +1081,7 @@ class TestChoiceC3Hydraulics:
             pv_peak_kwp=8.0, pv_tilt_deg=40.0, pv_azimuth_deg=190.0
         )
         ctx = eng.capture_calibration_context()
-        assert ctx["pv_geometry"] == contracts.PvGeometry(
+        assert ctx.site_geometry.pv_geometry == contracts.PvGeometry(
             peak_kwp=8.0, tilt_deg=40.0, azimuth_deg=190.0
         )
 
@@ -1073,3 +1095,78 @@ class TestChoiceC3Hydraulics:
             dt_s=86_400.0,
         )
         assert 19.0 < t_next < 26.0
+
+    def test_negative_desk_power_glitch_triggers_pir_fallback(self) -> None:
+        """Negative `p_desk_kt_w` glitch must reject desk power and fall back to PIR."""
+        row: dict[str, float | int] = {col: 0.0 for col in const.RINGBUFFER_ALL_COLS}
+        row.update(
+            {
+                "ts_utc": 1_763_670_300,
+                "flags": const.FLAG_VALID_WK
+                | const.FLAG_VALID_KT
+                | const.FLAG_AANWEZIG,
+                "t_air_wk_c": 20.0,
+                "t_air_kantoor_c": 19.0,
+                "t_out_dak_c": 5.0,
+                "rh_out_pct": 80.0,
+                "v_wind_ms": 3.0,
+                "screen_small_pos": 100.0,
+                "screen_large_pos": 100.0,
+                "t_buf_top_start_c": 28.0,
+                "t_buf_top_end_c": 28.0,
+                "t_buf_bot_start_c": 26.0,
+                "t_buf_bot_end_c": 26.0,
+                "p_desk_kt_w": -50.0,
+                "pir_occ_kt": 1.0,
+                "p_growlights_kt_w": 0.0,
+                "p_el_ac_kt_w": 0.0,
+                "t_bg_sup_c": float("nan"),
+                "t_bg_ret_c": float("nan"),
+                "t_floor_surf_meas_wk_c": float("nan"),
+            }
+        )
+        cols = {k: [v] for k, v in row.items()}
+        hist = preprocessing.preprocess_history_columns(cols)
+        assert hist.q_int_kt_w[0] == pytest.approx(solar_weather.PIR_WORKPLACE_GAIN_W)
+
+        eng = engine.DigitalTwinEngine()
+        eng.process_5m_window(row)
+        assert eng._desk_state_kantoor.get("pir_hold_s", 0.0) > 0.0
+
+    def test_preprocess_and_recompute_use_midpoint_supply_temp(self) -> None:
+        """`t_sup_sec_c` uses midpoint `(start + end) / 2` in both preprocess paths."""
+        row: dict[str, float | int] = {col: 0.0 for col in const.RINGBUFFER_ALL_COLS}
+        row.update(
+            {
+                "ts_utc": 1_763_670_300,
+                "flags": const.FLAG_VALID_WK,
+                "t_air_wk_c": 20.0,
+                "t_air_kantoor_c": 19.0,
+                "t_out_dak_c": 5.0,
+                "rh_out_pct": 80.0,
+                "v_wind_ms": 3.0,
+                "screen_small_pos": 100.0,
+                "screen_large_pos": 100.0,
+                "t_buf_top_start_c": 25.0,
+                "t_buf_top_end_c": 35.0,
+                "t_buf_bot_start_c": 23.0,
+                "t_buf_bot_end_c": 33.0,
+                "u_pump_sec": 1.0,
+                "u_eff_bg": 1.0,
+                "v_prim_l_min": 15.0,
+                "p_desk_kt_w": float("nan"),
+                "t_bg_sup_c": float("nan"),
+                "t_bg_ret_c": float("nan"),
+                "t_floor_surf_meas_wk_c": float("nan"),
+            }
+        )
+        cols = {k: [v] for k, v in row.items()}
+        hist = preprocessing.preprocess_history_columns(cols)
+        assert hist.t_sup_sec_c[0] == pytest.approx(30.0)
+
+        hist_recomp = preprocessing.recompute_history_for_khx(
+            hist,
+            cols,
+            k_hx_by_group={"wk": priors.DAY1_K_HX_BY_GROUP_W_K["wk"] + 10.0},
+        )
+        assert hist_recomp.t_sup_sec_c[0] == pytest.approx(30.0)

@@ -69,13 +69,14 @@ def _make_engine(
         params_wk=params_wk or priors.DAY1_PRIORS_WK,
         flow_rates_l_min=flow_rates_l_min,
     )
-    eng.estimator_wk.state = contracts.ThermalState(
+    wk_est = eng.zone_runtime("wk").estimator
+    wk_est.state = contracts.ThermalState(
         t_air_c=float(t_air_c),
         t_floor_c=float(t_floor_c),
         d_est_w=float(d_est_w),
     )
-    eng.estimator_wk.initialized = True
-    eng.estimator_wk.open_window_active = bool(open_window)
+    wk_est.initialized = True
+    wk_est.open_window_active = bool(open_window)
     eng.hydraulics.t_floor_proxy_c["gang"] = float(t_floor_c)
     eng._refresh_cached_snapshots()
     return eng

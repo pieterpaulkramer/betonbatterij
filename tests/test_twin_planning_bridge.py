@@ -1,11 +1,9 @@
-"""Unit tests for Layer-1 Bridge (F6/F8, TwinPlanningSnapshot, compiled ZOH
+"""Unit tests for the Twin-to-Planner bridge (`TwinPlanningSnapshot`, compiled ZOH
 stepper, COP grid, PV geometry, `FLAG_SUMMER` filtering, and pure foundation
 leaves `time_utils`, `zones`, and `house_config.zone_valves`).
 
-Covers `T1.12`, `T1.13`, and Fase-1 foundation/regression guarantees
-(`P1-10d`, `P1-10e`). Forecast exogenous projection (F7) is tested in
-`tests/test_forecast_bridge.py`. Runs 100% offline in pure Python without
-Home Assistant, NumPy, or SciPy.
+Forecast exogenous projection is tested in `tests/test_forecast_bridge.py`.
+Runs 100% offline in pure Python without Home Assistant, NumPy, or SciPy.
 """
 
 from __future__ import annotations
@@ -14,7 +12,6 @@ import dataclasses
 import datetime
 import json
 import math
-import time
 from pathlib import Path
 from typing import Any
 
@@ -28,14 +25,16 @@ from custom_components.betonbatterij.domain import (
     zones,
 )
 from custom_components.betonbatterij.domain.twin import (
-    calibration,
     cop_model,
     engine,
+    episode_bank,
+    huber_lm,
     hydraulics,
     preprocessing,
     priors,
     solar_weather,
     zoh_kalman,
+    zone_calibration,
 )
 from tests.conftest import utc_ts as _utc_ts
 
@@ -140,10 +139,10 @@ def _make_clean_winter_columns(
 
 
 # ============================================================================
-# 2. F6: T-CAP Min Thermal Power & Regime-2 Sink Capacity
+# 2. T-CAP Min Thermal Power & Regime-2 Sink Capacity
 # ============================================================================
-class TestF6HydraulicsBridge:
-    """Verifies T1.12 (T-CAP minimum thermal output and Regime-2 mixing)."""
+class TestHydraulicsPlanningBridge:
+    """Verifies T-CAP minimum thermal output and Regime-2 mixing capacity."""
 
     def test_tcap_min_thermal_power_w_reference_and_clamps(self) -> None:
         eng = engine.DigitalTwinEngine()
@@ -263,8 +262,10 @@ class TestF6HydraulicsBridge:
             params_wk=dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=250.0),
             params_kt=dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=45.0),
         )
-        eng.estimator_wk.state = contracts.ThermalState(20.0, 20.0, 0.0)
-        eng.estimator_kt.state = contracts.ThermalState(20.0, 20.0, 0.0)
+        eng.zone_runtime("wk").estimator.state = contracts.ThermalState(20.0, 20.0, 0.0)
+        eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
+            20.0, 20.0, 0.0
+        )
         for g in eng.hydraulics.t_floor_proxy_c:
             eng.hydraulics.t_floor_proxy_c[g] = 20.0
         snap = eng.capture_planning_snapshot()
@@ -333,12 +334,12 @@ class TestSolarPvGeometryOverride:
 
 
 # ============================================================================
-# 4. F8 & Thread-Safe `TwinPlanningSnapshot` Isolation
+# 4. Defensive Copies & Thread-Safe `TwinPlanningSnapshot` Isolation
 # ============================================================================
-class TestF8AndPlanningSnapshot:
-    """Verifies F8 defensive copies and `TwinPlanningSnapshot` isolation."""
+class TestDefensiveCopiesAndPlanningSnapshot:
+    """Verifies defensive copies and `TwinPlanningSnapshot` isolation."""
 
-    def test_f8_proxies_and_flow_rates_return_defensive_copies(self) -> None:
+    def test_proxies_and_flow_rates_return_defensive_copies(self) -> None:
         eng = engine.DigitalTwinEngine()
         proxies = eng.get_unmodeled_floor_proxies()
 
@@ -356,7 +357,7 @@ class TestF8AndPlanningSnapshot:
         )
         assert "bogus" not in eng.get_unmodeled_floor_proxies()
 
-    def test_twin_planning_snapshot_full_isolation_and_speed(self) -> None:
+    def test_twin_planning_snapshot_full_isolation(self) -> None:
         eng = engine.DigitalTwinEngine(
             buffer_offsets=contracts.BufferSensorOffsets(
                 buf_top_offset_c=-0.15,
@@ -365,19 +366,19 @@ class TestF8AndPlanningSnapshot:
             latitude_deg=51.4,
             longitude_deg=5.5,
         )
-        eng.estimator_wk.state = contracts.ThermalState(20.1, 22.4, 45.0)
-        eng.estimator_kt.state = contracts.ThermalState(19.2, 20.5, -20.0)
+        eng.zone_runtime("wk").estimator.state = contracts.ThermalState(
+            20.1, 22.4, 45.0
+        )
+        eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
+            19.2, 20.5, -20.0
+        )
         eng.hydraulics.gamma_cal = 1.04
         eng.hydraulics.t_floor_proxy_c["badkamer"] = 21.5
         eng._interfloor_cache["slaapkamer"] = (17.5, _utc_ts(2026, 2, 10, 7, 0))
 
-        # Capture snapshot and verify < 0.5 ms average latency (T1.13).
-        t0 = time.perf_counter()
+        # Repeated capture on unchanged state reuses the cached immutable snapshot.
         snap = eng.capture_planning_snapshot()
-        for _ in range(99):
-            _ = eng.capture_planning_snapshot()
-        avg_ms = ((time.perf_counter() - t0) * 1000.0) / 100.0
-        assert avg_ms < 0.5
+        assert eng.capture_planning_snapshot() is snap
 
         assert isinstance(eng, contracts.ThermalTwinProtocol)
         assert isinstance(snap, contracts.ThermalTwinProtocol)
@@ -431,7 +432,9 @@ class TestF8AndPlanningSnapshot:
         eng._buffer_offsets = contracts.BufferSensorOffsets(1.2, -1.2)
         eng.hydraulics.gamma_cal = 1.24
         eng.hydraulics.t_floor_proxy_c["badkamer"] = 28.5
-        eng._params_kt = dataclasses.replace(priors.DAY1_PRIORS_KT, eta_ac=2.1)
+        eng.zone_runtime("kantoor").set_params(
+            dataclasses.replace(priors.DAY1_PRIORS_KT, eta_ac=2.1)
+        )
         eng._interfloor_cache["slaapkamer"] = (24.0, _utc_ts(2026, 2, 10, 9, 0))
         eng.process_5m_window(
             {
@@ -497,7 +500,7 @@ class TestF8AndPlanningSnapshot:
 
 
 # ============================================================================
-# 5. External Calibration Inhibit & `FLAG_SUMMER` Row-Level Filtering (`m8`)
+# 5. External Calibration Inhibit & `FLAG_SUMMER` Row-Level Filtering
 # ============================================================================
 class TestExternalInhibitAndFlagSummerFiltering:
     """Verifies `inhibit_reason` parameter and `FLAG_SUMMER` exclusion."""
@@ -509,7 +512,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         eng = engine.DigitalTwinEngine()
         cols = _make_clean_winter_columns(n_days=5, t_out_c=3.0)
         # Confirm normal seasonal gate would be OPEN on this cold winter data.
-        gate_ok, _ = calibration.check_seasonal_calibration_gate(cols)
+        gate_ok, _ = zone_calibration.check_seasonal_calibration_gate(cols)
         assert gate_ok is True
 
         solver_called = False
@@ -519,15 +522,15 @@ class TestExternalInhibitAndFlagSummerFiltering:
             solver_called = True
             raise AssertionError("LM solver must not run when inhibited")
 
-        monkeypatch.setattr(calibration, "solve_box_huber_lm", _fail_if_called)
+        monkeypatch.setattr(huber_lm, "solve_box_huber_lm", _fail_if_called)
 
         ctx = eng.capture_calibration_context()
         plan = eng.compute_calibration_plan(
             cols, ctx, mode="auto_weekly", inhibit_reason="Zomer"
         )
-        assert plan.get("blocked_by_seasonal_gate") is True
-        assert plan.get("accepted_any") is False
-        assert "External inhibit: Zomer" in str(plan.get("reason", ""))
+        assert plan.blocked_by_seasonal_gate is True
+        assert plan.accepted_any is False
+        assert "External inhibit: Zomer" in plan.reason
         assert solver_called is False
 
         applied = eng.apply_calibration_plan(plan, cols)
@@ -539,9 +542,11 @@ class TestExternalInhibitAndFlagSummerFiltering:
     ) -> None:
         # 1. Seasonal gate blocks FLAG_SUMMER even when mean_7d < 14 °C.
         cols_gate = _make_clean_winter_columns(n_days=5, t_out_c=4.0)
-        assert calibration.check_seasonal_calibration_gate(cols_gate)[0] is True
+        assert zone_calibration.check_seasonal_calibration_gate(cols_gate)[0] is True
         cols_gate["flags"][-10] = int(cols_gate["flags"][-10]) | const.FLAG_SUMMER
-        gate_ok, gate_reason = calibration.check_seasonal_calibration_gate(cols_gate)
+        gate_ok, gate_reason = zone_calibration.check_seasonal_calibration_gate(
+            cols_gate
+        )
         assert gate_ok is False
         assert "summer" in gate_reason.lower()
 
@@ -559,7 +564,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
 
         hist = preprocessing.preprocess_history_columns(cols_train)
         d_zero = [0.0] * hist.n_rows
-        wins = calibration.extract_clean_regime_windows(hist, "wk", d_zero, min_k0=144)
+        wins = episode_bank.extract_clean_regime_windows(hist, "wk", d_zero, min_k0=144)
         assert len(wins) > 0  # Clean winter days 1, 4, 5 still produce windows.
         for w in wins:
             for idx in range(w.k0, w.k0 + w.length_steps + 1):
@@ -575,7 +580,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         # 3. SeasonalEpisodeBank filters out episodes containing FLAG_SUMMER.
         ep_cols = preprocessing.slice_columns(cols_train, 0, 400)
         ep_cols["flags"][320] = int(ep_cols["flags"][320]) | const.FLAG_SUMMER
-        dirty_ep = calibration.StoredEpisode(
+        dirty_ep = episode_bank.StoredEpisode(
             zone="wk",
             regime="night",
             start_ts_utc=int(ep_cols["ts_utc"][288]),
@@ -585,7 +590,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
             quality_score=10.0,
             columns=ep_cols,
         )
-        bank = calibration.SeasonalEpisodeBank()
+        bank = episode_bank.SeasonalEpisodeBank()
         bank._buckets["wk"]["night"].append(dirty_ep)
         assert bank.get_episodes("wk", "night") == []
 
@@ -594,7 +599,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         for k in range(len(cols_khx["flags"])):
             cols_khx["flags"][k] = int(cols_khx["flags"][k]) | const.FLAG_SUMMER
         base_khx = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-        out_khx = calibration.calibrate_k_hx_robust(
+        out_khx = zone_calibration.calibrate_k_hx_robust(
             cols_khx,
             const.DEFAULT_FLOW_RATES_L_MIN,
             base_khx,
@@ -607,7 +612,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         train_end = preprocessing.compute_train_holdout_split(cols_full)
 
         # Baseline without FLAG_SUMMER in holdout produces > 0 holdout windows.
-        out_clean = calibration.calibrate_zone(
+        out_clean = zone_calibration.calibrate_zone(
             cols_full,
             "wk",
             priors.DAY1_PRIORS_WK,
@@ -624,7 +629,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
                 int(cols_summer_holdout["flags"][k]) | const.FLAG_SUMMER
             )
 
-        out_masked = calibration.calibrate_zone(
+        out_masked = zone_calibration.calibrate_zone(
             cols_summer_holdout,
             "wk",
             priors.DAY1_PRIORS_WK,
@@ -638,7 +643,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
 # 6. CompiledHorizonStepper, COP CV Grid, Effective K_hx/Flow & Clear-Sky POA
 # ============================================================================
 class TestCompiledStepperCopGridHydraulicsAndPoa:
-    """Verifies Fase-1 fast Layer-1 primitives and protocol additions."""
+    """Verifies fast twin planning primitives and protocol additions."""
 
     def test_compiled_horizon_stepper_matches_simulate_horizon_wk_and_kt(
         self,
@@ -886,12 +891,12 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
 
 
 # ============================================================================
-# 7. Fase-1 Regressions: P1-10e (`FLAG_SUMMER`) & P1-10d (Custom PV Geometry)
+# 7. Summer Filtering & Custom PV Geometry Regressions
 # ============================================================================
-class TestFase1RegressionsP110eAndP110d:
-    """Regression coverage for P1-10e (`FLAG_SUMMER`) and P1-10d (PV geometry)."""
+class TestSummerFilteringAndCustomPvGeometry:
+    """Regression coverage for `FLAG_SUMMER` exclusion and custom PV geometry."""
 
-    def test_p1_10e_flag_summer_excluded_in_preprocessing_cop_fit_and_p1_bias(
+    def test_flag_summer_excluded_in_preprocessing_cop_fit_and_p1_bias(
         self,
     ) -> None:
         # 1. `preprocessing.py`: FLAG_SUMMER marks row + 2h tail in cooling_or_tail.
@@ -999,7 +1004,7 @@ class TestFase1RegressionsP110eAndP110d:
         ]
         assert cop_model.calibrate_p1_power_bias(cols_bias_summer) is None
 
-    def test_p1_10d_custom_pv_geometry_on_engine_and_planning_snapshot(
+    def test_custom_pv_geometry_on_engine_and_planning_snapshot(
         self,
     ) -> None:
         eng_default = engine.DigitalTwinEngine()

@@ -22,7 +22,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from custom_components.betonbatterij import const
@@ -228,12 +228,26 @@ def _sym3(m: Mat3) -> Mat3:
     )
 
 
+def _taylor_exp_and_psi(a_tilde_c: Mat3, h: float) -> tuple[Mat3, Mat3]:
+    """Evaluates 12-term Taylor series for `exp(A_tilde * h)` and `Psi(h)`."""
+    m_h = _scale3(a_tilde_c, h)
+    ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    a_h: Mat3 = ident
+    psi_h: Mat3 = _scale3(ident, h)
+    term: Mat3 = ident
+    for k in range(1, 13):
+        term = _scale3(_matmul3(m_h, term), 1.0 / k)
+        a_h = _add3(a_h, term)
+        psi_h = _add3(psi_h, _scale3(term, h / (k + 1)))
+    return a_h, psi_h
+
+
 @functools.lru_cache(maxsize=512)
-def discretize_ab_cached(
+def _discretize_ab_full(
     params: contracts.ZoneParameters,
     dt_s: float,
-) -> tuple[Mat3, Mat3x7, Mat3, int, float]:
-    """Computes cached deterministic ZOH `(A_d, B_d, A_tilde_c, s, h)`."""
+) -> tuple[Mat3, Mat3x7, Mat3, int, float, Mat3]:
+    """Computes cached ZOH `(A_d, B_d, A_tilde_c, s_steps, h, A_h_base)`."""
     c_air = 3600.0 * params.c_air_wh_k
     c_floor = 3600.0 * params.c_floor_wh_k
     h_fh = 1000.0 / params.r_fh_k_kw
@@ -264,17 +278,8 @@ def discretize_ab_cached(
     s_steps = 0 if norm_inf <= 0.30 else max(0, math.ceil(math.log2(norm_inf / 0.30)))
     h = dt_s / float(1 << s_steps)
 
-    m_h = _scale3(a_tilde_c, h)
-    ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    a_h: Mat3 = ident
-    psi_h: Mat3 = _scale3(ident, h)
-    term: Mat3 = ident
-
-    for k in range(1, 13):
-        term = _scale3(_matmul3(m_h, term), 1.0 / k)
-        a_h = _add3(a_h, term)
-        psi_h = _add3(psi_h, _scale3(term, h / (k + 1)))
-
+    a_h_base, psi_h = _taylor_exp_and_psi(a_tilde_c, h)
+    a_h = a_h_base
     for _ in range(s_steps):
         psi_next = _add3(psi_h, _matmul3(a_h, psi_h))
         a_next = _matmul3(a_h, a_h)
@@ -317,6 +322,15 @@ def discretize_ab_cached(
         tuple(psi_d[1][0] * bc0[j] + psi_d[1][1] * bc1[j] for j in range(7)),
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     )
+    return a_d, b_d, a_tilde_c, s_steps, h, a_h_base
+
+
+def discretize_ab_cached(
+    params: contracts.ZoneParameters,
+    dt_s: float,
+) -> tuple[Mat3, Mat3x7, Mat3, int, float]:
+    """Computes cached deterministic ZOH `(A_d, B_d, A_tilde_c, s, h)`."""
+    a_d, b_d, a_tilde_c, s_steps, h, _ = _discretize_ab_full(params, dt_s)
     return a_d, b_d, a_tilde_c, s_steps, h
 
 
@@ -363,20 +377,11 @@ def discretize_qd_basis_cached(
     dt_s: float,
 ) -> tuple[Mat3, Mat3, Mat3]:
     """Computes cached unit-basis discrete covariance matrices `(G_0, G_1, G_2)`."""
-    _, _, a_tilde_c, s_steps, h = discretize_ab_cached(params, dt_s)
-    a_h_base: Mat3 | None = None
-    if s_steps > 0:
-        m_h = _scale3(a_tilde_c, h)
-        ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-        a_h_base = ident
-        term: Mat3 = ident
-        for k in range(1, 13):
-            term = _scale3(_matmul3(m_h, term), 1.0 / k)
-            a_h_base = _add3(a_h_base, term)
-
-    g0 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (1.0, 0.0, 0.0), a_h_base)
-    g1 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 1.0, 0.0), a_h_base)
-    g2 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 0.0, 1.0e-6), a_h_base)
+    _, _, a_tilde_c, s_steps, h, a_h_base = _discretize_ab_full(params, dt_s)
+    a_h_init = a_h_base if s_steps > 0 else None
+    g0 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (1.0, 0.0, 0.0), a_h_init)
+    g1 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 1.0, 0.0), a_h_init)
+    g2 = _lyapunov_van_loan_3x3(a_tilde_c, s_steps, h, (0.0, 0.0, 1.0e-6), a_h_init)
     return g0, g1, g2
 
 
@@ -449,6 +454,156 @@ def discretize_zoh_3x3(
     return a_d, b_d, q_d
 
 
+def _apply_ab_step(
+    a_air: tuple[float, float, float],
+    a_floor: tuple[float, float, float],
+    a22: float,
+    b_air: tuple[float, ...],
+    b_floor: tuple[float, ...],
+    state: contracts.ThermalState,
+    exog: contracts.ExogenousStepInput,
+    q_fh_w: float,
+    q_ac_w: float,
+) -> tuple[float, float, float]:
+    """Computes `A_d @ x + B_d @ u` for 3-state vector and 7-input vector."""
+    x0_old = state.t_air_c
+    x1_old = state.t_floor_c
+    x2_old = state.d_est_w
+    u0 = exog.t_out_c
+    u1 = exog.t_up_c
+    u2 = exog.t_down_c
+    u3 = exog.i_sol_wm2
+    u4 = q_fh_w
+    u5 = exog.q_int_known_w
+    u6 = q_ac_w
+    return (
+        a_air[0] * x0_old
+        + a_air[1] * x1_old
+        + a_air[2] * x2_old
+        + b_air[0] * u0
+        + b_air[1] * u1
+        + b_air[2] * u2
+        + b_air[3] * u3
+        + b_air[4] * u4
+        + b_air[5] * u5
+        + b_air[6] * u6,
+        a_floor[0] * x0_old
+        + a_floor[1] * x1_old
+        + a_floor[2] * x2_old
+        + b_floor[0] * u0
+        + b_floor[1] * u1
+        + b_floor[2] * u2
+        + b_floor[3] * u3
+        + b_floor[4] * u4
+        + b_floor[5] * u5
+        + b_floor[6] * u6,
+        a22 * x2_old,
+    )
+
+
+def sigma_d_for_local_minutes(
+    zone: contracts.ZoneId,
+    mins: int,
+    *,
+    aanwezig: bool,
+) -> float:
+    """Selects context-adaptive disturbance scale `sigma_d` [W] for local minute."""
+    if not aanwezig or 30 <= mins < 390:  # 00:30..06:30 local time.
+        return 20.0
+    if zone == "wk" and 1020 <= mins < 1230:  # 17:00..20:30 local.
+        return 280.0
+    return 110.0 if zone == "wk" else 75.0
+
+
+def select_sigma_d_w(
+    zone: contracts.ZoneId,
+    ts_utc: int,
+    *,
+    aanwezig: bool,
+) -> float:
+    """Selects context-adaptive disturbance scale `sigma_d(t)` [W]."""
+    hr, mn = time_utils.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
+    return sigma_d_for_local_minutes(zone, hr * 60 + mn, aanwezig=aanwezig)
+
+
+def cooling_rate_from_history(
+    air_obs_history: Sequence[tuple[int, float]],
+    ts_utc: int,
+    t_meas: float,
+) -> float:
+    """Computes 15-min (`900 s`) finite-difference air cooling rate [K/h]."""
+    if not air_obs_history:
+        return 0.0
+    target_ts = ts_utc - 900
+    best_ts, best_temp = air_obs_history[0]
+    best_diff = abs(best_ts - target_ts)
+    for h_ts, h_temp in air_obs_history:
+        if h_ts >= ts_utc:
+            continue
+        diff = abs(h_ts - target_ts)
+        if diff <= best_diff:
+            best_diff = diff
+            best_ts, best_temp = h_ts, h_temp
+
+    dt_hist_s = ts_utc - best_ts
+    if dt_hist_s <= 0 or dt_hist_s > 1800:
+        return 0.0
+    denom_h = max(0.25, dt_hist_s / 3600.0)
+    return (t_meas - best_temp) / denom_h
+
+
+def compute_cold_start_floor(
+    params: contracts.ZoneParameters,
+    t_air_c: float,
+    exog: contracts.ExogenousStepInput,
+    *,
+    q_fh_w: float = 0.0,
+    q_ac_w: float = 0.0,
+    u_pump: float = 0.0,
+    t_buf_top_c: float | None = None,
+) -> tuple[float, float]:
+    """Computes cold-start `(t_floor_0, p11_0)` on the slow eigenmode manifold."""
+    t_air = float(t_air_c)
+    h_fh = 1000.0 / params.r_fh_k_kw
+    h_oa = params.h_loss_w_k
+    h_up = params.h_up_w_k
+    h_down = params.h_down_w_k
+
+    q_air_loss = (
+        h_oa * (t_air - exog.t_out_c)
+        + h_up * (t_air - exog.t_up_c)
+        - exog.q_int_known_w
+        - q_ac_w
+        - params.alpha_sol * params.a_sol_m2 * exog.i_sol_wm2
+    )
+    c_tot_wh_k = params.c_air_wh_k + params.c_floor_wh_k
+    q_tot_net = (
+        q_air_loss
+        + h_down * (t_air - exog.t_down_c)
+        - (1.0 - params.alpha_sol) * params.a_sol_m2 * exog.i_sol_wm2
+    )
+    c_air_dot_t_slow = -(params.c_air_wh_k / c_tot_wh_k) * q_tot_net
+    t_floor_passive = t_air + (q_air_loss + c_air_dot_t_slow) / h_fh
+
+    if u_pump <= 0.5:
+        return t_floor_passive, 0.25
+
+    q_sol_floor = (1.0 - params.alpha_sol) * params.a_sol_m2 * exog.i_sol_wm2
+    if primitives.is_finite_float(t_buf_top_c):
+        k_hx = params.k_hx_w_k * min(1.0, float(u_pump))
+        t_floor_pipe = (
+            k_hx * float(t_buf_top_c)
+            + h_fh * t_air
+            + h_down * exog.t_down_c
+            + q_sol_floor
+        ) / (k_hx + h_fh + h_down)
+    else:
+        t_floor_pipe = (
+            float(q_fh_w) + h_fh * t_air + h_down * exog.t_down_c + q_sol_floor
+        ) / (h_fh + h_down)
+    return 0.5 * (t_floor_passive + t_floor_pipe), 1.0
+
+
 def propagate_open_loop_step(
     state: contracts.ThermalState,
     params: contracts.ZoneParameters,
@@ -473,43 +628,9 @@ def propagate_open_loop_step(
         Updated `ThermalState` at `t + dt_s`.
     """
     a_d, b_d, _, _, _ = discretize_ab_cached(params, float(dt_s))
-
-    u0 = exog.t_out_c
-    u1 = exog.t_up_c
-    u2 = exog.t_down_c
-    u3 = exog.i_sol_wm2
-    u4 = q_fh_w
-    u5 = exog.q_int_known_w
-    u6 = q_ac_w
-
-    b0 = b_d[0]
-    b1 = b_d[1]
-
-    x0 = (
-        a_d[0][0] * state.t_air_c
-        + a_d[0][1] * state.t_floor_c
-        + a_d[0][2] * state.d_est_w
-        + b0[0] * u0
-        + b0[1] * u1
-        + b0[2] * u2
-        + b0[3] * u3
-        + b0[4] * u4
-        + b0[5] * u5
-        + b0[6] * u6
+    x0, x1, x2 = _apply_ab_step(
+        a_d[0], a_d[1], a_d[2][2], b_d[0], b_d[1], state, exog, q_fh_w, q_ac_w
     )
-    x1 = (
-        a_d[1][0] * state.t_air_c
-        + a_d[1][1] * state.t_floor_c
-        + a_d[1][2] * state.d_est_w
-        + b1[0] * u0
-        + b1[1] * u1
-        + b1[2] * u2
-        + b1[3] * u3
-        + b1[4] * u4
-        + b1[5] * u5
-        + b1[6] * u6
-    )
-    x2 = a_d[2][2] * state.d_est_w
     return contracts.ThermalState(t_air_c=x0, t_floor_c=x1, d_est_w=x2)
 
 
@@ -744,13 +865,7 @@ class ZoneKalmanEstimator:
 
     def _select_sigma_d_w(self, ts_utc: int, *, aanwezig: bool) -> float:
         """Selects context-adaptive disturbance scale `sigma_d(t)` [W]."""
-        hr, mn = time_utils.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
-        mins = hr * 60 + mn
-        if not aanwezig or 30 <= mins < 390:  # 00:30..06:30 local time.
-            return 20.0
-        if self.zone == "wk" and 1020 <= mins < 1230:  # 17:00..20:30 local.
-            return 280.0
-        return 110.0 if self.zone == "wk" else 75.0
+        return select_sigma_d_w(self.zone, ts_utc, aanwezig=aanwezig)
 
     def cold_start(
         self,
@@ -773,50 +888,16 @@ class ZoneKalmanEstimator:
                 starting during an active floor-pump run.
         """
         t_air = float(t_air_c)
-        h_fh = 1000.0 / self.params.r_fh_k_kw
-        h_oa = self.params.h_loss_w_k
-        h_up = self.params.h_up_w_k
-        h_down = self.params.h_down_w_k
-
-        q_air_loss = (
-            h_oa * (t_air - exog.t_out_c)
-            + h_up * (t_air - exog.t_up_c)
-            - exog.q_int_known_w
-            - q_ac_w
-            - self.params.alpha_sol * self.params.a_sol_m2 * exog.i_sol_wm2
+        t_floor_0, p11_0 = compute_cold_start_floor(
+            self.params,
+            t_air,
+            exog,
+            q_fh_w=q_fh_w,
+            q_ac_w=q_ac_w,
+            u_pump=u_pump,
+            t_buf_top_c=t_buf_top_c,
         )
-        c_tot_wh_k = self.params.c_air_wh_k + self.params.c_floor_wh_k
-        q_tot_net = (
-            q_air_loss
-            + h_down * (t_air - exog.t_down_c)
-            - (1.0 - self.params.alpha_sol) * self.params.a_sol_m2 * exog.i_sol_wm2
-        )
-        c_air_dot_t_slow = -(self.params.c_air_wh_k / c_tot_wh_k) * q_tot_net
-        t_floor_passive = t_air + (q_air_loss + c_air_dot_t_slow) / h_fh
-
-        if u_pump <= 0.5:
-            t_floor_0 = t_floor_passive
-            p11_0 = 0.50 * 0.50
-            self._cold_start_cap_rem_s = 0.0
-        else:
-            q_sol_floor = (
-                (1.0 - self.params.alpha_sol) * self.params.a_sol_m2 * exog.i_sol_wm2
-            )
-            if primitives.is_finite_float(t_buf_top_c):
-                k_hx = self.params.k_hx_w_k * min(1.0, float(u_pump))
-                t_floor_pipe = (
-                    k_hx * float(t_buf_top_c)
-                    + h_fh * t_air
-                    + h_down * exog.t_down_c
-                    + q_sol_floor
-                ) / (k_hx + h_fh + h_down)
-            else:
-                t_floor_pipe = (
-                    float(q_fh_w) + h_fh * t_air + h_down * exog.t_down_c + q_sol_floor
-                ) / (h_fh + h_down)
-            t_floor_0 = 0.5 * (t_floor_passive + t_floor_pipe)
-            p11_0 = 1.00 * 1.00
-            self._cold_start_cap_rem_s = COLD_START_CAP_DURATION_S
+        self._cold_start_cap_rem_s = 0.0 if u_pump <= 0.5 else COLD_START_CAP_DURATION_S
 
         self.resolution_detector.observe(t_air)
         r_v0 = self.resolution_detector.r_meas_k2
@@ -842,24 +923,7 @@ class ZoneKalmanEstimator:
         t_meas: float,
     ) -> float:
         """Computes 15-min (`900 s`) finite-difference air cooling rate [K/h]."""
-        if not self._air_obs_history:
-            return 0.0
-        target_ts = ts_utc - 900
-        best_ts, best_temp = self._air_obs_history[0]
-        best_diff = abs(best_ts - target_ts)
-        for h_ts, h_temp in self._air_obs_history:
-            if h_ts >= ts_utc:
-                continue
-            diff = abs(h_ts - target_ts)
-            if diff <= best_diff:
-                best_diff = diff
-                best_ts, best_temp = h_ts, h_temp
-
-        dt_hist_s = ts_utc - best_ts
-        if dt_hist_s <= 0 or dt_hist_s > 1800:
-            return 0.0
-        denom_h = max(0.25, dt_hist_s / 3600.0)
-        return (t_meas - best_temp) / denom_h
+        return cooling_rate_from_history(self._air_obs_history, ts_utc, t_meas)
 
     def _constrained_air_gain(
         self,
@@ -975,40 +1039,16 @@ class ZoneKalmanEstimator:
             a_d_floor_row = a_d[1]
             b_d_floor_row = b_d[1]
 
-        u0 = exog.t_out_c
-        u1 = exog.t_up_c
-        u2 = exog.t_down_c
-        u3 = exog.i_sol_wm2
-        u4 = q_fh_w
-        u5 = exog.q_int_known_w
-        u6 = q_ac_w
-        b0 = b_d[0]
-        bf = b_d_floor_row
-        x0_old = self.state.t_air_c
-        x1_old = self.state.t_floor_c
-        x2_old = self.state.d_est_w
-        x_minus = (
-            a_d[0][0] * x0_old
-            + a_d[0][1] * x1_old
-            + a_d[0][2] * x2_old
-            + b0[0] * u0
-            + b0[1] * u1
-            + b0[2] * u2
-            + b0[3] * u3
-            + b0[4] * u4
-            + b0[5] * u5
-            + b0[6] * u6,
-            a_d_floor_row[0] * x0_old
-            + a_d_floor_row[1] * x1_old
-            + a_d_floor_row[2] * x2_old
-            + bf[0] * u0
-            + bf[1] * u1
-            + bf[2] * u2
-            + bf[3] * u3
-            + bf[4] * u4
-            + bf[5] * u5
-            + bf[6] * u6,
-            a_d[2][2] * x2_old,
+        x_minus = _apply_ab_step(
+            a_d[0],
+            a_d_floor_row,
+            a_d[2][2],
+            b_d[0],
+            b_d_floor_row,
+            self.state,
+            exog,
+            q_fh_w,
+            q_ac_w,
         )
 
         p_tup: Mat3 = (

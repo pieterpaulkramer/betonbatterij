@@ -1,4 +1,4 @@
-"""Unit tests for Component 4 (`evaluation.py`) and `DigitalTwinEngine`.
+"""Unit tests for `evaluation.py` and `DigitalTwinEngine`.
 
 Covers:
 1. Bit-exact `LiveHindcastTracker` vs offline 72-step ZOH rollout, warmup
@@ -11,9 +11,8 @@ Covers:
 4. `kt` 1-hour split-AC hindcast (`H=12`, stride 2 + `>80 W` rising flank)
    sensitivity to `eta_ac`.
 5. Atomic 31-column `telemetry_5m.csv` + `fit_report.json` export.
-6. `DigitalTwinEngine` Layer-2 API (`process_5m_window`, `simulate_step`,
-   `simulate_horizon`, `estimate_coast_duration`, `estimate_preheat_lead_time`,
-   `export_solver_model`, `to_state_dict` / `load_state_dict`).
+6. `DigitalTwinEngine` online pipeline, coast/preheat, sink/COP queries, and
+   state persistence (`to_state_dict` / `load_state_dict`).
 """
 
 from __future__ import annotations
@@ -181,21 +180,23 @@ def _generate_synthetic_columns(
         t_bot_raw = t_bot_cal - priors.BUF_BOT_SENSOR_OFFSET_C
 
         hyd_res = hyd.step(
-            dt_s=float(const.DT_STEP_S),
-            u_pump_sec=u_pump,
-            u_valves=u_valves,
-            threeway_room=True,
-            wp_defrost=False,
-            v_prim_l_min=v_prim,
-            p_prim_th_w=p_prim,
-            f_comp_hz=f_hz,
-            t_buf_top_start_c=t_top,
-            t_buf_top_end_c=t_top,
-            t_buf_bot_start_c=t_bot_raw,
-            t_buf_bot_end_c=t_bot_raw,
-            t_floor_wk_c=st_wk.t_floor_c,
-            t_floor_kt_c=st_kt.t_floor_c,
-            room_temps_c=room_temps,
+            hydraulics.HydraulicStepInput(
+                dt_s=float(const.DT_STEP_S),
+                u_pump_sec=u_pump,
+                u_valves=u_valves,
+                threeway_room=True,
+                wp_defrost=False,
+                v_prim_l_min=v_prim,
+                p_prim_th_w=p_prim,
+                f_comp_hz=f_hz,
+                t_buf_top_start_c=t_top,
+                t_buf_top_end_c=t_top,
+                t_buf_bot_start_c=t_bot_raw,
+                t_buf_bot_end_c=t_bot_raw,
+                t_floor_wk_c=st_wk.t_floor_c,
+                t_floor_kt_c=st_kt.t_floor_c,
+                room_temps_c=room_temps,
+            )
         )
         q_wk = hyd_res.q_fh_wk_w
         q_kt = hyd_res.q_fh_kt_w
@@ -390,7 +391,7 @@ def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
         else:
             assert warmup_min == 0
             assert pub_c is not None
-            assert len(tracker.queue) == evaluation.HORIZON_6H_STEPS
+            assert len(tracker) == evaluation.HORIZON_6H_STEPS
 
             k0 = k - evaluation.HORIZON_6H_STEPS
             st_off = posteriors[k0]
@@ -448,7 +449,7 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     assert rem == 0
 
     restored = evaluation.LiveHindcastTracker.from_dict(tracker.to_dict())
-    assert len(restored.queue) == evaluation.HORIZON_6H_STEPS
+    assert len(restored) == evaluation.HORIZON_6H_STEPS
     assert restored.last_published_c == tracker.last_published_c
 
     # Short restart gap (15 min <= 3h) preserves the 6h comparison line
@@ -459,14 +460,14 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
 
     # Long outage (> 3h = 14400s) clears the queue safely
     restored.bridge_gap(14400.0, params, ex, q_fh_avg_w=0.0)
-    assert len(restored.queue) == 0
+    assert len(restored) == 0
     assert restored.last_published_c is None
 
     # Reseed from 75-step history under updated parameters restores output
     params_new = dataclasses.replace(params, h_loss_w_k=85.0)
     reseeded_val = restored.reseed_from_history(hist_records, params_new)
     assert reseeded_val is not None
-    assert len(restored.queue) == evaluation.HORIZON_6H_STEPS
+    assert len(restored) == evaluation.HORIZON_6H_STEPS
     assert reseeded_val < pub
 
 
@@ -653,8 +654,8 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
     assert q_tot_gang > q_tot_base
 
 
-def test_digital_twin_engine_layer2_api_methods() -> None:
-    """Verifies `DigitalTwinEngine` online pipeline, coast/preheat, & solver."""
+def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
+    """Verifies `DigitalTwinEngine` online pipeline, coast/preheat, & persistence."""
     eng = engine.DigitalTwinEngine()
 
     base_ts = int(
@@ -685,7 +686,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
             }
         )
 
-    assert set(out.keys()) == {
+    for key in (
         "t_floor_wk_c",
         "d_est_wk_w",
         "q_fh_wk_w",
@@ -694,8 +695,8 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
         "d_est_kt_w",
         "q_fh_kt_w",
         "t_hind6h_kt_c",
-    }
-    assert not math.isnan(out["t_hind6h_wk_c"])
+    ):
+        assert math.isfinite(out[key])
 
     snap_wk = eng.get_zone_snapshot("wk")
     assert snap_wk.t_hindcast_6h_c is not None
@@ -796,7 +797,7 @@ def test_digital_twin_engine_layer2_api_methods() -> None:
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
-    """Verifies F1 raw-aware split on 80d LTS + 10d raw (and Cases A & C)."""
+    """Verifies raw-aware train/holdout split on LTS + raw histories."""
     n_lts = 80 * const.STEPS_PER_DAY
     n_raw = 10 * const.STEPS_PER_DAY
     n_tot = n_lts + n_raw
@@ -846,8 +847,8 @@ def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
     )
 
 
-def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
-    """Verifies F5a (`gamma_cal` in `_simulate_step`) & `compile_horizon_stepper`."""
+def test_simulate_step_gamma_cal_and_horizon_stepper_scaling() -> None:
+    """Verifies `gamma_cal` scaling in `_simulate_step` & `compile_horizon_stepper`."""
     eng = engine.DigitalTwinEngine()
     st0 = contracts.ThermalState(t_air_c=19.5, t_floor_c=21.0, d_est_w=0.0)
     ex = contracts.ExogenousStepInput(t_out_c=3.0)
@@ -876,7 +877,7 @@ def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
         "wk", st0, ex, contracts.ActuatorStepInput(q_fh_w=1500.0)
     )
 
-    # F5a scales t_supply_sec_c power by gamma_cal; explicit q_fh_w unchanged
+    # Supply-temp heating scales by gamma_cal; explicit q_fh_w stays unchanged
     assert math.isclose(
         res_sup_12.q_fh_applied_w,
         1.20 * res_sup_1.q_fh_applied_w,
@@ -898,11 +899,13 @@ def test_simulate_step_gamma_cal_f5a_without_scaling_solver_gamma_fh() -> None:
     assert rep_wk.zone == "wk"
     assert rep_kt.zone == "kantoor"
     assert rep_wk.overall_6h.n_windows > 0
-    assert eng.eval_report_wk is None  # Pure: does not mutate engine state
+    assert (
+        eng.zone_runtime("wk").eval_report is None
+    )  # Pure: does not mutate engine state
 
 
 def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
-    """F4 & F5: v0.1.0 migration, 48h `gamma_cal` replay, & solver export."""
+    """Verifies v0.1.0 migration, 48h `gamma_cal` replay, & stepper scaling."""
     # 1. `load_state_dict` migrates `kt.h_down_w_k` (75.0 -> 40.0) and fixed
     #    non-fitted constants while preserving learned 2R2C parameters.
     eng = engine.DigitalTwinEngine()
@@ -1059,14 +1062,18 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
         abs_tol=1e-4,
     )
 
-    # Mismatched precomputed histories must be rejected and recomputed cleanly
-    stale_day1_hist = preprocessing.preprocess_history_columns(
-        cols_shifted,
+    # Shared HistoryCache isolates entries by `(buffer_offsets, k_hx)` cleanly
+    shared_cache = preprocessing.HistoryCache(cols_shifted)
+    # Prime cache with Day-1 offsets and calibrated offsets in reversed roles
+    shared_cache.get(
+        0,
+        len(cols_shifted["ts_utc"]),
         k_hx_by_group={"wk": true_wk.k_hx_w_k},
         buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
     )
-    contaminated_prior_hist = preprocessing.preprocess_history_columns(
-        cols_shifted,
+    shared_cache.get(
+        0,
+        len(cols_shifted["ts_utc"]),
         k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
         buffer_offsets=cal_offsets,
     )
@@ -1076,8 +1083,7 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
         true_wk,
         priors.DAY1_PRIORS_WK,
         buffer_offsets=cal_offsets,
-        precomputed_hist_eval=stale_day1_hist,
-        precomputed_hist_prior=contaminated_prior_hist,
+        history_cache=shared_cache,
     )
     assert math.isclose(
         rep_recomp.overall_6h.rmse_end_c or 0.0,
@@ -1157,3 +1163,51 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
         expected_khx_10,
         rel_tol=1e-9,
     )
+
+
+def test_eval_report_from_dict_and_set_params_cache_invalidation() -> None:
+    """Verifies schema-safe report parsing and `set_params` cache invalidation."""
+    raw = {
+        "zone": "wk",
+        "ts_evaluated_utc": 1700000000,
+        "future_top_level_key": "ignored",
+        "overall_6h": {
+            "regime": "overall_6h",
+            "horizon_steps": 72,
+            "n_windows": 10,
+            "rmse_end_c": 0.25,
+            "rmse_path_c": float("nan"),
+            "mae_end_c": 0.20,
+            "bias_end_c": -0.05,
+            "j_eval_c": 0.23,
+            "prior_rmse_end_c": 0.40,
+            "skill_score_pct": 37.5,
+            "unknown_metric_v2": 999.0,
+        },
+        "by_regime": {
+            "night_cooling": {
+                "regime": "night_cooling",
+                "horizon_steps": 72,
+                "n_windows": 4,
+                "rmse_end_c": 0.18,
+                "extra_nested_key": True,
+            }
+        },
+    }
+    parsed = evaluation.zone_eval_report_from_dict(raw)
+    assert parsed is not None
+    assert parsed.zone == "wk"
+    assert parsed.overall_6h.rmse_end_c is not None
+    assert math.isclose(parsed.overall_6h.rmse_end_c, 0.25, abs_tol=1e-9)
+    assert parsed.overall_6h.rmse_path_c is None
+    night_rmse = parsed.by_regime["night_cooling"].rmse_end_c
+    assert night_rmse is not None
+    assert math.isclose(night_rmse, 0.18, abs_tol=1e-9)
+
+    eng = engine.DigitalTwinEngine()
+    assert eng.get_zone_eval_report("wk") is None
+    snap_before = eng.get_zone_snapshot("wk")
+    updated_params = dataclasses.replace(snap_before.params, h_loss_w_k=61.5)
+    eng.zone_runtime("wk").set_params(updated_params)
+    snap_after = eng.get_zone_snapshot("wk")
+    assert math.isclose(snap_after.params.h_loss_w_k, 61.5, abs_tol=1e-9)

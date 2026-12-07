@@ -8,6 +8,8 @@ dependencies.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from .. import (
     contracts,
     primitives,
@@ -20,6 +22,11 @@ TIMEZONE_NAME: str = "Europe/Amsterdam"
 PV_PEAK_KWP: float = 5.74
 PV_TILT_DEG: float = 30.0
 PV_AZIMUTH_DEG: float = 175.0  # 180 deg = South, 175 deg = 5 deg East of South
+DEFAULT_SITE_GEOMETRY: contracts.SiteGeometry = contracts.SiteGeometry(
+    latitude_deg=LATITUDE_DEG,
+    longitude_deg=LONGITUDE_DEG,
+    pv_geometry=None,
+)
 WINDOW_WK_TILT_DEG: float = 90.0
 WINDOW_WK_AZIMUTH_DEG: float = 175.0
 ROOF_KT_TILT_DEG: float = 38.0
@@ -129,15 +136,23 @@ DAY1_K_HX_BY_GROUP_W_K: dict[str, float] = {
     "logeerkamer": 60.0,
 }
 
-UNMODELED_GROUP_THERMAL_PROPS: dict[str, tuple[float, float]] = {
-    "gang": (1500.0, 2.80),
-    "slaapkamer": (2600.0, 4.80),
-    "badkamer": (900.0, 4.50),
-    "werkkamer_1e": (1300.0, 5.00),
-    "kamer_1e_midden": (1300.0, 5.00),
-    "kamer_1e_zuid": (1300.0, 5.00),
-    "badkamer_boven": (900.0, 4.80),
-    "logeerkamer": (1800.0, 5.00),
+
+class UnmodeledGroupThermalProps(NamedTuple):
+    """Thermal 1-node slab properties for an unmodeled hydraulic group."""
+
+    c_floor_wh_k: float
+    r_fh_k_kw: float
+
+
+UNMODELED_GROUP_THERMAL_PROPS: dict[str, UnmodeledGroupThermalProps] = {
+    "gang": UnmodeledGroupThermalProps(1500.0, 2.80),
+    "slaapkamer": UnmodeledGroupThermalProps(2600.0, 4.80),
+    "badkamer": UnmodeledGroupThermalProps(900.0, 4.50),
+    "werkkamer_1e": UnmodeledGroupThermalProps(1300.0, 5.00),
+    "kamer_1e_midden": UnmodeledGroupThermalProps(1300.0, 5.00),
+    "kamer_1e_zuid": UnmodeledGroupThermalProps(1300.0, 5.00),
+    "badkamer_boven": UnmodeledGroupThermalProps(900.0, 4.80),
+    "logeerkamer": UnmodeledGroupThermalProps(1800.0, 5.00),
 }
 
 DAY1_COP_PARAMS: contracts.CopParameters = contracts.CopParameters(

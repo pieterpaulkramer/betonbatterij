@@ -1,14 +1,15 @@
-"""Offline verification suite for Component 6 heat-pump COP and P1 bias model.
+"""Offline verification suite for heat-pump COP and P1 bias model.
 
 Verifies thermodynamic monotonicity, frost penalty bell around `+1 °C`, the
 two-stage `51.0 °C` DHW backup-heater kink, nocturnal P1 flank bias recovery,
-and Choice D2 frost-memory retention across warm spring weeks.
+and frost-memory retention across warm spring weeks.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,7 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
+from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
 from tests.conftest import utc_ts as _utc_ts
 
 
@@ -102,7 +104,7 @@ class TestCopPhysicsAndMonotonicity:
 
 
 class TestP1FlankAndCopCalibration:
-    """Verifies nocturnal P1 flank recovery and Choice D2 COP calibration."""
+    """Verifies nocturnal P1 flank recovery and MAP COP calibration."""
 
     def test_calibrate_p1_power_bias_recovers_clean_night_flanks(self) -> None:
         true_bias_w = 165.0
@@ -164,7 +166,7 @@ class TestP1FlankAndCopCalibration:
         assert est_bias is not None
         assert est_bias == pytest.approx(true_bias_w, abs=3.0)
 
-    def test_fit_cop_parameters_recovery_and_d2_frost_memory(self) -> None:
+    def test_fit_cop_parameters_recovery_and_frost_memory(self) -> None:
         true_params = contracts.CopParameters(
             eta_carnot_cv=0.53,
             beta_defrost=0.25,
@@ -465,7 +467,7 @@ class TestP1FlankAndCopCalibration:
     def test_predict_live_expected_cop_idle_0hz_dhw_and_buffer_offsets(
         self,
     ) -> None:
-        """F2: idle 0 Hz prefers offset `t_buf_top_*` over `t_wp_out`."""
+        """Idle 0 Hz prefers offset `t_buf_top_*` over `t_wp_out`."""
         day1 = priors.DAY1_COP_PARAMS
         offsets = contracts.BufferSensorOffsets(
             buf_top_offset_c=1.2,
@@ -721,7 +723,15 @@ class TestP1FlankAndCopCalibration:
             c_carnot = ((t_evap + 273.15) + lift) / lift
             phi = cop_model.frost_penalty_factor(t_o, rh)
             y_obs = 0.45 * c_carnot * (1.0 - 0.85 * phi)
-            runs_bound.append((idx, t_o, t_s, rh, y_obs))
+            runs_bound.append(
+                cop_model._CvRunSample(
+                    ts_end_utc=idx,
+                    t_out_c=t_o,
+                    t_sup_c=t_s,
+                    rh_out_pct=rh,
+                    cop_obs=y_obs,
+                )
+            )
 
         eta_fit, beta_fit, _f_eta, _f_beta = cop_model._fit_cv_carnot_huber(
             runs_bound, mu_d1, tau_d1
@@ -732,13 +742,13 @@ class TestP1FlankAndCopCalibration:
         sigma_cop = 0.20
         inv_var = 1.0 / (sigma_cop * sigma_cop)
         g0_check = tau_d1["eta_carnot_cv"] * (eta_fit - mu_d1["eta_carnot_cv"])
-        for _, t_o, t_s, rh, y_obs in runs_bound:
-            t_evap = t_o - 4.0
-            lift = max(14.0, (t_s + 3.0) - t_evap)
+        for sample in runs_bound:
+            t_evap = sample.t_out_c - 4.0
+            lift = max(14.0, (sample.t_sup_c + 3.0) - t_evap)
             c_carnot = ((t_evap + 273.15) + lift) / lift
-            phi = cop_model.frost_penalty_factor(t_o, rh)
+            phi = cop_model.frost_penalty_factor(sample.t_out_c, sample.rh_out_pct)
             j0 = c_carnot * (1.0 - beta_fit * phi)
-            err = eta_fit * j0 - y_obs
+            err = eta_fit * j0 - sample.cop_obs
             z = abs(err) / sigma_cop
             w = 1.0 if z <= 1.35 else 1.35 / z
             g0_check += w * inv_var * err * j0
@@ -825,3 +835,23 @@ class TestP1FlankAndCopCalibration:
         mild_cols["p_prim_th_w"] = mild_p_prim
         fit_mild, _ = cop_model.fit_cop_parameters(mild_cols, fit1)
         assert fit_mild.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)
+
+    def test_cop_fit_sensor_delegates_to_domain_cop_model(self) -> None:
+        """COP fit sensor delegates live expected COP to `DigitalTwinEngine`."""
+        eng = engine.DigitalTwinEngine(cop_params=priors.DAY1_COP_PARAMS)
+        coord_stub = SimpleNamespace(
+            fit_sensor_generation=1,
+            engine=eng,
+            last_raw_row={
+                "t_out_dak_c": 1.0,
+                "t_wp_out_c": 28.0,
+                "rh_out_pct": 95.0,
+            },
+        )
+        sensor = BetonBatterijCopFitSensor(
+            coordinator=coord_stub,  # type: ignore[arg-type]
+            entry_id="test_entry",
+        )
+        got = sensor._compute_live_expected_cop()
+        expected = cop_model.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
+        assert got == pytest.approx(expected, abs=1e-9)

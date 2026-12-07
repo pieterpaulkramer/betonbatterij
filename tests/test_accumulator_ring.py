@@ -707,8 +707,8 @@ def test_cross_module_pir_fallback_sink_mapping_and_fit_sensor() -> None:
     assert math.isclose(cap_half_bg, 0.5 * cap_bg_list, rel_tol=1e-9)
 
     # ZoneFitSensor reads `get_zone_fit_diagnostics` & combined `calibration_history`
-    eng_occ._last_posterior_std_wk = {"h_loss_w_k": 3.25}
-    eng_occ._last_corr_wk = {"h_loss_w_k": {"h_loss_w_k": 1.0}}
+    eng_occ.zone_runtime("wk").posterior_std = {"h_loss_w_k": 3.25}
+    eng_occ.zone_runtime("wk").corr = {"h_loss_w_k": {"h_loss_w_k": 1.0}}
     eng_occ.calibration_history.append(
         {
             "ts_utc": int(t0 + 300),
@@ -1318,30 +1318,31 @@ def test_coordinator_manual_calibration_releases_processing_lock() -> None:
             columns: Mapping[str, Sequence[float | int]],
             context: Mapping[str, Any],
             mode: str = "manual",
-        ) -> dict[str, Any]:
+        ) -> Any:
             self.solver_input_ts = [int(ts) for ts in columns["ts_utc"]]
             self.solver_modes.append(mode)
             self.solver_started.set()
             finished = self.allow_solver_finish.wait(timeout=5.0)
             assert finished, "Timed out waiting for allow_solver_finish"
-            return {
-                "ctx_version": context["ctx_version"],
-                "mode": mode,
-                "n_train_rows": len(self.solver_input_ts),
-            }
+            return SimpleNamespace(
+                ctx_version=context["ctx_version"],
+                mode=mode,
+                n_train_rows=len(self.solver_input_ts),
+                accepted_any=True,
+            )
 
         def apply_calibration_plan(
             self,
-            plan: Mapping[str, Any],
+            plan: Any,
             recent_columns: Mapping[str, Sequence[float | int]],
         ) -> dict[str, Any]:
-            self.applied_plans.append(dict(plan))
+            self.applied_plans.append(vars(plan))
             self.applied_recent_ts = [int(ts) for ts in recent_columns["ts_utc"]]
             return {
                 "accepted_any": True,
                 "accepted_wk": True,
                 "accepted_kantoor": True,
-                "mode": plan["mode"],
+                "mode": plan.mode,
             }
 
         def get_zone_snapshot(self, zone: str) -> Any:
@@ -1421,17 +1422,17 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
             self.param_epoch = 7
             self.eval_report_wk: Any = None
             self.eval_report_kt: Any = None
-            self.captured_ctx: Mapping[str, Any] | None = None
+            self.captured_ctx: Any = None
             self.applied_expected_epoch: int | None = None
             self.refreshed_snapshots = False
 
-        def capture_calibration_context(self) -> dict[str, Any]:
+        def capture_calibration_context(self) -> Any:
             return base_eng.capture_calibration_context()
 
         def compute_14d_evaluation_reports(
             self,
             cols: Mapping[str, Sequence[float | int]],
-            ctx: Mapping[str, Any] | None = None,
+            ctx: Any = None,
         ) -> tuple[Any, Any]:
             del cols  # Unused in stub.
             self.captured_ctx = ctx
@@ -1468,7 +1469,7 @@ def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
 
         assert stub_eng.captured_ctx is not None
         assert math.isclose(
-            float(stub_eng.captured_ctx["k_hx_by_group_w_k"]["gang"]),
+            float(stub_eng.captured_ctx.k_hx_by_group_w_k["gang"]),
             142.5,
             abs_tol=1e-9,
         )
@@ -1526,11 +1527,9 @@ def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def capture_calibration_context(self) -> dict[str, Any]:
             return {}
 
-        def compute_calibration_plan(
-            self, cols: Any, ctx: Any, mode: str
-        ) -> dict[str, Any]:
+        def compute_calibration_plan(self, cols: Any, ctx: Any, mode: str) -> Any:
             del cols, ctx, mode
-            return {"ok": True}
+            return SimpleNamespace(ok=True, accepted_any=True)
 
         def apply_calibration_plan(self, plan: Any, recent_cols: Any) -> dict[str, Any]:
             del plan, recent_cols

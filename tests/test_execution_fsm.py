@@ -1604,8 +1604,10 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
     """E2E pure-Python test: run_planning_pipeline -> step_domain_execution."""
     now_utc = int(datetime(2026, 1, 15, 11, 0, tzinfo=UTC).timestamp())
     eng = engine.DigitalTwinEngine()
-    eng.estimator_wk.state = contracts.ThermalState(18.8, 20.5, 0.0)
-    eng.estimator_kt.state = contracts.ThermalState(18.5, 19.0, 0.0)
+    eng.zone_runtime("wk").estimator.state = contracts.ThermalState(18.8, 20.5, 0.0)
+    eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
+        18.5, 19.0, 0.0
+    )
     twin = eng.capture_planning_snapshot()
 
     epex = {now_utc + k * 900: (0.04 if k < 8 else 0.25) for k in range(96)}

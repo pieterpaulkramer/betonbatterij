@@ -413,6 +413,7 @@ class PreprocessedHistory:
     final_gamma_cal: float = 1.0
     final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
     final_proxy_initialized: frozenset[str] = frozenset()
+    hyd_k_hx_by_group: tuple[float, ...] = ()
 
 
 def _advance_slab_temp_zoh(
@@ -694,37 +695,11 @@ def _prep_float_col_fallback(
     return out
 
 
-def preprocess_history_columns(
-    columns: Mapping[str, Sequence[float | int]],
-    flow_rates_l_min: Mapping[str, float] | None = None,
-    k_hx_by_group: Mapping[str, float] | None = None,
-    eta_ac_ref: float | None = None,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
-    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
-    *,
-    pv_geometry: contracts.PvGeometry | None = None,
-) -> PreprocessedHistory:
-    """Preprocesses raw RingBuffer columns into step-aligned physical series.
-
-    Uses `HydraulicModel.step()`'s midpoint buffer supply temperature
-    (`hyd_res.t_sup_sec_c`) directly so `t_sup_sec_c` matches the exact
-    waterside energy balance across all hydraulic regimes.
-
-    Args:
-        columns: Mapping of RingBuffer column names to equal-length sequences.
-        flow_rates_l_min: Optional manifold rotameter flow rates [L/min].
-        k_hx_by_group: Optional `K_hx` [W/K] overrides per hydraulic group.
-        eta_ac_ref: Optional reference split-AC efficiency for `kt`.
-        lat_deg: Observer latitude in degrees North.
-        lon_deg: Observer longitude in degrees East.
-        buffer_offsets: Calibrated 1-Wire buffer sensor offsets [°C].
-
-    Returns:
-        Populated `PreprocessedHistory` over all rows in `columns`.
-    """
-    ts_seq = columns.get("ts_utc", ())
-    n = len(ts_seq)
+def _resolve_flows_and_khx(
+    flow_rates_l_min: Mapping[str, float] | None,
+    k_hx_by_group: Mapping[str, float] | None,
+) -> tuple[dict[str, float], dict[str, float], tuple[float, ...]]:
+    """Resolves complete per-group flow rates and `K_hx` maps plus canonical key."""
     flows = dict(const.DEFAULT_FLOW_RATES_L_MIN)
     if flow_rates_l_min is not None:
         flows.update({k: float(v) for k, v in flow_rates_l_min.items()})
@@ -733,67 +708,285 @@ def preprocess_history_columns(
     if k_hx_by_group is not None:
         for group_name, val in k_hx_by_group.items():
             k_hx_map[group_name] = float(val)
+    khx_tuple = tuple(float(k_hx_map[g]) for g in const.ALL_HYDRAULIC_GROUPS)
+    return flows, k_hx_map, khx_tuple
 
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _HydraulicsBaseSeries:
+    """Column series shared between full preprocessing and `K_hx` recomputation."""
+
+    n_rows: int
+    ts_utc: Sequence[int]
+    flags: Sequence[int]
+    dt_s: Sequence[float]
+    t_air_wk_c: Sequence[float]
+    t_air_kt_c: Sequence[float]
+    u_pump_sec: Sequence[float]
+    u_eff_wk: Sequence[float]
+    u_eff_kt: Sequence[float]
+    p_prim_th_w: Sequence[float]
+    f_comp_hz: Sequence[float]
+    fallback_buf_top_c: Sequence[float] | None = None
+    fallback_buf_top_offset_c: float = 0.0
+
+
+@dataclasses.dataclass(slots=True)
+class _HydraulicsPassResult:
+    """Outputs of the shared waterside hydraulic & optional interfloor pass."""
+
+    t_buf_top_c: list[float]
+    t_buf_bot_cal_c: list[float]
+    t_sup_sec_c: list[float]
+    q_fh_wk_hyd_w: list[float]
+    q_fh_kt_hyd_w: list[float]
+    q_sec_tot_w: list[float]
+    f_flow_wk: list[float]
+    f_flow_kt: list[float]
+    gamma_cal: list[float]
+    q_int_wk_w: list[float]
+    final_gamma_cal: float
+    final_t_floor_proxy_c: dict[str, float]
+    final_proxy_initialized: frozenset[str]
+    t_up_wk_c: list[float] = dataclasses.field(default_factory=list)
+    t_down_kt_c: list[float] = dataclasses.field(default_factory=list)
+
+
+def _run_hydraulics_pass(
+    columns: Mapping[str, Sequence[float | int]],
+    base: _HydraulicsBaseSeries,
+    flows: Mapping[str, float],
+    k_hx_map: Mapping[str, float],
+    buffer_offsets: contracts.BufferSensorOffsets,
+    *,
+    compute_interfloor: bool = False,
+) -> _HydraulicsPassResult:
+    """Runs the step-aligned hydraulic pass (and optional interfloor boundaries)."""
+    n = base.n_rows
     hyd = hydraulics.HydraulicModel(
         flow_rates_l_min=flows,
         k_hx_by_group_w_k=k_hx_map,
         buffer_offsets=buffer_offsets,
     )
-    eta_ref = priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
-    pv = (
-        pv_geometry
-        if pv_geometry is not None
-        else contracts.PvGeometry(
-            priors.PV_PEAK_KWP, priors.PV_TILT_DEG, priors.PV_AZIMUTH_DEG
-        )
-    )
 
-    ts_utc: list[int] = [0] * n
-    flags: list[int] = [0] * n
-    dt_s: list[float] = [float(const.DT_STEP_S)] * n
-    t_out_c: list[float] = [0.0] * n
-    v_wind_ms: list[float] = [3.0] * n
-    i_sol_wk_wm2: list[float] = [0.0] * n
-    i_sol_kt_wm2: list[float] = [0.0] * n
-    tau_screen_wk: list[float] = [1.0] * n
-    pv_fallback: list[bool] = [False] * n
-    t_up_wk_c: list[float] = [18.0] * n
-    t_down_wk_c: list[float] = [priors.T_GROUND_MEAN_C] * n
-    t_down_kt_c: list[float] = [18.0] * n
-    q_int_wk_w: list[float] = [priors.BASELOAD_WK_W] * n
-    q_int_kt_w: list[float] = [0.0] * n
-    q_ac_base_kt_w: list[float] = [0.0] * n
-    p_el_ac_kt_w: list[float] = [0.0] * n
-    ac_mode_code: list[float] = [0.0] * n
-    p_desk_kt_w: list[float] = [0.0] * n
-    pir_occ_kt: list[float] = [0.0] * n
-    u_pump_sec: list[float] = [0.0] * n
-    u_eff_wk: list[float] = [0.0] * n
-    u_eff_kt: list[float] = [0.0] * n
-    t_buf_top_c: list[float] = [20.0] * n
-    t_buf_bot_cal_c: list[float] = [20.0] * n
+    t_slaap_col = _prep_opt_temp_col(columns, n, "t_air_slaapkamer_c")
+    t_bad_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_c")
+    t_werk1e_col = _prep_opt_temp_col(columns, n, "t_air_werkkamer_1e_c")
+    t_mid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_midden_c")
+    t_zuid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_zuid_c")
+    t_badbov_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_boven_c")
+    t_logeer_col = _prep_opt_temp_col(columns, n, "t_air_logeerkamer_c")
+
+    u_slaap_col = _prep_float_col(columns, n, "u_eff_slaapkamer", 0.0)
+    u_bad_col = _prep_float_col(columns, n, "u_eff_badkamer", 0.0)
+    u_werk1e_col = _prep_float_col(columns, n, "u_eff_werkkamer_1e", 0.0)
+    u_mid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_midden", 0.0)
+    u_zuid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_zuid", 0.0)
+    u_badbov_col = _prep_float_col(columns, n, "u_eff_badkamer_boven", 0.0)
+    u_logeer_col = _prep_float_col(columns, n, "u_eff_logeerkamer", 0.0)
+    v_prim_raw = _prep_float_col(columns, n, "v_prim_l_min", 0.0)
+
+    if (
+        base.fallback_buf_top_c is not None
+        and "t_buf_top_end_c" not in columns
+        and "t_buf_top_c" not in columns
+    ):
+        t_top_e_col = [
+            v - base.fallback_buf_top_offset_c for v in base.fallback_buf_top_c
+        ]
+    else:
+        t_top_e_col = _prep_float_col(
+            columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c"
+        )
+    t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
+    t_bot_e_col = _prep_float_col_fallback(
+        columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
+    )
+    t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
+    buf_top_off = buffer_offsets.buf_top_offset_c
+    buf_bot_off = buffer_offsets.buf_bot_offset_c
+    t_buf_top_c = [v + buf_top_off for v in t_top_e_col]
+    t_buf_bot_cal_c = [v + buf_bot_off for v in t_bot_e_col]
+    bg_sup_seq = columns.get("t_bg_sup_c")
+    bg_ret_seq = columns.get("t_bg_ret_c")
+
     t_sup_sec_c: list[float] = [20.0] * n
-    f_comp_hz: list[float] = [0.0] * n
-    p_prim_th_w: list[float] = [0.0] * n
-    p_wp_raw_el_w: list[float] = [0.0] * n
     q_fh_wk_hyd_w: list[float] = [0.0] * n
     q_fh_kt_hyd_w: list[float] = [0.0] * n
     q_sec_tot_w: list[float] = [0.0] * n
     f_flow_wk: list[float] = [0.0] * n
     f_flow_kt: list[float] = [0.0] * n
     gamma_cal: list[float] = [1.0] * n
-    t_surf_meas_wk_c: list[float | None] = [None] * n
-    cooling_raw: list[bool] = [False] * n
-
-    hm_ema_c: float | None = None
+    q_int_wk_w: list[float] = [priors.BASELOAD_WK_W] * n
+    t_up_wk_c: list[float] = [18.0] * n if compute_interfloor else []
+    t_down_kt_c: list[float] = [18.0] * n if compute_interfloor else []
     interfloor_cache: dict[str, tuple[float, int]] = {}
-    desk_state: dict[str, Any] = {}
+
+    t_air_wk_c = base.t_air_wk_c
+    t_air_kt_c = base.t_air_kt_c
+    t_floor_wk_running = (t_air_wk_c[0] if n > 0 else 19.5) + 0.8
+    t_floor_kt_running = (t_air_kt_c[0] if n > 0 else 19.0) + 0.5
+    c_wk_j = 3600.0 * priors.DAY1_PRIORS_WK.c_floor_wh_k
+    h_fh_wk = 1000.0 / priors.DAY1_PRIORS_WK.r_fh_k_kw
+    c_kt_j = 3600.0 * priors.DAY1_PRIORS_KT.c_floor_wh_k
+    h_fh_kt = 1000.0 / priors.DAY1_PRIORS_KT.r_fh_k_kw
+    baseload_wk = priors.BASELOAD_WK_W
+
+    room_temps: dict[str, float | None] = {
+        "wk": 19.5,
+        "gang": 18.7,
+        "slaapkamer": None,
+        "badkamer": None,
+        "werkkamer_1e": None,
+        "kamer_1e_midden": None,
+        "kamer_1e_zuid": None,
+        "kantoor": 19.0,
+        "badkamer_boven": None,
+        "logeerkamer": None,
+    }
+    u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
+
+    for k in range(n):
+        fl_k = base.flags[k]
+        t_wk = t_air_wk_c[k]
+        t_kt = t_air_kt_c[k]
+        room_temps["wk"] = t_wk
+        room_temps["gang"] = t_wk - 0.8
+        room_temps["slaapkamer"] = t_slaap_col[k]
+        room_temps["badkamer"] = t_bad_col[k]
+        room_temps["werkkamer_1e"] = t_werk1e_col[k]
+        room_temps["kamer_1e_midden"] = t_mid1e_col[k]
+        room_temps["kamer_1e_zuid"] = t_zuid1e_col[k]
+        room_temps["kantoor"] = t_kt
+        room_temps["badkamer_boven"] = t_badbov_col[k]
+        room_temps["logeerkamer"] = t_logeer_col[k]
+
+        u_bg = base.u_eff_wk[k]
+        u_valves["wk"] = u_bg
+        u_valves["gang"] = u_bg
+        u_valves["slaapkamer"] = min(1.0, max(0.0, u_slaap_col[k]))
+        u_valves["badkamer"] = min(1.0, max(0.0, u_bad_col[k]))
+        u_valves["werkkamer_1e"] = min(1.0, max(0.0, u_werk1e_col[k]))
+        u_valves["kamer_1e_midden"] = min(1.0, max(0.0, u_mid1e_col[k]))
+        u_valves["kamer_1e_zuid"] = min(1.0, max(0.0, u_zuid1e_col[k]))
+        u_valves["kantoor"] = base.u_eff_kt[k]
+        u_valves["badkamer_boven"] = min(1.0, max(0.0, u_badbov_col[k]))
+        u_valves["logeerkamer"] = min(1.0, max(0.0, u_logeer_col[k]))
+
+        t_bg_sup = (
+            primitives.opt_float(bg_sup_seq[k], 5.0)
+            if bg_sup_seq is not None and k < len(bg_sup_seq)
+            else None
+        )
+        t_bg_ret = (
+            primitives.opt_float(bg_ret_seq[k], 5.0)
+            if bg_ret_seq is not None and k < len(bg_ret_seq)
+            else None
+        )
+        dt_k = base.dt_s[k]
+        hyd_res = hyd.step(
+            hydraulics.HydraulicStepInput(
+                dt_s=dt_k,
+                u_pump_sec=base.u_pump_sec[k],
+                u_valves=u_valves,
+                threeway_room=(fl_k & const.FLAG_DHW_TANK) == 0,
+                wp_defrost=bool(fl_k & const.FLAG_DEFROST_WP),
+                v_prim_l_min=max(0.0, v_prim_raw[k]),
+                p_prim_th_w=base.p_prim_th_w[k],
+                f_comp_hz=base.f_comp_hz[k],
+                t_buf_top_start_c=t_top_s_col[k],
+                t_buf_top_end_c=t_top_e_col[k],
+                t_buf_bot_start_c=t_bot_s_col[k],
+                t_buf_bot_end_c=t_bot_e_col[k],
+                t_floor_wk_c=t_floor_wk_running,
+                t_floor_kt_c=t_floor_kt_running,
+                room_temps_c=room_temps,
+                t_bg_sup_c=t_bg_sup,
+                t_bg_ret_c=t_bg_ret,
+                bg_ret_offset_c=0.0,
+            )
+        )
+        t_sup_sec_c[k] = hyd_res.t_sup_sec_c
+        gamma_cal[k] = hyd_res.gamma_cal
+        q_wk = hyd_res.q_fh_wk_w
+        q_kt = hyd_res.q_fh_kt_w
+        q_fh_wk_hyd_w[k] = q_wk
+        q_fh_kt_hyd_w[k] = q_kt
+        q_sec_tot_w[k] = sum(hyd_res.q_fh_by_group_w.values())
+        f_flow_wk[k] = hyd_res.f_flow_wk
+        f_flow_kt[k] = hyd_res.f_flow_kt
+
+        t_floor_wk_running = _advance_slab_temp_zoh(
+            t_floor_wk_running, t_wk, q_wk, h_fh_wk, c_wk_j, dt_k
+        )
+        t_floor_kt_running = _advance_slab_temp_zoh(
+            t_floor_kt_running, t_kt, q_kt, h_fh_kt, c_kt_j, dt_k
+        )
+        leak_w = hyd_res.q_leak_1e_to_wk_w
+        q_int_wk_w[k] = baseload_wk + (leak_w if leak_w > 0.0 else 0.0)
+        if compute_interfloor:
+            t_up_w, t_dn_k = solar_weather.compute_interfloor_boundaries(
+                room_temps_c=room_temps,
+                last_valid_cache=interfloor_cache,
+                ts_utc=base.ts_utc[k],
+            )
+            t_up_wk_c[k] = t_up_w
+            t_down_kt_c[k] = t_dn_k
+
+    return _HydraulicsPassResult(
+        t_buf_top_c=t_buf_top_c,
+        t_buf_bot_cal_c=t_buf_bot_cal_c,
+        t_sup_sec_c=t_sup_sec_c,
+        q_fh_wk_hyd_w=q_fh_wk_hyd_w,
+        q_fh_kt_hyd_w=q_fh_kt_hyd_w,
+        q_sec_tot_w=q_sec_tot_w,
+        f_flow_wk=f_flow_wk,
+        f_flow_kt=f_flow_kt,
+        gamma_cal=gamma_cal,
+        q_int_wk_w=q_int_wk_w,
+        final_gamma_cal=hyd.gamma_cal,
+        final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
+        final_proxy_initialized=hyd.proxy_initialized,
+        t_up_wk_c=t_up_wk_c,
+        t_down_kt_c=t_down_kt_c,
+    )
+
+
+@dataclasses.dataclass(slots=True)
+class _WeatherSolarSeries:
+    """Precomputed time, flag, outdoor weather, and solar irradiance columns."""
+
+    ts_utc: list[int]
+    flags: list[int]
+    dt_s: list[float]
+    t_out_c: list[float]
+    v_wind_ms: list[float]
+    i_sol_wk_wm2: list[float]
+    i_sol_kt_wm2: list[float]
+    tau_screen_wk: list[float]
+    pv_fallback: list[bool]
+
+
+def _extract_weather_and_solar_series(
+    columns: Mapping[str, Sequence[float | int]],
+    ts_seq: Sequence[float | int],
+    lat_deg: float,
+    lon_deg: float,
+    pv: contracts.PvGeometry,
+) -> _WeatherSolarSeries:
+    """Builds step-aligned timestamps, dt_s, outdoor temp, wind, and solar arrays."""
+    n = len(ts_seq)
+    ts_utc = [0] * n
+    flags = [0] * n
+    dt_s = [float(const.DT_STEP_S)] * n
+    t_out_c = [0.0] * n
+    v_wind_ms = [3.0] * n
+    i_sol_wk_wm2 = [0.0] * n
+    i_sol_kt_wm2 = [0.0] * n
+    tau_screen_wk = [1.0] * n
+    pv_fallback = [False] * n
 
     flags_seq = columns.get("flags")
-    surf_seq = columns.get("t_floor_surf_meas_wk_c")
-    bg_sup_seq = columns.get("t_bg_sup_c")
-    bg_ret_seq = columns.get("t_bg_ret_c")
-    desk_seq = columns.get("p_desk_kt_w")
     t_dak_seq = columns.get("t_out_dak_c")
     t_wea_seq = columns.get("t_out_weather_c")
     t_hm_seq = columns.get("t_out_hm_c")
@@ -817,77 +1010,8 @@ def preprocess_history_columns(
     tau_scr_in = (
         _prep_float_col(columns, n, "tau_screen_wk", 1.0) if has_preproj_sol else []
     )
-
-    t_air_wk_c = _prep_float_col(columns, n, "t_air_wk_c", 19.5)
-    t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c")
-    t_slaap_col = _prep_opt_temp_col(columns, n, "t_air_slaapkamer_c")
-    t_bad_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_c")
-    t_werk1e_col = _prep_opt_temp_col(columns, n, "t_air_werkkamer_1e_c")
-    t_mid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_midden_c")
-    t_zuid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_zuid_c")
-    t_badbov_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_boven_c")
-    t_logeer_col = _prep_opt_temp_col(columns, n, "t_air_logeerkamer_c")
-
-    u_bg_raw = _prep_float_col(columns, n, "u_eff_bg", 0.0, "u_eff_wk")
-    u_kt_raw = _prep_float_col(columns, n, "u_eff_kantoor", 0.0, "u_eff_kt")
-    u_pump_raw = _prep_float_col(columns, n, "u_pump_sec", 0.0)
-    u_slaap_col = _prep_float_col(columns, n, "u_eff_slaapkamer", 0.0)
-    u_bad_col = _prep_float_col(columns, n, "u_eff_badkamer", 0.0)
-    u_werk1e_col = _prep_float_col(columns, n, "u_eff_werkkamer_1e", 0.0)
-    u_mid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_midden", 0.0)
-    u_zuid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_zuid", 0.0)
-    u_badbov_col = _prep_float_col(columns, n, "u_eff_badkamer_boven", 0.0)
-    u_logeer_col = _prep_float_col(columns, n, "u_eff_logeerkamer", 0.0)
-
-    v_prim_raw = _prep_float_col(columns, n, "v_prim_l_min", 0.0)
-    p_prim_th_w = _prep_float_col(columns, n, "p_prim_th_w", 0.0)
-    f_comp_raw = _prep_float_col(columns, n, "f_comp_hz", 0.0)
-    p_wp_raw_in = _prep_float_col(columns, n, "p_wp_raw_el_w", 0.0)
-
-    t_top_e_col = _prep_float_col(columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c")
-    t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
-    t_bot_e_col = _prep_float_col_fallback(
-        columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
-    )
-    t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
-
-    p_ac_raw = _prep_float_col(columns, n, "p_el_ac_kt_w", 0.0)
-    ac_mode_code = _prep_float_col(columns, n, "ac_mode_code", 0.0)
-    pir_occ_kt = sanitize_stuck_pir_occupancy(
-        _prep_float_col(columns, n, "pir_occ_kt", 0.0),
-        ts_seq,
-    )
-    p_grow_raw = _prep_float_col(columns, n, "p_growlights_kt_w", 0.0)
-    d_est_col_wk_w = _prep_float_col(columns, n, "d_est_wk_w", 0.0)
-    d_est_col_kt_w = _prep_float_col(columns, n, "d_est_kt_w", 0.0)
-
-    t_floor_wk_running: float = (t_air_wk_c[0] if n > 0 else 19.5) + 0.8
-    t_floor_kt_running: float = (t_air_kt_c[0] if n > 0 else 19.0) + 0.5
-
     default_flags = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-    c_wk_j = 3600.0 * priors.DAY1_PRIORS_WK.c_floor_wh_k
-    h_fh_wk = 1000.0 / priors.DAY1_PRIORS_WK.r_fh_k_kw
-    c_kt_j = 3600.0 * priors.DAY1_PRIORS_KT.c_floor_wh_k
-    h_fh_kt = 1000.0 / priors.DAY1_PRIORS_KT.r_fh_k_kw
-    buf_top_off = buffer_offsets.buf_top_offset_c
-    buf_bot_off = buffer_offsets.buf_bot_offset_c
-    baseload_wk = priors.BASELOAD_WK_W
-    ac_cool_modes = (int(const.AC_MODE_COOL), int(const.AC_MODE_DRY))
-    cool_flags_mask = const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT | const.FLAG_SUMMER
-
-    room_temps: dict[str, float | None] = {
-        "wk": 19.5,
-        "gang": 18.7,
-        "slaapkamer": None,
-        "badkamer": None,
-        "werkkamer_1e": None,
-        "kamer_1e_midden": None,
-        "kamer_1e_zuid": None,
-        "kantoor": 19.0,
-        "badkamer_boven": None,
-        "logeerkamer": None,
-    }
-    u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
+    hm_ema_c: float | None = None
 
     for k in range(n):
         ts_k = int(ts_seq[k])
@@ -897,18 +1021,16 @@ def preprocess_history_columns(
             if flags_seq is not None and k < len(flags_seq)
             else default_flags
         )
-        flags[k] = fl_k
-
         if k > 0:
             diff = float(ts_k - ts_utc[k - 1])
             if diff <= 0.0:
                 dt_s[k] = float(const.DT_STEP_S)
                 fl_k |= const.FLAG_GAP_BRIDGED
-                flags[k] = fl_k
             elif diff > 86400.0:
                 dt_s[k] = float(const.MAX_RESTART_BRIDGE_GAP_S + 1.0)
             else:
                 dt_s[k] = max(1.0, diff)
+        flags[k] = fl_k
 
         t_dak = (
             primitives.opt_float(t_dak_seq[k])
@@ -934,7 +1056,7 @@ def preprocess_history_columns(
         ):
             t_dak = primitives.opt_float(t_out_direct_seq[k])
         hm_ema_c = primitives.update_hm_ema(hm_ema_c, t_hm)
-        t_out_k = solar_weather.select_outdoor_temp(
+        t_out_c[k] = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
             t_dak_c=t_dak,
             t_weather_c=t_wea,
@@ -942,22 +1064,19 @@ def preprocess_history_columns(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
         )
-        t_out_c[k] = t_out_k
-        vw_k = v_wind_raw[k]
-        v_wind_ms[k] = vw_k if vw_k > 0.0 else 0.0
+        v_wind_ms[k] = max(0.0, v_wind_raw[k])
 
         pv_fb_flag = bool(fl_k & const.FLAG_PV_FALLBACK)
         if has_preproj_sol:
-            i_wk = i_wk_in[k]
-            i_kt = i_kt_in[k]
-            tau_scr = tau_scr_in[k]
-            pv_fb = pv_fb_flag
+            i_wk, i_kt, tau_scr, pv_fb = (
+                i_wk_in[k],
+                i_kt_in[k],
+                tau_scr_in[k],
+                pv_fb_flag,
+            )
         else:
-            if pv_seq is not None and k < len(pv_seq):
-                raw_pv = pv_seq[k]
-                p_pv_k = math.nan if raw_pv is None else float(raw_pv)
-            else:
-                p_pv_k = 0.0
+            raw_pv = pv_seq[k] if pv_seq is not None and k < len(pv_seq) else 0.0
+            p_pv_k = math.nan if raw_pv is None else float(raw_pv)
             i_wk, i_kt, tau_scr, pv_fb = solar_weather.project_solar_irradiance(
                 ts_utc=ts_k,
                 p_pv_w=p_pv_k,
@@ -972,173 +1091,15 @@ def preprocess_history_columns(
                 pv_tilt_deg=pv.tilt_deg,
                 pv_azimuth_deg=pv.azimuth_deg,
             )
-        i_sol_wk_wm2[k] = i_wk if i_wk > 0.0 else 0.0
-        i_sol_kt_wm2[k] = i_kt if i_kt > 0.0 else 0.0
+        i_sol_wk_wm2[k] = max(0.0, i_wk)
+        i_sol_kt_wm2[k] = max(0.0, i_kt)
         tau_screen_wk[k] = tau_scr
         pv_fb_k = pv_fb or pv_fb_flag
         pv_fallback[k] = pv_fb_k
         if pv_fb_k:
             flags[k] |= const.FLAG_PV_FALLBACK
 
-        t_wk = t_air_wk_c[k]
-        t_kt = t_air_kt_c[k]
-        room_temps["wk"] = t_wk
-        room_temps["gang"] = t_wk - 0.8
-        room_temps["slaapkamer"] = t_slaap_col[k]
-        room_temps["badkamer"] = t_bad_col[k]
-        room_temps["werkkamer_1e"] = t_werk1e_col[k]
-        room_temps["kamer_1e_midden"] = t_mid1e_col[k]
-        room_temps["kamer_1e_zuid"] = t_zuid1e_col[k]
-        room_temps["kantoor"] = t_kt
-        room_temps["badkamer_boven"] = t_badbov_col[k]
-        room_temps["logeerkamer"] = t_logeer_col[k]
-
-        u_bg = min(1.0, max(0.0, u_bg_raw[k]))
-        u_kt_v = min(1.0, max(0.0, u_kt_raw[k]))
-        u_pump = min(1.0, max(0.0, u_pump_raw[k]))
-        u_pump_sec[k] = u_pump
-        u_eff_wk[k] = u_bg
-        u_eff_kt[k] = u_kt_v
-
-        u_valves["wk"] = u_bg
-        u_valves["gang"] = u_bg
-        u_valves["slaapkamer"] = min(1.0, max(0.0, u_slaap_col[k]))
-        u_valves["badkamer"] = min(1.0, max(0.0, u_bad_col[k]))
-        u_valves["werkkamer_1e"] = min(1.0, max(0.0, u_werk1e_col[k]))
-        u_valves["kamer_1e_midden"] = min(1.0, max(0.0, u_mid1e_col[k]))
-        u_valves["kamer_1e_zuid"] = min(1.0, max(0.0, u_zuid1e_col[k]))
-        u_valves["kantoor"] = u_kt_v
-        u_valves["badkamer_boven"] = min(1.0, max(0.0, u_badbov_col[k]))
-        u_valves["logeerkamer"] = min(1.0, max(0.0, u_logeer_col[k]))
-
-        threeway_room = (fl_k & const.FLAG_DHW_TANK) == 0
-        wp_defrost = bool(fl_k & const.FLAG_DEFROST_WP)
-        v_prim = max(0.0, v_prim_raw[k])
-        p_prim = p_prim_th_w[k]
-        f_hz = max(0.0, f_comp_raw[k])
-        f_comp_hz[k] = f_hz
-        p_wp_raw_el_w[k] = max(0.0, p_wp_raw_in[k])
-
-        t_top_e = t_top_e_col[k]
-        t_top_s = t_top_s_col[k]
-        t_bot_e = t_bot_e_col[k]
-        t_bot_s = t_bot_s_col[k]
-        t_buf_top_c[k] = t_top_e + buf_top_off
-        t_buf_bot_cal_c[k] = t_bot_e + buf_bot_off
-
-        tf_wk_in = t_floor_wk_running
-        tf_kt_in = t_floor_kt_running
-
-        t_bg_sup = (
-            primitives.opt_float(bg_sup_seq[k], 5.0)
-            if bg_sup_seq is not None and k < len(bg_sup_seq)
-            else None
-        )
-        t_bg_ret = (
-            primitives.opt_float(bg_ret_seq[k], 5.0)
-            if bg_ret_seq is not None and k < len(bg_ret_seq)
-            else None
-        )
-
-        hyd_res = hyd.step(
-            dt_s=dt_s[k],
-            u_pump_sec=u_pump,
-            u_valves=u_valves,
-            threeway_room=threeway_room,
-            wp_defrost=wp_defrost,
-            v_prim_l_min=v_prim,
-            p_prim_th_w=p_prim,
-            f_comp_hz=f_hz,
-            t_buf_top_start_c=t_top_s,
-            t_buf_top_end_c=t_top_e,
-            t_buf_bot_start_c=t_bot_s,
-            t_buf_bot_end_c=t_bot_e,
-            t_floor_wk_c=tf_wk_in,
-            t_floor_kt_c=tf_kt_in,
-            room_temps_c=room_temps,
-            t_bg_sup_c=t_bg_sup,
-            t_bg_ret_c=t_bg_ret,
-            bg_ret_offset_c=0.0,
-        )
-        t_sup_sec_c[k] = hyd_res.t_sup_sec_c
-        gamma_cal[k] = hyd_res.gamma_cal
-        q_wk = hyd_res.q_fh_wk_w
-        q_kt = hyd_res.q_fh_kt_w
-        q_tot = sum(hyd_res.q_fh_by_group_w.values())
-
-        q_fh_wk_hyd_w[k] = q_wk
-        q_fh_kt_hyd_w[k] = q_kt
-        q_sec_tot_w[k] = q_tot
-        f_flow_wk[k] = hyd_res.f_flow_wk
-        f_flow_kt[k] = hyd_res.f_flow_kt
-
-        dt_k = dt_s[k]
-        t_floor_wk_running = _advance_slab_temp_zoh(
-            tf_wk_in, t_wk, q_wk, h_fh_wk, c_wk_j, dt_k
-        )
-        t_floor_kt_running = _advance_slab_temp_zoh(
-            tf_kt_in, t_kt, q_kt, h_fh_kt, c_kt_j, dt_k
-        )
-
-        t_up_w, t_dn_k = solar_weather.compute_interfloor_boundaries(
-            room_temps_c=room_temps,
-            last_valid_cache=interfloor_cache,
-            ts_utc=ts_k,
-        )
-        t_up_wk_c[k] = t_up_w
-        t_down_kt_c[k] = t_dn_k
-        leak_w = hyd_res.q_leak_1e_to_wk_w
-        q_int_wk_w[k] = baseload_wk + (leak_w if leak_w > 0.0 else 0.0)
-
-        p_ac = max(0.0, p_ac_raw[k])
-        ac_mode = ac_mode_code[k]
-        p_desk_opt = (
-            primitives.opt_float(desk_seq[k], min_valid=0.0)
-            if desk_seq is not None and k < len(desk_seq)
-            else None
-        )
-        pir_k = pir_occ_kt[k]
-        p_grow = max(0.0, p_grow_raw[k])
-        ac_def = bool(fl_k & const.FLAG_DEFROST_AC)
-
-        p_el_ac_kt_w[k] = p_ac
-        p_desk_kt_w[k] = p_desk_opt if p_desk_opt is not None else 0.0
-
-        q_int_k, q_ac_k = solar_weather.compute_internal_and_ac_loads_kt(
-            p_desk_w=p_desk_opt,
-            pir_occ=pir_k,
-            p_growlights_w=p_grow,
-            p_el_ac_w=p_ac,
-            ac_mode_code=ac_mode,
-            ac_defrost=ac_def,
-            t_out_c=t_out_k,
-            eta_ac=eta_ref,
-            desk_state=desk_state,
-            dt_s=dt_k,
-        )
-        q_int_kt_w[k] = q_int_k
-        q_ac_base_kt_w[k] = q_ac_k
-
-        if surf_seq is not None and k < len(surf_seq):
-            t_surf_meas_wk_c[k] = primitives.opt_float(surf_seq[k], 5.0)
-
-        cooling_raw[k] = bool(fl_k & cool_flags_mask) or (
-            round(ac_mode) in ac_cool_modes
-        )
-
-    cooling_or_tail: list[bool] = [False] * n
-    countdown = 0
-    for k in range(n):
-        if cooling_raw[k]:
-            countdown = COOLING_TAIL_STEPS + 1
-        if countdown > 0:
-            cooling_or_tail[k] = True
-            countdown -= 1
-
-    is_lts_row, missing_prim_th = detect_lts_and_missing_prim_rows(columns)
-
-    return PreprocessedHistory(
-        n_rows=n,
+    return _WeatherSolarSeries(
         ts_utc=ts_utc,
         flags=flags,
         dt_s=dt_s,
@@ -1148,46 +1109,228 @@ def preprocess_history_columns(
         i_sol_kt_wm2=i_sol_kt_wm2,
         tau_screen_wk=tau_screen_wk,
         pv_fallback=pv_fallback,
-        t_up_wk_c=t_up_wk_c,
-        t_down_wk_c=t_down_wk_c,
-        t_down_kt_c=t_down_kt_c,
-        q_int_wk_w=q_int_wk_w,
+    )
+
+
+@dataclasses.dataclass(slots=True)
+class _OfficeAndCoolingSeries:
+    """Precomputed office internal/AC loads, surface temp, and cooling mask."""
+
+    q_int_kt_w: list[float]
+    q_ac_base_kt_w: list[float]
+    p_el_ac_kt_w: list[float]
+    ac_mode_code: list[float]
+    p_desk_kt_w: list[float]
+    pir_occ_kt: list[float]
+    t_surf_meas_wk_c: list[float | None]
+    cooling_or_tail: list[bool]
+
+
+def _extract_office_and_cooling_series(
+    columns: Mapping[str, Sequence[float | int]],
+    ws: _WeatherSolarSeries,
+    eta_ref: float,
+) -> _OfficeAndCoolingSeries:
+    """Computes attic-office internal/AC loads, PVC surface temp, and cooling mask."""
+    n = len(ws.ts_utc)
+    ts_seq = columns.get("ts_utc", ())
+    p_ac_raw = _prep_float_col(columns, n, "p_el_ac_kt_w", 0.0)
+    ac_mode_code = _prep_float_col(columns, n, "ac_mode_code", 0.0)
+    pir_occ_kt = sanitize_stuck_pir_occupancy(
+        _prep_float_col(columns, n, "pir_occ_kt", 0.0), ts_seq
+    )
+    p_grow_raw = _prep_float_col(columns, n, "p_growlights_kt_w", 0.0)
+    desk_seq = columns.get("p_desk_kt_w")
+    surf_seq = columns.get("t_floor_surf_meas_wk_c")
+
+    q_int_kt_w = [0.0] * n
+    q_ac_base_kt_w = [0.0] * n
+    p_el_ac_kt_w = [0.0] * n
+    p_desk_kt_w = [0.0] * n
+    t_surf_meas_wk_c: list[float | None] = [None] * n
+    cooling_raw = [False] * n
+    desk_state: dict[str, Any] = {}
+    ac_cool_modes = (int(const.AC_MODE_COOL), int(const.AC_MODE_DRY))
+    cool_flags_mask = const.FLAG_FLOOR_COOL | const.FLAG_AC_COOL_KT | const.FLAG_SUMMER
+
+    for k in range(n):
+        fl_k = ws.flags[k]
+        p_ac = max(0.0, p_ac_raw[k])
+        ac_mode = ac_mode_code[k]
+        p_desk_opt = (
+            primitives.opt_float(desk_seq[k], min_valid=0.0)
+            if desk_seq is not None and k < len(desk_seq)
+            else None
+        )
+        p_el_ac_kt_w[k] = p_ac
+        p_desk_kt_w[k] = p_desk_opt if p_desk_opt is not None else 0.0
+        q_int_k, q_ac_k = solar_weather.compute_internal_and_ac_loads_kt(
+            p_desk_w=p_desk_opt,
+            pir_occ=pir_occ_kt[k],
+            p_growlights_w=max(0.0, p_grow_raw[k]),
+            p_el_ac_w=p_ac,
+            ac_mode_code=ac_mode,
+            ac_defrost=bool(fl_k & const.FLAG_DEFROST_AC),
+            t_out_c=ws.t_out_c[k],
+            eta_ac=eta_ref,
+            desk_state=desk_state,
+            dt_s=ws.dt_s[k],
+        )
+        q_int_kt_w[k] = q_int_k
+        q_ac_base_kt_w[k] = q_ac_k
+        if surf_seq is not None and k < len(surf_seq):
+            t_surf_meas_wk_c[k] = primitives.opt_float(surf_seq[k], 5.0)
+        cooling_raw[k] = bool(fl_k & cool_flags_mask) or (
+            round(ac_mode) in ac_cool_modes
+        )
+
+    cooling_or_tail = [False] * n
+    countdown = 0
+    for k in range(n):
+        if cooling_raw[k]:
+            countdown = COOLING_TAIL_STEPS + 1
+        if countdown > 0:
+            cooling_or_tail[k] = True
+            countdown -= 1
+
+    return _OfficeAndCoolingSeries(
         q_int_kt_w=q_int_kt_w,
         q_ac_base_kt_w=q_ac_base_kt_w,
         p_el_ac_kt_w=p_el_ac_kt_w,
         ac_mode_code=ac_mode_code,
         p_desk_kt_w=p_desk_kt_w,
         pir_occ_kt=pir_occ_kt,
+        t_surf_meas_wk_c=t_surf_meas_wk_c,
+        cooling_or_tail=cooling_or_tail,
+    )
+
+
+def preprocess_history_columns(
+    columns: Mapping[str, Sequence[float | int]],
+    flow_rates_l_min: Mapping[str, float] | None = None,
+    k_hx_by_group: Mapping[str, float] | None = None,
+    eta_ac_ref: float | None = None,
+    lat_deg: float = priors.LATITUDE_DEG,
+    lon_deg: float = priors.LONGITUDE_DEG,
+    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    *,
+    pv_geometry: contracts.PvGeometry | None = None,
+) -> PreprocessedHistory:
+    """Preprocesses raw RingBuffer columns into step-aligned physical series.
+
+    Uses `HydraulicModel.step()`'s midpoint buffer supply temperature
+    (`hyd_res.t_sup_sec_c`) directly so `t_sup_sec_c` matches the exact
+    waterside energy balance across all hydraulic regimes.
+    """
+    ts_seq = columns.get("ts_utc", ())
+    n = len(ts_seq)
+    flows, k_hx_map, khx_tuple = _resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
+    eta_ref = priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
+    pv = (
+        pv_geometry
+        if pv_geometry is not None
+        else contracts.PvGeometry(
+            priors.PV_PEAK_KWP, priors.PV_TILT_DEG, priors.PV_AZIMUTH_DEG
+        )
+    )
+
+    ws = _extract_weather_and_solar_series(columns, ts_seq, lat_deg, lon_deg, pv)
+    t_air_wk_c = _prep_float_col(columns, n, "t_air_wk_c", 19.5)
+    t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c")
+    u_eff_wk = [
+        min(1.0, max(0.0, v))
+        for v in _prep_float_col(columns, n, "u_eff_bg", 0.0, "u_eff_wk")
+    ]
+    u_eff_kt = [
+        min(1.0, max(0.0, v))
+        for v in _prep_float_col(columns, n, "u_eff_kantoor", 0.0, "u_eff_kt")
+    ]
+    u_pump_sec = [
+        min(1.0, max(0.0, v)) for v in _prep_float_col(columns, n, "u_pump_sec", 0.0)
+    ]
+    p_prim_th_w = _prep_float_col(columns, n, "p_prim_th_w", 0.0)
+    f_comp_hz = [max(0.0, v) for v in _prep_float_col(columns, n, "f_comp_hz", 0.0)]
+    p_wp_raw_el_w = [
+        max(0.0, v) for v in _prep_float_col(columns, n, "p_wp_raw_el_w", 0.0)
+    ]
+    d_est_col_wk_w = _prep_float_col(columns, n, "d_est_wk_w", 0.0)
+    d_est_col_kt_w = _prep_float_col(columns, n, "d_est_kt_w", 0.0)
+
+    hyd_pass = _run_hydraulics_pass(
+        columns,
+        _HydraulicsBaseSeries(
+            n_rows=n,
+            ts_utc=ws.ts_utc,
+            flags=ws.flags,
+            dt_s=ws.dt_s,
+            t_air_wk_c=t_air_wk_c,
+            t_air_kt_c=t_air_kt_c,
+            u_pump_sec=u_pump_sec,
+            u_eff_wk=u_eff_wk,
+            u_eff_kt=u_eff_kt,
+            p_prim_th_w=p_prim_th_w,
+            f_comp_hz=f_comp_hz,
+        ),
+        flows,
+        k_hx_map,
+        buffer_offsets,
+        compute_interfloor=True,
+    )
+    office = _extract_office_and_cooling_series(columns, ws, eta_ref)
+    is_lts_row, missing_prim_th = detect_lts_and_missing_prim_rows(columns)
+
+    return PreprocessedHistory(
+        n_rows=n,
+        ts_utc=ws.ts_utc,
+        flags=ws.flags,
+        dt_s=ws.dt_s,
+        t_out_c=ws.t_out_c,
+        v_wind_ms=ws.v_wind_ms,
+        i_sol_wk_wm2=ws.i_sol_wk_wm2,
+        i_sol_kt_wm2=ws.i_sol_kt_wm2,
+        tau_screen_wk=ws.tau_screen_wk,
+        pv_fallback=ws.pv_fallback,
+        t_up_wk_c=hyd_pass.t_up_wk_c,
+        t_down_wk_c=[priors.T_GROUND_MEAN_C] * n,
+        t_down_kt_c=hyd_pass.t_down_kt_c,
+        q_int_wk_w=hyd_pass.q_int_wk_w,
+        q_int_kt_w=office.q_int_kt_w,
+        q_ac_base_kt_w=office.q_ac_base_kt_w,
+        p_el_ac_kt_w=office.p_el_ac_kt_w,
+        ac_mode_code=office.ac_mode_code,
+        p_desk_kt_w=office.p_desk_kt_w,
+        pir_occ_kt=office.pir_occ_kt,
         u_pump_sec=u_pump_sec,
         u_eff_wk=u_eff_wk,
         u_eff_kt=u_eff_kt,
-        t_buf_top_c=t_buf_top_c,
-        t_buf_bot_cal_c=t_buf_bot_cal_c,
-        t_sup_sec_c=t_sup_sec_c,
+        t_buf_top_c=hyd_pass.t_buf_top_c,
+        t_buf_bot_cal_c=hyd_pass.t_buf_bot_cal_c,
+        t_sup_sec_c=hyd_pass.t_sup_sec_c,
         f_comp_hz=f_comp_hz,
         p_prim_th_w=p_prim_th_w,
-        q_fh_wk_hyd_w=q_fh_wk_hyd_w,
-        q_fh_kt_hyd_w=q_fh_kt_hyd_w,
-        q_sec_tot_w=q_sec_tot_w,
-        f_flow_wk=f_flow_wk,
-        f_flow_kt=f_flow_kt,
+        q_fh_wk_hyd_w=hyd_pass.q_fh_wk_hyd_w,
+        q_fh_kt_hyd_w=hyd_pass.q_fh_kt_hyd_w,
+        q_sec_tot_w=hyd_pass.q_sec_tot_w,
+        f_flow_wk=hyd_pass.f_flow_wk,
+        f_flow_kt=hyd_pass.f_flow_kt,
         t_air_wk_c=t_air_wk_c,
         t_air_kt_c=t_air_kt_c,
-        t_surf_meas_wk_c=t_surf_meas_wk_c,
+        t_surf_meas_wk_c=office.t_surf_meas_wk_c,
         d_est_col_wk_w=d_est_col_wk_w,
         d_est_col_kt_w=d_est_col_kt_w,
-        cooling_or_tail=cooling_or_tail,
+        cooling_or_tail=office.cooling_or_tail,
         hyd_k_hx_wk=float(k_hx_map["wk"]),
         hyd_k_hx_kt=float(k_hx_map["kantoor"]),
         p_wp_raw_el_w=p_wp_raw_el_w,
         is_lts_row=is_lts_row,
         missing_prim_th=missing_prim_th,
-        gamma_cal=gamma_cal,
-        buf_top_offset_c=buf_top_off,
-        buf_bot_offset_c=buf_bot_off,
-        final_gamma_cal=hyd.gamma_cal,
-        final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
-        final_proxy_initialized=hyd.proxy_initialized,
+        gamma_cal=hyd_pass.gamma_cal,
+        buf_top_offset_c=buffer_offsets.buf_top_offset_c,
+        buf_bot_offset_c=buffer_offsets.buf_bot_offset_c,
+        final_gamma_cal=hyd_pass.final_gamma_cal,
+        final_t_floor_proxy_c=hyd_pass.final_t_floor_proxy_c,
+        final_proxy_initialized=hyd_pass.final_proxy_initialized,
+        hyd_k_hx_by_group=khx_tuple,
     )
 
 
@@ -1198,17 +1341,8 @@ def recompute_history_for_khx(
     k_hx_by_group: Mapping[str, float] | None = None,
     buffer_offsets: contracts.BufferSensorOffsets | None = None,
 ) -> PreprocessedHistory:
-    """Recomputes only hydraulic fields on `base_hist` for updated `k_hx`."""
-    n = base_hist.n_rows
-    flows = dict(const.DEFAULT_FLOW_RATES_L_MIN)
-    if flow_rates_l_min is not None:
-        flows.update({k: float(v) for k, v in flow_rates_l_min.items()})
-
-    k_hx_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    if k_hx_by_group is not None:
-        for group_name, val in k_hx_by_group.items():
-            k_hx_map[group_name] = float(val)
-
+    """Recomputes only hydraulic fields on `base_hist` for updated `k_hx`/offsets."""
+    flows, k_hx_map, khx_tuple = _resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
     eff_offsets = (
         buffer_offsets
         if buffer_offsets is not None
@@ -1217,196 +1351,55 @@ def recompute_history_for_khx(
             buf_bot_offset_c=base_hist.buf_bot_offset_c,
         )
     )
-
+    khx_matches = (
+        all(
+            abs(a - b) <= 1e-9
+            for a, b in zip(base_hist.hyd_k_hx_by_group, khx_tuple, strict=True)
+        )
+        if len(base_hist.hyd_k_hx_by_group) == len(khx_tuple)
+        else (
+            abs(base_hist.hyd_k_hx_wk - float(k_hx_map["wk"])) <= 1e-9
+            and abs(base_hist.hyd_k_hx_kt - float(k_hx_map["kantoor"])) <= 1e-9
+        )
+    )
     if (
-        abs(base_hist.hyd_k_hx_wk - float(k_hx_map["wk"])) <= 1e-9
-        and abs(base_hist.hyd_k_hx_kt - float(k_hx_map["kantoor"])) <= 1e-9
+        khx_matches
         and abs(base_hist.buf_top_offset_c - eff_offsets.buf_top_offset_c) <= 1e-9
         and abs(base_hist.buf_bot_offset_c - eff_offsets.buf_bot_offset_c) <= 1e-9
     ):
         return base_hist
 
-    hyd = hydraulics.HydraulicModel(
-        flow_rates_l_min=flows,
-        k_hx_by_group_w_k=k_hx_map,
-        buffer_offsets=eff_offsets,
+    hyd_pass = _run_hydraulics_pass(
+        columns,
+        _HydraulicsBaseSeries(
+            n_rows=base_hist.n_rows,
+            ts_utc=base_hist.ts_utc,
+            flags=base_hist.flags,
+            dt_s=base_hist.dt_s,
+            t_air_wk_c=base_hist.t_air_wk_c,
+            t_air_kt_c=base_hist.t_air_kt_c,
+            u_pump_sec=base_hist.u_pump_sec,
+            u_eff_wk=base_hist.u_eff_wk,
+            u_eff_kt=base_hist.u_eff_kt,
+            p_prim_th_w=base_hist.p_prim_th_w,
+            f_comp_hz=base_hist.f_comp_hz,
+            fallback_buf_top_c=base_hist.t_buf_top_c,
+            fallback_buf_top_offset_c=base_hist.buf_top_offset_c,
+        ),
+        flows,
+        k_hx_map,
+        eff_offsets,
+        compute_interfloor=False,
     )
-
-    t_slaap_col = _prep_opt_temp_col(columns, n, "t_air_slaapkamer_c")
-    t_bad_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_c")
-    t_werk1e_col = _prep_opt_temp_col(columns, n, "t_air_werkkamer_1e_c")
-    t_mid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_midden_c")
-    t_zuid1e_col = _prep_opt_temp_col(columns, n, "t_air_kamer_1e_zuid_c")
-    t_badbov_col = _prep_opt_temp_col(columns, n, "t_air_badkamer_boven_c")
-    t_logeer_col = _prep_opt_temp_col(columns, n, "t_air_logeerkamer_c")
-
-    u_slaap_col = _prep_float_col(columns, n, "u_eff_slaapkamer", 0.0)
-    u_bad_col = _prep_float_col(columns, n, "u_eff_badkamer", 0.0)
-    u_werk1e_col = _prep_float_col(columns, n, "u_eff_werkkamer_1e", 0.0)
-    u_mid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_midden", 0.0)
-    u_zuid1e_col = _prep_float_col(columns, n, "u_eff_kamer_1e_zuid", 0.0)
-    u_badbov_col = _prep_float_col(columns, n, "u_eff_badkamer_boven", 0.0)
-    u_logeer_col = _prep_float_col(columns, n, "u_eff_logeerkamer", 0.0)
-
-    v_prim_raw = _prep_float_col(columns, n, "v_prim_l_min", 0.0)
-
-    if "t_buf_top_end_c" in columns or "t_buf_top_c" in columns:
-        t_top_e_col = _prep_float_col(
-            columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c"
-        )
-    else:
-        t_top_e_col = [v - base_hist.buf_top_offset_c for v in base_hist.t_buf_top_c]
-    t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
-    t_bot_e_col = _prep_float_col_fallback(
-        columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
-    )
-    t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
-    buf_top_off = eff_offsets.buf_top_offset_c
-    buf_bot_off = eff_offsets.buf_bot_offset_c
-    t_buf_top_c = [v + buf_top_off for v in t_top_e_col]
-    t_buf_bot_cal_c = [v + buf_bot_off for v in t_bot_e_col]
-    bg_sup_seq = columns.get("t_bg_sup_c")
-    bg_ret_seq = columns.get("t_bg_ret_c")
-
-    t_sup_sec_c: list[float] = [20.0] * n
-    q_fh_wk_hyd_w: list[float] = [0.0] * n
-    q_fh_kt_hyd_w: list[float] = [0.0] * n
-    q_sec_tot_w: list[float] = [0.0] * n
-    f_flow_wk: list[float] = [0.0] * n
-    f_flow_kt: list[float] = [0.0] * n
-    gamma_cal: list[float] = [1.0] * n
-    q_int_wk_w: list[float] = [priors.BASELOAD_WK_W] * n
-
-    t_air_wk_c = base_hist.t_air_wk_c
-    t_air_kt_c = base_hist.t_air_kt_c
-    u_pump_sec = base_hist.u_pump_sec
-    u_eff_wk = base_hist.u_eff_wk
-    u_eff_kt = base_hist.u_eff_kt
-    flags = base_hist.flags
-    dt_s = base_hist.dt_s
-    p_prim_th_w = base_hist.p_prim_th_w
-    f_comp_hz = base_hist.f_comp_hz
-
-    t_floor_wk_running: float = (t_air_wk_c[0] if n > 0 else 19.5) + 0.8
-    t_floor_kt_running: float = (t_air_kt_c[0] if n > 0 else 19.0) + 0.5
-    c_wk_j = 3600.0 * priors.DAY1_PRIORS_WK.c_floor_wh_k
-    h_fh_wk = 1000.0 / priors.DAY1_PRIORS_WK.r_fh_k_kw
-    c_kt_j = 3600.0 * priors.DAY1_PRIORS_KT.c_floor_wh_k
-    h_fh_kt = 1000.0 / priors.DAY1_PRIORS_KT.r_fh_k_kw
-    baseload_wk = priors.BASELOAD_WK_W
-
-    room_temps: dict[str, float | None] = {
-        "wk": 19.5,
-        "gang": 18.7,
-        "slaapkamer": None,
-        "badkamer": None,
-        "werkkamer_1e": None,
-        "kamer_1e_midden": None,
-        "kamer_1e_zuid": None,
-        "kantoor": 19.0,
-        "badkamer_boven": None,
-        "logeerkamer": None,
-    }
-    u_valves: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
-
-    for k in range(n):
-        fl_k = flags[k]
-        t_wk = t_air_wk_c[k]
-        t_kt = t_air_kt_c[k]
-        room_temps["wk"] = t_wk
-        room_temps["gang"] = t_wk - 0.8
-        room_temps["slaapkamer"] = t_slaap_col[k]
-        room_temps["badkamer"] = t_bad_col[k]
-        room_temps["werkkamer_1e"] = t_werk1e_col[k]
-        room_temps["kamer_1e_midden"] = t_mid1e_col[k]
-        room_temps["kamer_1e_zuid"] = t_zuid1e_col[k]
-        room_temps["kantoor"] = t_kt
-        room_temps["badkamer_boven"] = t_badbov_col[k]
-        room_temps["logeerkamer"] = t_logeer_col[k]
-
-        u_bg = u_eff_wk[k]
-        u_kt_v = u_eff_kt[k]
-        u_pump = u_pump_sec[k]
-        u_valves["wk"] = u_bg
-        u_valves["gang"] = u_bg
-        u_valves["slaapkamer"] = min(1.0, max(0.0, u_slaap_col[k]))
-        u_valves["badkamer"] = min(1.0, max(0.0, u_bad_col[k]))
-        u_valves["werkkamer_1e"] = min(1.0, max(0.0, u_werk1e_col[k]))
-        u_valves["kamer_1e_midden"] = min(1.0, max(0.0, u_mid1e_col[k]))
-        u_valves["kamer_1e_zuid"] = min(1.0, max(0.0, u_zuid1e_col[k]))
-        u_valves["kantoor"] = u_kt_v
-        u_valves["badkamer_boven"] = min(1.0, max(0.0, u_badbov_col[k]))
-        u_valves["logeerkamer"] = min(1.0, max(0.0, u_logeer_col[k]))
-
-        threeway_room = (fl_k & const.FLAG_DHW_TANK) == 0
-        wp_defrost = bool(fl_k & const.FLAG_DEFROST_WP)
-        v_prim = max(0.0, v_prim_raw[k])
-        t_top_e = t_top_e_col[k]
-        t_bot_e = t_bot_e_col[k]
-        tf_wk_in = t_floor_wk_running
-        tf_kt_in = t_floor_kt_running
-
-        t_bg_sup = (
-            primitives.opt_float(bg_sup_seq[k], 5.0)
-            if bg_sup_seq is not None and k < len(bg_sup_seq)
-            else None
-        )
-        t_bg_ret = (
-            primitives.opt_float(bg_ret_seq[k], 5.0)
-            if bg_ret_seq is not None and k < len(bg_ret_seq)
-            else None
-        )
-
-        hyd_res = hyd.step(
-            dt_s=dt_s[k],
-            u_pump_sec=u_pump,
-            u_valves=u_valves,
-            threeway_room=threeway_room,
-            wp_defrost=wp_defrost,
-            v_prim_l_min=v_prim,
-            p_prim_th_w=p_prim_th_w[k],
-            f_comp_hz=f_comp_hz[k],
-            t_buf_top_start_c=t_top_s_col[k],
-            t_buf_top_end_c=t_top_e,
-            t_buf_bot_start_c=t_bot_s_col[k],
-            t_buf_bot_end_c=t_bot_e,
-            t_floor_wk_c=tf_wk_in,
-            t_floor_kt_c=tf_kt_in,
-            room_temps_c=room_temps,
-            t_bg_sup_c=t_bg_sup,
-            t_bg_ret_c=t_bg_ret,
-            bg_ret_offset_c=0.0,
-        )
-        t_sup_sec_c[k] = hyd_res.t_sup_sec_c
-        gamma_cal[k] = hyd_res.gamma_cal
-        q_wk = hyd_res.q_fh_wk_w
-        q_kt = hyd_res.q_fh_kt_w
-
-        q_fh_wk_hyd_w[k] = q_wk
-        q_fh_kt_hyd_w[k] = q_kt
-        q_sec_tot_w[k] = sum(hyd_res.q_fh_by_group_w.values())
-        f_flow_wk[k] = hyd_res.f_flow_wk
-        f_flow_kt[k] = hyd_res.f_flow_kt
-
-        dt_k = dt_s[k]
-        t_floor_wk_running = _advance_slab_temp_zoh(
-            tf_wk_in, t_wk, q_wk, h_fh_wk, c_wk_j, dt_k
-        )
-        t_floor_kt_running = _advance_slab_temp_zoh(
-            tf_kt_in, t_kt, q_kt, h_fh_kt, c_kt_j, dt_k
-        )
-        leak_w = hyd_res.q_leak_1e_to_wk_w
-        q_int_wk_w[k] = baseload_wk + (leak_w if leak_w > 0.0 else 0.0)
 
     cloned_tape_wk = (
         dataclasses.replace(
             base_hist.tape_wk,
             hyd_k_hx=float(k_hx_map["wk"]),
-            t_sup_sec=t_sup_sec_c,
-            t_buf_top=t_buf_top_c,
-            q_fh_hyd=q_fh_wk_hyd_w,
-            q_int=q_int_wk_w,
-            gamma_cal=gamma_cal,
+            t_buf_top=hyd_pass.t_buf_top_c,
+            q_fh_hyd=hyd_pass.q_fh_wk_hyd_w,
+            q_int=hyd_pass.q_int_wk_w,
+            gamma_cal=hyd_pass.gamma_cal,
         )
         if base_hist.tape_wk is not None
         else None
@@ -1415,69 +1408,157 @@ def recompute_history_for_khx(
         dataclasses.replace(
             base_hist.tape_kt,
             hyd_k_hx=float(k_hx_map["kantoor"]),
-            t_sup_sec=t_sup_sec_c,
-            t_buf_top=t_buf_top_c,
-            q_fh_hyd=q_fh_kt_hyd_w,
-            gamma_cal=gamma_cal,
+            t_buf_top=hyd_pass.t_buf_top_c,
+            q_fh_hyd=hyd_pass.q_fh_kt_hyd_w,
+            gamma_cal=hyd_pass.gamma_cal,
         )
         if base_hist.tape_kt is not None
         else None
     )
 
-    return PreprocessedHistory(
-        n_rows=n,
-        ts_utc=base_hist.ts_utc,
-        flags=base_hist.flags,
-        dt_s=base_hist.dt_s,
-        t_out_c=base_hist.t_out_c,
-        v_wind_ms=base_hist.v_wind_ms,
-        i_sol_wk_wm2=base_hist.i_sol_wk_wm2,
-        i_sol_kt_wm2=base_hist.i_sol_kt_wm2,
-        tau_screen_wk=base_hist.tau_screen_wk,
-        pv_fallback=base_hist.pv_fallback,
-        t_up_wk_c=base_hist.t_up_wk_c,
-        t_down_wk_c=base_hist.t_down_wk_c,
-        t_down_kt_c=base_hist.t_down_kt_c,
-        q_int_wk_w=q_int_wk_w,
-        q_int_kt_w=base_hist.q_int_kt_w,
-        q_ac_base_kt_w=base_hist.q_ac_base_kt_w,
-        p_el_ac_kt_w=base_hist.p_el_ac_kt_w,
-        ac_mode_code=base_hist.ac_mode_code,
-        p_desk_kt_w=base_hist.p_desk_kt_w,
-        pir_occ_kt=base_hist.pir_occ_kt,
-        u_pump_sec=base_hist.u_pump_sec,
-        u_eff_wk=base_hist.u_eff_wk,
-        u_eff_kt=base_hist.u_eff_kt,
-        t_buf_top_c=t_buf_top_c,
-        t_buf_bot_cal_c=t_buf_bot_cal_c,
-        t_sup_sec_c=t_sup_sec_c,
-        f_comp_hz=base_hist.f_comp_hz,
-        p_prim_th_w=base_hist.p_prim_th_w,
-        q_fh_wk_hyd_w=q_fh_wk_hyd_w,
-        q_fh_kt_hyd_w=q_fh_kt_hyd_w,
-        q_sec_tot_w=q_sec_tot_w,
-        f_flow_wk=f_flow_wk,
-        f_flow_kt=f_flow_kt,
-        t_air_wk_c=base_hist.t_air_wk_c,
-        t_air_kt_c=base_hist.t_air_kt_c,
-        t_surf_meas_wk_c=base_hist.t_surf_meas_wk_c,
-        d_est_col_wk_w=base_hist.d_est_col_wk_w,
-        d_est_col_kt_w=base_hist.d_est_col_kt_w,
-        cooling_or_tail=base_hist.cooling_or_tail,
+    return dataclasses.replace(
+        base_hist,
+        q_int_wk_w=hyd_pass.q_int_wk_w,
+        t_buf_top_c=hyd_pass.t_buf_top_c,
+        t_buf_bot_cal_c=hyd_pass.t_buf_bot_cal_c,
+        t_sup_sec_c=hyd_pass.t_sup_sec_c,
+        q_fh_wk_hyd_w=hyd_pass.q_fh_wk_hyd_w,
+        q_fh_kt_hyd_w=hyd_pass.q_fh_kt_hyd_w,
+        q_sec_tot_w=hyd_pass.q_sec_tot_w,
+        f_flow_wk=hyd_pass.f_flow_wk,
+        f_flow_kt=hyd_pass.f_flow_kt,
         hyd_k_hx_wk=float(k_hx_map["wk"]),
         hyd_k_hx_kt=float(k_hx_map["kantoor"]),
-        p_wp_raw_el_w=base_hist.p_wp_raw_el_w,
-        is_lts_row=base_hist.is_lts_row,
-        missing_prim_th=base_hist.missing_prim_th,
+        hyd_k_hx_by_group=khx_tuple,
         tape_wk=cloned_tape_wk,
         tape_kt=cloned_tape_kt,
-        gamma_cal=gamma_cal,
-        buf_top_offset_c=buf_top_off,
-        buf_bot_offset_c=buf_bot_off,
-        final_gamma_cal=hyd.gamma_cal,
-        final_t_floor_proxy_c=dict(hyd.t_floor_proxy_c),
-        final_proxy_initialized=hyd.proxy_initialized,
+        gamma_cal=hyd_pass.gamma_cal,
+        buf_top_offset_c=eff_offsets.buf_top_offset_c,
+        buf_bot_offset_c=eff_offsets.buf_bot_offset_c,
+        final_gamma_cal=hyd_pass.final_gamma_cal,
+        final_t_floor_proxy_c=hyd_pass.final_t_floor_proxy_c,
+        final_proxy_initialized=hyd_pass.final_proxy_initialized,
     )
+
+
+class HistoryCache:
+    """Caches `PreprocessedHistory` slices across calibration and evaluation.
+
+    Keyed by `(start, end, khx_by_group, buffer_offsets, site_geometry)` and
+    automatically reuses already-computed weather/solar/interfloor columns via
+    `recompute_history_for_khx` whenever only `K_hx` or `buffer_offsets` vary
+    for the same `(start, end)` slice. Split-AC `eta_ac` is applied per
+    `ZoneParameters` in `step_q_ac_for_params` and `kalman_tape`, so cached
+    histories are invariant to `eta_ac`.
+    """
+
+    def __init__(
+        self,
+        columns: Mapping[str, Sequence[float | int]],
+        *,
+        flow_rates_l_min: Mapping[str, float] | None = None,
+        site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    ) -> None:
+        self._columns = columns
+        self._n_total = len(columns.get("ts_utc", ()))
+        self._flow_rates_l_min = flow_rates_l_min
+        self._site_geometry = site_geometry
+        self._slices: dict[tuple[int, int], Mapping[str, Sequence[float | int]]] = {}
+        self._entries: dict[
+            tuple[int, int, tuple[float, ...], float, float, contracts.SiteGeometry],
+            PreprocessedHistory,
+        ] = {}
+        self._base_by_slice: dict[
+            tuple[int, int, contracts.SiteGeometry], PreprocessedHistory
+        ] = {}
+        self._is_lts_row: list[bool] | None = None
+
+    @property
+    def columns(self) -> Mapping[str, Sequence[float | int]]:
+        """Underlying full column mapping."""
+        return self._columns
+
+    @property
+    def flow_rates_l_min(self) -> Mapping[str, float] | None:
+        """Rotameter flow rates [L/min] associated with cached histories."""
+        return self._flow_rates_l_min
+
+    @property
+    def site_geometry(self) -> contracts.SiteGeometry:
+        """Site coordinates and PV geometry associated with cached histories."""
+        return self._site_geometry
+
+    @property
+    def n_total(self) -> int:
+        """Total number of rows in the underlying column mapping."""
+        return self._n_total
+
+    @property
+    def is_lts_row(self) -> list[bool]:
+        """Lazily computed LTS backfill mask over the full column mapping."""
+        if self._is_lts_row is None:
+            self._is_lts_row = detect_lts_and_missing_prim_rows(self._columns)[0]
+        return self._is_lts_row
+
+    def get_slice(self, start: int, end: int) -> Mapping[str, Sequence[float | int]]:
+        """Returns cached `[start:end]` column slice (zero-copy when full)."""
+        if start == 0 and end == self._n_total:
+            return self._columns
+        key = (start, end)
+        sub = self._slices.get(key)
+        if sub is None:
+            sub = slice_columns(self._columns, start, end)
+            self._slices[key] = sub
+        return sub
+
+    def get(
+        self,
+        start: int,
+        end: int,
+        *,
+        k_hx_by_group: Mapping[str, float] | None = None,
+        buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    ) -> PreprocessedHistory:
+        """Returns cached or incrementally recomputed `PreprocessedHistory`."""
+        _, k_hx_map, khx_tuple = _resolve_flows_and_khx(
+            self._flow_rates_l_min, k_hx_by_group
+        )
+        key = (
+            start,
+            end,
+            khx_tuple,
+            float(buffer_offsets.buf_top_offset_c),
+            float(buffer_offsets.buf_bot_offset_c),
+            self._site_geometry,
+        )
+        cached = self._entries.get(key)
+        if cached is not None:
+            return cached
+
+        sub_cols = self.get_slice(start, end)
+        base_key = (start, end, self._site_geometry)
+        base = self._base_by_slice.get(base_key)
+        if base is not None:
+            hist = recompute_history_for_khx(
+                base,
+                sub_cols,
+                flow_rates_l_min=self._flow_rates_l_min,
+                k_hx_by_group=k_hx_map,
+                buffer_offsets=buffer_offsets,
+            )
+        else:
+            hist = preprocess_history_columns(
+                sub_cols,
+                flow_rates_l_min=self._flow_rates_l_min,
+                k_hx_by_group=k_hx_map,
+                lat_deg=self._site_geometry.latitude_deg,
+                lon_deg=self._site_geometry.longitude_deg,
+                buffer_offsets=buffer_offsets,
+                pv_geometry=self._site_geometry.pv_geometry,
+            )
+            self._base_by_slice[base_key] = hist
+        self._entries[key] = hist
+        return hist
 
 
 def build_zone_exog_list(

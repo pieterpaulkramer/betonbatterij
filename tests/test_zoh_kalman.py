@@ -20,6 +20,7 @@ from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
+    hydraulics,
     kalman_tape,
     preprocessing,
     zoh_kalman,
@@ -650,9 +651,12 @@ class TestResolutionTobitAndKalmanGuards:
 
 
 class TestEngineColdStartAndPreprocessingGuards:
-    """Verifies K4 cold-start no-double-step, K5 dt guards, and H14 None rooms."""
+    """Verifies cold-start no-double-step, outage dt guards, and None room temps."""
 
-    def test_k4_cold_start_and_outage_do_not_double_step(self) -> None:
+    def test_cold_start_and_outage_do_not_double_step(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         eng = engine.DigitalTwinEngine()
         ts0 = _utc_ts(2026, 1, 20, 8, 0)
         row_heat: dict[str, float | int] = {
@@ -676,13 +680,13 @@ class TestEngineColdStartAndPreprocessingGuards:
         hyd_dts: list[float] = []
         orig_hyd_step = eng.hydraulics.step
 
-        def _spy_hyd_step(*args: object, **kwargs: object) -> object:
-            dt_arg = kwargs.get("dt_s", args[0] if args else None)
-            assert isinstance(dt_arg, (int, float))
-            hyd_dts.append(float(dt_arg))
-            return orig_hyd_step(*args, **kwargs)  # type: ignore[arg-type]
+        def _spy_hyd_step(
+            step_input: hydraulics.HydraulicStepInput,
+        ) -> hydraulics.HydraulicStepResult:
+            hyd_dts.append(float(step_input.dt_s))
+            return orig_hyd_step(step_input)
 
-        eng.hydraulics.step = _spy_hyd_step  # type: ignore[method-assign]
+        monkeypatch.setattr(eng.hydraulics, "step", _spy_hyd_step)
 
         # Expected exact cold_start equilibrium for wk
         ref_est = zoh_kalman.ZoneKalmanEstimator("wk", domain_priors.DAY1_PRIORS_WK)
@@ -707,14 +711,15 @@ class TestEngineColdStartAndPreprocessingGuards:
         assert hyd_dts[-1] == pytest.approx(float(const.DT_STEP_S))
         assert res0["t_floor_wk_c"] == pytest.approx(ref_est.state.t_floor_c, abs=1e-9)
         assert res0["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
-        assert len(eng.hindcast_wk.queue) == 1
-        assert int(eng.hindcast_wk.queue[0][0]) == 0
+        wk_hind = eng.zone_runtime("wk").hindcast
+        assert len(wk_hind) == 1
+        assert wk_hind.warmup_remaining_min == wk_hind.horizon_steps * 5
 
         # Normal 5m step advances estimator and hindcast
         row_next = dict(row_heat, ts_utc=ts0 + 300)
         eng.process_5m_window(row_next, dt_s=300.0)
         assert hyd_dts[-1] == pytest.approx(300.0)
-        assert len(eng.hindcast_wk.queue) == 2
+        assert len(wk_hind) == 2
 
         # >3h outage clears hindcast, cold-starts cleanly, and avoids 3h phantom step
         row_outage = dict(row_heat, ts_utc=ts0 + 300 + 14400)
@@ -724,9 +729,9 @@ class TestEngineColdStartAndPreprocessingGuards:
             ref_est.state.t_floor_c, abs=1e-9
         )
         assert res_out["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
-        assert len(eng.hindcast_wk.queue) == 1
+        assert len(wk_hind) == 1
 
-    def test_k5_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
+    def test_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
         ts0 = _utc_ts(2026, 1, 20, 0, 0)
         ts_list = [ts0, ts0 + 300, ts0 + 300 + 90000, ts0 + 300 + 90000, ts0 + 90000]
         clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
@@ -754,7 +759,7 @@ class TestEngineColdStartAndPreprocessingGuards:
         )
         assert pir_san == [0.0, 0.0]
 
-    def test_h14_optional_room_temps_none_preserves_interfloor_hold_and_peer_fallback(
+    def test_optional_room_temps_none_preserves_interfloor_hold_and_peer_fallback(
         self,
     ) -> None:
         ts0 = _utc_ts(2026, 1, 20, 6, 0)

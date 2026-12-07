@@ -732,8 +732,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     if col_values
                 }
         if (
-            self.engine.eval_report_wk is not None
-            and self.engine.eval_report_kt is not None
+            self.engine.get_zone_eval_report("wk") is not None
+            and self.engine.get_zone_eval_report("kantoor") is not None
         ):
             self.fit_sensor_generation += 1
         else:

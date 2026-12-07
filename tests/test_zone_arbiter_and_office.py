@@ -269,8 +269,12 @@ def _make_twin(
         flow_rates_l_min=dict(LIVE_24L_FLOWS),
         k_hx_by_group_w_k=dict(priors.DAY1_K_HX_BY_GROUP_W_K),
     )
-    eng.estimator_wk.state = contracts.ThermalState(t_air_wk, t_floor_wk, 0.0)
-    eng.estimator_kt.state = contracts.ThermalState(t_air_kt, t_floor_kt, 0.0)
+    eng.zone_runtime("wk").estimator.state = contracts.ThermalState(
+        t_air_wk, t_floor_wk, 0.0
+    )
+    eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
+        t_air_kt, t_floor_kt, 0.0
+    )
     for g in eng.hydraulics.t_floor_proxy_c:
         eng.hydraulics.t_floor_proxy_c[g] = 19.0
     if proxies is not None:

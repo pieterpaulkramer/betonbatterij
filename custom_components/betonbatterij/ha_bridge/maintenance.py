@@ -23,7 +23,7 @@ from ..domain.contracts import (
     PvGeometry,
     ZoneEvaluationReport,
 )
-from ..domain.twin.engine import DigitalTwinEngine
+from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine
 from ..domain.twin.evaluation import SPINUP_48H_STEPS
 from .backfill import async_run_cold_start_backfill
 from .persistence import capture_engine_snapshot
@@ -309,7 +309,7 @@ async def async_run_calibration_job(
         if inhibit_reason is not None:
             extra_kwargs["inhibit_reason"] = inhibit_reason
 
-        def _extract_and_plan() -> dict[str, Any]:
+        def _extract_and_plan() -> CalibrationPlan:
             columns = ring_snap.get_columns(RINGBUFFER_ROWS)
             return coordinator.engine.compute_calibration_plan(
                 columns,
@@ -318,7 +318,7 @@ async def async_run_calibration_job(
                 **extra_kwargs,
             )
 
-        calibration_result: dict[str, Any] = await coordinator.async_run_in_executor(
+        calibration_result: CalibrationPlan = await coordinator.async_run_in_executor(
             _extract_and_plan
         )
         elapsed_s = time.perf_counter() - start_perf_s
@@ -337,7 +337,7 @@ async def async_run_calibration_job(
 
         recent_columns = (
             coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
-            if calibration_result.get("accepted_any", True)
+            if calibration_result.accepted_any
             else None
         )
         outcome: dict[str, Any] = coordinator.engine.apply_calibration_plan(

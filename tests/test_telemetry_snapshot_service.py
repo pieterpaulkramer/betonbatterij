@@ -21,8 +21,8 @@ from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.betonbatterij import async_setup, const, services
 from custom_components.betonbatterij.domain.twin import (
-    calibration,
     engine,
+    episode_bank,
     priors,
 )
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
@@ -132,12 +132,14 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         flows = {**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 6.25, "kantoor": 2.75}
         coord.flow_rates_l_min = dict(flows)
         coord.engine.update_flow_rates(flows)
-        coord.engine._params_wk = dataclasses.replace(
-            priors.DAY1_PRIORS_WK, c_floor_wh_k=7123.5, h_loss_w_k=52.25
+        coord.engine.zone_runtime("wk").set_params(
+            dataclasses.replace(
+                priors.DAY1_PRIORS_WK, c_floor_wh_k=7123.5, h_loss_w_k=52.25
+            )
         )
         ep_cols = coord.ringbuffer.get_columns(20)
         coord.engine.episode_bank._buckets["wk"]["night"].append(
-            calibration.StoredEpisode(
+            episode_bank.StoredEpisode(
                 zone="wk",
                 regime="night",
                 start_ts_utc=int(ep_cols["ts_utc"][4]),
@@ -174,7 +176,10 @@ def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         replayed.load_state_dict(
             {**dec["engine_state"], "episode_bank": dec["episode_bank"]}
         )
-        assert replayed.get_zone_snapshot("wk").params == coord.engine._params_wk
+        assert (
+            replayed.get_zone_snapshot("wk").params
+            == coord.engine.zone_runtime("wk").params
+        )
         assert replayed.to_state_dict()["flow_rates_l_min"]["wk"] == pytest.approx(6.25)
         assert len(replayed.episode_bank.get_episodes("wk", "night")) == 1
 
