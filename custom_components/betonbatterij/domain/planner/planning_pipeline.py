@@ -21,7 +21,6 @@ from ..control import (
     zone_arbiter,
 )
 from ..control_contracts import (
-    DT_PLAN_S,
     ActiveTarget,
     BatteryChargeTelemetry,
     ControlIntent,
@@ -42,6 +41,7 @@ from ..control_contracts import (
     UserPlannerOptions,
     ValveIntentKind,
     WeeklySchedule,
+    WkHorizonSchedule,
     ZoneDemand,
     ZoneIntent,
     ZoneKey,
@@ -50,10 +50,11 @@ from ..control_contracts import (
 )
 from ..twin import priors
 from . import (
-    block_evaluator,
+    block_search,
     dhw_planner,
     forecast_bridge,
     planner_objective,
+    rollout_evaluator,
     schedule_projection,
 )
 
@@ -150,75 +151,36 @@ def _merge_schedules(
             updated_profiles[zone_key] = replace(
                 zone_profile, weekly_schedule=weekly_schedule
             )
-    if updated_profiles is not None:
-        updated_options = replace(options, zone_profiles=updated_profiles)
-    else:
-        updated_options = options
+    updated_options = (
+        replace(options, zone_profiles=updated_profiles)
+        if updated_profiles is not None
+        else options
+    )
     return updated_options, schedules_by_entity
 
 
-def _estimate_cv_run_s(pipeline_input: PlanningPipelineInput, min_run_s: int) -> int:
-    if not pipeline_input.wp_cv_running_now:
-        return 0
-    if pipeline_input.runtime.execution.run_started_utc is not None:
-        return max(
-            1,
-            pipeline_input.now_utc - pipeline_input.runtime.execution.run_started_utc,
-        )
-    if pipeline_input.remaining_min_run_slots > 0:
-        return max(
-            1,
-            min_run_s - pipeline_input.remaining_min_run_slots * DT_PLAN_S,
-        )
-    return 0
-
-
-def run_planning_pipeline(
+def _resolve_active_cv_supply_c(
     inp: PlanningPipelineInput,
-    evaluator: block_evaluator.BlockEvaluator | None = None,
-    *,
-    arbiter: zone_arbiter.ZoneArbiter | None = None,
-    office_controller: hybrid_office.HybridOfficeController | None = None,
-) -> PlanningPipelineOutput:
-    """Executes the full 10-step pure-Python 15-minute planning pipeline."""
-    forecast_cache = inp.runtime.forecast_cache or ForecastCacheSnapshot()
+    effective_options: UserPlannerOptions,
+) -> int | None:
+    if not inp.wp_cv_running_now:
+        return None
+    if inp.active_cv_t_sup_c is not None:
+        return inp.active_cv_t_sup_c
+    if inp.runtime.execution.last_z1_target_c is not None:
+        return inp.runtime.execution.last_z1_target_c
+    return effective_options.watchdog_fallback_t_sup_c
 
-    # 1-2. Build aligned 96-slot forecast horizon and resolve effective mode.
-    horizon = forecast_bridge.build_horizon_forecast(
-        forecast_cache,
-        now_utc=inp.now_utc,
-        optimization_goal=inp.options.optimization_goal,
-        t_out_live_c=inp.t_out_live_c,
-        lat_deg=inp.lat_deg,
-        lon_deg=inp.lon_deg,
-        pv_peak_kwp=inp.twin.pv_peak_kwp,
-        pv_tilt_deg=inp.twin.pv_tilt_deg,
-        pv_azimuth_deg=inp.twin.pv_azimuth_deg,
-        tz_name=inp.tz_name,
-    )
-    mode = mode_controller.resolve_effective_mode(
-        inp.runtime.mode,
-        wp_cooling_active=inp.wp_cooling_active,
-    )
 
-    # 3. Project exogenous boundary conditions for living room and attic office.
-    live_room_temps_c = {
-        str(zone_key): (None if live_zone.sensor_stale else live_zone.t_air_c)
-        for zone_key, live_zone in inp.live_zones.items()
-    }
-    exog_wk, exog_kt = forecast_bridge.project_horizon_exogenous(
-        horizon,
-        inp.twin,
-        current_screen_small_pos=inp.current_screen_small_pos,
-        current_screen_large_pos=inp.current_screen_large_pos,
-        live_room_temps_c=live_room_temps_c,
-        q_int_kt_now_w=inp.q_int_kt_now_w,
-    )
-
-    # 4. Resolve per-zone targets and the living-room horizon schedule.
-    effective_options, schedules_by_entity = _merge_schedules(
-        inp.options, forecast_cache, inp.schedules
-    )
+def _resolve_schedules_and_demands(
+    inp: PlanningPipelineInput,
+    mode: EffectiveModeSnapshot,
+    horizon: HorizonForecast,
+    effective_options: UserPlannerOptions,
+    schedules_by_entity: Mapping[str, WeeklySchedule],
+    exog_wk: tuple[contracts.ExogenousStepInput, ...],
+    exog_kt: tuple[contracts.ExogenousStepInput, ...],
+) -> tuple[Mapping[ZoneKey, ZoneDemand], WkHorizonSchedule]:
     mode_state = inp.runtime.mode
     schedule_ctx = schedule_projection.ScheduleContext(
         now_utc=inp.now_utc,
@@ -239,135 +201,30 @@ def run_planning_pipeline(
     vacation_leads_min = schedule_projection.compute_vacation_lead_times_min(
         schedule_ctx
     )
-    if ZoneKey.WK in vacation_leads_min:
-        wk_lead_time_min = vacation_leads_min[ZoneKey.WK]
-    else:
-        wk_lead_time_min = schedule_projection.compute_wk_vacation_lead_min(
-            schedule_ctx
-        )
+    wk_lead_time_min = (
+        vacation_leads_min[ZoneKey.WK]
+        if ZoneKey.WK in vacation_leads_min
+        else schedule_projection.compute_wk_vacation_lead_min(schedule_ctx)
+    )
     zone_demands = schedule_projection.resolve_all_zone_demands(
         schedule_ctx, vacation_leads_min=vacation_leads_min
     )
     wk_schedule = schedule_projection.build_wk_horizon_schedule(
         schedule_ctx, horizon, wk_lead_time_min=wk_lead_time_min
     )
+    return zone_demands, wk_schedule
 
-    # 5-6. Compile ZOH context, plan coupled CV/DHW/Legionella, compute SoC%.
-    if not inp.wp_cv_running_now:
-        active_cv_supply_c: int | None = None
-    elif inp.active_cv_t_sup_c is not None:
-        active_cv_supply_c = inp.active_cv_t_sup_c
-    elif inp.runtime.execution.last_z1_target_c is not None:
-        active_cv_supply_c = inp.runtime.execution.last_z1_target_c
-    else:
-        active_cv_supply_c = effective_options.watchdog_fallback_t_sup_c
 
-    base_plan_request = PlanRequest(
-        horizon=horizon,
-        exog_wk=exog_wk,
-        wk_schedule=wk_schedule,
-        mode=mode,
-        comfort_value_ct_per_c2h=mode_state.comfort_value_ct_per_c2h,
-        options=effective_options,
-        t_buf_top_cal_c=inp.t_buf_top_cal_c,
-        remaining_min_run_slots=inp.remaining_min_run_slots,
-        remaining_min_off_slots=inp.remaining_min_off_slots,
-        dhw_reserved_slots=frozenset(),
-        previous_plan=inp.previous_plan,
-        bypass_hysteresis=inp.bypass_hysteresis,
-        active_cv_t_sup_c=active_cv_supply_c,
-    )
-    compiled_context = block_evaluator.compile_plan_context(inp.twin, base_plan_request)
-    block_eval = (
-        evaluator if evaluator is not None else block_evaluator.BlockEvaluator()
-    )
-
-    def _evaluate_cv_with_dhw_slots(
-        reserved_dhw_slots: frozenset[int],
-    ) -> DayPlan:
-        if not reserved_dhw_slots:
-            request = base_plan_request
-        else:
-            request = replace(base_plan_request, dhw_reserved_slots=reserved_dhw_slots)
-        return block_eval.plan(inp.twin, request, precompiled=compiled_context)
-
-    combined_plan = dhw_planner.plan_dhw_and_cv(
-        forecast=horizon,
-        twin=inp.twin,
-        dhw_live=inp.dhw_live,
-        dhw_rt=inp.runtime.dhw,
-        mode=mode,
-        options=effective_options,
-        evaluate_cv=_evaluate_cv_with_dhw_slots,
-        now_utc=inp.now_utc,
-        guests_active=mode_state.guests_active,
-        guests_until_utc=mode_state.guests_until_utc,
-        away_started_utc=mode_state.away_started_utc,
-        vacation_return_utc=mode_state.vacation_return_utc,
-        cv_active_run_s=_estimate_cv_run_s(inp, effective_options.min_run_s),
-        previous_dhw_plan=inp.previous_dhw_plan,
-        tz_name=inp.tz_name,
-    )
-    day_plan = combined_plan.day_plan
-    dhw_plan = combined_plan.dhw_plan
-    legionella_plan = combined_plan.legionella_plan
-    battery_charge = planner_objective.compute_battery_charge_telemetry(
-        inp.twin,
-        exog_wk,
-        wk_schedule.t_comfort_day_c,
-        effective_options,
-        initial_state=compiled_context.init_state,
-    )
-
-    # 7. Arbitrate 9 waterside valves before evaluating the hybrid office.
-    dhw_run_requested = (
-        dhw_plan.action in ("schedule_wp", "hold_active_wp")
-        and dhw_plan.block is not None
-        and dhw_plan.block.start_slot == 0
-    )
-    dhw_active_now = inp.dhw_live.threeway_valve == "Tank" or dhw_run_requested
-    current_slot = day_plan.current_slot
-    wp_cv_planned = bool(
-        current_slot is not None and current_slot.wp_active and not dhw_active_now
-    )
-    if wp_cv_planned and current_slot is not None:
-        planned_supply_c: int | None = current_slot.t_sup_c
-    else:
-        planned_supply_c = None
-
-    if horizon.slots:
-        outdoor_temp_now_c = float(horizon.slots[0].t_out_c)
-    elif primitives.is_finite_float(inp.t_out_live_c):
-        outdoor_temp_now_c = float(inp.t_out_live_c)
-    else:
-        outdoor_temp_now_c = forecast_bridge.FALLBACK_OUTDOOR_TEMP_C
-
-    mhi_override_until_utc = inp.runtime.overrides.mhi_override_until_utc
-    mhi_override_active = (
-        mhi_override_until_utc is not None and inp.now_utc < mhi_override_until_utc
-    )
-    active_arbiter = arbiter or zone_arbiter.ZoneArbiter()
-    arbitration = active_arbiter.arbitrate(
-        demands=zone_demands,
-        live_zones=inp.live_zones,
-        twin=inp.twin,
-        options=effective_options,
-        system_mode=mode.effective_mode,
-        wp_cv_planned=wp_cv_planned,
-        planned_t_sup_c=planned_supply_c,
-        t_out_c=outdoor_temp_now_c,
-        dhw_active_now=dhw_active_now,
-        was_solo_active=inp.was_solo_active,
-        has_live_epex_prices=horizon.has_live_epex_prices,
-        ac_available=inp.ac_available,
-        mhi_override_active=mhi_override_active,
-    )
-
-    # 8. Evaluate the hybrid attic office controller after valve arbitration.
-    office_demand = zone_demands.get(
-        ZoneKey.KANTOOR,
-        SensorLockout(ReasonCode.SENSOR_STALE),
-    )
+def _evaluate_office_intent(
+    inp: PlanningPipelineInput,
+    office_demand: ZoneDemand,
+    effective_options: UserPlannerOptions,
+    schedules_by_entity: Mapping[str, WeeklySchedule],
+    exog_kt: tuple[contracts.ExogenousStepInput, ...],
+    *,
+    floor_heat_available: bool,
+    mhi_override_active: bool,
+) -> OfficeAcIntent:
     office_live = inp.live_zones.get(
         ZoneKey.KANTOOR,
         ZoneLiveState(
@@ -395,32 +252,46 @@ def run_planning_pipeline(
     else:
         office_next_active_utc = None
 
-    if inp.prev_office_intent is not None:
-        fallback_last_fan_mode = None
-    else:
-        fallback_last_fan_mode = inp.runtime.overrides.hybrid_last_fan_mode
-
-    active_office_controller = (
-        office_controller or hybrid_office.HybridOfficeController()
+    fallback_last_fan_mode = (
+        None
+        if inp.prev_office_intent is not None
+        else inp.runtime.overrides.hybrid_last_fan_mode
     )
-    office_intent = active_office_controller.evaluate(
+    return hybrid_office.evaluate_hybrid_office(
         now_utc=inp.now_utc,
         kt_demand=office_demand,
         live_state=office_live,
-        floor_heat_available=arbitration.cv_active_for_zones,
+        floor_heat_available=floor_heat_available,
         twin=inp.twin,
         exog_kt=exog_kt,
         next_active_start_utc=office_next_active_utc,
-        ac_available=inp.ac_available,
-        mhi_override_active=mhi_override_active,
-        ac_defrosting=inp.ac_defrosting,
+        ac_status=hybrid_office.OfficeAcStatus(
+            available=inp.ac_available,
+            override_active=mhi_override_active,
+            defrosting=inp.ac_defrosting,
+        ),
         prev_intent=inp.prev_office_intent,
         last_fan_mode=fallback_last_fan_mode,
         max_surface_temp_c=effective_options.max_surface_temp_c,
     )
 
-    # 9-10. Assemble Room XOR Tank ControlIntent (reusing DHW guest resolution).
+
+def _assemble_control_intent(
+    inp: PlanningPipelineInput,
+    mode: EffectiveModeSnapshot,
+    combined_plan: dhw_planner.CombinedDhwCvPlan,
+    arbitration: zone_arbiter.ArbitrationResult,
+    office_demand: ZoneDemand,
+    office_intent: OfficeAcIntent,
+    *,
+    dhw_run_requested: bool,
+    dhw_active_now: bool,
+    planned_supply_c: int | None,
+) -> tuple[ControlIntent, bool]:
     guests_dhw_resolution = combined_plan.guests_resolution
+    dhw_plan = combined_plan.dhw_plan
+    legionella_plan = combined_plan.legionella_plan
+
     zone_intents = dict(arbitration.zone_intents)
     office_zone_intent = zone_intents.get(ZoneKey.KANTOOR)
     if (
@@ -466,13 +337,11 @@ def run_planning_pipeline(
             >= primitives.SUMMER_EXERCISE_INTERVAL_S
         )
     )
-    if guests_dhw_resolution.pending_target_write_c is not None:
-        pending_dhw_target_c: int | None = round(
-            guests_dhw_resolution.pending_target_write_c
-        )
-    else:
-        pending_dhw_target_c = None
-
+    pending_dhw_target_c = (
+        round(guests_dhw_resolution.pending_target_write_c)
+        if guests_dhw_resolution.pending_target_write_c is not None
+        else None
+    )
     control_intent = ControlIntent(
         generated_utc=inp.now_utc,
         mode=mode,
@@ -490,6 +359,182 @@ def run_planning_pipeline(
         zone_intents=zone_intents,
         office_ac_intent=office_intent,
     )
+    return control_intent, summer_exercise_requested
+
+
+def run_planning_pipeline(
+    inp: PlanningPipelineInput,
+) -> PlanningPipelineOutput:
+    """Executes the full 10-step pure-Python 15-minute planning pipeline."""
+    forecast_cache = inp.runtime.forecast_cache or ForecastCacheSnapshot()
+
+    # 1-2. Build aligned 96-slot forecast horizon and resolve effective mode.
+    horizon = forecast_bridge.build_horizon_forecast(
+        forecast_cache,
+        now_utc=inp.now_utc,
+        optimization_goal=inp.options.optimization_goal,
+        t_out_live_c=inp.t_out_live_c,
+        lat_deg=inp.lat_deg,
+        lon_deg=inp.lon_deg,
+        pv_peak_kwp=inp.twin.pv_peak_kwp,
+        pv_tilt_deg=inp.twin.pv_tilt_deg,
+        pv_azimuth_deg=inp.twin.pv_azimuth_deg,
+        tz_name=inp.tz_name,
+    )
+    mode = mode_controller.resolve_effective_mode(
+        inp.runtime.mode,
+        wp_cooling_active=inp.wp_cooling_active,
+    )
+
+    # 3-4. Project exogenous conditions and resolve zone demands + wk schedule.
+    live_room_temps_c = {
+        str(zone_key): (None if live_zone.sensor_stale else live_zone.t_air_c)
+        for zone_key, live_zone in inp.live_zones.items()
+    }
+    exog_wk, exog_kt = forecast_bridge.project_horizon_exogenous(
+        horizon,
+        inp.twin,
+        current_screen_small_pos=inp.current_screen_small_pos,
+        current_screen_large_pos=inp.current_screen_large_pos,
+        live_room_temps_c=live_room_temps_c,
+        q_int_kt_now_w=inp.q_int_kt_now_w,
+    )
+    effective_options, schedules_by_entity = _merge_schedules(
+        inp.options, forecast_cache, inp.schedules
+    )
+    zone_demands, wk_schedule = _resolve_schedules_and_demands(
+        inp,
+        mode,
+        horizon,
+        effective_options,
+        schedules_by_entity,
+        exog_wk,
+        exog_kt,
+    )
+
+    # 5-6. Compile ZOH context, plan coupled CV/DHW/Legionella, compute SoC%.
+    mode_state = inp.runtime.mode
+    base_plan_request = PlanRequest(
+        horizon=horizon,
+        exog_wk=exog_wk,
+        wk_schedule=wk_schedule,
+        mode=mode,
+        comfort_value_ct_per_c2h=mode_state.comfort_value_ct_per_c2h,
+        options=effective_options,
+        t_buf_top_cal_c=inp.t_buf_top_cal_c,
+        remaining_min_run_slots=inp.remaining_min_run_slots,
+        remaining_min_off_slots=inp.remaining_min_off_slots,
+        dhw_reserved_slots=frozenset(),
+        previous_plan=inp.previous_plan,
+        bypass_hysteresis=inp.bypass_hysteresis,
+        active_cv_t_sup_c=_resolve_active_cv_supply_c(inp, effective_options),
+    )
+    compiled_context = rollout_evaluator.compile_plan_context(
+        inp.twin, base_plan_request
+    )
+
+    def _evaluate_cv_with_dhw_slots(reserved_dhw_slots: frozenset[int]) -> DayPlan:
+        request = (
+            base_plan_request
+            if not reserved_dhw_slots
+            else replace(base_plan_request, dhw_reserved_slots=reserved_dhw_slots)
+        )
+        return block_search.plan_blocks(inp.twin, request, precompiled=compiled_context)
+
+    combined_plan = dhw_planner.plan_dhw_and_cv(
+        forecast=horizon,
+        twin=inp.twin,
+        dhw_live=inp.dhw_live,
+        dhw_rt=inp.runtime.dhw,
+        mode=mode,
+        options=effective_options,
+        evaluate_cv=_evaluate_cv_with_dhw_slots,
+        now_utc=inp.now_utc,
+        mode_state=mode_state,
+        remaining_min_run_slots=(
+            inp.remaining_min_run_slots if inp.wp_cv_running_now else 0
+        ),
+        previous_dhw_plan=inp.previous_dhw_plan,
+        tz_name=inp.tz_name,
+    )
+    day_plan = combined_plan.day_plan
+    dhw_plan = combined_plan.dhw_plan
+    battery_charge = planner_objective.compute_battery_charge_telemetry(
+        inp.twin,
+        exog_wk,
+        wk_schedule.t_comfort_day_c,
+        effective_options,
+        initial_state=compiled_context.init_state,
+    )
+
+    # 7. Arbitrate 9 waterside valves before evaluating the hybrid office.
+    dhw_run_requested = (
+        dhw_plan.action in ("schedule_wp", "hold_active_wp")
+        and dhw_plan.block is not None
+        and dhw_plan.block.start_slot == 0
+    )
+    dhw_active_now = inp.dhw_live.threeway_valve == "Tank" or dhw_run_requested
+    current_slot = day_plan.current_slot
+    wp_cv_planned = bool(
+        current_slot is not None and current_slot.wp_active and not dhw_active_now
+    )
+    planned_supply_c = (
+        current_slot.t_sup_c if wp_cv_planned and current_slot is not None else None
+    )
+
+    if horizon.slots:
+        outdoor_temp_now_c = float(horizon.slots[0].t_out_c)
+    elif primitives.is_finite_float(inp.t_out_live_c):
+        outdoor_temp_now_c = float(inp.t_out_live_c)
+    else:
+        outdoor_temp_now_c = forecast_bridge.FALLBACK_OUTDOOR_TEMP_C
+
+    mhi_override_until_utc = inp.runtime.overrides.mhi_override_until_utc
+    mhi_override_active = (
+        mhi_override_until_utc is not None and inp.now_utc < mhi_override_until_utc
+    )
+    arbitration = zone_arbiter.arbitrate(
+        demands=zone_demands,
+        live_zones=inp.live_zones,
+        twin=inp.twin,
+        options=effective_options,
+        system_mode=mode.effective_mode,
+        wp_cv_planned=wp_cv_planned,
+        planned_t_sup_c=planned_supply_c,
+        t_out_c=outdoor_temp_now_c,
+        dhw_active_now=dhw_active_now,
+        was_solo_active=inp.was_solo_active,
+        has_live_epex_prices=horizon.has_live_epex_prices,
+        office_ac_available=(inp.ac_available and not mhi_override_active),
+    )
+
+    # 8. Evaluate the hybrid attic office controller after valve arbitration.
+    office_demand = zone_demands.get(
+        ZoneKey.KANTOOR,
+        SensorLockout(ReasonCode.SENSOR_STALE),
+    )
+    office_intent = _evaluate_office_intent(
+        inp,
+        office_demand,
+        effective_options,
+        schedules_by_entity,
+        exog_kt,
+        floor_heat_available=arbitration.cv_active_for_zones,
+        mhi_override_active=mhi_override_active,
+    )
+
+    # 9-10. Assemble Room XOR Tank ControlIntent (reusing DHW guest resolution).
+    control_intent, summer_exercise_requested = _assemble_control_intent(
+        inp,
+        mode,
+        combined_plan,
+        arbitration,
+        office_demand,
+        office_intent,
+        dhw_run_requested=dhw_run_requested,
+        dhw_active_now=dhw_active_now,
+        planned_supply_c=planned_supply_c,
+    )
     return PlanningPipelineOutput(
         mode=mode,
         horizon=horizon,
@@ -497,11 +542,11 @@ def run_planning_pipeline(
         day_plan=day_plan,
         battery_charge=battery_charge,
         dhw_plan=dhw_plan,
-        legionella_plan=legionella_plan,
+        legionella_plan=combined_plan.legionella_plan,
         arbitration=arbitration,
         office_intent=office_intent,
         control_intent=control_intent,
-        guests_dhw_resolution=guests_dhw_resolution,
+        guests_dhw_resolution=combined_plan.guests_resolution,
         solo_active_zones=zone_arbiter.solo_active_zones_from_result(arbitration),
         summer_exercise_requested=summer_exercise_requested,
     )

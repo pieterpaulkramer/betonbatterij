@@ -43,11 +43,9 @@ from ..domain import (
 from ..domain.control import (
     execution_pipeline,
     hp_execution_fsm,
-    hybrid_office,
     mhi_ac_guard,
     mode_controller,
     sonoff_guard,
-    zone_arbiter,
 )
 from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
@@ -86,7 +84,6 @@ from ..domain.control_contracts import (
     default_zone_profiles,
 )
 from ..domain.planner import (
-    block_evaluator,
     dhw_planner,
     kpi_tracker,
     planning_pipeline,
@@ -182,9 +179,143 @@ def _persisted_runtime_fingerprint(
     )
 
 
-def _prune_expired_runtime(
+def patch_1m_intent(
+    base: ControlIntent,
+    effective_mode: EffectiveModeSnapshot,
+    watchdog_result: watchdog.WatchdogCheckResult,
+    pending_dhw_target_c: float | None,
+    *,
+    clear_ac_now: bool,
+    live_ac_mode: str | None = None,
+) -> ControlIntent:
+    """Applies 1-minute watchdog lockouts, mode stops, and AC override clearing."""
+    is_summer_or_cooling = (
+        effective_mode.effective_mode is SystemMode.ZOMER
+        or effective_mode.cooling_active
+    )
+    zones = dict(base.zone_intents)
+    for zone_key in CANONICAL_ZONE_KEYS:
+        existing_intent = zones.get(zone_key)
+        if (
+            zone_key in watchdog_result.stale_zones
+            or zone_key in watchdog_result.unavailable_valve_zones
+        ):
+            if zone_key in watchdog_result.stale_zones:
+                lockout_reason = ReasonCode.SENSOR_STALE
+            else:
+                lockout_reason = ReasonCode.MANIFOLD_OFFLINE
+            if existing_intent is not None:
+                display_temp_c = existing_intent.t_set_display_c
+                override_active = existing_intent.override_active
+                override_until_utc = existing_intent.override_until_utc
+            else:
+                display_temp_c = None
+                override_active = False
+                override_until_utc = None
+            zones[zone_key] = ZoneIntent(
+                zone_key=zone_key,
+                kind=ValveIntentKind.STALE_LOCKOUT,
+                valve_open=False,
+                t_set_display_c=display_temp_c,
+                t_set_internal_c=None,
+                reason=lockout_reason,
+                override_active=override_active,
+                override_until_utc=override_until_utc,
+            )
+        elif (
+            is_summer_or_cooling
+            and existing_intent is not None
+            and existing_intent.valve_open
+        ):
+            zones[zone_key] = ZoneIntent(
+                zone_key=zone_key,
+                kind=ValveIntentKind.OFF,
+                valve_open=False,
+                t_set_display_c=None,
+                t_set_internal_c=None,
+                reason=effective_mode.reason,
+            )
+
+    # Immediate 1m attic AC emergency stop on stale sensor or summer/cooling
+    # stop, without disturbing user-initiated cooling ("cool"/"dry"/"fan_only").
+    office_sensor_stale = ZoneKey.KANTOOR in watchdog_result.stale_zones
+    normalized_ac_mode = (
+        live_ac_mode.strip().lower()
+        if isinstance(live_ac_mode, str) and live_ac_mode.strip()
+        else None
+    )
+    is_non_heating_ac_mode = normalized_ac_mode in ("cool", "dry", "fan_only")
+    ac_heating_to_stop = normalized_ac_mode == "heat" or (
+        not is_non_heating_ac_mode and base.office_ac_intent.hvac_mode == "heat"
+    )
+    force_clear_ac_override = False
+    if office_sensor_stale:
+        stop_stale_ac = not is_non_heating_ac_mode
+        ac_intent = OfficeAcIntent(
+            OfficeMode.OFF,
+            "off",
+            None,
+            "quiet",
+            request_floor_valve=False,
+            send_command=stop_stale_ac,
+            override_respected=False,
+            reason=ReasonCode.SENSOR_STALE,
+        )
+        force_clear_ac_override = stop_stale_ac
+    elif is_summer_or_cooling:
+        ac_intent = OfficeAcIntent(
+            OfficeMode.OFF,
+            "off",
+            None,
+            "quiet",
+            request_floor_valve=False,
+            send_command=ac_heating_to_stop,
+            override_respected=False,
+            reason=effective_mode.reason,
+        )
+        force_clear_ac_override = ac_heating_to_stop
+    else:
+        ac_intent = base.office_ac_intent
+
+    if effective_mode.cooling_active:
+        dhw_requested = False
+        legionella_requested = False
+    else:
+        dhw_requested = base.dhw_run_requested
+        legionella_requested = base.legionella_heater_requested
+
+    cv_requested = (
+        (not is_summer_or_cooling) and (not dhw_requested) and base.cv_run_requested
+    )
+    supply_target_c = base.t_sup_target_c if cv_requested else None
+    dhw_force_pulse = base.dhw_force_pulse if dhw_requested else False
+    dhw_target_write_c = (
+        round(pending_dhw_target_c) if pending_dhw_target_c is not None else None
+    )
+    buffer_harvesting_allowed = (
+        False if is_summer_or_cooling else base.buffer_harvesting_allowed
+    )
+    return ControlIntent(
+        base.generated_utc,
+        effective_mode,
+        cv_requested,
+        supply_target_c,
+        dhw_requested,
+        dhw_force_pulse,
+        dhw_target_write_c,
+        legionella_requested,
+        buffer_harvesting_allowed,
+        base.summer_exercise_requested,
+        zones,
+        ac_intent,
+        clear_ac_override=(clear_ac_now or force_clear_ac_override),
+    )
+
+
+def prune_expired_runtime(
     state: RuntimePersistenceState, now_utc: int
 ) -> RuntimePersistenceState:
+    """Drops expired zone/MHI/guest runtime entries without mutating `state`."""
     overrides = state.overrides
     mode_state = state.mode
     kept_overrides = tuple(
@@ -327,9 +458,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.watchdog_manager = watchdog.WatchdogManager(
             hass, self.entities, self.room_sensors
         )
-        self.block_evaluator = block_evaluator.BlockEvaluator()
-        self.zone_arbiter = zone_arbiter.ZoneArbiter()
-        self.hybrid_office = hybrid_office.HybridOfficeController()
         self.execution_fsm = hp_execution_fsm.HpExecutionFSM(self.planner_options)
         self.mhi_guard = mhi_ac_guard.MhiAcGuard(tz_name=self.tz_name)
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
@@ -935,138 +1063,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             ),
         )
 
-    def _patch_1m_intent(
-        self,
-        base: ControlIntent,
-        effective_mode: EffectiveModeSnapshot,
-        watchdog_result: watchdog.WatchdogCheckResult,
-        pending_dhw_target_c: float | None,
-        *,
-        clear_ac_now: bool,
-        live_ac_mode: str | None = None,
-    ) -> ControlIntent:
-        is_summer_or_cooling = (
-            effective_mode.effective_mode is SystemMode.ZOMER
-            or effective_mode.cooling_active
-        )
-        zones = dict(base.zone_intents)
-        for zone_key in CANONICAL_ZONE_KEYS:
-            existing_intent = zones.get(zone_key)
-            if (
-                zone_key in watchdog_result.stale_zones
-                or zone_key in watchdog_result.unavailable_valve_zones
-            ):
-                if zone_key in watchdog_result.stale_zones:
-                    lockout_reason = ReasonCode.SENSOR_STALE
-                else:
-                    lockout_reason = ReasonCode.MANIFOLD_OFFLINE
-                if existing_intent is not None:
-                    display_temp_c = existing_intent.t_set_display_c
-                    override_active = existing_intent.override_active
-                    override_until_utc = existing_intent.override_until_utc
-                else:
-                    display_temp_c = None
-                    override_active = False
-                    override_until_utc = None
-                zones[zone_key] = ZoneIntent(
-                    zone_key=zone_key,
-                    kind=ValveIntentKind.STALE_LOCKOUT,
-                    valve_open=False,
-                    t_set_display_c=display_temp_c,
-                    t_set_internal_c=None,
-                    reason=lockout_reason,
-                    override_active=override_active,
-                    override_until_utc=override_until_utc,
-                )
-            elif (
-                is_summer_or_cooling
-                and existing_intent is not None
-                and existing_intent.valve_open
-            ):
-                zones[zone_key] = ZoneIntent(
-                    zone_key=zone_key,
-                    kind=ValveIntentKind.OFF,
-                    valve_open=False,
-                    t_set_display_c=None,
-                    t_set_internal_c=None,
-                    reason=effective_mode.reason,
-                )
-
-        # Immediate 1m attic AC emergency stop on stale sensor or summer/cooling
-        # stop, without disturbing user-initiated cooling ("cool"/"dry"/"fan_only").
-        office_sensor_stale = ZoneKey.KANTOOR in watchdog_result.stale_zones
-        normalized_ac_mode = (
-            live_ac_mode.strip().lower()
-            if isinstance(live_ac_mode, str) and live_ac_mode.strip()
-            else None
-        )
-        is_non_heating_ac_mode = normalized_ac_mode in ("cool", "dry", "fan_only")
-        ac_heating_to_stop = normalized_ac_mode == "heat" or (
-            not is_non_heating_ac_mode and base.office_ac_intent.hvac_mode == "heat"
-        )
-        force_clear_ac_override = False
-        if office_sensor_stale:
-            stop_stale_ac = not is_non_heating_ac_mode
-            ac_intent = OfficeAcIntent(
-                OfficeMode.OFF,
-                "off",
-                None,
-                "quiet",
-                request_floor_valve=False,
-                send_command=stop_stale_ac,
-                override_respected=False,
-                reason=ReasonCode.SENSOR_STALE,
-            )
-            force_clear_ac_override = stop_stale_ac
-        elif is_summer_or_cooling:
-            ac_intent = OfficeAcIntent(
-                OfficeMode.OFF,
-                "off",
-                None,
-                "quiet",
-                request_floor_valve=False,
-                send_command=ac_heating_to_stop,
-                override_respected=False,
-                reason=effective_mode.reason,
-            )
-            force_clear_ac_override = ac_heating_to_stop
-        else:
-            ac_intent = base.office_ac_intent
-
-        if effective_mode.cooling_active:
-            dhw_requested = False
-            legionella_requested = False
-        else:
-            dhw_requested = base.dhw_run_requested
-            legionella_requested = base.legionella_heater_requested
-
-        cv_requested = (
-            (not is_summer_or_cooling) and (not dhw_requested) and base.cv_run_requested
-        )
-        supply_target_c = base.t_sup_target_c if cv_requested else None
-        dhw_force_pulse = base.dhw_force_pulse if dhw_requested else False
-        dhw_target_write_c = (
-            round(pending_dhw_target_c) if pending_dhw_target_c is not None else None
-        )
-        buffer_harvesting_allowed = (
-            False if is_summer_or_cooling else base.buffer_harvesting_allowed
-        )
-        return ControlIntent(
-            base.generated_utc,
-            effective_mode,
-            cv_requested,
-            supply_target_c,
-            dhw_requested,
-            dhw_force_pulse,
-            dhw_target_write_c,
-            legionella_requested,
-            buffer_harvesting_allowed,
-            base.summer_exercise_requested,
-            zones,
-            ac_intent,
-            clear_ac_override=(clear_ac_now or force_clear_ac_override),
-        )
-
     def _read_live_epex_eur_kwh(self, now_utc: int) -> float | None:
         if (
             self.last_horizon is not None
@@ -1223,7 +1219,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self._last_exec_mono = t_mono
             self._last_now_utc = utc_now
 
-            runtime = _prune_expired_runtime(self.runtime_state, utc_now)
+            runtime = prune_expired_runtime(self.runtime_state, utc_now)
             self.runtime_state = runtime
             watchdog_result, bundle = self._read_bundle(utc_now, t_mono)
             current_quarter_utc = (utc_now // const.DT_PLAN_S) * const.DT_PLAN_S
@@ -1290,11 +1286,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if not active_control_now:
                 next_dhw = sonoff_guard.update_passive_dhw_streaks(
                     runtime.dhw,
-                    wp_threeway_valve=dhw_telemetry.threeway_valve,
-                    t_dhw_top_c=dhw_telemetry.t_top_c,
-                    t_dhw_ntc_c=dhw_telemetry.t_ntc_c,
-                    top_fresh=dhw_telemetry.top_fresh,
-                    ntc_fresh=dhw_telemetry.ntc_fresh,
+                    dhw_telemetry,
                     dhw_target_c=guests_dhw.effective_target_c,
                     now_utc=utc_now,
                     dt_s=float(dt_exec_s),
@@ -1322,7 +1314,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     self.last_control_intent = replace(
                         self.last_control_intent, clear_ac_override=False
                     )
-                effective_intent = self._patch_1m_intent(
+                effective_intent = patch_1m_intent(
                     base_intent,
                     effective_mode,
                     watchdog_result,
@@ -1587,7 +1579,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self.engine.capture_planning_snapshot()
             )
             captured_epoch = twin_snap.param_epoch
-            runtime_snapshot = _prune_expired_runtime(self.runtime_state, utc_now)
+            runtime_snapshot = prune_expired_runtime(self.runtime_state, utc_now)
             self.runtime_state = runtime_snapshot
             options_snapshot = self.planner_options
             _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
@@ -1726,9 +1718,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     functools.partial(
                         planning_pipeline.run_planning_pipeline,
                         pipeline_input,
-                        self.block_evaluator,
-                        arbiter=self.zone_arbiter,
-                        office_controller=self.hybrid_office,
                     )
                 )
             )

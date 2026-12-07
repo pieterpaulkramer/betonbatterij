@@ -1,23 +1,23 @@
-"""Unit tests for `mode_controller.py`, `forecast_bridge.py` & `schedule_projection.py`.
+"""Unit tests for mode, forecast bridge, NL calendar, and schedule projection.
 
 Covers:
 1. `mode_controller.py`:
    - 72h rolling outdoor ring, `> 16 °C` / `< 14 °C` summer hysteresis & 30m wk exit.
-   - Fix P1-8c: manual exit from `ZOMER` does NOT bounce back after 60 s (24h guard).
+   - Manual exit from `ZOMER` does NOT bounce back after 60 s (24h cooldown guard).
    - Direct WP cooling (`wp_cooling_active=True`) & `manual_summer_lock` emergency
      unlock at `T_air,wk < 15.0 °C`.
-2. `forecast_bridge.py`:
-   - Fix P0-6: per-source fallback semantics (`ForecastQuality.FALLBACK`,
+2. `forecast_bridge.py` & `nl_calendar.py`:
+   - Per-source fallback semantics (`ForecastQuality.FALLBACK`,
      `has_live_epex_prices`, `FALLBACK_HORIZON_SLOTS`,
      `FLAT_REF_PRICE_EUR_KWH`, `FALLBACK_OUTDOOR_TEMP_C`) and
      `OptimizationGoal.KWH` flat-price planning with preserved live weather/solar.
-   - Fix P1-10b: exact `solar_period_s=900` vs `3600` (and `300`) Wh->W scaling
-     plus Kasten-Czeplak cloud fallback (`c=1 == 0.25x`) & PV geometry.
-   - Fix P1-10c: per-timestamp `weather_anchors` cache merge preserves a 46h cache
-     across short updates.
+   - Exact `solar_period_s=900` vs `3600` (and `300`) Wh->W scaling plus
+     Kasten-Czeplak cloud fallback (`c=1 == 0.25x`) & PV geometry.
+   - Per-timestamp `weather_anchors` cache merge preserves a 46h cache across
+     short updates.
    - 23h spring & 25h autumn EU-DST transitions (incl. `fold=0`/`fold=1` EPEX),
      hourly EPEX ZOH expansion, retry schedule (`13:05/13:30/14:05/15:05`), and
-     pure-Python NL workdays/holidays.
+     pure-Python NL workdays/holidays (`nl_calendar.py`).
    - Wind unit conversions, 5-tier RH `condition` fallback (`96/92/85/78/70/80`),
      and bounded `±2.5 °C` live outdoor start-anchoring.
    - `project_horizon_exogenous`: time-based screen decay (`7200..10800 s`),
@@ -25,16 +25,15 @@ Covers:
      geometry, and `planner_objective.clip_planner_initial_state`.
 3. `schedule_projection.py`:
    - `ScheduleContext` -> `ZoneDemand` sum-types (`GlobalStop`, `SensorLockout`,
-     `ManualOff`, `ActiveTarget`) across all 6 priority layers.
+     `ManualOff`, `ActiveTarget`) across all priority tiers.
    - Strict "Uit is uit" `ManualOff()` (no `< 10 °C` frost; beaten by stale/offline).
-   - Fix P1-5b: active `wk` `BoostOverride` sets `wk_boost_active=True`.
-   - Fix P1-2: `SLIM` (including `KWH` / EPEX fallback) keeps
+   - Active `wk` `BoostOverride` sets `wk_boost_active=True`.
+   - `SLIM` (including `KWH` / EPEX fallback) keeps
      `t_warm_anchor_c == t_comfort_day_c` overnight.
    - Vacation-return preheat (`t_comfort_day_c=19.5`, `dt_s=900.0`,
      `max_surface_temp_c=27.0`) and upper-room leads.
    - Downward/upward `wk` overrides (`tot 23:00`) without corrupting `t_comfort_day_c`.
    - `werkkamer_1e` unmodeled preheat lead slots & bundled/urgent windows (`120m` flex).
-4. Pure-Python AST purity & acyclic DAG boundaries for all 3 modules.
 """
 
 from __future__ import annotations
@@ -58,6 +57,7 @@ from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import mode_controller
 from custom_components.betonbatterij.domain.planner import (
     forecast_bridge,
+    nl_calendar,
     planner_objective,
     schedule_projection,
 )
@@ -170,12 +170,12 @@ def _make_mode(
 
 
 # ---------------------------------------------------------------------------
-# 1. mode_controller.py: P1-8c, 72h Summer Hysteresis, Cool & Emergency Unlock
+# 1. mode_controller.py: Manual Exit Cooldown, 72h Summer Hysteresis & Unlock
 # ---------------------------------------------------------------------------
 
 
-def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None:
-    """P1-8c: manual exit from Zomer must NOT bounce back after 60 s; 72h >16/<14."""
+def test_mode_controller_manual_exit_cooldown_and_72h_hysteresis() -> None:
+    """Manual exit from Zomer must NOT bounce back after 60 s; 72h >16/<14 °C."""
     opts = cc.UserPlannerOptions()
     t0 = _utc_epoch(2026, 5, 20, 12, 0)
 
@@ -211,7 +211,7 @@ def test_mode_controller_p1_8c_manual_exit_cooldown_and_72h_hysteresis() -> None
     assert r_enter.mode_state.manual_summer_lock is False
     assert r_enter.reason == "t_out_72h_above_enter"
 
-    # P1-8c: User manually exits ZOMER -> SLIM while T_out_72h is still 17.5 °C.
+    # User manually exits ZOMER -> SLIM while T_out_72h is still 17.5 °C.
     st_after_exit = mode_controller.apply_manual_mode_selection(
         r_enter.mode_state, cc.SystemMode.SLIM, t0 + 10
     )
@@ -436,12 +436,12 @@ def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. forecast_bridge.py: P0-6, P1-10b, P1-10c, DST, Weather & Exogenous
+# 2. forecast_bridge.py & nl_calendar.py: Fallbacks, Solar, Cache, DST & Exog
 # ---------------------------------------------------------------------------
 
 
-def test_forecast_bridge_p0_6_per_source_fallbacks_and_kwh_goal() -> None:
-    """P0-6: per-source EPEX/weather fallbacks & `OptimizationGoal.KWH` semantics."""
+def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
+    """Per-source EPEX/weather fallbacks & `OptimizationGoal.KWH` semantics."""
     assert forecast_bridge.FALLBACK_HORIZON_SLOTS == 96
     assert forecast_bridge.FLAT_REF_PRICE_EUR_KWH == 0.10
     assert forecast_bridge.FALLBACK_OUTDOOR_TEMP_C == 8.0
@@ -607,8 +607,8 @@ def test_forecast_bridge_p0_6_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_full.has_live_epex_prices is True
 
 
-def test_forecast_bridge_p1_10b_solar_period_scaling_and_cloud_fallback() -> None:
-    """P1-10b: exact Wh->W scaling for `solar_period_s=900`, `3600`, `300` & clouds."""
+def test_forecast_bridge_solar_period_scaling_and_cloud_fallback() -> None:
+    """Exact Wh->W scaling for `solar_period_s=900`, `3600`, `300` & clouds."""
     # Vernal equinox sunrise hour 2026-03-20 06:00-07:00 UTC.
     t_sunrise = _utc_epoch(2026, 3, 20, 6, 0)
     epex = _make_epex_quarters(t_sunrise, 8)
@@ -663,8 +663,8 @@ def test_forecast_bridge_p1_10b_solar_period_scaling_and_cloud_fallback() -> Non
     assert p_custom != pytest.approx(p_clear, rel=1e-3)
 
 
-def test_forecast_bridge_p1_10c_timestamp_cache_merge_preserves_46h_weather() -> None:
-    """P1-10c: short weather update merges by `ts_utc` without wiping 46h cache."""
+def test_forecast_bridge_timestamp_cache_merge_preserves_46h_weather() -> None:
+    """Short weather update merges by `ts_utc` without wiping 46h cache."""
     t0 = _utc_epoch(2026, 2, 10, 12, 0)
     anchors_48h = _make_weather_anchors(t0, 48, t_out_c=6.0)
     old_ts = t0 - 7200
@@ -801,18 +801,14 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     )
 
     # NL holidays & workday resolver (Easter, King's Day Sunday rule, 5-yr May 5).
-    assert forecast_bridge.easter_sunday(2026) == datetime.date(2026, 4, 5)
-    assert forecast_bridge.is_nl_workday(datetime.date(2026, 4, 6)) is False
-    assert datetime.date(2025, 4, 26) in forecast_bridge.nl_public_holidays(2025)
-    assert forecast_bridge.is_nl_workday(datetime.date(2025, 5, 5)) is False
-    assert forecast_bridge.is_nl_workday(datetime.date(2026, 5, 5)) is True
+    assert nl_calendar.easter_sunday(2026) == datetime.date(2026, 4, 5)
+    assert nl_calendar.is_nl_workday(datetime.date(2026, 4, 6)) is False
+    assert datetime.date(2025, 4, 26) in nl_calendar.nl_public_holidays(2025)
+    assert nl_calendar.is_nl_workday(datetime.date(2025, 5, 5)) is False
+    assert nl_calendar.is_nl_workday(datetime.date(2026, 5, 5)) is True
     wed, thu = datetime.date(2026, 2, 11), datetime.date(2026, 2, 12)
-    assert (
-        forecast_bridge.resolve_workday_flag(wed, wed, ha_workday_today=False) is False
-    )
-    assert (
-        forecast_bridge.resolve_workday_flag(thu, wed, ha_workday_today=False) is True
-    )
+    assert nl_calendar.resolve_workday_flag(wed, wed, ha_workday_today=False) is False
+    assert nl_calendar.resolve_workday_flag(thu, wed, ha_workday_today=False) is True
 
 
 def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
@@ -1017,11 +1013,11 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
 
 
 # ---------------------------------------------------------------------------
-# 3. schedule_projection.py: ZoneDemand Sum-Types, Frost, P1-5b, Vacation, Leads
+# 3. schedule_projection.py: ZoneDemand Sum-Types, Boost, Vacation & Leads
 # ---------------------------------------------------------------------------
 
 
-def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
+def test_schedule_projection_priority_zone_demand_and_manual_off() -> None:
     """Verifies `ScheduleContext` -> `ZoneDemand` sum-types & strict ManualOff."""
     opts = cc.UserPlannerOptions()
     day = datetime.date(2026, 2, 10)  # Workday Tuesday
@@ -1051,7 +1047,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
     gk = zones.ZoneKey.LOGEERKAMER
     ovr = cc.ManualTempOverride(gk, 21.5, t_now, t_exp)
 
-    # Layer 1a: GlobalStop (Zomer / WP Cool) beats stale, off, override.
+    # Priority 1: GlobalStop (Zomer / WP Cool) beats stale, off, override.
     live_bad = _make_live_state(
         gk, t_air_c=8.5, sensor_stale=True, manifold_offline=True, hvac_off=True
     )
@@ -1069,7 +1065,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
         gk,
     ) == cc.GlobalStop(cc.ReasonCode.WP_COOLING)
 
-    # Layer 2: SensorLockout beats Layer 1b ManualOff!
+    # Priority 2: SensorLockout beats ManualOff!
     assert schedule_projection.resolve_zone_demand(
         _ctx(live_bad), gk
     ) == cc.SensorLockout(cc.ReasonCode.MANIFOLD_OFFLINE)
@@ -1077,7 +1073,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
         _ctx(_make_live_state(gk, t_air_c=8.5, sensor_stale=True, hvac_off=True)), gk
     ) == cc.SensorLockout(cc.ReasonCode.SENSOR_STALE)
 
-    # Layer 1b: ManualOff ("Uit is uit") stays ManualOff() even at < 10 °C.
+    # Priority 3: ManualOff ("Uit is uit") stays ManualOff() even at < 10 °C.
     assert (
         schedule_projection.resolve_zone_demand(
             _ctx(_make_live_state(gk, t_air_c=8.5, hvac_off=True)), gk
@@ -1091,7 +1087,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
         == cc.ManualOff()
     )
 
-    # Layer 3 (AFWEZIG) beats Layer 4 (override) & Layer 5 (Logees).
+    # Priority 4 (AFWEZIG) beats override & Logees.
     live_ok = _make_live_state(gk, t_air_c=18.0)
     d_away = schedule_projection.resolve_zone_demand(
         _ctx(
@@ -1106,7 +1102,7 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
     assert d_away.source is cc.SetpointSource.AWAY
     assert d_away.t_set_c == pytest.approx(15.5)
 
-    # Layer 4 (override) beats Layer 5 (Logees); Layer 5 beats Layer 6 (15.5 °C).
+    # Override beats Logees; Logees beats fixed comfort (15.5 °C).
     d_ovr = schedule_projection.resolve_zone_demand(
         _ctx(live_ok, overrides=(ovr,), guests_active=True), gk
     )
@@ -1150,8 +1146,8 @@ def test_schedule_projection_6layer_zone_demand_and_manual_off() -> None:
     assert wk1_d.t_set_c == pytest.approx(16.5)
 
 
-def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() -> None:
-    """P1-5b: `wk` boost sets flag; downward override keeps `t_comfort_day_c`."""
+def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
+    """`wk` boost sets flag; downward override preserves `t_comfort_day_c`."""
     opts = cc.UserPlannerOptions()
     day = datetime.date(2026, 2, 10)
     t_2100 = _local_utc(day, 21, 0)
@@ -1172,7 +1168,7 @@ def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() ->
     )
     live_wk = {zones.ZoneKey.WK: _make_live_state(zones.ZoneKey.WK)}
 
-    # 1. P1-5b: BoostOverride on `wk` sets `wk_boost_active=True`; newest tiebreak wins.
+    # 1. BoostOverride on `wk` sets `wk_boost_active=True`; newest tiebreak wins.
     ov_old = cc.ManualTempOverride(zones.ZoneKey.WK, 22.0, t_2100 + 60, t_2300)
     ov_boost = cc.BoostOverride(zones.ZoneKey.WK, 20.5, t_2100 + 120, t_2300)
     ctx_boost = schedule_projection.ScheduleContext(
@@ -1202,7 +1198,7 @@ def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() ->
     assert sched_down.t_set_c[8] == pytest.approx(17.5)
     assert sched_down.t_warm_anchor_c[8] == pytest.approx(19.5)
 
-    # 3. K3: `wk_heating_blocked` is True on ManualOff (until 23:00), SensorLockout,
+    # 3. `wk_heating_blocked` is True on ManualOff (until 23:00), SensorLockout,
     #    and GlobalStop, and False on ActiveTarget slots (incl. at/after 23:00).
     assert all(not b for b in sched_boost.wk_heating_blocked)
     assert len(sched_boost.wk_heating_blocked) == 16
@@ -1231,7 +1227,7 @@ def test_schedule_projection_p1_5b_wk_boost_and_downward_override_isolation() ->
     sched_zomer = schedule_projection.build_wk_horizon_schedule(ctx_zomer, horizon)
     assert sched_zomer.wk_heating_blocked == (True,) * 16
 
-    # 4. P1-2: SLIM keeps night `t_warm_anchor_c == t_comfort_day_c` (19.5 °C,
+    # 4. SLIM keeps night `t_warm_anchor_c == t_comfort_day_c` (19.5 °C,
     #    NOT 17.5 °C) even on flat-price/fallback horizons so morning preheat is
     #    never clipped by air_ceiling_c!
     t_0100 = _local_utc(day, 1, 0)
@@ -1427,7 +1423,7 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     assert d_0500.preheat_bundled_window is True
     assert d_0500.preheat_urgent is True
     assert d_0500.reason is cc.ReasonCode.SCHEDULE_PREHEAT
-    # Within Schmitt hold band [18.85, 19.15) stays urgent for ZoneArbiter hold;
+    # Within Schmitt hold band [18.85, 19.15) stays urgent for zone_arbiter hold;
     # at/above upper hysteresis bound (19.15 °C) -> NOT urgent.
     assert _demand_wk1(8, 30, 18.9).preheat_urgent is True
     assert _demand_wk1(8, 30, 19.2).preheat_urgent is False

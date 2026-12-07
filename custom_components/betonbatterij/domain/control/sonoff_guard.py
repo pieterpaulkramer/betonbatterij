@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 
 from .. import primitives
 from ..control_contracts import (
+    DhwLiveState,
     DhwRuntimeState,
     ReasonCode,
 )
@@ -36,16 +37,13 @@ class SonoffStepResult:
     reason: ReasonCode | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _SonoffTickState:
-    """Intermediate per-tick streak and session state for `step_sonoff_guard`."""
-
-    dhw_rt: DhwRuntimeState
-    next_above_60c_s: int
-    last_legionella_utc: int | None
-    next_hot_streak_s: int
-    last_dhw_utc: int | None
-    session_latched: bool
+def _resolve_ref_temp_c(dhw_live: DhwLiveState) -> float | None:
+    return primitives.resolve_dhw_ref_temp_c(
+        dhw_live.t_top_c,
+        dhw_live.t_ntc_c,
+        top_fresh=dhw_live.top_fresh,
+        ntc_fresh=dhw_live.ntc_fresh,
+    )
 
 
 def _update_streaks(
@@ -57,7 +55,7 @@ def _update_streaks(
     step_s: int,
     *,
     tank_just_completed: bool,
-) -> tuple[int, int | None, int, int | None]:
+) -> DhwRuntimeState:
     """Updates edge-triggered 60 °C (900 s) and hot-hold (300 s) streaks."""
     prev_above_60c_s = dhw_rt.legionella_above_60c_s
     last_legionella_utc = dhw_rt.last_legionella_60c_utc
@@ -96,49 +94,6 @@ def _update_streaks(
     else:
         next_hot_streak_s = 0
 
-    return (
-        next_above_60c_s,
-        last_legionella_utc,
-        next_hot_streak_s,
-        last_dhw_utc,
-    )
-
-
-def update_passive_dhw_streaks(
-    dhw_rt: DhwRuntimeState,
-    *,
-    wp_threeway_valve: str | None,
-    t_dhw_top_c: float | None,
-    t_dhw_ntc_c: float | None,
-    top_fresh: bool,
-    ntc_fresh: bool,
-    dhw_target_c: float,
-    now_utc: int,
-    dt_s: float = 60.0,
-    tank_just_completed: bool = False,
-) -> DhwRuntimeState:
-    """Updates DHW and legionella temperature streaks passively (read-only)."""
-    step_s = max(0, round(dt_s))
-    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
-        t_dhw_top_c,
-        t_dhw_ntc_c,
-        top_fresh=top_fresh,
-        ntc_fresh=ntc_fresh,
-    )
-    (
-        next_above_60c_s,
-        last_legionella_utc,
-        next_hot_streak_s,
-        last_dhw_utc,
-    ) = _update_streaks(
-        dhw_rt,
-        reference_tank_temp_c,
-        wp_threeway_valve,
-        dhw_target_c,
-        now_utc,
-        step_s,
-        tank_just_completed=tank_just_completed,
-    )
     return replace(
         dhw_rt,
         legionella_above_60c_s=next_above_60c_s,
@@ -148,24 +103,48 @@ def update_passive_dhw_streaks(
     )
 
 
+def update_passive_dhw_streaks(
+    dhw_rt: DhwRuntimeState,
+    dhw_live: DhwLiveState,
+    *,
+    dhw_target_c: float,
+    now_utc: int,
+    dt_s: float = 60.0,
+    tank_just_completed: bool = False,
+) -> DhwRuntimeState:
+    """Updates DHW and legionella temperature streaks passively (read-only)."""
+    step_s = max(0, round(dt_s))
+    return _update_streaks(
+        dhw_rt,
+        _resolve_ref_temp_c(dhw_live),
+        dhw_live.threeway_valve,
+        dhw_target_c,
+        now_utc,
+        step_s,
+        tank_just_completed=tank_just_completed,
+    )
+
+
 def _build_result(
-    state: _SonoffTickState,
+    base_rt: DhwRuntimeState,
     *,
     sonoff_command: bool | None,
     desired_on: bool,
     owned: bool,
     defer_dhw: bool,
     reason: ReasonCode | None,
+    session_latched: bool | None = None,
 ) -> SonoffStepResult:
     """Constructs an immutable `SonoffStepResult` and updated `DhwRuntimeState`."""
+    next_latched = (
+        base_rt.legionella_session_latched
+        if session_latched is None
+        else session_latched
+    )
     updated_runtime = replace(
-        state.dhw_rt,
-        last_dhw_completed_utc=state.last_dhw_utc,
-        last_legionella_60c_utc=state.last_legionella_utc,
+        base_rt,
         legionella_owned_by_bb=owned,
-        legionella_above_60c_s=state.next_above_60c_s,
-        legionella_session_latched=state.session_latched,
-        dhw_hot_streak_s=state.next_hot_streak_s,
+        legionella_session_latched=next_latched,
     )
     return SonoffStepResult(
         sonoff_cmd=sonoff_command,
@@ -177,64 +156,12 @@ def _build_result(
     )
 
 
-def _init_tick_state(
-    dhw_rt: DhwRuntimeState,
-    *,
-    legionella_requested: bool,
-    wp_threeway_valve: str | None,
-    reference_tank_temp_c: float | None,
-    dhw_target_c: float,
-    cutoff_c: float,
-    now_utc: int,
-    step_s: int,
-    tank_just_completed: bool,
-) -> _SonoffTickState:
-    """Computes streaks and session latch state for the current tick."""
-    (
-        next_above_60c_s,
-        last_legionella_utc,
-        next_hot_streak_s,
-        last_dhw_utc,
-    ) = _update_streaks(
-        dhw_rt,
-        reference_tank_temp_c,
-        wp_threeway_valve,
-        dhw_target_c,
-        now_utc,
-        step_s,
-        tank_just_completed=tank_just_completed,
-    )
-
-    session_latched = dhw_rt.legionella_session_latched
-    if not legionella_requested or (
-        reference_tank_temp_c is not None
-        and reference_tank_temp_c < cutoff_c - LEGIONELLA_HYSTERESIS_C
-    ):
-        session_latched = False
-
-    return _SonoffTickState(
-        dhw_rt=dhw_rt,
-        next_above_60c_s=next_above_60c_s,
-        last_legionella_utc=last_legionella_utc,
-        next_hot_streak_s=next_hot_streak_s,
-        last_dhw_utc=last_dhw_utc,
-        session_latched=session_latched,
-    )
-
-
 def step_sonoff_guard(
     dhw_rt: DhwRuntimeState,
+    dhw_live: DhwLiveState,
     *,
     legionella_requested: bool,
-    wp_threeway_valve: str | None,
-    wp_internal_heater_on: bool,
     wp_cooling_active: bool,
-    t_dhw_top_c: float | None,
-    t_dhw_ntc_c: float | None,
-    top_fresh: bool,
-    ntc_fresh: bool,
-    live_sonoff_on: bool | None,
-    owned_by_bb: bool,
     dhw_target_c: float,
     cutoff_c: float,
     now_utc: int,
@@ -243,37 +170,40 @@ def step_sonoff_guard(
 ) -> SonoffStepResult:
     """Executes one deterministic 1-minute Sonoff mutex, target-cutoff & streak tick."""
     step_s = max(0, round(dt_s))
-    live_on = live_sonoff_on is True
-    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
-        t_dhw_top_c,
-        t_dhw_ntc_c,
-        top_fresh=top_fresh,
-        ntc_fresh=ntc_fresh,
-    )
-    state = _init_tick_state(
+    live_on = dhw_live.sonoff_heater_on is True
+    owned_by_bb = dhw_rt.legionella_owned_by_bb
+    reference_tank_temp_c = _resolve_ref_temp_c(dhw_live)
+
+    next_rt = _update_streaks(
         dhw_rt,
-        legionella_requested=legionella_requested,
-        wp_threeway_valve=wp_threeway_valve,
-        reference_tank_temp_c=reference_tank_temp_c,
-        dhw_target_c=dhw_target_c,
-        cutoff_c=cutoff_c,
-        now_utc=now_utc,
-        step_s=step_s,
+        reference_tank_temp_c,
+        dhw_live.threeway_valve,
+        dhw_target_c,
+        now_utc,
+        step_s,
         tank_just_completed=tank_just_completed,
     )
+    session_latched = next_rt.legionella_session_latched
+    if not legionella_requested or (
+        reference_tank_temp_c is not None
+        and reference_tank_temp_c < cutoff_c - LEGIONELLA_HYSTERESIS_C
+    ):
+        session_latched = False
+    base_rt = replace(next_rt, legionella_session_latched=session_latched)
 
-    if wp_internal_heater_on or wp_threeway_valve == "Tank":
+    if dhw_live.wp_internal_heater_on or dhw_live.threeway_valve == "Tank":
         if live_on or owned_by_bb:
             return _build_result(
-                replace(state, session_latched=False),
+                base_rt,
                 sonoff_command=False,
                 desired_on=False,
                 owned=False,
                 defer_dhw=False,
                 reason=ReasonCode.SAFE_HOLD,
+                session_latched=False,
             )
         return _build_result(
-            state,
+            base_rt,
             sonoff_command=None,
             desired_on=False,
             owned=False,
@@ -284,18 +214,19 @@ def step_sonoff_guard(
     if reference_tank_temp_c is None:
         if owned_by_bb:
             return _build_result(
-                replace(state, session_latched=False),
+                base_rt,
                 sonoff_command=False,
                 desired_on=False,
                 owned=False,
                 defer_dhw=False,
                 reason=ReasonCode.SENSOR_STALE,
+                session_latched=False,
             )
         stale_reason = (
             ReasonCode.SENSOR_STALE if legionella_requested or live_on else None
         )
         return _build_result(
-            state,
+            base_rt,
             sonoff_command=None,
             desired_on=False,
             owned=False,
@@ -307,17 +238,18 @@ def step_sonoff_guard(
         is_external_sonoff_active = live_on and not owned_by_bb
         stop_command = False if owned_by_bb else None
         return _build_result(
-            replace(state, session_latched=False),
+            base_rt,
             sonoff_command=stop_command,
             desired_on=False,
             owned=False,
             defer_dhw=is_external_sonoff_active,
             reason=ReasonCode.WP_COOLING,
+            session_latched=False,
         )
 
     if live_on and not owned_by_bb:
         return _build_result(
-            state,
+            base_rt,
             sonoff_command=None,
             desired_on=False,
             owned=False,
@@ -326,19 +258,20 @@ def step_sonoff_guard(
         )
 
     if legionella_requested:
-        if reference_tank_temp_c >= cutoff_c or state.session_latched:
+        if reference_tank_temp_c >= cutoff_c or base_rt.legionella_session_latched:
             stop_command = False if owned_by_bb else None
             return _build_result(
-                replace(state, session_latched=True),
+                base_rt,
                 sonoff_command=stop_command,
                 desired_on=False,
                 owned=False,
                 defer_dhw=live_on,
                 reason=ReasonCode.ON_TARGET,
+                session_latched=True,
             )
         start_command = True if not live_on else None
         return _build_result(
-            state,
+            base_rt,
             sonoff_command=start_command,
             desired_on=True,
             owned=True,
@@ -348,7 +281,7 @@ def step_sonoff_guard(
 
     if owned_by_bb:
         return _build_result(
-            state,
+            base_rt,
             sonoff_command=False,
             desired_on=False,
             owned=False,
@@ -356,21 +289,10 @@ def step_sonoff_guard(
             reason=None,
         )
     return _build_result(
-        state,
+        base_rt,
         sonoff_command=None,
         desired_on=False,
         owned=False,
         defer_dhw=False,
         reason=None,
     )
-
-
-__all__ = [
-    "LEGIONELLA_HOLD_S",
-    "LEGIONELLA_HYSTERESIS_C",
-    "LEGIONELLA_STERILIZE_C",
-    "LEGIONELLA_STREAK_RESET_C",
-    "SonoffStepResult",
-    "step_sonoff_guard",
-    "update_passive_dhw_streaks",
-]

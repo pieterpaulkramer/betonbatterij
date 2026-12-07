@@ -1,15 +1,16 @@
 """Nine-zone waterside valve arbiter, bundling, and 3-step Sink-Gate.
 
-Runs strictly BEFORE `HybridOfficeController` and decides exclusively waterside
-valves and heat-pump CV demand (never mutates `OfficeAcIntent`). Pure Python
-(`"requirements": []`) with zero HA, NumPy, SciPy, `engine`, `priors`, or NL
-UI-string dependencies.
+Runs strictly BEFORE `hybrid_office.evaluate_hybrid_office` and decides
+exclusively waterside valves and heat-pump CV demand (never mutates
+`OfficeAcIntent`). Pure Python (`"requirements": []`) with zero HA, NumPy,
+SciPy, `engine`, `priors`, or NL UI-string dependencies.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 
 from .. import (
     contracts,
@@ -48,6 +49,23 @@ _WK_DIRECT_REASONS = frozenset(
         ReasonCode.AWAY,
     }
 )
+
+
+class _SoloBucket(Enum):
+    """Typed classification bucket for solo upper-floor demand arbitration."""
+
+    URGENT = "urgent"
+    OFFICE = "office"
+    WAITING = "waiting"
+
+
+@dataclass(frozen=True, slots=True)
+class _ClassifiedSoloZone:
+    """Single active zone's solo-arbitration bucket, intent, and frost flag."""
+
+    bucket: _SoloBucket
+    intent: ZoneIntent
+    is_frost: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,9 +250,8 @@ def _classify_single_solo_zone(
     was_open: bool,
     was_solo_prev: bool,
     options: UserPlannerOptions,
-    ac_available: bool,
-    mhi_override_active: bool,
-) -> tuple[str, ZoneIntent, bool] | None:
+    office_ac_available: bool,
+) -> _ClassifiedSoloZone | None:
     """Classifies one active zone into urgent, waiting, or office piggyback."""
     setpoint_c = zone_demand.t_set_c
     preheat_target_c = max(zone_demand.t_set_c, zone_demand.t_comfort_day_c)
@@ -243,14 +260,13 @@ def _classify_single_solo_zone(
     )
     hydronic_frost_allowed = (
         zone_key.archetype is not zones.ZoneArchetype.HYBRIDE_KANTOOR
-        or not ac_available
-        or mhi_override_active
+        or not office_ac_available
     )
 
     if below_emergency_floor and hydronic_frost_allowed:
-        return (
-            "urgent",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.URGENT,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.FROST_GUARD,
                 valve_open=True,
@@ -259,7 +275,7 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.FROST_GUARD,
                 zone_demand=zone_demand,
             ),
-            True,
+            is_frost=True,
         )
     if zone_key is zones.ZoneKey.WK:
         return None
@@ -270,9 +286,9 @@ def _classify_single_solo_zone(
             was_active=was_open,
             turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
         ):
-            return (
-                "office",
-                _build_zone_intent(
+            return _ClassifiedSoloZone(
+                bucket=_SoloBucket.OFFICE,
+                intent=_build_zone_intent(
                     zone_key,
                     ValveIntentKind.FLOOR_PIGGYBACK,
                     valve_open=True,
@@ -281,7 +297,6 @@ def _classify_single_solo_zone(
                     reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
                     zone_demand=zone_demand,
                 ),
-                False,
             )
         return None
     if zone_demand.is_boost and _schmitt_active(
@@ -290,9 +305,9 @@ def _classify_single_solo_zone(
         was_active=was_solo_prev,
         turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
     ):
-        return (
-            "urgent",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.URGENT,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.PIGGYBACK,
                 valve_open=True,
@@ -301,7 +316,6 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.BOOST_ACTIVE,
                 zone_demand=zone_demand,
             ),
-            False,
         )
     if zone_demand.preheat_urgent and _schmitt_active(
         air_temp_c,
@@ -309,9 +323,9 @@ def _classify_single_solo_zone(
         was_active=was_solo_prev,
         turn_off_c=preheat_target_c + PIGGYBACK_HYST_C,
     ):
-        return (
-            "urgent",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.URGENT,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.PREHEAT_URGENT,
                 valve_open=True,
@@ -320,14 +334,13 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.SCHEDULE_PREHEAT,
                 zone_demand=zone_demand,
             ),
-            False,
         )
     if (setpoint_c - air_temp_c) > options.solo_upper_deficit_c or (
         was_solo_prev and air_temp_c < setpoint_c
     ):
-        return (
-            "urgent",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.URGENT,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.PIGGYBACK,
                 valve_open=True,
@@ -336,12 +349,11 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.UPPER_PIGGYBACK,
                 zone_demand=zone_demand,
             ),
-            False,
         )
     if zone_demand.preheat_bundled_window and air_temp_c < preheat_target_c:
-        return (
-            "waiting",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.WAITING,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.PREHEAT_BUNDLED,
                 valve_open=True,
@@ -350,12 +362,11 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.SCHEDULE_PREHEAT,
                 zone_demand=zone_demand,
             ),
-            False,
         )
     if air_temp_c < setpoint_c:
-        return (
-            "waiting",
-            _build_zone_intent(
+        return _ClassifiedSoloZone(
+            bucket=_SoloBucket.WAITING,
+            intent=_build_zone_intent(
                 zone_key,
                 ValveIntentKind.PIGGYBACK,
                 valve_open=True,
@@ -364,7 +375,6 @@ def _classify_single_solo_zone(
                 reason=ReasonCode.UPPER_PIGGYBACK,
                 zone_demand=zone_demand,
             ),
-            False,
         )
     return None
 
@@ -375,8 +385,7 @@ def _classify_solo_zone_demands(
     was_solo_by_zone: Mapping[zones.ZoneKey, bool],
     options: UserPlannerOptions,
     *,
-    ac_available: bool,
-    mhi_override_active: bool,
+    office_ac_available: bool,
 ) -> _SoloZoneClassification:
     """Partitions active zones into urgent, waiting, and office piggyback."""
     urgent_zones: dict[zones.ZoneKey, ZoneIntent] = {}
@@ -392,19 +401,17 @@ def _classify_solo_zone_demands(
             was_open=was_open_by_zone[zone_key],
             was_solo_prev=bool(was_solo_by_zone.get(zone_key, False)),
             options=options,
-            ac_available=ac_available,
-            mhi_override_active=mhi_override_active,
+            office_ac_available=office_ac_available,
         )
         if classified is None:
             continue
-        bucket, intent, is_frost = classified
-        if bucket == "urgent":
-            urgent_zones[zone_key] = intent
-        elif bucket == "office":
-            office_piggyback_zones[zone_key] = intent
+        if classified.bucket is _SoloBucket.URGENT:
+            urgent_zones[zone_key] = classified.intent
+        elif classified.bucket is _SoloBucket.OFFICE:
+            office_piggyback_zones[zone_key] = classified.intent
         else:
-            waiting_zones[zone_key] = intent
-        if is_frost:
+            waiting_zones[zone_key] = classified.intent
+        if classified.is_frost:
             frost_override = True
 
     return _SoloZoneClassification(
@@ -573,410 +580,392 @@ def _maybe_add_wk_sink(
     return with_living_room_sink_zones, True
 
 
-class ZoneArbiter:
-    """Stateless 9-zone valve arbiter consuming typed `ZoneDemand` sum-types."""
+def _arbitrate_with_planned_cv(
+    fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
+    active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
+    was_open_by_zone: Mapping[zones.ZoneKey, bool],
+    twin: contracts.ThermalTwinProtocol,
+    options: UserPlannerOptions,
+    system_mode: SystemMode,
+    planned_t_sup_c: int | None,
+    *,
+    has_live_epex_prices: bool,
+) -> ArbitrationResult:
+    """Arbitrates valves when space-heating CV is planned (`wk` + piggyback)."""
+    intents = dict(fixed_intents)
+    for zone_key, (zone_demand, air_temp_c) in active_targets.items():
+        setpoint_c = zone_demand.t_set_c
+        preheat_target_c = max(zone_demand.t_set_c, zone_demand.t_comfort_day_c)
+        archetype = zone_key.archetype
+        was_open = was_open_by_zone[zone_key]
 
-    def arbitrate(
-        self,
-        *,
-        demands: Mapping[zones.ZoneKey, ZoneDemand],
-        live_zones: Mapping[zones.ZoneKey, ZoneLiveState],
-        twin: contracts.ThermalTwinProtocol,
-        options: UserPlannerOptions,
-        system_mode: SystemMode,
-        wp_cv_planned: bool,
-        planned_t_sup_c: int | None,
-        t_out_c: float,
-        dhw_active_now: bool = False,
-        was_solo_active: Mapping[zones.ZoneKey, bool] | None = None,
-        has_live_epex_prices: bool = True,
-        ac_available: bool = True,
-        mhi_override_active: bool = False,
-    ) -> ArbitrationResult:
-        """Computes definitive waterside valve intents and Sink-Gate outcome."""
-        fixed_intents: dict[zones.ZoneKey, ZoneIntent] = {}
-        active_targets: dict[zones.ZoneKey, tuple[ActiveTarget, float]] = {}
-        was_open_by_zone: dict[zones.ZoneKey, bool] = {}
-
-        for zone_key in zones.CANONICAL_ZONE_KEYS:
-            live_zone = live_zones.get(zone_key)
-            was_open_by_zone[zone_key] = bool(
-                live_zone is not None and live_zone.valve_open
+        if zone_key is zones.ZoneKey.WK:
+            is_epex = (
+                has_live_epex_prices
+                and system_mode is SystemMode.SLIM
+                and air_temp_c >= (setpoint_c - 0.05)
+                and not zone_demand.is_boost
+                and not zone_demand.is_override
+                and zone_demand.source is not SetpointSource.VACATION_PREHEAT
             )
-
-            zone_demand = demands.get(zone_key)
-            match zone_demand:
-                case GlobalStop(reason=stop_reason):
-                    fixed_intents[zone_key] = _build_zone_intent(
-                        zone_key,
-                        ValveIntentKind.OFF,
-                        valve_open=False,
-                        display_target_c=None,
-                        internal_target_c=None,
-                        reason=stop_reason,
-                    )
-                case SensorLockout(reason=lockout_reason):
-                    fixed_intents[zone_key] = _build_zone_intent(
-                        zone_key,
-                        ValveIntentKind.STALE_LOCKOUT,
-                        valve_open=False,
-                        display_target_c=None,
-                        internal_target_c=None,
-                        reason=lockout_reason,
-                    )
-                case ManualOff():
-                    fixed_intents[zone_key] = _build_zone_intent(
-                        zone_key,
-                        ValveIntentKind.OFF,
-                        valve_open=False,
-                        display_target_c=None,
-                        internal_target_c=None,
-                        reason=ReasonCode.MANUAL_OFF,
-                    )
-                case ActiveTarget():
-                    air_temp_c = (
-                        primitives.parse_finite_float(live_zone.t_air_c)
-                        if live_zone is not None
-                        else None
-                    )
-                    if air_temp_c is None:
-                        fixed_intents[zone_key] = _build_zone_intent(
-                            zone_key,
-                            ValveIntentKind.STALE_LOCKOUT,
-                            valve_open=False,
-                            display_target_c=None,
-                            internal_target_c=None,
-                            reason=ReasonCode.SENSOR_STALE,
-                        )
-                    else:
-                        active_targets[zone_key] = (zone_demand, air_temp_c)
-                case None:
-                    fixed_intents[zone_key] = _build_zone_intent(
-                        zone_key,
-                        ValveIntentKind.OFF,
-                        valve_open=False,
-                        display_target_c=None,
-                        internal_target_c=None,
-                        reason=ReasonCode.ON_TARGET,
-                    )
-
-        if not active_targets:
-            return ArbitrationResult(
-                zone_intents=fixed_intents,
-                forced_wp_run=False,
-                forced_t_sup_c=None,
-                cv_active_for_zones=False,
-                estimated_sink_w=0.0,
-            )
-
-        # Enforce Room XOR Tank: never open CV valves or force the heat pump during DHW.
-        if dhw_active_now:
-            intents = dict(fixed_intents)
-            for zone_key, (zone_demand, air_temp_c) in active_targets.items():
-                if zone_demand.preheat_urgent or zone_demand.preheat_bundled_window:
-                    effective_target_c = max(
-                        zone_demand.t_set_c, zone_demand.t_comfort_day_c
-                    )
-                else:
-                    effective_target_c = zone_demand.t_set_c
-                if air_temp_c < effective_target_c:
-                    idle_kind = ValveIntentKind.WAITING_FOR_PRIMARY
-                    idle_reason = ReasonCode.DHW_ACTIVE
-                else:
-                    idle_kind = ValveIntentKind.OFF
-                    idle_reason = ReasonCode.ON_TARGET
-                intents[zone_key] = _build_closed_intent(
-                    zone_key,
-                    zone_demand,
-                    idle_kind,
-                    idle_reason,
-                    effective_target_c,
+            if is_epex:
+                wk_reason = ReasonCode.EPEX_CHARGING
+                wk_kind = ValveIntentKind.PREHEAT_EPEX
+            else:
+                wk_reason = (
+                    zone_demand.reason
+                    if zone_demand.reason in _WK_DIRECT_REASONS
+                    else ReasonCode.PRIMARY_DEMAND
                 )
-            return ArbitrationResult(
-                zone_intents=intents,
-                forced_wp_run=False,
-                forced_t_sup_c=None,
-                cv_active_for_zones=False,
-                estimated_sink_w=0.0,
+                wk_kind = ValveIntentKind.PRIMARY_DEMAND
+            intents[zone_key] = _build_zone_intent(
+                zone_key,
+                wk_kind,
+                valve_open=True,
+                display_target_c=setpoint_c,
+                internal_target_c=setpoint_c,
+                reason=wk_reason,
+                zone_demand=zone_demand,
             )
-
-        if wp_cv_planned and zones.ZoneKey.WK in active_targets:
-            return self._arbitrate_with_planned_cv(
-                fixed_intents,
-                active_targets,
-                was_open_by_zone,
-                twin,
-                options,
-                system_mode,
-                planned_t_sup_c,
-                has_live_epex_prices=has_live_epex_prices,
+        elif archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR:
+            effective_target_c = (
+                preheat_target_c
+                if (zone_demand.preheat_urgent or zone_demand.preheat_bundled_window)
+                else setpoint_c
             )
-        return self._arbitrate_solo_upper_demand(
-            fixed_intents,
-            active_targets,
-            was_open_by_zone,
-            was_solo_active or {},
-            twin,
-            options,
-            system_mode,
-            t_out_c,
-            ac_available=ac_available,
-            mhi_override_active=mhi_override_active,
-        )
-
-    @staticmethod
-    def _arbitrate_with_planned_cv(
-        fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
-        active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
-        was_open_by_zone: Mapping[zones.ZoneKey, bool],
-        twin: contracts.ThermalTwinProtocol,
-        options: UserPlannerOptions,
-        system_mode: SystemMode,
-        planned_t_sup_c: int | None,
-        *,
-        has_live_epex_prices: bool,
-    ) -> ArbitrationResult:
-        """Arbitrates valves when space-heating CV is planned (`wk` + piggyback)."""
-        intents = dict(fixed_intents)
-        for zone_key, (zone_demand, air_temp_c) in active_targets.items():
-            setpoint_c = zone_demand.t_set_c
-            preheat_target_c = max(zone_demand.t_set_c, zone_demand.t_comfort_day_c)
-            archetype = zone_key.archetype
-            was_open = was_open_by_zone[zone_key]
-
-            if zone_key is zones.ZoneKey.WK:
-                is_epex = (
-                    has_live_epex_prices
-                    and system_mode is SystemMode.SLIM
-                    and air_temp_c >= (setpoint_c - 0.05)
-                    and not zone_demand.is_boost
-                    and not zone_demand.is_override
-                    and zone_demand.source is not SetpointSource.VACATION_PREHEAT
-                )
-                if is_epex:
-                    wk_reason = ReasonCode.EPEX_CHARGING
-                    wk_kind = ValveIntentKind.PREHEAT_EPEX
-                else:
-                    if zone_demand.reason in _WK_DIRECT_REASONS:
-                        wk_reason = zone_demand.reason
-                    else:
-                        wk_reason = ReasonCode.PRIMARY_DEMAND
-                    wk_kind = ValveIntentKind.PRIMARY_DEMAND
-                intents[zone_key] = _build_zone_intent(
-                    zone_key,
-                    wk_kind,
-                    valve_open=True,
-                    display_target_c=setpoint_c,
-                    internal_target_c=setpoint_c,
-                    reason=wk_reason,
-                    zone_demand=zone_demand,
-                )
-            elif archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR:
-                if zone_demand.preheat_urgent or zone_demand.preheat_bundled_window:
-                    effective_target_c = preheat_target_c
-                else:
-                    effective_target_c = setpoint_c
-                if _schmitt_active(
-                    air_temp_c,
-                    effective_target_c,
-                    was_active=was_open,
-                    turn_off_c=effective_target_c + PIGGYBACK_HYST_C,
-                ):
-                    intents[zone_key] = _build_zone_intent(
-                        zone_key,
-                        ValveIntentKind.FLOOR_PIGGYBACK,
-                        valve_open=True,
-                        display_target_c=setpoint_c,
-                        internal_target_c=effective_target_c,
-                        reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
-                        zone_demand=zone_demand,
-                    )
-                else:
-                    intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
-            elif (
-                zone_demand.preheat_urgent or zone_demand.preheat_bundled_window
-            ) and _schmitt_active(
+            if _schmitt_active(
                 air_temp_c,
-                preheat_target_c,
+                effective_target_c,
                 was_active=was_open,
-                turn_off_c=preheat_target_c + PIGGYBACK_HYST_C,
-            ):
-                if zone_demand.preheat_urgent:
-                    preheat_kind = ValveIntentKind.PREHEAT_URGENT
-                else:
-                    preheat_kind = ValveIntentKind.PREHEAT_BUNDLED
-                intents[zone_key] = _build_zone_intent(
-                    zone_key,
-                    preheat_kind,
-                    valve_open=True,
-                    display_target_c=setpoint_c,
-                    internal_target_c=preheat_target_c,
-                    reason=ReasonCode.SCHEDULE_PREHEAT,
-                    zone_demand=zone_demand,
-                )
-            elif _schmitt_active(
-                air_temp_c,
-                setpoint_c,
-                was_active=was_open,
-                turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
+                turn_off_c=effective_target_c + PIGGYBACK_HYST_C,
             ):
                 intents[zone_key] = _build_zone_intent(
                     zone_key,
-                    ValveIntentKind.PIGGYBACK,
+                    ValveIntentKind.FLOOR_PIGGYBACK,
                     valve_open=True,
                     display_target_c=setpoint_c,
-                    internal_target_c=setpoint_c,
-                    reason=_piggyback_reason(zone_demand, air_temp_c),
+                    internal_target_c=effective_target_c,
+                    reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
                     zone_demand=zone_demand,
                 )
-            elif archetype is zones.ZoneArchetype.BADKAMER:
-                bonus_intent = _bathroom_bonus_intent(
-                    zone_key,
-                    zone_demand,
-                    air_temp_c,
-                    was_open=was_open,
-                    options=options,
-                )
-                if bonus_intent is not None:
-                    intents[zone_key] = bonus_intent
-                else:
-                    intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
             else:
                 intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
-
-        open_zone_intents = {
-            zone_key: zone_intent
-            for zone_key, zone_intent in intents.items()
-            if zone_intent.valve_open
-        }
-        if planned_t_sup_c is not None:
-            supply_temp_c = float(planned_t_sup_c)
+        elif (
+            zone_demand.preheat_urgent or zone_demand.preheat_bundled_window
+        ) and _schmitt_active(
+            air_temp_c,
+            preheat_target_c,
+            was_active=was_open,
+            turn_off_c=preheat_target_c + PIGGYBACK_HYST_C,
+        ):
+            preheat_kind = (
+                ValveIntentKind.PREHEAT_URGENT
+                if zone_demand.preheat_urgent
+                else ValveIntentKind.PREHEAT_BUNDLED
+            )
+            intents[zone_key] = _build_zone_intent(
+                zone_key,
+                preheat_kind,
+                valve_open=True,
+                display_target_c=setpoint_c,
+                internal_target_c=preheat_target_c,
+                reason=ReasonCode.SCHEDULE_PREHEAT,
+                zone_demand=zone_demand,
+            )
+        elif _schmitt_active(
+            air_temp_c,
+            setpoint_c,
+            was_active=was_open,
+            turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
+        ):
+            intents[zone_key] = _build_zone_intent(
+                zone_key,
+                ValveIntentKind.PIGGYBACK,
+                valve_open=True,
+                display_target_c=setpoint_c,
+                internal_target_c=setpoint_c,
+                reason=_piggyback_reason(zone_demand, air_temp_c),
+                zone_demand=zone_demand,
+            )
+        elif archetype is zones.ZoneArchetype.BADKAMER:
+            bonus_intent = _bathroom_bonus_intent(
+                zone_key,
+                zone_demand,
+                air_temp_c,
+                was_open=was_open,
+                options=options,
+            )
+            intents[zone_key] = (
+                bonus_intent
+                if bonus_intent is not None
+                else _build_closed_intent(zone_key, zone_demand)
+            )
         else:
-            supply_temp_c = float(options.watchdog_fallback_t_sup_c)
+            intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
+
+    open_zone_intents = {
+        zone_key: zone_intent
+        for zone_key, zone_intent in intents.items()
+        if zone_intent.valve_open
+    }
+    supply_temp_c = (
+        float(planned_t_sup_c)
+        if planned_t_sup_c is not None
+        else float(options.watchdog_fallback_t_sup_c)
+    )
+    return ArbitrationResult(
+        zone_intents=intents,
+        forced_wp_run=False,
+        forced_t_sup_c=None,
+        cv_active_for_zones=bool(open_zone_intents),
+        estimated_sink_w=_eval_sink_w(twin, open_zone_intents, supply_temp_c),
+    )
+
+
+def _arbitrate_solo_upper_demand(
+    fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
+    active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
+    was_open_by_zone: Mapping[zones.ZoneKey, bool],
+    was_solo_by_zone: Mapping[zones.ZoneKey, bool],
+    twin: contracts.ThermalTwinProtocol,
+    options: UserPlannerOptions,
+    system_mode: SystemMode,
+    t_out_c: float,
+    *,
+    office_ac_available: bool,
+) -> ArbitrationResult:
+    """Arbitrates solo upper-floor demand exceptions and 3-step Sink-Gate."""
+    classified = _classify_solo_zone_demands(
+        active_targets,
+        was_open_by_zone,
+        was_solo_by_zone,
+        options,
+        office_ac_available=office_ac_available,
+    )
+    urgent_zones = classified.urgent_zones
+    waiting_zones = classified.waiting_zones
+
+    if not urgent_zones:
+        return _build_deferred_solo_result(
+            fixed_intents, active_targets, urgent_zones, waiting_zones, 0.0
+        )
+
+    wk_snapshot = twin.get_zone_snapshot("wk")
+    kt_snapshot = twin.get_zone_snapshot("kantoor")
+    floor_proxies = twin.get_unmodeled_floor_proxies()
+    candidate_supply_temps_c = _compute_solo_candidate_supply_temps_c(
+        urgent_zones, wk_snapshot, kt_snapshot, floor_proxies, options
+    )
+    initial_supply_c = candidate_supply_temps_c[0]
+
+    def _try_sink_gate(
+        open_zone_intents: Mapping[zones.ZoneKey, ZoneIntent],
+        supply_temp_c: int,
+    ) -> tuple[ArbitrationResult | None, float]:
+        sink_capacity_w = _eval_sink_w(twin, open_zone_intents, float(supply_temp_c))
+        min_thermal_power_w = float(
+            twin.tcap_min_thermal_power_w(t_out_c, float(supply_temp_c))
+        )
+        if sink_capacity_w >= min_thermal_power_w:
+            return (
+                _build_forced_solo_result(
+                    fixed_intents,
+                    active_targets,
+                    open_zone_intents,
+                    supply_temp_c,
+                    sink_capacity_w,
+                ),
+                sink_capacity_w,
+            )
+        return None, sink_capacity_w
+
+    # Step 1: Urgent + waiting upper + office piggyback.
+    urgent_and_waiting_zones = {
+        **waiting_zones,
+        **classified.office_piggyback_zones,
+        **urgent_zones,
+    }
+    arbitration_result, best_sink_w = _try_sink_gate(
+        urgent_and_waiting_zones, initial_supply_c
+    )
+    if arbitration_result is not None:
+        return arbitration_result
+
+    # Step 2: Add available bonus bathrooms.
+    with_bathroom_bonus_zones = _add_bathroom_bonus_zones(
+        urgent_and_waiting_zones, active_targets, was_open_by_zone, options
+    )
+    latest_sink_w = best_sink_w
+    if len(with_bathroom_bonus_zones) > len(urgent_and_waiting_zones):
+        arbitration_result, latest_sink_w = _try_sink_gate(
+            with_bathroom_bonus_zones, initial_supply_c
+        )
+        if arbitration_result is not None:
+            return arbitration_result
+        best_sink_w = max(best_sink_w, latest_sink_w)
+
+    # Step 3: Add `wk` as ANTI_SHORT_CYCLE_SINK (within air/PVC ceiling)
+    # and escalate t_sup.
+    with_living_room_sink_zones, wk_sink_added = _maybe_add_wk_sink(
+        with_bathroom_bonus_zones,
+        active_targets,
+        wk_snapshot,
+        options,
+        system_mode,
+    )
+    last_evaluated_sink_w = latest_sink_w
+    for supply_temp_c in candidate_supply_temps_c:
+        if not wk_sink_added and supply_temp_c == initial_supply_c:
+            continue
+        arbitration_result, last_evaluated_sink_w = _try_sink_gate(
+            with_living_room_sink_zones, supply_temp_c
+        )
+        if arbitration_result is not None:
+            return arbitration_result
+        best_sink_w = max(best_sink_w, last_evaluated_sink_w)
+
+    # FROST_GUARD (< 15.0 °C) is never deferred by the Sink-Gate.
+    if classified.frost_override:
+        return _build_forced_solo_result(
+            fixed_intents,
+            active_targets,
+            with_living_room_sink_zones,
+            candidate_supply_temps_c[-1],
+            last_evaluated_sink_w,
+        )
+    return _build_deferred_solo_result(
+        fixed_intents, active_targets, urgent_zones, waiting_zones, best_sink_w
+    )
+
+
+def _build_off_or_lockout_intent(
+    zone_key: zones.ZoneKey,
+    kind: ValveIntentKind,
+    reason: ReasonCode,
+) -> ZoneIntent:
+    return ZoneIntent(
+        zone_key=zone_key,
+        kind=kind,
+        valve_open=False,
+        t_set_display_c=None,
+        t_set_internal_c=None,
+        reason=reason,
+    )
+
+
+def arbitrate(
+    *,
+    demands: Mapping[zones.ZoneKey, ZoneDemand],
+    live_zones: Mapping[zones.ZoneKey, ZoneLiveState],
+    twin: contracts.ThermalTwinProtocol,
+    options: UserPlannerOptions,
+    system_mode: SystemMode,
+    wp_cv_planned: bool,
+    planned_t_sup_c: int | None,
+    t_out_c: float,
+    dhw_active_now: bool = False,
+    was_solo_active: Mapping[zones.ZoneKey, bool] | None = None,
+    has_live_epex_prices: bool = True,
+    office_ac_available: bool = True,
+) -> ArbitrationResult:
+    """Computes definitive waterside valve intents and Sink-Gate outcome."""
+    fixed_intents: dict[zones.ZoneKey, ZoneIntent] = {}
+    active_targets: dict[zones.ZoneKey, tuple[ActiveTarget, float]] = {}
+    was_open_by_zone: dict[zones.ZoneKey, bool] = {}
+
+    for zone_key in zones.CANONICAL_ZONE_KEYS:
+        live_zone = live_zones.get(zone_key)
+        was_open_by_zone[zone_key] = bool(
+            live_zone is not None and live_zone.valve_open
+        )
+        match demands.get(zone_key):
+            case GlobalStop(reason=stop_reason):
+                fixed_intents[zone_key] = _build_off_or_lockout_intent(
+                    zone_key, ValveIntentKind.OFF, stop_reason
+                )
+            case SensorLockout(reason=lockout_reason):
+                fixed_intents[zone_key] = _build_off_or_lockout_intent(
+                    zone_key, ValveIntentKind.STALE_LOCKOUT, lockout_reason
+                )
+            case ManualOff():
+                fixed_intents[zone_key] = _build_off_or_lockout_intent(
+                    zone_key, ValveIntentKind.OFF, ReasonCode.MANUAL_OFF
+                )
+            case ActiveTarget() as zone_demand:
+                air_temp_c = (
+                    primitives.parse_finite_float(live_zone.t_air_c)
+                    if live_zone is not None
+                    else None
+                )
+                if air_temp_c is None:
+                    fixed_intents[zone_key] = _build_off_or_lockout_intent(
+                        zone_key, ValveIntentKind.STALE_LOCKOUT, ReasonCode.SENSOR_STALE
+                    )
+                else:
+                    active_targets[zone_key] = (zone_demand, air_temp_c)
+            case None:
+                fixed_intents[zone_key] = _build_off_or_lockout_intent(
+                    zone_key, ValveIntentKind.OFF, ReasonCode.ON_TARGET
+                )
+
+    if not active_targets:
+        return ArbitrationResult(
+            zone_intents=fixed_intents,
+            forced_wp_run=False,
+            forced_t_sup_c=None,
+            cv_active_for_zones=False,
+            estimated_sink_w=0.0,
+        )
+
+    # Enforce Room XOR Tank: never open CV valves or force the heat pump during DHW.
+    if dhw_active_now:
+        intents = dict(fixed_intents)
+        for zone_key, (zone_demand, air_temp_c) in active_targets.items():
+            effective_target_c = (
+                max(zone_demand.t_set_c, zone_demand.t_comfort_day_c)
+                if (zone_demand.preheat_urgent or zone_demand.preheat_bundled_window)
+                else zone_demand.t_set_c
+            )
+            if air_temp_c < effective_target_c:
+                idle_kind = ValveIntentKind.WAITING_FOR_PRIMARY
+                idle_reason = ReasonCode.DHW_ACTIVE
+            else:
+                idle_kind = ValveIntentKind.OFF
+                idle_reason = ReasonCode.ON_TARGET
+            intents[zone_key] = _build_closed_intent(
+                zone_key,
+                zone_demand,
+                idle_kind,
+                idle_reason,
+                effective_target_c,
+            )
         return ArbitrationResult(
             zone_intents=intents,
             forced_wp_run=False,
             forced_t_sup_c=None,
-            cv_active_for_zones=bool(open_zone_intents),
-            estimated_sink_w=_eval_sink_w(twin, open_zone_intents, supply_temp_c),
+            cv_active_for_zones=False,
+            estimated_sink_w=0.0,
         )
 
-    @staticmethod
-    def _arbitrate_solo_upper_demand(
-        fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
-        active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
-        was_open_by_zone: Mapping[zones.ZoneKey, bool],
-        was_solo_by_zone: Mapping[zones.ZoneKey, bool],
-        twin: contracts.ThermalTwinProtocol,
-        options: UserPlannerOptions,
-        system_mode: SystemMode,
-        t_out_c: float,
-        *,
-        ac_available: bool,
-        mhi_override_active: bool,
-    ) -> ArbitrationResult:
-        """Arbitrates solo upper-floor demand exceptions and 3-step Sink-Gate."""
-        classified = _classify_solo_zone_demands(
+    if wp_cv_planned and zones.ZoneKey.WK in active_targets:
+        return _arbitrate_with_planned_cv(
+            fixed_intents,
             active_targets,
             was_open_by_zone,
-            was_solo_by_zone,
-            options,
-            ac_available=ac_available,
-            mhi_override_active=mhi_override_active,
-        )
-        urgent_zones = classified.urgent_zones
-        waiting_zones = classified.waiting_zones
-
-        if not urgent_zones:
-            return _build_deferred_solo_result(
-                fixed_intents, active_targets, urgent_zones, waiting_zones, 0.0
-            )
-
-        wk_snapshot = twin.get_zone_snapshot("wk")
-        kt_snapshot = twin.get_zone_snapshot("kantoor")
-        floor_proxies = twin.get_unmodeled_floor_proxies()
-        candidate_supply_temps_c = _compute_solo_candidate_supply_temps_c(
-            urgent_zones, wk_snapshot, kt_snapshot, floor_proxies, options
-        )
-        initial_supply_c = candidate_supply_temps_c[0]
-
-        def _try_sink_gate(
-            open_zone_intents: Mapping[zones.ZoneKey, ZoneIntent],
-            supply_temp_c: int,
-        ) -> tuple[ArbitrationResult | None, float]:
-            sink_capacity_w = _eval_sink_w(
-                twin, open_zone_intents, float(supply_temp_c)
-            )
-            min_thermal_power_w = float(
-                twin.tcap_min_thermal_power_w(t_out_c, float(supply_temp_c))
-            )
-            if sink_capacity_w >= min_thermal_power_w:
-                return (
-                    _build_forced_solo_result(
-                        fixed_intents,
-                        active_targets,
-                        open_zone_intents,
-                        supply_temp_c,
-                        sink_capacity_w,
-                    ),
-                    sink_capacity_w,
-                )
-            return None, sink_capacity_w
-
-        # Step 1: Urgent + waiting upper + office piggyback.
-        urgent_and_waiting_zones = {
-            **waiting_zones,
-            **classified.office_piggyback_zones,
-            **urgent_zones,
-        }
-        arbitration_result, best_sink_w = _try_sink_gate(
-            urgent_and_waiting_zones, initial_supply_c
-        )
-        if arbitration_result is not None:
-            return arbitration_result
-
-        # Step 2: Add available bonus bathrooms.
-        with_bathroom_bonus_zones = _add_bathroom_bonus_zones(
-            urgent_and_waiting_zones, active_targets, was_open_by_zone, options
-        )
-        latest_sink_w = best_sink_w
-        if len(with_bathroom_bonus_zones) > len(urgent_and_waiting_zones):
-            arbitration_result, latest_sink_w = _try_sink_gate(
-                with_bathroom_bonus_zones, initial_supply_c
-            )
-            if arbitration_result is not None:
-                return arbitration_result
-            best_sink_w = max(best_sink_w, latest_sink_w)
-
-        # Step 3: Add `wk` as ANTI_SHORT_CYCLE_SINK (within air/PVC ceiling)
-        # and escalate t_sup.
-        with_living_room_sink_zones, wk_sink_added = _maybe_add_wk_sink(
-            with_bathroom_bonus_zones,
-            active_targets,
-            wk_snapshot,
+            twin,
             options,
             system_mode,
+            planned_t_sup_c,
+            has_live_epex_prices=has_live_epex_prices,
         )
-        last_evaluated_sink_w = latest_sink_w
-        for supply_temp_c in candidate_supply_temps_c:
-            if not wk_sink_added and supply_temp_c == initial_supply_c:
-                continue
-            arbitration_result, last_evaluated_sink_w = _try_sink_gate(
-                with_living_room_sink_zones, supply_temp_c
-            )
-            if arbitration_result is not None:
-                return arbitration_result
-            best_sink_w = max(best_sink_w, last_evaluated_sink_w)
-
-        # FROST_GUARD (< 15.0 °C) is never deferred by the Sink-Gate.
-        if classified.frost_override:
-            return _build_forced_solo_result(
-                fixed_intents,
-                active_targets,
-                with_living_room_sink_zones,
-                candidate_supply_temps_c[-1],
-                last_evaluated_sink_w,
-            )
-        return _build_deferred_solo_result(
-            fixed_intents, active_targets, urgent_zones, waiting_zones, best_sink_w
-        )
+    return _arbitrate_solo_upper_demand(
+        fixed_intents,
+        active_targets,
+        was_open_by_zone,
+        was_solo_active or {},
+        twin,
+        options,
+        system_mode,
+        t_out_c,
+        office_ac_available=office_ac_available,
+    )

@@ -1,9 +1,10 @@
-"""Unit and regression tests for `domain/zone_arbiter.py` & `domain/hybrid_office.py`.
+"""Unit and regression tests for `zone_arbiter` and `hybrid_office`.
 
-Covers 9-zone `ZoneDemand` sum-type arbitration (Path A, Path B, 3-step Sink-Gate,
-P0-8, P1-5a/b/c), the 4-state `HybridOfficeController` (Decision 2a quiet assist,
-P1-4a/b/c/d, MHI override, AC defrost, Away `-10 °C` frost fallback), and AST purity.
-Runs 100% offline in pure Python (`"requirements": []`).
+Covers 9-zone `ZoneDemand` sum-type arbitration (planned CV, solo upper-floor
+demand, 3-step Sink-Gate, frost-guard bypass, DHW mutual exclusion), the
+4-state hybrid attic office controller (preheat lead-time, floor-only piggyback,
+MHI override, AC defrost, Away `-10 °C` frost fallback), and related schedule
+and mode regression cases. Runs 100% offline in pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -14,8 +15,6 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-import pytest
-
 from custom_components.betonbatterij.domain import (
     contracts,
     time_utils,
@@ -24,14 +23,10 @@ from custom_components.betonbatterij.domain import (
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import (
     hybrid_office,
-    mhi_ac_guard,
     mode_controller,
     zone_arbiter,
 )
-from custom_components.betonbatterij.domain.planner import (
-    kpi_tracker,
-    schedule_projection,
-)
+from custom_components.betonbatterij.domain.planner import schedule_projection
 from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
@@ -354,7 +349,7 @@ def _default_9(
 
 
 # ============================================================================
-# 1. ZoneArbiter — Sum-Types, Path A, Path B, Sink-Gate, P0-8, P1-5a/b/c
+# 1. zone_arbiter.arbitrate — Sum-Types, Planned CV, Solo Demand & Sink-Gate
 # ============================================================================
 
 
@@ -363,13 +358,12 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
     twin = _make_twin()
     assert isinstance(twin, contracts.ThermalTwinProtocol)
 
-    arbiter = zone_arbiter.ZoneArbiter()
     opts = cc.UserPlannerOptions()
 
     # GlobalStop closes every zone regardless of wp_cv_planned.
     demands_stop = {zk: cc.GlobalStop(_RC.SUMMER) for zk in zones.CANONICAL_ZONE_KEYS}
     _, live_z = _default_9()
-    res_stop = arbiter.arbitrate(
+    res_stop = zone_arbiter.arbitrate(
         demands=demands_stop,
         live_zones=live_z,
         twin=twin,
@@ -390,7 +384,7 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
         for it in res_stop.zone_intents.values()
     )
 
-    # SensorLockout, NaN air temp, and ManualOff ("Uit is uit") in Path A.
+    # SensorLockout, NaN air temp, and ManualOff ("Uit is uit") during planned CV.
     dem_mix, live_mix = _default_9(
         demands={
             _ZK.BADKAMER: cc.SensorLockout(_RC.SENSOR_STALE),
@@ -402,7 +396,7 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
         },
         air={_ZK.WK: 18.8, _ZK.WERKKAMER_1E: 8.5},
     )
-    res_mix = arbiter.arbitrate(
+    res_mix = zone_arbiter.arbitrate(
         demands=dem_mix,
         live_zones=live_mix,
         twin=twin,
@@ -423,9 +417,8 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
     assert res_mix.zone_intents[_ZK.WERKKAMER_1E].t_set_display_c is None
 
 
-def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> None:
-    """Path A: wk EPEX/primary, piggyback Schmitt band, bathroom bonus off in Away."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> None:
+    """Planned CV: wk EPEX/primary, piggyback hysteresis, bathroom bonus off in Away."""
     twin = _make_twin()
     opts = cc.UserPlannerOptions()
 
@@ -446,7 +439,7 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
             _ZK.BADKAMER: 21.0,
         },
     )
-    res = arbiter.arbitrate(
+    res = zone_arbiter.arbitrate(
         demands=dem,
         live_zones=live_z,
         twin=twin,
@@ -463,7 +456,7 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
 
     # Without live EPEX prices (kWh goal or EPEX fallback), planned CV on wk is
     # labeled PRIMARY_DEMAND rather than EPEX_CHARGING / PREHEAT_EPEX.
-    res_no_epex = arbiter.arbitrate(
+    res_no_epex = zone_arbiter.arbitrate(
         demands=dem,
         live_zones=live_z,
         twin=twin,
@@ -494,7 +487,7 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
         air={_ZK.WK: 19.0, _ZK.SLAAPKAMER: 18.10},
         live={_ZK.SLAAPKAMER: _live(_ZK.SLAAPKAMER, t_air_c=18.10, valve_open=True)},
     )
-    res_hold = arbiter.arbitrate(
+    res_hold = zone_arbiter.arbitrate(
         demands=dem_h,
         live_zones=live_h,
         twin=twin,
@@ -522,7 +515,7 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
         },
         air={_ZK.WK: 15.0, _ZK.BADKAMER: 16.0},
     )
-    res_away = arbiter.arbitrate(
+    res_away = zone_arbiter.arbitrate(
         demands=dem_away,
         live_zones=live_away,
         twin=twin,
@@ -536,9 +529,8 @@ def test_arbiter_path_a_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> Non
     assert res_away.zone_intents[_ZK.BADKAMER].valve_open is False
 
 
-def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
-    """Path B: WAITING_FOR_PRIMARY, 3 solo exceptions, and 3-step Sink-Gate."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
+    """Solo upper demand: WAITING_FOR_PRIMARY, 3 solo exceptions & 3-step Sink-Gate."""
     opts = cc.UserPlannerOptions()
     twin = _make_twin(
         t_air_wk=19.5,
@@ -556,7 +548,7 @@ def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
 
     # Mild deficit (0.4 °C <= 0.6 °C) -> WAITING_FOR_PRIMARY, no WP start.
     dem_wait, live_wait = _default_9(air={_ZK.WK: 19.6, _ZK.WERKKAMER_1E: 19.6})
-    res_wait = arbiter.arbitrate(
+    res_wait = zone_arbiter.arbitrate(
         demands=dem_wait,
         live_zones=live_wait,
         twin=twin,
@@ -584,7 +576,7 @@ def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
             _ZK.BADKAMER: 19.0,  # deficit 1.5 > 0.6
         },
     )
-    res_s1 = arbiter.arbitrate(
+    res_s1 = zone_arbiter.arbitrate(
         demands=dem_s1,
         live_zones=live_s1,
         twin=twin,
@@ -606,7 +598,7 @@ def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
         },
         air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 17.5, _ZK.BADKAMER: 22.5},
     )
-    res_s3 = arbiter.arbitrate(
+    res_s3 = zone_arbiter.arbitrate(
         demands=dem_s3,
         live_zones=live_s3,
         twin=twin,
@@ -632,7 +624,7 @@ def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
         },
         air={_ZK.WK: 21.0, _ZK.WERKKAMER_1E: 18.0, _ZK.BADKAMER: 22.5},
     )
-    res_def = arbiter.arbitrate(
+    res_def = zone_arbiter.arbitrate(
         demands=dem_def,
         live_zones=live_def,
         twin=twin,
@@ -648,9 +640,8 @@ def test_arbiter_path_b_waiting_3_exceptions_and_3_step_sink_gate() -> None:
     assert res_def.zone_intents[_ZK.WERKKAMER_1E].reason is _RC.WAITING_FOR_SINK
 
 
-def test_arbiter_p0_8_frost_guard_never_deferred_by_sink_gate() -> None:
-    """Fix P0-8: Active/Away < 15 °C FROST_GUARD bypasses Sink-Gate; ManualOff OFF."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_frost_guard_never_deferred_by_sink_gate() -> None:
+    """Active/Away < 15 °C FROST_GUARD bypasses Sink-Gate while ManualOff stays OFF."""
     opts = cc.UserPlannerOptions()
     # wk above BOTH air ceiling (25.0 °C) and PVC surface ceiling (~27.1 °C).
     twin = _make_twin(t_air_wk=25.0, t_floor_wk=28.0, proxies={"werkkamer_1e": 16.0})
@@ -661,7 +652,7 @@ def test_arbiter_p0_8_frost_guard_never_deferred_by_sink_gate() -> None:
         demands={_ZK.WERKKAMER_1E: cc.ManualOff()},
         air={_ZK.WK: 25.0, _ZK.WERKKAMER_1E: 9.2},
     )
-    res_m = arbiter.arbitrate(
+    res_m = zone_arbiter.arbitrate(
         demands=dem_m,
         live_zones=live_m,
         twin=twin,
@@ -677,12 +668,12 @@ def test_arbiter_p0_8_frost_guard_never_deferred_by_sink_gate() -> None:
     assert res_m.zone_intents[_ZK.WERKKAMER_1E].valve_open is False
     assert res_m.zone_intents[_ZK.WERKKAMER_1E].reason is _RC.MANUAL_OFF
 
-    # Case 2: ActiveTarget emergency (< 15 °C) NEVER deferred by Sink-Gate (P0-8).
+    # Case 2: ActiveTarget emergency (< 15 °C) is never deferred by Sink-Gate.
     dem_e, live_e = _default_9(
         bonus_allowed=False,
         air={_ZK.WK: 25.0, _ZK.LOGEERKAMER: 14.3},
     )
-    res_e = arbiter.arbitrate(
+    res_e = zone_arbiter.arbitrate(
         demands=dem_e,
         live_zones=live_e,
         twin=twin,
@@ -700,15 +691,14 @@ def test_arbiter_p0_8_frost_guard_never_deferred_by_sink_gate() -> None:
     assert res_e.zone_intents[_ZK.WK].valve_open is False
 
 
-def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -> None:
-    """Fix P1-5a: `solo_active_zones_from_result` is all-False after Path A."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_planned_cv_piggyback_never_latches_solo_hysteresis() -> None:
+    """`solo_active_zones_from_result` is all-False after planned-CV piggybacking."""
     twin = _make_twin()
     opts = cc.UserPlannerOptions()
 
-    # Tick 1 (Path A): slaapkamer opens as PIGGYBACK with mild 0.3 °C deficit.
+    # Tick 1 (planned CV): slaapkamer opens as PIGGYBACK with mild 0.3 °C deficit.
     dem, live_z = _default_9(air={_ZK.WK: 19.0, _ZK.SLAAPKAMER: 17.7})
-    res_a = arbiter.arbitrate(
+    res_a = zone_arbiter.arbitrate(
         demands=dem,
         live_zones=live_z,
         twin=twin,
@@ -722,8 +712,8 @@ def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -
     solo_after_a = zone_arbiter.solo_active_zones_from_result(res_a)
     assert all(v is False for v in solo_after_a.values())
 
-    # Tick 2 (Path B): feeding solo_after_a must NOT latch Exception (iii)!
-    res_b = arbiter.arbitrate(
+    # Tick 2 (solo path): feeding solo_after_a must NOT latch Exception (iii)!
+    res_b = zone_arbiter.arbitrate(
         demands=dem,
         live_zones=live_z,
         twin=twin,
@@ -737,10 +727,10 @@ def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -
     assert res_b.forced_wp_run is False
     assert res_b.zone_intents[_ZK.SLAAPKAMER].kind is _VK.WAITING_FOR_PRIMARY
 
-    # Genuine Path-B solo run (> 0.6 °C deficit) marks slaapkamer True, excludes
+    # Genuine solo run (> 0.6 °C deficit) marks slaapkamer True, excludes
     # ANTI_SHORT_CYCLE_SINK wk, and holds slaapkamer open at 17.7 °C on next tick.
     dem_cold, live_cold = _default_9(air={_ZK.WK: 19.5, _ZK.SLAAPKAMER: 17.0})
-    res_b_solo = arbiter.arbitrate(
+    res_b_solo = zone_arbiter.arbitrate(
         demands=dem_cold,
         live_zones=live_cold,
         twin=twin,
@@ -755,7 +745,7 @@ def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -
     assert solo_after_b[_ZK.SLAAPKAMER] is True
     assert solo_after_b[_ZK.WK] is False
 
-    res_b_hold = arbiter.arbitrate(
+    res_b_hold = zone_arbiter.arbitrate(
         demands=dem,
         live_zones=live_z,
         twin=twin,
@@ -770,21 +760,20 @@ def test_arbiter_p1_5a_path_a_piggyback_never_hijacks_path_b_solo_hysteresis() -
     assert res_b_hold.zone_intents[_ZK.SLAAPKAMER].valve_open is True
 
 
-def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
-    """M2 (`wk` boost owned by BlockEvaluator, FROST_GUARD sacred) & P1-5c (DHW)."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_wk_boost_planned_only_and_dhw_active_blocks_solo_cv() -> None:
+    """`wk` boost follows `block_search` planned CV; FROST_GUARD & DHW mutex hold."""
     twin = _make_twin(t_air_wk=19.0, t_floor_wk=20.0)
     opts = cc.UserPlannerOptions()
 
-    # M2 single authority: wk boost opens via Path A when BlockEvaluator planned CV,
-    # and does NOT bypass BlockEvaluator via Path B when wp_cv_planned=False.
+    # Single authority: wk boost opens via planned CV when block_search planned CV,
+    # and does NOT bypass block_search via solo path when wp_cv_planned=False.
     dem_boost, live_boost = _default_9(
         demands={
             _ZK.WK: _target(21.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE),
         },
         air={_ZK.WK: 19.5},
     )
-    res_boost_a = arbiter.arbitrate(
+    res_boost_a = zone_arbiter.arbitrate(
         demands=dem_boost,
         live_zones=live_boost,
         twin=twin,
@@ -800,7 +789,7 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
     assert res_boost_a.zone_intents[_ZK.WK].reason is _RC.BOOST_ACTIVE
     assert res_boost_a.zone_intents[_ZK.WK].valve_open is True
 
-    res_boost_b = arbiter.arbitrate(
+    res_boost_b = zone_arbiter.arbitrate(
         demands=dem_boost,
         live_zones=live_boost,
         twin=twin,
@@ -814,14 +803,14 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
     assert res_boost_b.cv_active_for_zones is False
     assert res_boost_b.zone_intents[_ZK.WK].valve_open is False
 
-    # FROST_GUARD (< 15.0 °C) on wk still forces Path B safely!
+    # FROST_GUARD (< 15.0 °C) on wk still forces solo CV safely!
     dem_frost, live_frost = _default_9(
         demands={
             _ZK.WK: _target(19.5, source=_SRC.SCHEDULE_ACTIVE),
         },
         air={_ZK.WK: 14.5},
     )
-    res_frost = arbiter.arbitrate(
+    res_frost = zone_arbiter.arbitrate(
         demands=dem_frost,
         live_zones=live_frost,
         twin=twin,
@@ -835,7 +824,7 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
     assert res_frost.zone_intents[_ZK.WK].kind is _VK.FROST_GUARD
     assert res_frost.zone_intents[_ZK.WK].valve_open is True
 
-    # P1-5c: dhw_active_now=True blocks Path B (even boost + < 15 °C emergency!).
+    # dhw_active_now=True blocks solo CV (even boost + < 15 °C emergency!).
     dem_dhw, live_dhw = _default_9(
         demands={
             _ZK.WK: _target(21.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE),
@@ -848,7 +837,7 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
             _ZK.SLAAPKAMER: 21.0,
         },
     )
-    res_dhw = arbiter.arbitrate(
+    res_dhw = zone_arbiter.arbitrate(
         demands=dem_dhw,
         live_zones=live_dhw,
         twin=twin,
@@ -873,9 +862,8 @@ def test_arbiter_p1_5b_wk_boost_and_p1_5c_dhw_active_blocks_path_b() -> None:
     assert res_dhw.zone_intents[_ZK.SLAAPKAMER].reason is _RC.ON_TARGET
 
 
-def test_arbiter_k3_wk_blocked_skips_path_a_and_enforces_sink_gate() -> None:
-    """K3: `wk` ManualOff/SensorLockout skips Path A even when `wp_cv_planned=True`."""
-    arbiter = zone_arbiter.ZoneArbiter()
+def test_arbiter_wk_blocked_skips_planned_cv_and_enforces_sink_gate() -> None:
+    """`wk` ManualOff/SensorLockout skips planned CV even when `wp_cv_planned=True`."""
     twin = _make_twin(t_air_wk=18.0, t_floor_wk=19.5)
     opts = cc.UserPlannerOptions()
 
@@ -891,7 +879,7 @@ def test_arbiter_k3_wk_blocked_skips_path_a_and_enforces_sink_gate() -> None:
                 _ZK.BADKAMER: 19.0,  # urgent deficit 1.5 °C (> 0.6), ~540 W sink alone
             },
         )
-        res = arbiter.arbitrate(
+        res = zone_arbiter.arbitrate(
             demands=dem,
             live_zones=live_z,
             twin=twin,
@@ -912,7 +900,7 @@ def test_arbiter_k3_wk_blocked_skips_path_a_and_enforces_sink_gate() -> None:
 
 
 # ============================================================================
-# 2. HybridOfficeController — 4 States, Floor-Only Piggyback, P1-4a/b/c/d, Guards
+# 2. evaluate_hybrid_office — 4 States, Floor-Only Piggyback, Preheat & Guards
 # ============================================================================
 
 
@@ -925,12 +913,11 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
         _OM.FLOOR_PIGGYBACK,
     )
 
-    ctrl = hybrid_office.HybridOfficeController()
     now = _utc_ts(2026, 1, 15, 9, 0)
     dem = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
 
     # Mild deficit (0.4 °C): floor open, AC stays OFF.
-    i_mild = ctrl.evaluate(
+    i_mild = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.6),
@@ -943,7 +930,7 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
     assert i_mild.reason is _RC.OFFICE_FLOOR_PIGGYBACK
 
     # Large deficit (0.8 °C > 0.6 °C): STILL strict floor-only (no combined floor+AC!).
-    i_cold = ctrl.evaluate(
+    i_cold = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 60,
         kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.2, valve_open=True),
@@ -957,7 +944,7 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
     assert i_cold.reason is _RC.OFFICE_FLOOR_PIGGYBACK
 
     # Reaches t_set (20.05 °C): floor holds in +0.15 °C hysteresis band, AC stays OFF.
-    i_done = ctrl.evaluate(
+    i_done = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 180,
         kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=20.05, valve_open=True),
@@ -969,7 +956,7 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
     assert i_done.request_floor_valve is True
 
     # Above t_set + 0.15 (20.20 °C): exits cleanly to OFF.
-    i_off = ctrl.evaluate(
+    i_off = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 240,
         kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=20.20, valve_open=True),
@@ -981,13 +968,13 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
     assert i_off.hvac_mode == "off"
 
 
-def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
-    """Fixes P1-4a (dt_s=900, q_fh_max_w=0), P1-4b (Arbiter order), P1-4c, P1-4d."""
-    # P1-4b: ZoneArbiter.arbitrate does not accept or mutate OfficeAcIntent.
-    sig = inspect.signature(zone_arbiter.ZoneArbiter.arbitrate)
+def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
+    """15-min AC preheat lead-time, arbiter independence, maintain, and vacation."""
+    # zone_arbiter.arbitrate does not accept or mutate OfficeAcIntent.
+    sig = inspect.signature(zone_arbiter.arbitrate)
     assert "office_ac_intent" not in sig.parameters
 
-    # P1-4a: lead time calls twin with dt_s=900.0, q_fh_max_w=0.0, max_surface=27.0.
+    # Lead time calls twin with dt_s=900.0, q_fh_max_w=0.0, max_surface=27.0.
     twin = _make_twin(t_air_kt=16.0, t_floor_kt=16.5)
     exog_kt = [
         contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
@@ -1018,9 +1005,8 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
         == 0
     )
 
-    # Pre-workday SCHEDULE_INACTIVE enters AC_PREHEAT on "medium"; P1-4c reflects
+    # Pre-workday SCHEDULE_INACTIVE enters AC_PREHEAT on "medium" and reflects
     # floor_heat_available in request_floor_valve.
-    ctrl = hybrid_office.HybridOfficeController()
     now = _utc_ts(2026, 1, 19, 7, 30)
     dem_inact = _target(
         16.0,
@@ -1028,7 +1014,7 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
         source=_SRC.SCHEDULE_INACTIVE,
         reason=_RC.SCHEDULE_INACTIVE,
     )
-    i_pre = ctrl.evaluate(
+    i_pre = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_inact,
         live_state=_live(_ZK.KANTOOR, t_air_c=16.5),
@@ -1041,12 +1027,12 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
     assert i_pre.hvac_mode == "heat"
     assert i_pre.fan_mode == "medium"
     assert i_pre.target_temp_c == 20.0
-    assert i_pre.request_floor_valve is True  # P1-4c
+    assert i_pre.request_floor_valve is True
 
-    # P1-4c: With floor_heat_available=False, active comfort uses AC_MAINTAIN
+    # With floor_heat_available=False, active comfort uses AC_MAINTAIN
     # with fan hysteresis (>0.50 -> low, <=0.30 -> quiet).
     dem_act = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
-    i_low = ctrl.evaluate(
+    i_low = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 900,
         kt_demand=dem_act,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.3),
@@ -1055,7 +1041,7 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
     assert i_low.mode is _OM.AC_MAINTAIN
     assert i_low.fan_mode == "low"
     assert i_low.request_floor_valve is False
-    i_dead = ctrl.evaluate(
+    i_dead = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 960,
         kt_demand=dem_act,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.6),
@@ -1063,7 +1049,7 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
         prev_intent=i_low,
     )
     assert i_dead.fan_mode == "low"  # Deadband holds "low"
-    i_quiet = ctrl.evaluate(
+    i_quiet = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 1020,
         kt_demand=dem_act,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.8),
@@ -1072,13 +1058,13 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
     )
     assert i_quiet.fan_mode == "quiet"
 
-    # P1-4d: VACATION_PREHEAT (and cold BOOST) trigger AC_PREHEAT on "medium".
+    # VACATION_PREHEAT (and cold BOOST) trigger AC_PREHEAT on "medium".
     dem_vac = _target(
         20.0,
         source=_SRC.VACATION_PREHEAT,
         reason=_RC.VACATION_PREHEAT,
     )
-    i_vac = ctrl.evaluate(
+    i_vac = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_vac,
         live_state=_live(_ZK.KANTOOR, t_air_c=15.5),
@@ -1092,17 +1078,16 @@ def test_office_p1_4a_b_c_d_preheat_lead_time_order_and_vacation() -> None:
 
 def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
     """Tests MHI override + silent floor, ac_defrosting freeze, and Away -10 °C."""
-    ctrl = hybrid_office.HybridOfficeController()
     now = _utc_ts(2026, 1, 15, 11, 0)
     dem_act = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
 
     # MHI override with floor available -> silent FLOOR_PIGGYBACK, no AC commands.
-    i_ov = ctrl.evaluate(
+    i_ov = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_act,
         live_state=_live(_ZK.KANTOOR, t_air_c=18.5),
         floor_heat_available=True,
-        mhi_override_active=True,
+        ac_status=hybrid_office.OfficeAcStatus(override_active=True),
     )
     assert i_ov.mode is _OM.FLOOR_PIGGYBACK
     assert i_ov.request_floor_valve is True
@@ -1122,12 +1107,12 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
         override_respected=False,
         reason=_RC.OFFICE_AC_MAINTAIN,
     )
-    i_def = ctrl.evaluate(
+    i_def = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 60,
         kt_demand=dem_act,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.0),
         floor_heat_available=False,
-        ac_defrosting=True,
+        ac_status=hybrid_office.OfficeAcStatus(defrosting=True),
         prev_intent=prev_ac,
     )
     assert i_def.send_command is False
@@ -1138,12 +1123,12 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
     # Away at -10 °C outdoor (attic drops to 14.6 °C < 15.0 °C):
     # (a) AC available -> quiet AC_MAINTAIN frost guard until 15.5 °C exit.
     dem_away = _target(15.5, source=_SRC.AWAY, reason=_RC.AWAY)
-    i_fr_ac = ctrl.evaluate(
+    i_fr_ac = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_away,
         live_state=_live(_ZK.KANTOOR, t_air_c=14.6),
         floor_heat_available=False,
-        ac_available=True,
+        ac_status=hybrid_office.OfficeAcStatus(available=True),
     )
     assert i_fr_ac.mode is _OM.AC_MAINTAIN
     assert i_fr_ac.hvac_mode == "heat"
@@ -1151,12 +1136,12 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
     assert i_fr_ac.target_temp_c == 15.5
 
     # Also holds hard 15.0 °C frost floor via AC_MAINTAIN even when floor runs.
-    i_fr_ac_fl = ctrl.evaluate(
+    i_fr_ac_fl = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_away,
         live_state=_live(_ZK.KANTOOR, t_air_c=14.6),
         floor_heat_available=True,
-        ac_available=True,
+        ac_status=hybrid_office.OfficeAcStatus(available=True),
     )
     assert i_fr_ac_fl.mode is _OM.AC_MAINTAIN
     assert i_fr_ac_fl.hvac_mode == "heat"
@@ -1164,12 +1149,12 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
     assert i_fr_ac_fl.request_floor_valve is False
 
     # (b) AC unavailable -> floor frost fallback (`FROST_GUARD`) + Arbiter opens kt.
-    i_fr_fl = ctrl.evaluate(
+    i_fr_fl = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=dem_away,
         live_state=_live(_ZK.KANTOOR, t_air_c=14.6),
         floor_heat_available=False,
-        ac_available=False,
+        ac_status=hybrid_office.OfficeAcStatus(available=False),
     )
     assert i_fr_fl.mode is _OM.OFF
     assert i_fr_fl.request_floor_valve is True
@@ -1178,7 +1163,7 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
 
     # GlobalStop / SensorLockout / ManualOff ("Uit is uit") safety handling.
     assert (
-        ctrl.evaluate(
+        hybrid_office.evaluate_hybrid_office(
             now_utc=now,
             kt_demand=cc.GlobalStop(_RC.SUMMER),
             live_state=_live(_ZK.KANTOOR, t_air_c=22.0),
@@ -1186,7 +1171,7 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
         ).mode
         is _OM.OFF
     )
-    i_mf = ctrl.evaluate(
+    i_mf = hybrid_office.evaluate_hybrid_office(
         now_utc=now,
         kt_demand=cc.ManualOff(),
         live_state=_live(_ZK.KANTOOR, t_air_c=9.0),
@@ -1200,12 +1185,12 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
 
 
 # ============================================================================
-# 3. Group 1 Regressions: H11, H12, H13, MhiAcGuard, KPI Backward NTP
+# 3. Schedule Preheat, Mode Cooldown, and Vacation Lead-Time Regressions
 # ============================================================================
 
 
-def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
-    """H11: `preheat_urgent` stays True in `[t_day-0.15, t_day+0.15)`."""
+def test_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
+    """`preheat_urgent` stays True in `[t_day-0.15, t_day+0.15)` without cold start."""
     opts = cc.UserPlannerOptions()
     prof_wk1 = dataclasses.replace(
         opts.zone_profiles[_ZK.WERKKAMER_1E], comfort_temp_c=19.0
@@ -1244,14 +1229,13 @@ def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
     # Above upper Schmitt ceiling (>= 19.15): urgent=False.
     assert _wk1_demand(19.2).preheat_urgent is False
 
-    arbiter = zone_arbiter.ZoneArbiter()
     twin = _make_twin(t_air_wk=19.5, t_floor_wk=20.0)
     dem_map, live_map = _default_9(
         demands={_ZK.WERKKAMER_1E: dem_band},
         air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 18.9},
     )
     # Cold start at 18.9 °C (>= 18.85) does NOT start solo run.
-    res_cold = arbiter.arbitrate(
+    res_cold = zone_arbiter.arbitrate(
         demands=dem_map,
         live_zones=live_map,
         twin=twin,
@@ -1265,7 +1249,7 @@ def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
     assert res_cold.forced_wp_run is False
 
     # Already-active solo preheat holds smoothly through 18.9 °C without chattering.
-    res_hold = arbiter.arbitrate(
+    res_hold = zone_arbiter.arbitrate(
         demands=dem_map,
         live_zones=live_map,
         twin=twin,
@@ -1280,8 +1264,8 @@ def test_h11_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
     assert res_hold.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_URGENT
 
 
-def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
-    """H12: `Slim -> Afwezig -> Slim` preserves `manual_summer_exit_utc` cooldown."""
+def test_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
+    """`Slim -> Afwezig -> Slim` preserves `manual_summer_exit_utc` cooldown."""
     opts = cc.UserPlannerOptions()
     t0 = _utc_ts(2026, 5, 22, 12, 0)
     warm_ring = tuple((t0 - (199 - i) * 900, 17.5) for i in range(200))
@@ -1321,10 +1305,8 @@ def test_h12_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
     assert step_res.reason == "manual_exit_cooldown"
 
 
-def test_h13_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() -> (
-    None
-):
-    """H13: Unreachable short horizon uses `unmodeled_fallback_min`, not 90 min."""
+def test_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() -> None:
+    """Unreachable short horizon uses `unmodeled_fallback_min`, not 90 min."""
 
     class _ShortUnreachableTwin:
         def estimate_preheat_lead_time(self, **_: Any) -> contracts.PreheatEstimate:
@@ -1355,211 +1337,3 @@ def test_h13_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback(
     )
     lead_min = schedule_projection.compute_wk_vacation_lead_min(ctx)
     assert lead_min == 360
-
-
-def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() -> None:
-    """MhiAcGuard: None temp/fan, clear_override rollback, and send_command."""
-    guard = mhi_ac_guard.MhiAcGuard()
-    t0 = _utc_ts(2026, 1, 15, 10, 0)
-    it_heat = cc.OfficeAcIntent(
-        mode=_OM.AC_MAINTAIN,
-        hvac_mode="heat",
-        target_temp_c=20.0,
-        fan_mode="low",
-        swing_mode="lowest",
-        request_floor_valve=False,
-        send_command=True,
-        override_respected=False,
-        reason=_RC.OFFICE_AC_MAINTAIN,
-    )
-
-    def _make_tel(
-        ts_utc: int,
-        *,
-        ac_hvac_mode: str = "heat",
-        ac_target_temp_c: float | None = 20.0,
-        ac_fan_mode: str | None = "low",
-    ) -> cc.ExecutionTelemetry:
-        return cc.ExecutionTelemetry(
-            ts_utc=ts_utc,
-            heishamon_online=True,
-            wp_heating_mode="direct",
-            wp_compressor_freq_hz=0.0,
-            wp_outlet_temp_c=23.0,
-            wp_inlet_temp_c=22.5,
-            wp_z1_hvac_mode="off",
-            wp_z1_target_temp_c=27,
-            wp_operating_mode="Heat only",
-            wp_defrosting=False,
-            wp_cooling_active=False,
-            t_buf_top_raw_c=23.0,
-            t_buf_bot_raw_c=22.5,
-            dhw=cc.DhwLiveState(
-                t_top_c=48.0,
-                t_bot_c=44.0,
-                t_ntc_c=47.0,
-                top_fresh=True,
-                ntc_fresh=True,
-                threeway_valve="Room",
-                heishamon_dhw_target_c=52.0,
-                sonoff_heater_on=False,
-                wp_internal_heater_on=False,
-                sonoff_power_w=0.0,
-            ),
-            ec_pump_on=False,
-            valve_open_by_zone={zk: False for zk in cc.CANONICAL_ZONE_KEYS},
-            offline_manifolds=frozenset(),
-            t_air_by_zone={zk: 19.0 for zk in cc.CANONICAL_ZONE_KEYS},
-            t_surface_wk_c=21.0,
-            t_floor_wk_c=21.5,
-            t_floor_kt_c=18.5,
-            t_floor_proxies_c={},
-            ac_hvac_mode=ac_hvac_mode,
-            ac_target_temp_c=ac_target_temp_c,
-            ac_fan_mode=ac_fan_mode,
-            ac_swing_mode="lowest",
-        )
-
-    tel_heat = _make_tel(t0)
-    res_boot = guard.step(it_heat, tel_heat, t0, 0.0)
-    assert res_boot.override_active is False
-
-    # 1. Transient ESPHome reconnect (None temp or fan) must NOT latch override.
-    res_none_temp = guard.step(
-        it_heat,
-        dataclasses.replace(tel_heat, ts_utc=t0 + 60, ac_target_temp_c=None),
-        t0 + 60,
-        60.0,
-    )
-    assert res_none_temp.override_active is False
-    res_none_fan = guard.step(
-        it_heat,
-        dataclasses.replace(tel_heat, ts_utc=t0 + 120, ac_fan_mode=None),
-        t0 + 120,
-        120.0,
-    )
-    assert res_none_fan.override_active is False
-
-    # 2. clear_override() drops rollback snapshot so failed rollback cannot undo it.
-    g_clr = mhi_ac_guard.MhiAcGuard()
-    r_send = g_clr.step(
-        it_heat,
-        _make_tel(t0, ac_hvac_mode="off", ac_target_temp_c=None, ac_fan_mode=None),
-        t0,
-        0.0,
-    )
-    assert r_send.command is not None
-    g_clr.clear_override()
-    g_clr.rollback_failed_command()
-    assert g_clr.last_sent_cmd is None
-    assert g_clr.override_until_utc is None
-
-    # 3. _reacquire_pending respects send_command=False unless clear_override=True.
-    it_off_nosend = cc.OfficeAcIntent(
-        mode=_OM.OFF,
-        hvac_mode="off",
-        target_temp_c=None,
-        fan_mode=None,
-        swing_mode=None,
-        request_floor_valve=False,
-        send_command=False,
-        override_respected=False,
-        reason=_RC.OFFICE_OVERRIDE,
-    )
-    g_reacq = mhi_ac_guard.MhiAcGuard()
-    g_reacq.restore_override(t0 + 60)
-    r_exp = g_reacq.step(
-        it_off_nosend,
-        dataclasses.replace(tel_heat, ts_utc=t0 + 60),
-        t0 + 60,
-        60.0,
-    )
-    assert r_exp.override_active is False
-    assert r_exp.command is None
-
-    # Explicit clear_override=True still emits OFF even when send_command=False.
-    g_reacq.restore_override(t0 + 3600)
-    r_explicit = g_reacq.step(
-        it_off_nosend,
-        dataclasses.replace(tel_heat, ts_utc=t0 + 120),
-        t0 + 120,
-        120.0,
-        clear_override=True,
-    )
-    assert r_explicit.override_active is False
-    assert r_explicit.command == cc.MhiAcCommand(hvac_mode="off")
-
-
-def test_kpi_tracker_ignores_backward_ntp_jump_across_midnight() -> None:
-    """KPI tracker: backward NTP jump across midnight preserves `history_7d`."""
-    t_day1 = time_utils.local_wall_to_utc(2026, 1, 15, 12, 0)
-    t_day2_start = time_utils.local_wall_to_utc(2026, 1, 16, 0, 0) + 10
-    t_ntp_back = time_utils.local_wall_to_utc(2026, 1, 15, 23, 59) + 50
-    t_day2_next = t_day2_start + 40
-
-    st = cc.KpiState()
-    st = kpi_tracker.update_kpi_state(
-        st,
-        now_utc=t_day1,
-        dt_s=900.0,
-        p_kaal_eur_kwh=0.10,
-        wp_power_el_w=1000.0,
-        ac_power_el_w=0.0,
-        sonoff_power_w=0.0,
-        wp_ops_counter=10,
-    )
-    st = kpi_tracker.update_kpi_state(
-        st,
-        now_utc=t_day1 + 900,
-        dt_s=900.0,
-        p_kaal_eur_kwh=0.10,
-        wp_power_el_w=1000.0,
-        ac_power_el_w=0.0,
-        sonoff_power_w=0.0,
-        wp_ops_counter=13,  # +3 starts on Day 1
-    )
-    st_day2 = kpi_tracker.update_kpi_state(
-        st,
-        now_utc=t_day2_start,
-        dt_s=60.0,
-        p_kaal_eur_kwh=0.15,
-        wp_power_el_w=0.0,
-        ac_power_el_w=0.0,
-        sonoff_power_w=0.0,
-        wp_ops_counter=13,
-    )
-    assert len(st_day2.history_7d) == 1
-    assert st_day2.history_7d[0].day_local == "2026-01-15"
-    assert st_day2.history_7d[0].starts_today == 3
-
-    # Backward NTP jump (00:00:10 -> 23:59:50) followed by forward tick (00:00:50).
-    st_back = kpi_tracker.update_kpi_state(
-        st_day2,
-        now_utc=t_ntp_back,
-        dt_s=60.0,
-        p_kaal_eur_kwh=0.15,
-        wp_power_el_w=0.0,
-        ac_power_el_w=0.0,
-        sonoff_power_w=0.0,
-        wp_ops_counter=13,
-    )
-    assert st_back.today.day_local == "2026-01-16"
-    assert len(st_back.history_7d) == 1
-    assert st_back.history_7d[0].starts_today == 3
-
-    st_recovered = kpi_tracker.update_kpi_state(
-        st_back,
-        now_utc=t_day2_next,
-        dt_s=60.0,
-        p_kaal_eur_kwh=0.15,
-        wp_power_el_w=0.0,
-        ac_power_el_w=0.0,
-        sonoff_power_w=0.0,
-        wp_ops_counter=14,
-    )
-    assert st_recovered.today.day_local == "2026-01-16"
-    assert st_recovered.today.starts_today == 1
-    assert len(st_recovered.history_7d) == 1
-    assert st_recovered.history_7d[0].day_local == "2026-01-15"
-    assert st_recovered.history_7d[0].starts_today == 3
-    assert st_recovered.history_7d[0].epex_weighted_den == pytest.approx(0.5)

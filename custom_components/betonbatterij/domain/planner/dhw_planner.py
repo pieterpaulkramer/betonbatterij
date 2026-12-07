@@ -1,10 +1,12 @@
-"""Pure-Python DHW (300 L OSO) and weekly Sonoff legionella planner.
+"""Pure-Python DHW (300 L OSO) and coupled CV planner.
 
 Plans daily heat-pump DHW (`Heat only`/`Heat+DHW`/`DHW only` + `wp_force_dhw`)
 over a rolling `12..28 h` window with COP-monotone marginal heat pricing,
 1-pass (+ max 2 overlap re-evals) CV coupling, offline-safe guest
-`52 <-> 56 °C` save/restore, and 2-stage vacation return. Real-time Sonoff
-safety lives in `domain/sonoff_guard.py`. Pure Python (`"requirements": []`).
+`52 <-> 56 °C` save/restore, and 2-stage vacation return. Weekly resistive
+Sonoff legionella planning lives in `legionella_planner.py`, and real-time
+Sonoff safety lives in `domain/control/sonoff_guard.py`. Pure Python
+(`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -12,7 +14,6 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import timedelta
 
 from .. import (
     contracts,
@@ -29,28 +30,26 @@ from ..control_contracts import (
     EffectiveModeSnapshot,
     ForecastSlot,
     HorizonForecast,
-    LegionellaActionKind,
     LegionellaPlan,
+    ModeState,
     ReasonCode,
     ScheduledBlock,
     SystemMode,
     UserPlannerOptions,
 )
-from . import planner_objective
+from . import (
+    legionella_planner,
+    nl_calendar,
+    planner_objective,
+)
 
-C_DHW_WH_K: float = 348.8
-DHW_STANDBY_LOSS_C_PER_H: float = 0.33
-SONOFF_HEATER_KW: float = 2.8
-SONOFF_SLOT_ENERGY_KWH: float = 0.70  # 2.8 kW * 0.25 h
+C_DHW_WH_K: float = primitives.C_DHW_WH_K
+DHW_STANDBY_LOSS_C_PER_H: float = primitives.DHW_STANDBY_LOSS_C_PER_H
 DHW_COP_REF: float = primitives.DHW_COP_REF
 DHW_HYSTERESIS_BONUS_CT: float = -2.0
 DHW_MIN_INTERVAL_S: int = primitives.DHW_MIN_INTERVAL_S
 DHW_MAX_INTERVAL_S: int = 28 * 3600
 DHW_PANASONIC_HYSTERESIS_C: float = 8.0
-LEGIONELLA_WINDOW_START_S: int = 6 * 86400  # 144 h
-LEGIONELLA_DEADLINE_S: int = 7 * 86400  # 168 h
-LEGIONELLA_PREHEAT_THRESHOLD_C: float = 48.0
-LEGIONELLA_TIME_TIEBREAKER_CT_PER_H: float = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,28 +85,20 @@ class _DhwCandidate:
     est_cost_eur: float = 0.0
 
 
-def estimate_effective_tank_temp_c(
-    dhw_live: DhwLiveState,
-) -> float | None:
+def estimate_effective_tank_temp_c(dhw_live: DhwLiveState) -> float | None:
     """Estimates 1-node tank temp [°C] (`0.6*top+0.4*bot` -> `top-1.5` -> `ntc`)."""
-    top_temp_c: float | None = None
-    bot_temp_c: float | None = None
-    if dhw_live.top_fresh:
-        top_temp_c = primitives.parse_finite_float(dhw_live.t_top_c)
-        bot_temp_c = primitives.parse_finite_float(dhw_live.t_bot_c)
-    if top_temp_c is not None and bot_temp_c is not None:
-        return 0.60 * top_temp_c + 0.40 * bot_temp_c
-    if top_temp_c is not None:
-        return top_temp_c - 1.5
-    if dhw_live.ntc_fresh:
-        return primitives.parse_finite_float(dhw_live.t_ntc_c)
-    return None
+    return primitives.resolve_dhw_effective_temp_c(
+        dhw_live.t_top_c,
+        dhw_live.t_bot_c,
+        dhw_live.t_ntc_c,
+        top_fresh=dhw_live.top_fresh,
+        ntc_fresh=dhw_live.ntc_fresh,
+    )
 
 
 def project_tank_temp_c(t_now_c: float, lead_hours: float) -> float:
     """Projects tank temperature forward with `0.33 °C/h` standby loss."""
-    standby_drop_c = DHW_STANDBY_LOSS_C_PER_H * max(0.0, float(lead_hours))
-    return max(20.0, float(t_now_c) - standby_drop_c)
+    return primitives.project_tank_temp_c(t_now_c, lead_hours)
 
 
 def estimate_dhw_run_slots(
@@ -139,16 +130,6 @@ def estimate_dhw_run_slots(
     return max(3, min(6, estimated_slots)), thermal_energy_kwh
 
 
-def estimate_legionella_slots(
-    t_start_c: float,
-    cutoff_temp_c: float = 62.0,
-) -> int:
-    """Estimates resistive 2.8 kW Sonoff duration (`2..10` slots, +15 m hold)."""
-    required_energy_wh = C_DHW_WH_K * max(0.0, float(cutoff_temp_c) - float(t_start_c))
-    heating_hours = required_energy_wh / (SONOFF_HEATER_KW * 1000.0)
-    return max(2, min(10, math.ceil(heating_hours * 4.0) + 1))
-
-
 def dhw_heat_price_ct_kwh(p_kaal_eur_kwh: float, cop_dhw: float) -> float:
     """COP-monotone marginal DHW heat price [ct/kWh_th]."""
     return planner_objective.effective_heat_price_ct_kwh(
@@ -171,23 +152,6 @@ def needs_dhw_force_pulse(
         or ntc_temp_c is None
         or ntc_temp_c > float(target_c) - DHW_PANASONIC_HYSTERESIS_C
     )
-
-
-def is_vacation_legionella_required(
-    away_started_utc: int | None,
-    last_legionella_60c_utc: int | None,
-    vacation_return_utc: int,
-) -> bool:
-    """True when stagnation or last >= 60 °C age at `vacation_return_utc` > 7 d."""
-    stagnation_exceeded = (
-        away_started_utc is not None
-        and (vacation_return_utc - away_started_utc) > LEGIONELLA_DEADLINE_S
-    )
-    sterilization_overdue = (
-        last_legionella_60c_utc is None
-        or (vacation_return_utc - last_legionella_60c_utc) > LEGIONELLA_DEADLINE_S
-    )
-    return stagnation_exceeded or sterilization_overdue
 
 
 def resolve_guests_dhw_target(
@@ -271,43 +235,7 @@ def resolve_guests_dhw_target(
     )
 
 
-def _next_local_anchor_utc(
-    after_utc: int,
-    hour: int,
-    tz_name: str,
-    weekday: int | None = None,
-) -> int:
-    local_dt = time_utils.utc_to_local_dt(after_utc, tz_name)
-    day_offset = (weekday - local_dt.weekday()) % 7 if weekday is not None else 0
-    target_date = local_dt.date() + timedelta(days=day_offset)
-    candidate_utc = time_utils.local_wall_to_utc(
-        target_date.year, target_date.month, target_date.day, hour, 0, tz_name
-    )
-    if candidate_utc < after_utc:
-        step_days = 7 if weekday is not None else 1
-        next_date = target_date + timedelta(days=step_days)
-        candidate_utc = time_utils.local_wall_to_utc(
-            next_date.year, next_date.month, next_date.day, hour, 0, tz_name
-        )
-    return candidate_utc
-
-
-def _resolve_tank_temps(
-    dhw_live: DhwLiveState,
-) -> tuple[float | None, float | None]:
-    effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
-    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
-        dhw_live.t_top_c,
-        dhw_live.t_ntc_c,
-        top_fresh=dhw_live.top_fresh,
-        ntc_fresh=dhw_live.ntc_fresh,
-    )
-    return effective_tank_temp_c, reference_tank_temp_c
-
-
-def _block_slots(
-    scheduled_block: ScheduledBlock | None,
-) -> frozenset[int]:
+def _block_slots(scheduled_block: ScheduledBlock | None) -> frozenset[int]:
     if scheduled_block is None:
         return frozenset()
     return frozenset(range(scheduled_block.start_slot, scheduled_block.end_slot))
@@ -324,9 +252,7 @@ def _mean_price(
     return total_price / max(1, scheduled_block.n_slots)
 
 
-def _is_flat_outdoor_temp(
-    slots: Sequence[ForecastSlot],
-) -> bool:
+def _is_flat_outdoor_temp(slots: Sequence[ForecastSlot]) -> bool:
     if len(slots) < 2:
         return True
     temps = [float(slot.t_out_c) for slot in slots]
@@ -345,7 +271,6 @@ def _collect_and_score_dhw(
     *,
     first_only: bool = False,
 ) -> list[_DhwCandidate]:
-    slot_dt_s = DT_PLAN_S
     horizon_slots = len(slots)
     raw_candidates: list[_DhwCandidate] = []
     for start_slot in range(horizon_slots):
@@ -357,7 +282,7 @@ def _collect_and_score_dhw(
         run_slots, thermal_energy_kwh = estimate_dhw_run_slots(
             projected_start_temp_c, target_c, tap_margin_c
         )
-        end_utc = start_utc + run_slots * slot_dt_s
+        end_utc = start_utc + run_slots * DT_PLAN_S
         if start_slot + run_slots <= horizon_slots and end_utc <= max_end_utc:
             scheduled_block = ScheduledBlock(
                 start_slot, start_slot + run_slots, start_utc, end_utc
@@ -424,424 +349,13 @@ def _collect_and_score_dhw(
     return scored_candidates
 
 
-def _make_legionella_plan(
-    action: LegionellaActionKind,
-    reason: ReasonCode,
-    *,
-    cutoff_temp_c: float,
-    last_60c_utc: int | None,
-    scheduled_block: ScheduledBlock | None = None,
-    start_temp_c: float | None = None,
-    electrical_energy_kwh: float = 0.0,
-    est_cost_eur: float = 0.0,
-    due_utc: int | None = None,
-    needs_wp_preheat: bool = False,
-) -> LegionellaPlan:
-    return LegionellaPlan(
-        action=action,
-        reason=reason,
-        block=scheduled_block,
-        cutoff_temp_c=cutoff_temp_c,
-        estimated_start_temp_c=start_temp_c,
-        estimated_energy_el_kwh=electrical_energy_kwh,
-        estimated_cost_eur=est_cost_eur,
-        last_60c_utc=last_60c_utc,
-        due_deadline_utc=due_utc,
-        requires_wp_preheat_first=needs_wp_preheat,
-    )
-
-
-def _plan_active_sonoff_legionella(
-    dhw_rt: DhwRuntimeState,
-    *,
-    t0_utc: int,
-    cutoff_temp_c: float,
-    last_60c_utc: int | None,
-    reference_tank_temp_c: float,
-    base_tank_temp_c: float,
-    phase2_mutex_active: bool,
-) -> LegionellaPlan:
-    if phase2_mutex_active:
-        return _make_legionella_plan(
-            "blocked_mutex",
-            ReasonCode.SAFE_HOLD,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            start_temp_c=reference_tank_temp_c,
-        )
-    if reference_tank_temp_c >= cutoff_temp_c or dhw_rt.legionella_session_latched:
-        return _make_legionella_plan(
-            "skip_recent_60c",
-            ReasonCode.ON_TARGET,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            start_temp_c=reference_tank_temp_c,
-        )
-    slot_dt_s = DT_PLAN_S
-    remaining_slots = estimate_legionella_slots(base_tank_temp_c, cutoff_temp_c)
-    scheduled_block = ScheduledBlock(
-        0, remaining_slots, t0_utc, t0_utc + remaining_slots * slot_dt_s
-    )
-    return _make_legionella_plan(
-        "hold_active_sonoff",
-        ReasonCode.LEGIONELLA_ACTIVE,
-        cutoff_temp_c=cutoff_temp_c,
-        last_60c_utc=last_60c_utc,
-        scheduled_block=scheduled_block,
-        start_temp_c=base_tank_temp_c,
-        electrical_energy_kwh=SONOFF_SLOT_ENERGY_KWH * remaining_slots,
-    )
-
-
-def _resolve_legionella_due_or_skip(
-    *,
-    mode: EffectiveModeSnapshot,
-    t0_utc: int,
-    now_utc: int,
-    cutoff_temp_c: float,
-    last_60c_utc: int | None,
-    effective_tank_temp_c: float | None,
-    away_started_utc: int | None,
-    vacation_return_utc: int | None,
-) -> tuple[int | None, LegionellaPlan | None]:
-    if mode.cooling_active:
-        return (
-            None,
-            _make_legionella_plan(
-                "skip_away",
-                ReasonCode.WP_COOLING,
-                cutoff_temp_c=cutoff_temp_c,
-                last_60c_utc=last_60c_utc,
-                start_temp_c=effective_tank_temp_c,
-            ),
-        )
-    if mode.effective_mode is SystemMode.AFWEZIG:
-        if vacation_return_utc is None:
-            return (
-                None,
-                _make_legionella_plan(
-                    "skip_away",
-                    ReasonCode.AWAY,
-                    cutoff_temp_c=cutoff_temp_c,
-                    last_60c_utc=last_60c_utc,
-                    start_temp_c=effective_tank_temp_c,
-                ),
-            )
-        if not is_vacation_legionella_required(
-            away_started_utc, last_60c_utc, vacation_return_utc
-        ):
-            return (
-                None,
-                _make_legionella_plan(
-                    "skip_recent_60c",
-                    ReasonCode.LEGIONELLA_SKIPPED_7D,
-                    cutoff_temp_c=cutoff_temp_c,
-                    last_60c_utc=last_60c_utc,
-                    start_temp_c=effective_tank_temp_c,
-                ),
-            )
-        return vacation_return_utc - 3600, None
-    if last_60c_utc is not None:
-        due_utc = last_60c_utc + LEGIONELLA_DEADLINE_S
-        if (now_utc - last_60c_utc) < LEGIONELLA_WINDOW_START_S:
-            return (
-                due_utc,
-                _make_legionella_plan(
-                    "skip_recent_60c",
-                    ReasonCode.LEGIONELLA_SKIPPED_7D,
-                    cutoff_temp_c=cutoff_temp_c,
-                    last_60c_utc=last_60c_utc,
-                    start_temp_c=effective_tank_temp_c,
-                    due_utc=due_utc,
-                ),
-            )
-        return due_utc, None
-    return t0_utc + 86400, None
-
-
-def _collect_legionella_windows(
-    forecast_slots: Sequence[ForecastSlot],
-    *,
-    t0_utc: int,
-    earliest_start_utc: int,
-    limit_utc: int | None,
-    base_tank_temp_c: float,
-    cutoff_temp_c: float,
-    dhw_block: ScheduledBlock | None,
-    dhw_target_temp_c: float,
-    dhw_reserved_slots: frozenset[int],
-    needs_wp_preheat: bool,
-    phase2_mutex_active: bool,
-) -> list[tuple[ScheduledBlock, float]]:
-    slot_dt_s = DT_PLAN_S
-    candidate_windows: list[tuple[ScheduledBlock, float]] = []
-    horizon_slots = len(forecast_slots)
-    for start_slot in range(horizon_slots):
-        start_utc = forecast_slots[start_slot].ts_utc
-        if start_utc < earliest_start_utc:
-            continue
-        if (
-            needs_wp_preheat
-            and dhw_block is not None
-            and start_slot < dhw_block.end_slot
-        ):
-            continue
-        if start_slot == 0 and phase2_mutex_active:
-            continue
-        lead_hours = max(0.0, (start_utc - t0_utc) / 3600.0)
-        projected_start_temp_c = project_tank_temp_c(base_tank_temp_c, lead_hours)
-        if dhw_block is not None and start_utc >= dhw_block.end_utc:
-            post_dhw_hours = (start_utc - dhw_block.end_utc) / 3600.0
-            projected_after_dhw_c = project_tank_temp_c(
-                dhw_target_temp_c, post_dhw_hours
-            )
-            projected_start_temp_c = max(projected_start_temp_c, projected_after_dhw_c)
-        legionella_slots = estimate_legionella_slots(
-            projected_start_temp_c, cutoff_temp_c
-        )
-        end_utc = start_utc + legionella_slots * slot_dt_s
-        fits_horizon = start_slot + legionella_slots <= horizon_slots
-        fits_limit = limit_utc is None or end_utc <= limit_utc
-        disjoint_from_dhw = all(
-            (start_slot + offset) not in dhw_reserved_slots
-            for offset in range(legionella_slots)
-        )
-        if fits_horizon and fits_limit and disjoint_from_dhw:
-            window_block = ScheduledBlock(
-                start_slot,
-                start_slot + legionella_slots,
-                start_utc,
-                end_utc,
-            )
-            candidate_windows.append((window_block, projected_start_temp_c))
-    return candidate_windows
-
-
-def _select_legionella_window(
-    candidate_windows: Sequence[tuple[ScheduledBlock, float]],
-    forecast_slots: Sequence[ForecastSlot],
-    *,
-    t0_utc: int,
-    earliest_start_utc: int,
-    tz_name: str,
-    use_afternoon_anchor: bool,
-) -> tuple[ScheduledBlock, float]:
-    if use_afternoon_anchor:
-        target_anchor_utc = _next_local_anchor_utc(
-            earliest_start_utc, 14, tz_name, weekday=6
-        )
-        return min(
-            candidate_windows,
-            key=lambda window: (
-                abs(window[0].start_utc - target_anchor_utc),
-                window[0].start_slot,
-            ),
-        )
-    nominal_energy_kwh = SONOFF_SLOT_ENERGY_KWH * candidate_windows[0][0].n_slots
-
-    def _legionella_window_key(
-        window: tuple[ScheduledBlock, float],
-    ) -> tuple[float, int]:
-        window_block = window[0]
-        price_ct_kwh = 100.0 * _mean_price(forecast_slots, window_block)
-        lead_hours = max(0.0, (window_block.start_utc - t0_utc) / 3600.0)
-        score_ct = (
-            nominal_energy_kwh * price_ct_kwh
-            + LEGIONELLA_TIME_TIEBREAKER_CT_PER_H * lead_hours
-        )
-        return (score_ct, window_block.start_slot)
-
-    return min(candidate_windows, key=_legionella_window_key)
-
-
-def plan_legionella(
-    *,
-    forecast: HorizonForecast,
-    dhw_live: DhwLiveState,
-    dhw_rt: DhwRuntimeState,
-    mode: EffectiveModeSnapshot,
-    dhw_plan: DhwPlan,
-    options: UserPlannerOptions,
-    now_utc: int,
-    away_started_utc: int | None = None,
-    vacation_return_utc: int | None = None,
-    tz_name: str = time_utils.DEFAULT_TZ_NAME,
-) -> LegionellaPlan:
-    """Plans weekly Sonoff legionella (`60-62 °C`, 7d-skip, no DHW overlap)."""
-    slot_dt_s = DT_PLAN_S
-    t0_utc = forecast.t0_utc if forecast.slots else now_utc - (now_utc % slot_dt_s)
-    cutoff_temp_c = float(options.legionella_cutoff_c)
-    last_60c_utc = dhw_rt.last_legionella_60c_utc
-    effective_tank_temp_c, reference_tank_temp_c = _resolve_tank_temps(dhw_live)
-    phase2_mutex_active = (
-        dhw_live.threeway_valve == "Tank" or dhw_live.wp_internal_heater_on
-    )
-
-    if reference_tank_temp_c is None or effective_tank_temp_c is None:
-        return _make_legionella_plan(
-            "blocked_mutex",
-            ReasonCode.SENSOR_STALE,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-        )
-    base_tank_temp_c = effective_tank_temp_c
-    if dhw_live.sonoff_heater_on and dhw_rt.legionella_owned_by_bb:
-        return _plan_active_sonoff_legionella(
-            dhw_rt,
-            t0_utc=t0_utc,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            reference_tank_temp_c=reference_tank_temp_c,
-            base_tank_temp_c=base_tank_temp_c,
-            phase2_mutex_active=phase2_mutex_active,
-        )
-
-    due_utc, early_plan = _resolve_legionella_due_or_skip(
-        mode=mode,
-        t0_utc=t0_utc,
-        now_utc=now_utc,
-        cutoff_temp_c=cutoff_temp_c,
-        last_60c_utc=last_60c_utc,
-        effective_tank_temp_c=effective_tank_temp_c,
-        away_started_utc=away_started_utc,
-        vacation_return_utc=vacation_return_utc,
-    )
-    if early_plan is not None:
-        return early_plan
-
-    is_vacation_mode = mode.effective_mode is SystemMode.AFWEZIG
-    dhw_block = (
-        dhw_plan.block if dhw_plan.action in ("schedule_wp", "hold_active_wp") else None
-    )
-    dhw_reserved_slots = _block_slots(dhw_block)
-    vacation_preheat_done = (
-        is_vacation_mode
-        and vacation_return_utc is not None
-        and dhw_rt.last_dhw_completed_utc is not None
-        and dhw_rt.last_dhw_completed_utc >= vacation_return_utc - DHW_MIN_INTERVAL_S
-    )
-    needs_wp_preheat = (
-        base_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C
-        and reference_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C
-        and not vacation_preheat_done
-    )
-    if needs_wp_preheat and dhw_block is None:
-        return _make_legionella_plan(
-            "wait_preheat_wp",
-            ReasonCode.DHW_PLANNED,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            start_temp_c=base_tank_temp_c,
-            due_utc=due_utc,
-            needs_wp_preheat=True,
-        )
-
-    if needs_wp_preheat and dhw_block is not None:
-        earliest_start_utc = max(t0_utc, dhw_block.end_utc)
-    elif is_vacation_mode and vacation_return_utc:
-        earliest_start_utc = max(t0_utc, vacation_return_utc - 8 * 3600)
-    else:
-        earliest_start_utc = t0_utc
-
-    candidate_windows: list[tuple[ScheduledBlock, float]] = []
-    limit_fallbacks: list[int | None] = [due_utc]
-    if is_vacation_mode and vacation_return_utc:
-        limit_fallbacks.append(vacation_return_utc)
-    limit_fallbacks.append(None)
-    for limit_utc in limit_fallbacks:
-        candidate_windows = _collect_legionella_windows(
-            forecast.slots,
-            t0_utc=t0_utc,
-            earliest_start_utc=earliest_start_utc,
-            limit_utc=limit_utc,
-            base_tank_temp_c=base_tank_temp_c,
-            cutoff_temp_c=cutoff_temp_c,
-            dhw_block=dhw_block,
-            dhw_target_temp_c=dhw_plan.target_temp_c,
-            dhw_reserved_slots=dhw_reserved_slots,
-            needs_wp_preheat=needs_wp_preheat,
-            phase2_mutex_active=phase2_mutex_active,
-        )
-        if candidate_windows:
-            break
-
-    if not candidate_windows:
-        if is_vacation_mode:
-            no_window_action: LegionellaActionKind = "skip_away"
-            no_window_reason = ReasonCode.AWAY
-        else:
-            no_window_action = "wait_preheat_wp"
-            no_window_reason = ReasonCode.LEGIONELLA_PLANNED
-        return _make_legionella_plan(
-            no_window_action,
-            no_window_reason,
-            cutoff_temp_c=cutoff_temp_c,
-            last_60c_utc=last_60c_utc,
-            start_temp_c=base_tank_temp_c,
-            due_utc=due_utc,
-            needs_wp_preheat=needs_wp_preheat,
-        )
-
-    scheduled_block, selected_start_temp_c = _select_legionella_window(
-        candidate_windows,
-        forecast.slots,
-        t0_utc=t0_utc,
-        earliest_start_utc=earliest_start_utc,
-        tz_name=tz_name,
-        use_afternoon_anchor=(
-            not forecast.has_live_epex_prices and not is_vacation_mode
-        ),
-    )
-    electrical_energy_kwh = SONOFF_SLOT_ENERGY_KWH * scheduled_block.n_slots
-    est_cost_eur = electrical_energy_kwh * _mean_price(forecast.slots, scheduled_block)
-    schedule_reason = (
-        ReasonCode.VACATION_PREHEAT
-        if is_vacation_mode
-        else ReasonCode.LEGIONELLA_PLANNED
-    )
-    return _make_legionella_plan(
-        "schedule_sonoff",
-        schedule_reason,
-        cutoff_temp_c=cutoff_temp_c,
-        last_60c_utc=last_60c_utc,
-        scheduled_block=scheduled_block,
-        start_temp_c=selected_start_temp_c,
-        electrical_energy_kwh=electrical_energy_kwh,
-        est_cost_eur=est_cost_eur,
-        due_utc=due_utc,
-        needs_wp_preheat=needs_wp_preheat,
-    )
-
-
-def _finalize_dhw_cv_plan(
-    *,
-    dhw_plan: DhwPlan,
+def _annotate_day_plan_slots(
     day_plan: DayPlan,
-    cv_eval_calls: int,
-    forecast: HorizonForecast,
-    dhw_live: DhwLiveState,
-    dhw_runtime: DhwRuntimeState,
-    guests_resolution: GuestsDhwResolution,
-    mode: EffectiveModeSnapshot,
-    options: UserPlannerOptions,
-    now_utc: int,
-    away_started_utc: int | None,
-    vacation_return_utc: int | None,
-    tz_name: str,
-    buffer_harvesting_allowed: bool,
-) -> CombinedDhwCvPlan:
-    legionella_plan = plan_legionella(
-        forecast=forecast,
-        dhw_live=dhw_live,
-        dhw_rt=dhw_runtime,
-        mode=mode,
-        dhw_plan=dhw_plan,
-        options=options,
-        now_utc=now_utc,
-        away_started_utc=away_started_utc,
-        vacation_return_utc=vacation_return_utc,
-        tz_name=tz_name,
-    )
+    dhw_plan: DhwPlan,
+    legionella_plan: LegionellaPlan,
+) -> DayPlan:
+    if not day_plan.slots:
+        return day_plan
     dhw_slot_indices = (
         _block_slots(dhw_plan.block)
         if dhw_plan.action in ("schedule_wp", "hold_active_wp")
@@ -852,86 +366,73 @@ def _finalize_dhw_cv_plan(
         if legionella_plan.action in ("schedule_sonoff", "hold_active_sonoff")
         else frozenset()
     )
-    if day_plan.slots:
-        annotated_slots = tuple(
-            replace(
-                slot,
-                dhw_reserved=(slot_idx in dhw_slot_indices),
-                legionella_planned=(slot_idx in legionella_slot_indices),
-            )
-            for slot_idx, slot in enumerate(day_plan.slots)
+    annotated_slots = tuple(
+        replace(
+            slot,
+            dhw_reserved=(slot_idx in dhw_slot_indices),
+            legionella_planned=(slot_idx in legionella_slot_indices),
         )
-        day_plan = replace(day_plan, slots=annotated_slots)
-    return CombinedDhwCvPlan(
-        day_plan=day_plan,
-        dhw_plan=dhw_plan,
-        legionella_plan=legionella_plan,
-        dhw_runtime=dhw_runtime,
-        guests_resolution=guests_resolution,
-        buffer_harvesting_allowed=buffer_harvesting_allowed,
-        cv_eval_calls=cv_eval_calls,
+        for slot_idx, slot in enumerate(day_plan.slots)
     )
+    return replace(day_plan, slots=annotated_slots)
 
 
 def _collect_vacation_dhw_candidates(
     *,
-    forecast_slots: Sequence[ForecastSlot],
+    forecast: HorizonForecast,
     twin: contracts.ThermalTwinProtocol,
-    t0_utc: int,
-    horizon_end_utc: int,
-    guard_start_slot: int,
+    min_start_utc: int,
     model_tank_temp_c: float,
     target_c: float,
     options: UserPlannerOptions,
     dhw_runtime: DhwRuntimeState,
-    away_started_utc: int | None,
+    mode_state: ModeState,
     vacation_return_utc: int,
 ) -> tuple[list[_DhwCandidate], int, int]:
-    slot_dt_s = DT_PLAN_S
-    earliest_start_utc = max(
-        t0_utc + guard_start_slot * slot_dt_s,
-        vacation_return_utc - 8 * 3600,
-    )
+    earliest_start_utc = max(min_start_utc, vacation_return_utc - 8 * 3600)
     deadline_utc = vacation_return_utc - 3600
-    if model_tank_temp_c < LEGIONELLA_PREHEAT_THRESHOLD_C and (
-        is_vacation_legionella_required(
-            away_started_utc,
+    if model_tank_temp_c < legionella_planner.LEGIONELLA_PREHEAT_THRESHOLD_C and (
+        legionella_planner.is_vacation_legionella_required(
+            mode_state.away_started_utc,
             dhw_runtime.last_legionella_60c_utc,
             vacation_return_utc,
         )
     ):
-        legionella_slots = estimate_legionella_slots(
+        legionella_slots = legionella_planner.estimate_legionella_slots(
             target_c, options.legionella_cutoff_c
         )
         dhw_wp_slots, _ = estimate_dhw_run_slots(model_tank_temp_c, target_c, 0.0)
         if (
-            deadline_utc - legionella_slots * slot_dt_s
-            >= earliest_start_utc + dhw_wp_slots * slot_dt_s
+            deadline_utc - legionella_slots * DT_PLAN_S
+            >= earliest_start_utc + dhw_wp_slots * DT_PLAN_S
         ):
-            deadline_utc -= legionella_slots * slot_dt_s
-    scored_candidates: list[_DhwCandidate] = []
-    if forecast_slots and earliest_start_utc < horizon_end_utc:
+            deadline_utc -= legionella_slots * DT_PLAN_S
+    if not forecast.slots:
+        return [], earliest_start_utc, deadline_utc
+    horizon_end_utc = forecast.slots[-1].ts_utc + DT_PLAN_S
+    if earliest_start_utc >= horizon_end_utc:
+        return [], earliest_start_utc, deadline_utc
+    scored_candidates = _collect_and_score_dhw(
+        forecast.slots,
+        twin,
+        forecast.t0_utc,
+        earliest_start_utc,
+        min(horizon_end_utc, deadline_utc),
+        model_tank_temp_c,
+        target_c,
+        0.0,
+    )
+    if not scored_candidates:
         scored_candidates = _collect_and_score_dhw(
-            forecast_slots,
+            forecast.slots,
             twin,
-            t0_utc,
+            forecast.t0_utc,
             earliest_start_utc,
-            min(horizon_end_utc, deadline_utc),
+            min(horizon_end_utc, vacation_return_utc),
             model_tank_temp_c,
             target_c,
             0.0,
         )
-        if not scored_candidates:
-            scored_candidates = _collect_and_score_dhw(
-                forecast_slots,
-                twin,
-                t0_utc,
-                earliest_start_utc,
-                min(horizon_end_utc, vacation_return_utc),
-                model_tank_temp_c,
-                target_c,
-                0.0,
-            )
     return scored_candidates, earliest_start_utc, deadline_utc
 
 
@@ -940,50 +441,47 @@ def _collect_standard_dhw_candidates(
     forecast_slots: Sequence[ForecastSlot],
     twin: contracts.ThermalTwinProtocol,
     t0_utc: int,
-    horizon_end_utc: int,
-    guard_start_slot: int,
+    min_start_utc: int,
     model_tank_temp_c: float,
     target_c: float,
-    dhw_runtime: DhwRuntimeState,
+    last_dhw_completed_utc: int | None,
 ) -> tuple[list[_DhwCandidate], int, int, bool]:
-    slot_dt_s = DT_PLAN_S
     last_completed_utc = (
-        dhw_runtime.last_dhw_completed_utc
-        if dhw_runtime.last_dhw_completed_utc is not None
+        last_dhw_completed_utc
+        if last_dhw_completed_utc is not None
         else t0_utc - 20 * 3600
     )
-    earliest_start_utc = max(
-        t0_utc + guard_start_slot * slot_dt_s,
-        last_completed_utc + DHW_MIN_INTERVAL_S,
-    )
+    earliest_start_utc = max(min_start_utc, last_completed_utc + DHW_MIN_INTERVAL_S)
     deadline_utc = last_completed_utc + DHW_MAX_INTERVAL_S
-    max_interval_forced = False
-    scored_candidates: list[_DhwCandidate] = []
-    if forecast_slots and earliest_start_utc < horizon_end_utc:
-        scored_candidates = _collect_and_score_dhw(
-            forecast_slots,
-            twin,
-            t0_utc,
-            earliest_start_utc,
-            min(horizon_end_utc, deadline_utc),
-            model_tank_temp_c,
-            target_c,
-            2.0,
-        )
-        if not scored_candidates:
-            max_interval_forced = True
-            scored_candidates = _collect_and_score_dhw(
-                forecast_slots,
-                twin,
-                t0_utc,
-                earliest_start_utc,
-                horizon_end_utc,
-                model_tank_temp_c,
-                target_c,
-                2.0,
-                first_only=True,
-            )
-    return scored_candidates, earliest_start_utc, deadline_utc, max_interval_forced
+    if not forecast_slots:
+        return [], earliest_start_utc, deadline_utc, False
+    horizon_end_utc = forecast_slots[-1].ts_utc + DT_PLAN_S
+    if earliest_start_utc >= horizon_end_utc:
+        return [], earliest_start_utc, deadline_utc, False
+    scored_candidates = _collect_and_score_dhw(
+        forecast_slots,
+        twin,
+        t0_utc,
+        earliest_start_utc,
+        min(horizon_end_utc, deadline_utc),
+        model_tank_temp_c,
+        target_c,
+        2.0,
+    )
+    if scored_candidates:
+        return scored_candidates, earliest_start_utc, deadline_utc, False
+    forced_candidates = _collect_and_score_dhw(
+        forecast_slots,
+        twin,
+        t0_utc,
+        earliest_start_utc,
+        horizon_end_utc,
+        model_tank_temp_c,
+        target_c,
+        2.0,
+        first_only=True,
+    )
+    return forced_candidates, earliest_start_utc, deadline_utc, True
 
 
 def _select_dhw_and_cv_plan(
@@ -996,7 +494,9 @@ def _select_dhw_and_cv_plan(
     use_afternoon_anchor: bool,
 ) -> tuple[DayPlan, _DhwCandidate, int]:
     if use_afternoon_anchor:
-        target_anchor_utc = _next_local_anchor_utc(earliest_start_utc, 13, tz_name)
+        target_anchor_utc = nl_calendar.next_local_anchor_utc(
+            earliest_start_utc, 13, tz_name
+        )
         anchor_candidate = min(
             scored_candidates,
             key=lambda candidate: (
@@ -1092,27 +592,19 @@ def plan_dhw_and_cv(
     options: UserPlannerOptions,
     evaluate_cv: Callable[[frozenset[int]], DayPlan],
     now_utc: int,
-    guests_active: bool = False,
-    guests_until_utc: int | None = None,
-    away_started_utc: int | None = None,
-    vacation_return_utc: int | None = None,
-    cv_active_run_s: int = 0,
+    mode_state: ModeState | None = None,
+    remaining_min_run_slots: int = 0,
     previous_dhw_plan: DhwPlan | None = None,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> CombinedDhwCvPlan:
     """1-pass (+ max 2 overlap re-evals) coupled CV, DHW & Legionella planner."""
-    slot_dt_s = DT_PLAN_S
-    if forecast.slots:
-        t0_utc = forecast.t0_utc
-        horizon_end_utc = forecast.slots[-1].ts_utc + slot_dt_s
-    else:
-        t0_utc = now_utc - (now_utc % slot_dt_s)
-        horizon_end_utc = t0_utc
+    resolved_mode_state = mode_state if mode_state is not None else ModeState()
+    t0_utc = forecast.t0_utc if forecast.slots else now_utc - (now_utc % DT_PLAN_S)
 
     guests_resolution = resolve_guests_dhw_target(
         dhw_live,
-        guests_active=guests_active,
-        guests_until_utc=guests_until_utc,
+        guests_active=resolved_mode_state.guests_active,
+        guests_until_utc=resolved_mode_state.guests_until_utc,
         saved_dhw_target_c=dhw_rt.saved_dhw_target_c,
         options=options,
         now_utc=now_utc,
@@ -1124,12 +616,15 @@ def plan_dhw_and_cv(
     )
 
     target_c = guests_resolution.effective_target_c
-    effective_tank_temp_c, reference_tank_temp_c = _resolve_tank_temps(dhw_live)
+    effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
+    reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
+        dhw_live.t_top_c,
+        dhw_live.t_ntc_c,
+        top_fresh=dhw_live.top_fresh,
+        ntc_fresh=dhw_live.ntc_fresh,
+    )
     model_tank_temp_c = (
         effective_tank_temp_c if effective_tank_temp_c is not None else 42.0
-    )
-    buffer_harvesting_allowed = (
-        mode.effective_mode is not SystemMode.ZOMER and not mode.cooling_active
     )
 
     def _finish(
@@ -1137,21 +632,27 @@ def plan_dhw_and_cv(
         day_plan: DayPlan,
         cv_eval_calls: int,
     ) -> CombinedDhwCvPlan:
-        return _finalize_dhw_cv_plan(
-            dhw_plan=dhw_plan,
-            day_plan=day_plan,
-            cv_eval_calls=cv_eval_calls,
+        legionella_plan = legionella_planner.plan_legionella(
             forecast=forecast,
             dhw_live=dhw_live,
-            dhw_runtime=updated_dhw_runtime,
-            guests_resolution=guests_resolution,
+            dhw_rt=updated_dhw_runtime,
             mode=mode,
+            dhw_plan=dhw_plan,
             options=options,
             now_utc=now_utc,
-            away_started_utc=away_started_utc,
-            vacation_return_utc=vacation_return_utc,
+            mode_state=resolved_mode_state,
             tz_name=tz_name,
-            buffer_harvesting_allowed=buffer_harvesting_allowed,
+        )
+        return CombinedDhwCvPlan(
+            day_plan=_annotate_day_plan_slots(day_plan, dhw_plan, legionella_plan),
+            dhw_plan=dhw_plan,
+            legionella_plan=legionella_plan,
+            dhw_runtime=updated_dhw_runtime,
+            guests_resolution=guests_resolution,
+            buffer_harvesting_allowed=(
+                mode.effective_mode is not SystemMode.ZOMER and not mode.cooling_active
+            ),
+            cv_eval_calls=cv_eval_calls,
         )
 
     def _skip(
@@ -1176,7 +677,7 @@ def plan_dhw_and_cv(
             model_tank_temp_c, target_c, 0.0
         )
         active_block = ScheduledBlock(
-            0, remaining_slots, t0_utc, t0_utc + remaining_slots * slot_dt_s
+            0, remaining_slots, t0_utc, t0_utc + remaining_slots * DT_PLAN_S
         )
         active_dhw_plan = DhwPlan(
             action="hold_active_wp",
@@ -1193,6 +694,7 @@ def plan_dhw_and_cv(
         return _skip("skip_away", ReasonCode.WP_COOLING)
 
     is_vacation_mode = mode.effective_mode is SystemMode.AFWEZIG
+    vacation_return_utc = resolved_mode_state.vacation_return_utc
     if is_vacation_mode and vacation_return_utc is None:
         return _skip("skip_away", ReasonCode.AWAY)
     if (
@@ -1202,37 +704,29 @@ def plan_dhw_and_cv(
     ):
         return _skip("skip_already_hot", ReasonCode.DHW_SKIPPED_HOT)
 
-    min_run_guard_slots = (
-        math.ceil((options.min_run_s - cv_active_run_s) / slot_dt_s)
-        if 0 < cv_active_run_s < options.min_run_s
-        else 0
-    )
     sonoff_guard_slots = 1 if dhw_live.sonoff_heater_on else 0
-    guard_start_slot = max(min_run_guard_slots, sonoff_guard_slots)
+    min_start_utc = (
+        t0_utc + max(0, int(remaining_min_run_slots), sonoff_guard_slots) * DT_PLAN_S
+    )
 
     max_interval_forced = False
     if is_vacation_mode and vacation_return_utc is not None:
         if (
             updated_dhw_runtime.last_dhw_completed_utc is not None
             and updated_dhw_runtime.last_dhw_completed_utc
-            >= vacation_return_utc - 12 * 3600
+            >= vacation_return_utc - DHW_MIN_INTERVAL_S
         ):
-            return _skip(
-                "skip_min_interval",
-                ReasonCode.DHW_SKIPPED_INTERVAL,
-            )
+            return _skip("skip_min_interval", ReasonCode.DHW_SKIPPED_INTERVAL)
         scored_candidates, earliest_start_utc, deadline_utc = (
             _collect_vacation_dhw_candidates(
-                forecast_slots=forecast.slots,
+                forecast=forecast,
                 twin=twin,
-                t0_utc=t0_utc,
-                horizon_end_utc=horizon_end_utc,
-                guard_start_slot=guard_start_slot,
+                min_start_utc=min_start_utc,
                 model_tank_temp_c=model_tank_temp_c,
                 target_c=target_c,
                 options=options,
                 dhw_runtime=updated_dhw_runtime,
-                away_started_utc=away_started_utc,
+                mode_state=resolved_mode_state,
                 vacation_return_utc=vacation_return_utc,
             )
         )
@@ -1246,11 +740,10 @@ def plan_dhw_and_cv(
             forecast_slots=forecast.slots,
             twin=twin,
             t0_utc=t0_utc,
-            horizon_end_utc=horizon_end_utc,
-            guard_start_slot=guard_start_slot,
+            min_start_utc=min_start_utc,
             model_tank_temp_c=model_tank_temp_c,
             target_c=target_c,
-            dhw_runtime=updated_dhw_runtime,
+            last_dhw_completed_utc=updated_dhw_runtime.last_dhw_completed_utc,
         )
 
     if not scored_candidates:

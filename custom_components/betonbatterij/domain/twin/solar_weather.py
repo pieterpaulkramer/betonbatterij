@@ -283,7 +283,7 @@ def project_solar_irradiance(
     ts_utc: int,
     p_pv_w: float,
     p_pv_forecast_w: float = 0.0,
-    epex_eur_kwh: float = 0.20,
+    epex_eur_kwh: float | None = None,
     screen_small_pos: float = 100.0,
     screen_large_pos: float = 100.0,
     *,
@@ -306,7 +306,8 @@ def project_solar_irradiance(
         ts_utc: Unix timestamp in seconds (UTC).
         p_pv_w: Measured PV inverter AC power [W].
         p_pv_forecast_w: Forecast.Solar clear/cloud power estimate [W].
-        epex_eur_kwh: Current day-ahead electricity price [EUR/kWh].
+        epex_eur_kwh: Optional day-ahead electricity price [EUR/kWh] (`None`
+            disables negative-EPEX curtailment detection).
         screen_small_pos: Small exterior screen opening (`0..100`, `100 = open`).
         screen_large_pos: Large exterior screen opening (`0..100`, `100 = open`).
         pv_stale: True when PV telemetry has been stale for more than 20 min.
@@ -350,12 +351,11 @@ def project_solar_irradiance(
         if not primitives.is_finite_float(p_pv_forecast_w)
         else max(0.0, float(p_pv_forecast_w))
     )
-    epex_clean = (
-        0.20 if not primitives.is_finite_float(epex_eur_kwh) else float(epex_eur_kwh)
-    )
+    epex_clean = primitives.parse_finite_float(epex_eur_kwh)
 
     curtailment_detected = (
         not pv_missing
+        and epex_clean is not None
         and epex_clean <= 0.015
         and float(p_pv_w) < 80.0
         and p_fc_clean > 350.0

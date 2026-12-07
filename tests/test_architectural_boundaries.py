@@ -1140,6 +1140,7 @@ def test_t7_02_heatpump_state_unreachable_and_platform_isolation() -> None:
     checked_files = (
         "domain/control_contracts.py",
         "domain/control/hp_execution_fsm.py",
+        "domain/control/hp_guards.py",
         "domain/control/sonoff_guard.py",
         "domain/control/mhi_ac_guard.py",
         "domain/control/execution_pipeline.py",

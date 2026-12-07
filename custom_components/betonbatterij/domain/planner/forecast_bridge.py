@@ -2,9 +2,9 @@
 
 Owns EPEX normalization, hourly weather interpolation, solar Wh-to-W scaling
 with Kasten-Czeplak cloud fallback, per-source EPEX/weather/solar fallback
-synthesis, timestamp-merged cache persistence, Dutch workday calendar, and
-time-based exogenous projection. Zero `homeassistant.*`, `numpy`, `scipy`, or
-`engine.py` imports (`"requirements": []`); zero setpoint projection.
+synthesis, timestamp-merged cache persistence, and time-based exogenous
+projection. Zero `homeassistant.*`, `numpy`, `scipy`, or `engine.py` imports
+(`"requirements": []`); zero setpoint projection.
 """
 
 from __future__ import annotations
@@ -13,8 +13,7 @@ import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from functools import lru_cache
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .. import (
@@ -185,72 +184,6 @@ def build_quarter_grid_utc(
     return tuple(
         aligned_start_utc + slot_index * DT_PLAN_S for slot_index in range(slot_count)
     )
-
-
-@lru_cache(maxsize=64)
-def easter_sunday(year: int) -> date:
-    """Computes Gregorian Easter Sunday via Meeus/Jones/Butcher algorithm."""
-    golden_year_mod19 = year % 19
-    century = year // 100
-    year_in_century = year % 100
-    leap_centuries = century // 4
-    century_remainder = century % 4
-    proemptosis = (century + 8) // 25
-    metemptosis = (century - proemptosis + 1) // 3
-    epact = (19 * golden_year_mod19 + century - leap_centuries - metemptosis + 15) % 30
-    leap_years_in_century = year_in_century // 4
-    year_remainder = year_in_century % 4
-    weekday_offset = (
-        32 + 2 * century_remainder + 2 * leap_years_in_century - epact - year_remainder
-    ) % 7
-    month_correction = (golden_year_mod19 + 11 * epact + 22 * weekday_offset) // 451
-    month_day_code = epact + weekday_offset - 7 * month_correction + 114
-    month = month_day_code // 31
-    day_of_month = (month_day_code % 31) + 1
-    return date(year, month, day_of_month)
-
-
-@lru_cache(maxsize=64)
-def nl_public_holidays(year: int) -> frozenset[date]:
-    """Returns statutory Dutch public holidays for `year` (incl. 5-yr lustrum)."""
-    easter_date = easter_sunday(year)
-    if date(year, 4, 27).weekday() == 6:
-        kings_day = date(year, 4, 26)
-    else:
-        kings_day = date(year, 4, 27)
-    holidays = {
-        date(year, 1, 1),
-        easter_date,
-        easter_date + timedelta(days=1),
-        kings_day,
-        easter_date + timedelta(days=39),
-        easter_date + timedelta(days=49),
-        easter_date + timedelta(days=50),
-        date(year, 12, 25),
-        date(year, 12, 26),
-    }
-    if year % 5 == 0:
-        holidays.add(date(year, 5, 5))
-    return frozenset(holidays)
-
-
-def is_nl_workday(local_date: date) -> bool:
-    """Returns True when `local_date` is Mon-Fri and not a Dutch holiday."""
-    return local_date.weekday() < 5 and local_date not in nl_public_holidays(
-        local_date.year
-    )
-
-
-def resolve_workday_flag(
-    local_date: date,
-    today_local_date: date,
-    *,
-    ha_workday_today: bool | None = None,
-) -> bool:
-    """Uses HA `workday` sensor for today and `is_nl_workday` for future days."""
-    if local_date == today_local_date and ha_workday_today is not None:
-        return bool(ha_workday_today)
-    return is_nl_workday(local_date)
 
 
 def convert_wind_speed_to_ms(
@@ -661,16 +594,11 @@ def _interpolate_weather(
     slot_mid_ts_utc = slot_ts_utc + HALF_SLOT_S
     if slot_mid_ts_utc <= anchors[0].ts_utc or len(anchors) == 1:
         anchor = anchors[0]
-        humidity_pct, humidity_source = _resolve_anchor_humidity(anchor)
-        return _InterpolatedWeather(
-            t_out_c=anchor.t_out_c,
-            rh_pct=humidity_pct,
-            rh_source=humidity_source,
-            v_wind_ms=anchor.v_wind_ms,
-            cloud_cover_frac=anchor.cloud_cover_frac,
-        )
-    if slot_mid_ts_utc >= anchors[-1].ts_utc:
+    elif slot_mid_ts_utc >= anchors[-1].ts_utc:
         anchor = anchors[-1]
+    else:
+        anchor = None
+    if anchor is not None:
         humidity_pct, humidity_source = _resolve_anchor_humidity(anchor)
         return _InterpolatedWeather(
             t_out_c=anchor.t_out_c,
@@ -942,6 +870,103 @@ def _resolve_fallback_outdoor_temp_c(
     return FALLBACK_OUTDOOR_TEMP_C
 
 
+def _resolve_horizon_slot_count(
+    contiguous_epex_slots: int,
+    weather_sample_count: int,
+    *,
+    use_flat_epex: bool,
+    weather_is_fallback: bool,
+) -> int:
+    if not use_flat_epex and not weather_is_fallback:
+        return min(contiguous_epex_slots, weather_sample_count, HORIZON_MAX_SLOTS)
+    if use_flat_epex and not weather_is_fallback:
+        return min(weather_sample_count, HORIZON_MAX_SLOTS)
+    if not use_flat_epex and weather_is_fallback:
+        return min(contiguous_epex_slots, HORIZON_MAX_SLOTS)
+    return FALLBACK_HORIZON_SLOTS
+
+
+def _resolve_horizon_weather(
+    slot_grid_utc: Sequence[int],
+    sorted_anchors: Sequence[WeatherAnchor],
+    weather_samples: Sequence[_InterpolatedWeather],
+    *,
+    weather_is_fallback: bool,
+    weather_expired: bool,
+    t_out_live_c: float | None,
+) -> tuple[list[_InterpolatedWeather | None], list[float], list[float]]:
+    fallback_temp_c = _resolve_fallback_outdoor_temp_c(
+        sorted_anchors,
+        weather_expired=weather_expired,
+        t_out_live_c=t_out_live_c,
+    )
+    resolved_weather: list[_InterpolatedWeather | None] = []
+    outdoor_temp_series_c: list[float] = []
+    cloud_cover_series: list[float] = []
+    for slot_index, slot_ts_utc in enumerate(slot_grid_utc):
+        if not weather_is_fallback:
+            slot_weather: _InterpolatedWeather | None = weather_samples[slot_index]
+        elif weather_expired:
+            slot_weather = None
+        else:
+            slot_weather = _interpolate_weather(sorted_anchors, slot_ts_utc)
+        resolved_weather.append(slot_weather)
+        if slot_weather is not None:
+            outdoor_temp_series_c.append(slot_weather.t_out_c)
+            cloud_cover_series.append(slot_weather.cloud_cover_frac)
+        else:
+            outdoor_temp_series_c.append(fallback_temp_c)
+            cloud_cover_series.append(DEFAULT_CLOUD_COVER_FRAC)
+    _apply_live_start_anchor(outdoor_temp_series_c, t_out_live_c)
+    return resolved_weather, outdoor_temp_series_c, cloud_cover_series
+
+
+def _assemble_forecast_slots(
+    slot_grid_utc: Sequence[int],
+    resolved_weather: Sequence[_InterpolatedWeather | None],
+    outdoor_temp_series_c: Sequence[float],
+    pv_power_series_w: Sequence[float],
+    solar_source_series: Sequence[SolarSource],
+    normalized_epex_prices: Mapping[int, float],
+    *,
+    use_flat_epex: bool,
+) -> tuple[ForecastSlot, ...]:
+    forecast_slots: list[ForecastSlot] = []
+    for slot_index, (slot_ts_utc, slot_weather) in enumerate(
+        zip(slot_grid_utc, resolved_weather, strict=True)
+    ):
+        if slot_weather is not None:
+            wind_speed_ms = slot_weather.v_wind_ms
+            humidity_pct = slot_weather.rh_pct
+            humidity_source = slot_weather.rh_source
+            cloud_cover_frac = slot_weather.cloud_cover_frac
+        else:
+            wind_speed_ms = DEFAULT_WIND_MS
+            humidity_pct = DEFAULT_RH_PCT
+            humidity_source = "default"
+            cloud_cover_frac = DEFAULT_CLOUD_COVER_FRAC
+
+        slot_price_eur_kwh = (
+            FLAT_REF_PRICE_EUR_KWH
+            if use_flat_epex
+            else normalized_epex_prices[slot_ts_utc]
+        )
+        forecast_slots.append(
+            ForecastSlot(
+                ts_utc=slot_ts_utc,
+                p_kaal_eur_kwh=slot_price_eur_kwh,
+                t_out_c=outdoor_temp_series_c[slot_index],
+                v_wind_ms=wind_speed_ms,
+                rh_out_pct=humidity_pct,
+                rh_source=humidity_source,
+                p_pv_forecast_w=pv_power_series_w[slot_index],
+                solar_source=solar_source_series[slot_index],
+                cloud_cover_frac=cloud_cover_frac,
+            )
+        )
+    return tuple(forecast_slots)
+
+
 def build_horizon_forecast(
     cache: ForecastCacheSnapshot,
     *,
@@ -1000,45 +1025,27 @@ def build_horizon_forecast(
             weather_samples.append(sample)
     weather_is_fallback = weather_expired or len(weather_samples) < HORIZON_MIN_SLOTS
 
-    if not use_flat_epex and not weather_is_fallback:
-        slot_count = min(contiguous_epex_slots, len(weather_samples), HORIZON_MAX_SLOTS)
-    elif use_flat_epex and not weather_is_fallback:
-        slot_count = min(len(weather_samples), HORIZON_MAX_SLOTS)
-    elif not use_flat_epex and weather_is_fallback:
-        slot_count = min(contiguous_epex_slots, HORIZON_MAX_SLOTS)
-    else:
-        slot_count = FALLBACK_HORIZON_SLOTS
-
+    slot_count = _resolve_horizon_slot_count(
+        contiguous_epex_slots,
+        len(weather_samples),
+        use_flat_epex=use_flat_epex,
+        weather_is_fallback=weather_is_fallback,
+    )
     slot_grid_utc = build_quarter_grid_utc(
         horizon_start_utc,
         slot_count,
         cap_max=True,
     )
-
-    fallback_temp_c = _resolve_fallback_outdoor_temp_c(
-        sorted_anchors,
-        weather_expired=weather_expired,
-        t_out_live_c=t_out_live_c,
+    resolved_weather, outdoor_temp_series_c, cloud_cover_series = (
+        _resolve_horizon_weather(
+            slot_grid_utc,
+            sorted_anchors,
+            weather_samples,
+            weather_is_fallback=weather_is_fallback,
+            weather_expired=weather_expired,
+            t_out_live_c=t_out_live_c,
+        )
     )
-    resolved_weather: list[_InterpolatedWeather | None] = []
-    outdoor_temp_series_c: list[float] = []
-    cloud_cover_series: list[float] = []
-    for slot_index, slot_ts_utc in enumerate(slot_grid_utc):
-        if not weather_is_fallback:
-            slot_weather: _InterpolatedWeather | None = weather_samples[slot_index]
-        elif weather_expired:
-            slot_weather = None
-        else:
-            slot_weather = _interpolate_weather(sorted_anchors, slot_ts_utc)
-        resolved_weather.append(slot_weather)
-        if slot_weather is not None:
-            outdoor_temp_series_c.append(slot_weather.t_out_c)
-            cloud_cover_series.append(slot_weather.cloud_cover_frac)
-        else:
-            outdoor_temp_series_c.append(fallback_temp_c)
-            cloud_cover_series.append(DEFAULT_CLOUD_COVER_FRAC)
-
-    _apply_live_start_anchor(outdoor_temp_series_c, t_out_live_c)
     pv_power_series_w, solar_source_series = _resolve_solar_series(
         slot_grid_utc,
         cloud_cover_series,
@@ -1050,40 +1057,15 @@ def build_horizon_forecast(
         pv_tilt_deg=pv_tilt_deg,
         pv_azimuth_deg=pv_azimuth_deg,
     )
-
-    forecast_slots: list[ForecastSlot] = []
-    for slot_index, (slot_ts_utc, slot_weather) in enumerate(
-        zip(slot_grid_utc, resolved_weather, strict=True)
-    ):
-        if slot_weather is not None:
-            wind_speed_ms = slot_weather.v_wind_ms
-            humidity_pct = slot_weather.rh_pct
-            humidity_source = slot_weather.rh_source
-            cloud_cover_frac = slot_weather.cloud_cover_frac
-        else:
-            wind_speed_ms = DEFAULT_WIND_MS
-            humidity_pct = DEFAULT_RH_PCT
-            humidity_source = "default"
-            cloud_cover_frac = DEFAULT_CLOUD_COVER_FRAC
-
-        slot_price_eur_kwh = (
-            FLAT_REF_PRICE_EUR_KWH
-            if use_flat_epex
-            else normalized_epex_prices[slot_ts_utc]
-        )
-        forecast_slots.append(
-            ForecastSlot(
-                ts_utc=slot_ts_utc,
-                p_kaal_eur_kwh=slot_price_eur_kwh,
-                t_out_c=outdoor_temp_series_c[slot_index],
-                v_wind_ms=wind_speed_ms,
-                rh_out_pct=humidity_pct,
-                rh_source=humidity_source,
-                p_pv_forecast_w=pv_power_series_w[slot_index],
-                solar_source=solar_source_series[slot_index],
-                cloud_cover_frac=cloud_cover_frac,
-            )
-        )
+    forecast_slots = _assemble_forecast_slots(
+        slot_grid_utc,
+        resolved_weather,
+        outdoor_temp_series_c,
+        pv_power_series_w,
+        solar_source_series,
+        normalized_epex_prices,
+        use_flat_epex=use_flat_epex,
+    )
 
     if epex_is_fallback or weather_is_fallback:
         forecast_quality = ForecastQuality.FALLBACK
@@ -1094,7 +1076,7 @@ def build_horizon_forecast(
 
     return HorizonForecast(
         t0_utc=horizon_start_utc,
-        slots=tuple(forecast_slots),
+        slots=forecast_slots,
         quality=forecast_quality,
         epex_resolution=effective_resolution,
         covers_tomorrow=covers_tomorrow,
@@ -1185,7 +1167,7 @@ def project_horizon_exogenous(
                 ts_utc=forecast_slot.ts_utc + HALF_SLOT_S,
                 p_pv_w=forecast_slot.p_pv_forecast_w,
                 p_pv_forecast_w=forecast_slot.p_pv_forecast_w,
-                epex_eur_kwh=0.20,
+                epex_eur_kwh=None,
                 screen_small_pos=screen_small,
                 screen_large_pos=screen_large,
                 pv_stale=False,

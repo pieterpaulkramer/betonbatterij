@@ -550,7 +550,7 @@ class UserPlannerOptions:
 
 @dataclass(frozen=True, slots=True)
 class PlanRequest:
-    """Complete typed input for `BlockEvaluator.plan`."""
+    """Complete typed input for `block_search.plan_blocks`."""
 
     horizon: HorizonForecast
     exog_wk: tuple[contracts.ExogenousStepInput, ...]

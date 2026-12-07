@@ -1,17 +1,18 @@
-"""Unit and regression tests for `domain/sonoff_guard.py` & `domain/dhw_planner.py`.
+"""Unit tests for `sonoff_guard`, `dhw_planner`, and `legionella_planner`.
 
-Covers the 1-minute Sonoff 2.8 kW safety guard (P0-3 2-phase mutex, P0-4 62 °C
-session-latch, sensor fail-safe, M4 rising-edge streaks) and Strategy-A
-DHW/legionella planner (Decisions 1 & 3, P0-5 8 K force pulse, P0-11 offline
-HeishaMon backup, rolling 12..28 h window, Choice-I COP-monotone scoring,
-1-pass vs <=2 overlap CV coupling, and 2-stage vacation return). Runs 100%
-offline in pure Python (`"requirements": []`).
+Covers the 1-minute Sonoff 2.8 kW guard (2-phase hardware mutex, 62 °C
+session-latch anti-chatter, stale-sensor fail-safe, rising-edge streaks) and
+coupled DHW/legionella planning (operating-mode dispatch, 8 K force pulse,
+offline HeishaMon guest backup, rolling 12..28 h window, COP-monotone marginal
+heat pricing, 1-pass vs <=2 overlap CV coupling, and 2-stage vacation return).
+Runs 100% offline in pure Python (`"requirements": []`).
 """
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, get_args
 
@@ -21,6 +22,7 @@ from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain import primitives
 from custom_components.betonbatterij.domain.control import sonoff_guard as sg
 from custom_components.betonbatterij.domain.planner import dhw_planner as dp
+from custom_components.betonbatterij.domain.planner import legionella_planner as lp
 from custom_components.betonbatterij.domain.planner import planner_objective
 from tests.conftest import StubTwin as _StubTwin
 
@@ -104,7 +106,7 @@ def _dhw_live(
     ntc_fresh: bool = True,
     valve: Any = "Room",
     target_c: float | None = 52.0,
-    sonoff_on: bool = False,
+    sonoff_on: bool | None = False,
     wp_heater_on: bool = False,
 ) -> cc.DhwLiveState:
     return cc.DhwLiveState(
@@ -192,16 +194,16 @@ class _MockCvEvaluator:
 
 
 # ============================================================================
-# 1. sonoff_guard — P0-3, P0-4, Sensor Fail-Safe, M4 Streaks
+# 1. sonoff_guard — Hardware Mutex, Cutoff Latch, Fail-Safe & Streaks
 # ============================================================================
 
 
-def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
-    """Fix P0-3: Phase-1 defers DHW (ext & BB); Phase-2 cuts Sonoff on Tank/heater."""
+def test_sonoff_guard_two_phase_hardware_mutex() -> None:
+    """Phase-1 defers DHW (ext & BB); Phase-2 cuts Sonoff on Tank/backup heater."""
     params = inspect.signature(sg.step_sonoff_guard).parameters
     assert "sonoff_power_w" not in params
     assert "sonoff_started_utc" not in params
-    assert "update_passive_dhw_streaks" in sg.__all__
+    assert callable(sg.update_passive_dhw_streaks)
 
     t0 = _cet_ts(2026, 1, 12, 13, 0)
     rt = cc.DhwRuntimeState()
@@ -209,16 +211,9 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     # Phase 1a: External Sonoff ON -> no OFF cmd, defers planned WP DHW!
     ext = sg.step_sonoff_guard(
         rt,
+        _dhw_live(t_top=54.0, t_ntc=52.0, sonoff_on=True),
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=54.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -231,16 +226,9 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     # Phase 1b: BB-owned Sonoff requested -> turns ON and defers planned WP DHW!
     bb = sg.step_sonoff_guard(
         rt,
+        _dhw_live(t_top=52.0, t_ntc=50.0),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=52.0,
-        t_dhw_ntc_c=50.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -251,19 +239,19 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
     assert bb.defer_planned_dhw is True
 
     # Phase 2: Unconditional OFF on Tank OR wp_internal_heater_on (even external!).
+    external_rt = replace(bb.dhw_runtime, legionella_owned_by_bb=False)
     for valve, heater in (("Tank", False), ("Room", True)):
         cut = sg.step_sonoff_guard(
-            bb.dhw_runtime,
+            external_rt,
+            _dhw_live(
+                t_top=54.0,
+                t_ntc=52.0,
+                valve=valve,
+                wp_heater_on=heater,
+                sonoff_on=True,
+            ),
             legionella_requested=True,
-            wp_threeway_valve=valve,
-            wp_internal_heater_on=heater,
             wp_cooling_active=False,
-            t_dhw_top_c=54.0,
-            t_dhw_ntc_c=52.0,
-            top_fresh=True,
-            ntc_fresh=True,
-            live_sonoff_on=True,
-            owned_by_bb=False,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0 + 60,
@@ -274,8 +262,8 @@ def test_sonoff_guard_p0_3_two_phase_mutex() -> None:
         assert cut.reason is _RC.SAFE_HOLD
 
 
-def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
-    """Fix P1-1: Idle unowned Sonoff emits zero spurious `turn_off` / `SAFE_HOLD`."""
+def test_sonoff_guard_idle_unowned_emits_no_spurious_commands() -> None:
+    """Idle unowned Sonoff emits zero spurious `turn_off` / `SAFE_HOLD`."""
     t0 = _cet_ts(2026, 1, 12, 13, 0)
     rt = cc.DhwRuntimeState()
 
@@ -283,16 +271,9 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
     for valve, heater in (("Tank", False), ("Room", True)):
         r_idle = sg.step_sonoff_guard(
             rt,
+            _dhw_live(t_top=48.0, t_ntc=46.0, valve=valve, wp_heater_on=heater),
             legionella_requested=False,
-            wp_threeway_valve=valve,
-            wp_internal_heater_on=heater,
             wp_cooling_active=False,
-            t_dhw_top_c=48.0,
-            t_dhw_ntc_c=46.0,
-            top_fresh=True,
-            ntc_fresh=True,
-            live_sonoff_on=False,
-            owned_by_bb=False,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0,
@@ -303,18 +284,12 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
         assert r_idle.reason is None
 
     # Stale DHW sensors (`t_ref is None`) when idle & unowned -> silent (`None`).
+    stale_live = _dhw_live(t_top=None, t_ntc=None, top_fresh=False, ntc_fresh=False)
     r_stale_idle = sg.step_sonoff_guard(
         rt,
+        stale_live,
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=None,
-        t_dhw_ntc_c=None,
-        top_fresh=False,
-        ntc_fresh=False,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -326,16 +301,9 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
     # When legionella IS requested while stale & idle -> no spurious OFF, SENSOR_STALE.
     r_stale_req = sg.step_sonoff_guard(
         rt,
+        stale_live,
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=None,
-        t_dhw_ntc_c=None,
-        top_fresh=False,
-        ntc_fresh=False,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -345,24 +313,17 @@ def test_sonoff_guard_p1_1_daily_tank_and_stale_idle_silence() -> None:
     assert r_stale_req.reason is _RC.SENSOR_STALE
 
 
-def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
-    """Fix P0-4: 62 °C latches session with 2 K hysteresis and resets on end."""
+def test_sonoff_guard_cutoff_session_latch_hysteresis() -> None:
+    """Reaching 62 °C latches session with 2 K hysteresis and resets on end."""
     t0 = _cet_ts(2026, 1, 12, 14, 0)
     rt = cc.DhwRuntimeState(legionella_owned_by_bb=True)
 
     # Hits 62.0 °C -> OFF, session latched!
     r_hit = sg.step_sonoff_guard(
         rt,
+        _dhw_live(t_top=62.0, t_ntc=60.5, sonoff_on=True),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=62.0,
-        t_dhw_ntc_c=60.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -375,16 +336,9 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
     # Drops to 61.9 °C (>= 60.0 °C = 62 - 2 K) -> stays OFF (no chatter!).
     r_619 = sg.step_sonoff_guard(
         r_hit.dhw_runtime,
+        _dhw_live(t_top=61.9, t_ntc=60.5),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=61.9,
-        t_dhw_ntc_c=60.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 60,
@@ -396,16 +350,9 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
     # Drops below 60.0 °C (59.9 °C) -> latch resets, resumes heating!
     r_599 = sg.step_sonoff_guard(
         r_619.dhw_runtime,
+        _dhw_live(t_top=59.9, t_ntc=58.5),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=59.9,
-        t_dhw_ntc_c=58.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 120,
@@ -416,16 +363,9 @@ def test_sonoff_guard_p0_4_62c_session_latch_anti_chatter() -> None:
     # End of request (`legionella_requested=False`) resets session latch!
     r_end = sg.step_sonoff_guard(
         r_hit.dhw_runtime,
+        _dhw_live(t_top=61.5, t_ntc=60.0),
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=61.5,
-        t_dhw_ntc_c=60.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 180,
@@ -440,16 +380,15 @@ def test_sonoff_guard_sensor_loss_failsafe() -> None:
 
     r_stale = sg.step_sonoff_guard(
         rt,
+        _dhw_live(
+            t_top=55.0,
+            t_ntc=54.0,
+            top_fresh=False,
+            ntc_fresh=False,
+            sonoff_on=True,
+        ),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=55.0,
-        t_dhw_ntc_c=54.0,
-        top_fresh=False,
-        ntc_fresh=False,
-        live_sonoff_on=True,
-        owned_by_bb=True,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 600,
@@ -459,26 +398,20 @@ def test_sonoff_guard_sensor_loss_failsafe() -> None:
     assert r_stale.reason is _RC.SENSOR_STALE
 
 
-def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
-    """Fix M4: Rising-edge stamps for >=60 °C (15 m) & >=target-1 °C (5 m)."""
+def test_sonoff_guard_rising_edge_60c_and_hot_hold_streaks() -> None:
+    """Rising-edge stamps trigger once at >=60 °C (15 m) & >=target-1 °C (5 m)."""
     t0 = _cet_ts(2026, 1, 12, 15, 0)
     rt = cc.DhwRuntimeState()
 
     # 16 ticks at 60.5 °C: hot-hold stamps on tick 5 (300 s), 60 °C stamps on
     # tick 15 (900 s), and NEITHER re-stamps on tick 16!
+    hot_live = _dhw_live(t_top=60.5, t_ntc=59.0)
     for i in range(1, 17):
         res = sg.step_sonoff_guard(
             rt,
+            hot_live,
             legionella_requested=False,
-            wp_threeway_valve="Room",
-            wp_internal_heater_on=False,
             wp_cooling_active=False,
-            t_dhw_top_c=60.5,
-            t_dhw_ntc_c=59.0,
-            top_fresh=True,
-            ntc_fresh=True,
-            live_sonoff_on=False,
-            owned_by_bb=False,
             dhw_target_c=52.0,
             cutoff_c=62.0,
             now_utc=t0 + i * 60,
@@ -494,16 +427,9 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
     # Deadband [59.5, 60.0) preserves 60 °C streak; < 59.5 °C resets it.
     res_db = sg.step_sonoff_guard(
         rt,
+        _dhw_live(t_top=59.7, t_ntc=58.0),
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=59.7,
-        t_dhw_ntc_c=58.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 17 * 60,
@@ -511,16 +437,9 @@ def test_sonoff_guard_m4_edge_triggered_60c_and_hot_hold_streaks() -> None:
     assert res_db.dhw_runtime.legionella_above_60c_s == 960
     res_rst = sg.step_sonoff_guard(
         res_db.dhw_runtime,
+        _dhw_live(t_top=59.4, t_ntc=58.0),
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=59.4,
-        t_dhw_ntc_c=58.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=False,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0 + 18 * 60,
@@ -547,11 +466,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     for i in range(1, 7):
         rt = sg.update_passive_dhw_streaks(
             rt,
-            wp_threeway_valve="Room",
-            t_dhw_top_c=51.5,
-            t_dhw_ntc_c=50.0,
-            top_fresh=True,
-            ntc_fresh=True,
+            _dhw_live(t_top=51.5, t_ntc=50.0),
             dhw_target_c=52.0,
             now_utc=t0 + i * 60,
             dt_s=60.0,
@@ -566,14 +481,13 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     # 2. 60 °C legionella streak (>= 900 s) stamps on tick 15, holds in [59.5, 60),
     #    resets below 59.5 °C, and keeps active fields intact.
     t_leg0 = t0 + 2000
+    ntc_fallback_live = _dhw_live(
+        t_top=None, t_ntc=60.4, top_fresh=False, ntc_fresh=True
+    )
     for i in range(1, 17):
         rt = sg.update_passive_dhw_streaks(
             rt,
-            wp_threeway_valve="Room",
-            t_dhw_top_c=None,
-            t_dhw_ntc_c=60.4,  # Also exercises NTC fallback when top is stale
-            top_fresh=False,
-            ntc_fresh=True,
+            ntc_fallback_live,  # Also exercises NTC fallback when top is stale
             dhw_target_c=52.0,
             now_utc=t_leg0 + i * 60,
             dt_s=60.0,
@@ -587,11 +501,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 
     rt_db = sg.update_passive_dhw_streaks(
         rt,
-        wp_threeway_valve="Room",
-        t_dhw_top_c=59.7,
-        t_dhw_ntc_c=58.0,
-        top_fresh=True,
-        ntc_fresh=True,
+        _dhw_live(t_top=59.7, t_ntc=58.0),
         dhw_target_c=52.0,
         now_utc=t_leg0 + 17 * 60,
     )
@@ -600,11 +510,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 
     rt_rst = sg.update_passive_dhw_streaks(
         rt_db,
-        wp_threeway_valve="Room",
-        t_dhw_top_c=59.4,
-        t_dhw_ntc_c=58.0,
-        top_fresh=True,
-        ntc_fresh=True,
+        _dhw_live(t_top=59.4, t_ntc=58.0),
         dhw_target_c=52.0,
         now_utc=t_leg0 + 18 * 60,
     )
@@ -615,11 +521,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     # 3. Tank resets hot streak; Tank -> Room completion edge stamps immediately.
     rt_tank = sg.update_passive_dhw_streaks(
         rt_rst,
-        wp_threeway_valve="Tank",
-        t_dhw_top_c=53.0,
-        t_dhw_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
+        _dhw_live(t_top=53.0, t_ntc=52.0, valve="Tank"),
         dhw_target_c=52.0,
         now_utc=t_leg0 + 19 * 60,
     )
@@ -629,11 +531,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     t_done = t_leg0 + 20 * 60
     rt_done = sg.update_passive_dhw_streaks(
         rt_tank,
-        wp_threeway_valve="Room",
-        t_dhw_top_c=52.5,
-        t_dhw_ntc_c=51.5,
-        top_fresh=True,
-        ntc_fresh=True,
+        _dhw_live(t_top=52.5, t_ntc=51.5, valve="Room"),
         dhw_target_c=52.0,
         now_utc=t_done,
         tank_just_completed=True,
@@ -644,12 +542,12 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 
 
 # ============================================================================
-# 2. dhw_planner — Decisions 1 & 3, P0-5, P0-11, Rolling Window, Choice-I, CV
+# 2. dhw_planner & legionella_planner — Physics, Guests, Pricing, CV Coupling
 # ============================================================================
 
 
-def test_dhw_decision_1_strategy_a_only_and_tank_physics() -> None:
-    """Decision 1: Strategy A only; verifies 1-node tank physics & durations."""
+def test_dhw_operating_modes_and_tank_physics() -> None:
+    """Verifies DHW operating mode intents, 1-node tank physics & run durations."""
     assert set(get_args(cc.DhwOperatingModeIntent)) == {
         "heat_only",
         "heat_dhw",
@@ -673,8 +571,8 @@ def test_dhw_decision_1_strategy_a_only_and_tank_physics() -> None:
     assert dp.estimate_dhw_run_slots(46.0, 50.0, 0.0)[0] == 3
 
 
-def test_dhw_decision_3_no_nocturnal_43c_morning_safety_net() -> None:
-    """Decision 3: Cold tank (< 43 °C) at 02:00 still waits for cheap afternoon."""
+def test_dhw_cold_tank_at_night_waits_for_cheap_afternoon_window() -> None:
+    """Cold tank (< 43 °C) at 02:00 still waits for cheap afternoon slot."""
     twin = _StubTwin()
     opts = cc.UserPlannerOptions()
     t0 = _cet_ts(2026, 1, 12, 2, 0)  # 02:00 local
@@ -702,9 +600,9 @@ def test_dhw_decision_3_no_nocturnal_43c_morning_safety_net() -> None:
     assert comb.dhw_plan.block.end_slot <= 56
 
 
-def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
-    """Fixes P0-5 (8 K force pulse at 46/52 °C) & P0-11 (offline HeishaMon backup)."""
-    # P0-5: Tank at 46 °C vs target 52 °C (> 52 - 8 = 44 °C) needs wp_force_dhw!
+def test_dhw_panasonic_8k_force_pulse_and_offline_guest_backup() -> None:
+    """Verifies 8 K force pulse at 46/52 °C and offline HeishaMon guest backup."""
+    # Tank at 46 °C vs target 52 °C (> 52 - 8 = 44 °C) needs wp_force_dhw!
     assert dp.needs_dhw_force_pulse(_dhw_live(t_ntc=46.0), 52.0) is True
     assert dp.needs_dhw_force_pulse(_dhw_live(t_ntc=43.5), 52.0) is False
     assert (
@@ -712,7 +610,7 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
     )
     assert dp.needs_dhw_force_pulse(_dhw_live(t_ntc=46.0, valve="Tank"), 52.0) is False
 
-    # End-to-end check inside plan_dhw_and_cv: start_slot==0 -> force_pulse_needed=True.
+    # End-to-end check inside plan_dhw_and_cv: immediate start at slot 0.
     t0 = _cet_ts(2026, 1, 12, 13, 0)
     forecast = _make_horizon(t0, 24, prices=[0.01] * 3 + [0.30] * 21)
     comb = dp.plan_dhw_and_cv(
@@ -728,7 +626,7 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
     assert comb.dhw_plan.block is not None
     assert comb.dhw_plan.block.start_slot == 0
 
-    # P0-11: Guests ON -> saves 52.0 & requests 56.0; offline HeishaMon (None)
+    # Guests ON -> saves 52.0 & requests 56.0; offline HeishaMon (None)
     # MUST preserve saved_dhw_target_c=52.0 without emitting any write!
     opts = cc.UserPlannerOptions()
     g_on = dp.resolve_guests_dhw_target(
@@ -790,12 +688,12 @@ def test_dhw_p0_5_panasonic_8k_force_pulse_and_p0_11_offline_guests() -> None:
     assert g_done.pending_target_write_c is None
 
 
-def test_dhw_rolling_12_28h_window_and_choice_i_cop_monotone_scoring() -> None:
-    """Verifies rolling 12..28 h cap, overdue force, and Choice-I p <= 0 COP order."""
+def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
+    """Verifies rolling 12..28 h cap, overdue force, and p <= 0 COP monotonicity."""
     twin = _StubTwin()
     opts = cc.UserPlannerOptions()
 
-    # Choice-I monotonicity across [-1.0, +2.0], C0 continuity, -0.15 clamp,
+    # COP monotonicity across [-1.0, +2.0], C0 continuity, -0.15 clamp,
     # and exact parity with shared `planner_objective.effective_heat_price_ct_kwh`.
     for p in (-1.0, -0.40, -0.15, -0.05, 0.0, 0.05, 0.30, 2.0):
         assert dp.dhw_heat_price_ct_kwh(p, 2.1) < dp.dhw_heat_price_ct_kwh(p, 1.5)
@@ -976,7 +874,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     assert comb_hys.dhw_plan.block is not None
     assert comb_hys.dhw_plan.block.start_slot == 12
 
-    # Fix P1-1: When prices are flat (`has_live_epex_prices=False`) AND outdoor
+    # When prices are flat (`has_live_epex_prices=False`) AND outdoor
     # temperature is flat, DHW MUST bypass hysteresis and snap to the 13:00
     # local anchor instead of sticking to an old cheap night plan!
     t_night = _cet_ts(2026, 1, 12, 3, 0)  # 03:00 CET -> 13:00 CET is slot 40
@@ -1031,11 +929,11 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     ret_10d = away_start + 10 * 86400
     ret_5d = away_start + 5 * 86400
     assert (
-        dp.is_vacation_legionella_required(away_start, away_start - 3600, ret_10d)
+        lp.is_vacation_legionella_required(away_start, away_start - 3600, ret_10d)
         is True
     )
     assert (
-        dp.is_vacation_legionella_required(away_start, away_start - 3600, ret_5d)
+        lp.is_vacation_legionella_required(away_start, away_start - 3600, ret_5d)
         is False
     )
 
@@ -1044,6 +942,10 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     # both completing before vacation_return_utc - 1 h!
     t0 = ret_10d - 10 * 3600
     f_vac = _make_horizon(t0, 48, default_price=0.15)
+    vac_mode_state = cc.ModeState(
+        away_started_utc=away_start,
+        vacation_return_utc=ret_10d,
+    )
     comb_vac = dp.plan_dhw_and_cv(
         forecast=f_vac,
         twin=twin,
@@ -1053,8 +955,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
         now_utc=t0,
-        away_started_utc=away_start,
-        vacation_return_utc=ret_10d,
+        mode_state=vac_mode_state,
     )
     assert comb_vac.dhw_plan.action == "schedule_wp"
     assert comb_vac.legionella_plan.action == "schedule_sonoff"
@@ -1079,14 +980,13 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_after, preferred_block=(0, 4)),
         now_utc=t_after_dhw,
-        away_started_utc=away_start,
-        vacation_return_utc=ret_10d,
+        mode_state=vac_mode_state,
     )
     assert comb_done.dhw_plan.action in ("skip_min_interval", "skip_already_hot")
     assert comb_done.legionella_plan.action == "schedule_sonoff"
 
     # Weekly legionella 7d-skip when < 6 days (144 h) since last >= 60 °C.
-    leg_skip = dp.plan_legionella(
+    leg_skip = lp.plan_legionella(
         forecast=f_vac,
         dhw_live=_dhw_live(t_top=50.0, t_bot=47.0, t_ntc=49.0),
         dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 3 * 86400),
@@ -1106,7 +1006,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     # Negative-price normalization (`p_kaal < 0`): flat -0.10 €/kWh must pick the
     # earliest slot (fixed e_nom + time tiebreaker), NOT defer for a colder/longer run!
     f_neg = _make_horizon(t0, 32, default_price=-0.10)
-    leg_neg = dp.plan_legionella(
+    leg_neg = lp.plan_legionella(
         forecast=f_neg,
         dhw_live=_dhw_live(t_top=51.0, t_bot=49.0, t_ntc=50.0),
         dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
@@ -1126,7 +1026,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
 
 
 def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
-    """Tests hold_active_wp, skip_already_hot, cv_active_run_s, anchors & guards."""
+    """Tests hold_active_wp, skip_already_hot, min-run guard, anchors & guards."""
     opts = cc.UserPlannerOptions(min_run_s=3600)
     twin = _StubTwin()
     t0 = _cet_ts(2026, 1, 11, 10, 0)  # Sunday 10:00 CET
@@ -1160,7 +1060,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     )
     assert c_hot.dhw_plan.action == "skip_already_hot"
 
-    # Active CV < min_run_s (1500 s -> 35 min left -> s_guard = 3 slots).
+    # Active CV min-run guard (3 remaining slots = 35 min left on 60 min min_run_s).
     c_cvg = dp.plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
@@ -1170,7 +1070,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         options=opts,
         evaluate_cv=_MockCvEvaluator(f48, preferred_block=(20, 24)),
         now_utc=t0,
-        cv_active_run_s=1500,
+        remaining_min_run_slots=3,
     )
     assert c_cvg.dhw_plan.block is not None
     assert c_cvg.dhw_plan.block.start_slot >= 3
@@ -1185,7 +1085,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         options=opts,
         evaluate_cv=_MockCvEvaluator(f48, preferred_block=(0, 0)),
         now_utc=t0,
-        vacation_return_utc=None,
+        mode_state=cc.ModeState(vacation_return_utc=None),
     )
     assert c_away.dhw_plan.action == "skip_away"
     assert c_away.legionella_plan.action == "skip_away"
@@ -1238,7 +1138,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         guest_mode_active=False,
     )
     assert (
-        dp.plan_legionella(
+        lp.plan_legionella(
             forecast=f48,
             dhw_live=_dhw_live(t_top=44.0, t_bot=40.0, t_ntc=42.0),
             dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
@@ -1250,7 +1150,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         == "wait_preheat_wp"
     )
     assert (
-        dp.plan_legionella(
+        lp.plan_legionella(
             forecast=f48,
             dhw_live=_dhw_live(t_top=56.0, t_bot=54.0, t_ntc=55.0, sonoff_on=True),
             dhw_rt=cc.DhwRuntimeState(legionella_owned_by_bb=True),
@@ -1332,7 +1232,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
         target_temp_c=52.0,
         guest_mode_active=False,
     )
-    leg = dp.plan_legionella(
+    leg = lp.plan_legionella(
         forecast=f_varying,
         dhw_live=_dhw_live(t_top=51.0, t_bot=49.0, t_ntc=50.0),
         dhw_rt=cc.DhwRuntimeState(last_legionella_60c_utc=t0 - 7 * 86400),
@@ -1346,14 +1246,18 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
     assert leg.block.start_slot == 48  # Sunday 14:00 CET anchor
 
 
-def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> None:
-    """Fix H6: Stratified cold tank (52/35 °C) or done preheat avoids deadlock."""
+def test_dhw_vacation_return_stratified_tank_avoids_preheat_deadlock() -> None:
+    """Stratified cold tank (52/35 °C) or completed preheat avoids deadlock."""
     opts = cc.UserPlannerOptions()
     twin = _StubTwin()
     away_start = _cet_ts(2026, 1, 1, 10, 0)
     ret_10d = away_start + 10 * 86400
     t_now = ret_10d - 3 * 3600
     f_vac = _make_horizon(t_now, 24, default_price=0.15)
+    vac_mode_state = cc.ModeState(
+        away_started_utc=away_start,
+        vacation_return_utc=ret_10d,
+    )
 
     # 1. Stratified tank: t_top=52.0, t_bot=35.0 -> effective=45.2 < 48.0, t_ref=52.0!
     comb_strat = dp.plan_dhw_and_cv(
@@ -1368,8 +1272,7 @@ def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> No
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
         now_utc=t_now,
-        away_started_utc=away_start,
-        vacation_return_utc=ret_10d,
+        mode_state=vac_mode_state,
     )
     assert comb_strat.dhw_plan.action == "skip_already_hot"
     assert comb_strat.legionella_plan.action == "schedule_sonoff"
@@ -1388,31 +1291,29 @@ def test_dhw_h6_vacation_return_stratified_tank_no_wait_preheat_deadlock() -> No
         options=opts,
         evaluate_cv=_MockCvEvaluator(f_vac, preferred_block=(0, 0)),
         now_utc=t_now,
-        away_started_utc=away_start,
-        vacation_return_utc=ret_10d,
+        mode_state=vac_mode_state,
     )
     assert comb_done.dhw_plan.action == "skip_min_interval"
     assert comb_done.legionella_plan.action == "schedule_sonoff"
     assert comb_done.legionella_plan.requires_wp_preheat_first is False
 
 
-def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
-    """Fix M: Stale sensors spare external Sonoff; >=cutoff latches ON_TARGET."""
+def test_sonoff_guard_stale_external_preserved_and_cutoff_latches() -> None:
+    """Stale sensors spare external Sonoff; >=cutoff latches ON_TARGET."""
     t0 = _cet_ts(2026, 1, 12, 13, 0)
 
     # 1. External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW!
     r_ext_stale = sg.step_sonoff_guard(
         cc.DhwRuntimeState(),
+        _dhw_live(
+            t_top=None,
+            t_ntc=None,
+            top_fresh=False,
+            ntc_fresh=False,
+            sonoff_on=True,
+        ),
         legionella_requested=False,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=None,
-        t_dhw_ntc_c=None,
-        top_fresh=False,
-        ntc_fresh=False,
-        live_sonoff_on=True,
-        owned_by_bb=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,
@@ -1425,16 +1326,9 @@ def test_sonoff_guard_m_stale_external_preserved_and_cutoff_latches() -> None:
     rt_bb = cc.DhwRuntimeState(legionella_owned_by_bb=True)
     r_cut = sg.step_sonoff_guard(
         rt_bb,
+        _dhw_live(t_top=62.0, t_ntc=60.5, sonoff_on=True),
         legionella_requested=True,
-        wp_threeway_valve="Room",
-        wp_internal_heater_on=False,
         wp_cooling_active=False,
-        t_dhw_top_c=62.0,
-        t_dhw_ntc_c=60.5,
-        top_fresh=True,
-        ntc_fresh=True,
-        live_sonoff_on=True,
-        owned_by_bb=True,
         dhw_target_c=52.0,
         cutoff_c=62.0,
         now_utc=t0,

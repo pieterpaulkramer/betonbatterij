@@ -20,9 +20,11 @@ from typing import Any, TypeGuard
 EMERGENCY_MIN_AIR_C: float = 15.0
 FROST_EXIT_MARGIN_C: float = 0.50
 
-# Shared buffer tank thermal capacity and harvest margin.
+# Shared buffer and DHW tank thermal constants.
 C_BUF_WH_K: float = 232.44  # 200 L * 1.1622 Wh/(L*K)
 BUFFER_HARVEST_MARGIN_C: float = 1.5
+C_DHW_WH_K: float = 348.8  # 300 L OSO tank * 1.1622 Wh/(L*K)
+DHW_STANDBY_LOSS_C_PER_H: float = 0.33
 
 # Shared planner / control constants.
 FLAT_REF_PRICE_EUR_KWH: float = 0.10
@@ -109,6 +111,35 @@ def resolve_dhw_ref_temp_c(
         if parsed_ntc_c is not None:
             return parsed_ntc_c
     return None
+
+
+def resolve_dhw_effective_temp_c(
+    t_top_c: float | None,
+    t_bot_c: float | None,
+    t_ntc_c: float | None,
+    *,
+    top_fresh: bool,
+    ntc_fresh: bool,
+) -> float | None:
+    """Estimates 1-node tank temp [°C] (`0.6*top+0.4*bot` -> `top-1.5` -> `ntc`)."""
+    parsed_top_c: float | None = None
+    parsed_bot_c: float | None = None
+    if top_fresh:
+        parsed_top_c = parse_finite_float(t_top_c)
+        parsed_bot_c = parse_finite_float(t_bot_c)
+    if parsed_top_c is not None and parsed_bot_c is not None:
+        return 0.60 * parsed_top_c + 0.40 * parsed_bot_c
+    if parsed_top_c is not None:
+        return parsed_top_c - 1.5
+    if ntc_fresh:
+        return parse_finite_float(t_ntc_c)
+    return None
+
+
+def project_tank_temp_c(t_now_c: float, lead_hours: float) -> float:
+    """Projects DHW tank temperature forward with `0.33 °C/h` standby loss."""
+    standby_drop_c = DHW_STANDBY_LOSS_C_PER_H * max(0.0, float(lead_hours))
+    return max(20.0, float(t_now_c) - standby_drop_c)
 
 
 def is_frost_guard_active(t_air_c: float, *, was_active: bool) -> bool:

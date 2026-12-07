@@ -56,9 +56,7 @@ def step_domain_execution(
     tank_just_completed: bool = False,
 ) -> DomainExecutionResult:
     """Combines Sonoff guard, MHI guard, and HP FSM into one step plan."""
-    if fsm.options != options:
-        fsm.update_options(options)
-
+    fsm.update_options(options)
     dhw_telemetry = telemetry.dhw
     if primitives.is_finite_float(dhw_target_c):
         effective_dhw_target_c = float(dhw_target_c)
@@ -69,29 +67,22 @@ def step_domain_execution(
     else:
         effective_dhw_target_c = float(options.dhw_base_target_c)
 
-    tank_completed_now = tank_just_completed or (
-        fsm.state is ExecutionState.DHW_RUNNING
-        and dhw_telemetry.threeway_valve == "Room"
-        and fsm.dhw_seen_tank
-    )
-    sonoff_result = sonoff_guard.step_sonoff_guard(
-        dhw_rt,
-        legionella_requested=intent.legionella_heater_requested,
-        wp_threeway_valve=dhw_telemetry.threeway_valve,
-        wp_internal_heater_on=dhw_telemetry.wp_internal_heater_on,
-        wp_cooling_active=telemetry.wp_cooling_active,
-        t_dhw_top_c=dhw_telemetry.t_top_c,
-        t_dhw_ntc_c=dhw_telemetry.t_ntc_c,
-        top_fresh=dhw_telemetry.top_fresh,
-        ntc_fresh=dhw_telemetry.ntc_fresh,
-        live_sonoff_on=dhw_telemetry.sonoff_heater_on,
-        owned_by_bb=dhw_rt.legionella_owned_by_bb,
-        dhw_target_c=effective_dhw_target_c,
-        cutoff_c=options.legionella_cutoff_c,
-        now_utc=now_utc,
-        dt_s=dt_s,
-        tank_just_completed=tank_completed_now,
-    )
+    def _step_sonoff(*, tank_completed: bool) -> sonoff_guard.SonoffStepResult:
+        return sonoff_guard.step_sonoff_guard(
+            dhw_rt,
+            dhw_telemetry,
+            legionella_requested=intent.legionella_heater_requested,
+            wp_cooling_active=telemetry.wp_cooling_active,
+            dhw_target_c=effective_dhw_target_c,
+            cutoff_c=options.legionella_cutoff_c,
+            now_utc=now_utc,
+            dt_s=dt_s,
+            tank_just_completed=tank_completed,
+        )
+
+    # Evaluate Sonoff first so Phase-2 mutex (`defer_planned_dhw`) reaches the FSM,
+    # then stamp DHW completion only after `fsm.step()` confirms no veto fired.
+    sonoff_result = _step_sonoff(tank_completed=False)
     mhi_result = mhi_guard.step(
         intent.office_ac_intent,
         telemetry,
@@ -108,6 +99,13 @@ def step_domain_execution(
         defer_planned_dhw=sonoff_result.defer_planned_dhw,
         flow_rates_l_min=flow_rates_l_min,
     )
+    veto_active = heat_pump_plan.fsm_state in (
+        ExecutionState.DEFROST_HOLD,
+        ExecutionState.SAFE_HOLD,
+        ExecutionState.COOLING_PASSTHROUGH,
+    )
+    if fsm.dhw_just_completed or (tank_just_completed and not veto_active):
+        sonoff_result = _step_sonoff(tank_completed=True)
     extra_reasons = tuple(
         reason
         for reason in (sonoff_result.reason, mhi_result.reason)

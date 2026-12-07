@@ -1,14 +1,16 @@
-"""Unit, regression, and domain-pipeline tests for Layer-2a execution & KPIs.
+"""Unit, regression, and domain-pipeline tests for domain execution & KPIs.
 
-Covers `HpExecutionFSM` (P0-1 global defrost veto + restart survival, P0-2 stop/safety
-EEPROM cap exemption, P0-3 Sonoff DHW defer, P1-6c 228 s wax-valve overlap, P1-6d
-planned DHW min_off_s, P1-6e 2-tick PVC debounce, Start-Kick + timeout, +0.50 °C
-step-down guard, calibrated buffer harvesting + parallel DHW harvest,
-SUMMER_EXERCISE, COOLING_PASSTHROUGH, SAFE_HOLD, restore_from_persistence),
-`MhiAcGuard` (P0-1 defrost freeze, P1-6a restart safety, P1-6b fan case norm, C1
-reacquire), `kpi_tracker` (KPI 1/2/3 + reset guard + midnight rollover), and an
-end-to-end `planning_pipeline` (`run_planning_pipeline`, `step_domain_execution`)
-test. Runs 100% offline in pure Python (`"requirements": []`).
+Covers `HpExecutionFSM` (global defrost veto + restart survival, stop/safety
+EEPROM cap exemption, planned DHW defer, 228 s wax-valve overlap, planned DHW
+min_off_s, 2-tick PVC debounce, Start-Kick + timeout, +0.50 °C step-down guard,
+calibrated buffer harvesting + parallel DHW harvest, SUMMER_EXERCISE,
+COOLING_PASSTHROUGH, SAFE_HOLD, restore_from_persistence), `MhiAcGuard`
+(defrost freeze, restart safety, fan case normalization, post-override
+reacquire, failed-command rollback, None sensor resilience), `kpi_tracker`
+(EPEX/starts/comfort KPIs, ops-reset guard, midnight rollover, backward NTP
+guard), and an end-to-end `planning_pipeline` (`run_planning_pipeline`,
+`step_domain_execution`) test. Runs 100% offline in pure Python
+(`"requirements": []`).
 """
 
 from __future__ import annotations
@@ -22,11 +24,13 @@ import pytest
 
 from custom_components.betonbatterij.domain import (
     contracts,
+    time_utils,
     zones,
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import (
     execution_pipeline,
+    hp_guards,
 )
 from custom_components.betonbatterij.domain.control import (
     hp_execution_fsm as fsm_mod,
@@ -41,6 +45,7 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
+from tests.conftest import utc_ts as _utc_ts
 
 _CET = timezone(timedelta(hours=1))
 _ES = cc.ExecutionState
@@ -267,7 +272,7 @@ def _boot_cv(
 
 
 # ============================================================================
-# 1. HpExecutionFSM — P0-1, P0-2, P0-3, P1-6c/d/e & Core State Machine
+# 1. HpExecutionFSM — Defrost Veto, EEPROM Cap, Wax Overlap & State Machine
 # ============================================================================
 
 
@@ -282,10 +287,10 @@ def _boot_cv(
         _ES.SAFE_HOLD,
     ],
 )
-def test_fsm_p0_1_global_defrost_veto_all_states_and_restart_survival(
+def test_fsm_global_defrost_veto_all_states_and_restart_survival(
     origin_state: cc.ExecutionState,
 ) -> None:
-    """Fix P0-1: Priority-0 defrost veto works in every state + survives restart."""
+    """Priority-0 defrost veto works in every state and survives restart."""
     fsm = fsm_mod.HpExecutionFSM()
     fsm.restore_from_persistence(
         cc.ExecutionPersistenceState(
@@ -344,8 +349,8 @@ def test_fsm_p0_1_global_defrost_veto_all_states_and_restart_survival(
     assert p_300.fsm_state is not _ES.DEFROST_HOLD
 
 
-def test_fsm_p0_2_stop_and_safety_commands_exempt_from_eeprom_cap() -> None:
-    """Fix P0-2: z1='off', DHW-off, PVC stop ALWAYS succeed even at 40/24h cap."""
+def test_fsm_stop_and_safety_commands_exempt_from_eeprom_cap() -> None:
+    """Stop/safety writes (`z1='off'`, DHW-off, PVC stop) bypass the 40/24h cap."""
     opts = cc.UserPlannerOptions(eeprom_daily_cap=40, min_run_s=60)
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
 
@@ -414,11 +419,11 @@ def test_fsm_p0_2_stop_and_safety_commands_exempt_from_eeprom_cap() -> None:
     assert p_dhw_off.fsm_state is _ES.IDLE_OFF
 
 
-def test_fsm_p0_3_defer_dhw() -> None:
-    """Fix P0-3: `defer_planned_dhw=True` blocks planned SWW start from IDLE_OFF."""
+def test_fsm_defer_planned_dhw_blocks_start_from_idle() -> None:
+    """`defer_planned_dhw=True` blocks planned DHW start from IDLE_OFF."""
     fsm = fsm_mod.HpExecutionFSM()
 
-    # P0-3: defer_planned_dhw=True prevents planned DHW start from IDLE_OFF.
+    # defer_planned_dhw=True prevents planned DHW start from IDLE_OFF.
     p_def = fsm.step(
         _intent(dhw_run=True),
         _tel(wp_threeway_valve="Room", op_mode="Heat only"),
@@ -430,13 +435,13 @@ def test_fsm_p0_3_defer_dhw() -> None:
     assert p_def.wp_operating_mode_cmd is None
 
 
-def test_fsm_p1_6c_wax_overlap_p1_6d_dhw_min_off_and_p1_6e_pvc_debounce() -> None:
-    """Fixes P1-6c (228 s switch), P1-6d (DHW min_off_s), P1-6e (2-tick PVC)."""
+def test_fsm_wax_overlap_dhw_min_off_and_pvc_debounce() -> None:
+    """Verifies 228 s wax-valve overlap, DHW min_off_s, and 2-tick PVC debounce."""
     opts = cc.UserPlannerOptions(min_run_s=60, min_off_s=1200)
     fsm = fsm_mod.HpExecutionFSM(opts)
     t_cv, u_cv = _boot_cv(fsm, open_zones=(_ZK.WK,))
 
-    # P1-6c: Live zone switch wk -> slaapkamer while pump is ON keeps wk open for
+    # Live zone switch wk -> slaapkamer while pump is ON keeps wk open for
     # >= 228 s while slaapkamer opens, then closes wk cleanly at +228 s!
     it_sw = _intent(cv_run=True, t_sup_c=28, open_zones=(_ZK.SLAAPKAMER,))
     p_sw0 = fsm.step(
@@ -473,7 +478,7 @@ def test_fsm_p1_6c_wax_overlap_p1_6d_dhw_min_off_and_p1_6e_pvc_debounce() -> Non
     )
     assert dict(p_sw228.valve_cmds) == {_ZK.WK: False}
 
-    # P1-6e: Live 2-tick PVC debounce (> 27.0 °C & < 27.1 °C).
+    # Live 2-tick PVC debounce (> 27.0 °C & < 27.1 °C).
     # Single spike (27.05) -> stays CV_RUNNING; drop to 26.95 resets counter;
     # two consecutive 27.05 ticks -> trips stop!
     tel_base = _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,))
@@ -505,7 +510,7 @@ def test_fsm_p1_6c_wax_overlap_p1_6d_dhw_min_off_and_p1_6e_pvc_debounce() -> Non
     assert p_pvc2.wp_z1_mode_cmd == "off"
     assert p_pvc2.fsm_state is _ES.PUMP_STOP_DRAIN
 
-    # Drain finishes at +5 s -> MIN_OFF_COOLDOWN; P1-6d blocks DHW until min_off_s!
+    # Drain finishes at +5 s -> MIN_OFF_COOLDOWN; blocks planned DHW until min_off_s!
     p_dr = fsm.step(
         _intent(dhw_run=True),
         _tel(z1_mode="off", pump=False, open_valves=(_ZK.WK,)),
@@ -535,7 +540,7 @@ def test_fsm_p1_6c_wax_overlap_p1_6d_dhw_min_off_and_p1_6e_pvc_debounce() -> Non
     assert p_go.wp_force_dhw_cmd is True
     assert p_go.wp_dhw_target_cmd == 56
 
-    # Also verify P1-6d from BUFFER_HARVEST (checks _can_start_planned_dhw min_off_s)!
+    # Also verify planned DHW min_off_s block from BUFFER_HARVEST!
     fsm_bh = fsm_mod.HpExecutionFSM(opts)
     t_bh_cv, u_bh_cv = _boot_cv(fsm_bh, open_zones=(_ZK.WK,))
     p_bh = fsm_bh.step(
@@ -564,8 +569,8 @@ def test_fsm_p1_6c_wax_overlap_p1_6d_dhw_min_off_and_p1_6e_pvc_debounce() -> Non
 
 def test_fsm_start_kick_timeout_stepdown_guard_and_stepup() -> None:
     """Tests Start-Kick calc/120s confirm/900s timeout (harvest/drain) & +0.5 °C."""
-    assert fsm_mod.compute_start_kick_target_c(26, 24.5) == 28
-    assert fsm_mod.compute_start_kick_target_c(26, 31.5) == 34
+    assert hp_guards.compute_start_kick_target_c(26, 24.5) == 28
+    assert hp_guards.compute_start_kick_target_c(26, 31.5) == 34
 
     # 1. Start-Kick -> 120 s confirm -> CV_RUNNING -> +0.5 °C / 300 s step-down/up.
     fsm = fsm_mod.HpExecutionFSM()
@@ -650,16 +655,16 @@ def test_fsm_buffer_harvest_offsets_parallel_dhw_summer_cooling_safehold() -> No
         proxies={"slaapkamer": 20.0, "badkamer": 22.0},
         t_air_overrides={_ZK.LOGEERKAMER: 18.5},
     )
-    assert fsm_mod.compute_buffer_floor_ref_c(
+    assert hp_guards.compute_buffer_floor_ref_c(
         [_ZK.WK, _ZK.KANTOOR], tel_ref
     ) == pytest.approx(23.2)
-    assert fsm_mod.compute_buffer_floor_ref_c([_ZK.KANTOOR], tel_ref) == pytest.approx(
-        21.4
-    )
-    assert fsm_mod.compute_buffer_floor_ref_c(
+    assert hp_guards.compute_buffer_floor_ref_c(
+        [_ZK.KANTOOR], tel_ref
+    ) == pytest.approx(21.4)
+    assert hp_guards.compute_buffer_floor_ref_c(
         [_ZK.SLAAPKAMER, _ZK.BADKAMER], tel_ref, {"slaapkamer": 3.0, "badkamer": 1.0}
     ) == pytest.approx(20.5)
-    assert fsm_mod.compute_buffer_floor_ref_c(
+    assert hp_guards.compute_buffer_floor_ref_c(
         [_ZK.LOGEERKAMER], tel_ref
     ) == pytest.approx(19.5)
 
@@ -803,8 +808,8 @@ def test_fsm_buffer_harvest_offsets_parallel_dhw_summer_cooling_safehold() -> No
     assert f_r.state is _ES.BUFFER_HARVEST
 
 
-def test_fsm_p1_3_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None:
-    """Fix P1-3: Tank -> Room exits immediately on stale 15m intent; no re-entry."""
+def test_fsm_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None:
+    """Tank -> Room exits immediately on stale 15m intent without re-entry."""
     opts = cc.UserPlannerOptions(min_off_s=1200)
     fsm = fsm_mod.HpExecutionFSM(opts)
     mhi = mhi_mod.MhiAcGuard()
@@ -917,13 +922,13 @@ def test_fsm_p1_3_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
     assert r5.step_plan.wp_operating_mode_cmd == "heat_dhw"
 
 
-def test_fsm_p1_6_same_tick_min_off_to_dhw_single_eeprom_and_heattank_norm() -> None:
-    """Fix P1-6 & P2: same-tick MIN_OFF -> DHW uses <= 1 EEPROM write; heat+tank."""
+def test_fsm_same_tick_min_off_to_dhw_single_eeprom_and_heattank_norm() -> None:
+    """Same-tick MIN_OFF -> DHW uses <= 1 EEPROM write; normalizes `heat+tank`."""
     # Operating-mode normalization for HeishaMon "heat+tank" / "heattank" labels.
-    assert fsm_mod.normalize_operating_mode("heat+tank") == "heat_dhw"
-    assert fsm_mod.normalize_operating_mode("Heat+Tank") == "heat_dhw"
-    assert fsm_mod.normalize_operating_mode("heattank") == "heat_dhw"
-    assert fsm_mod.normalize_operating_mode("Heat Tank") == "heat_dhw"
+    assert hp_guards.normalize_operating_mode("heat+tank") == "heat_dhw"
+    assert hp_guards.normalize_operating_mode("Heat+Tank") == "heat_dhw"
+    assert hp_guards.normalize_operating_mode("heattank") == "heat_dhw"
+    assert hp_guards.normalize_operating_mode("Heat Tank") == "heat_dhw"
 
     # Case 1: Same-tick cooldown expiry transitions MIN_OFF -> IDLE_OFF -> DHW_RUNNING
     # and counts strictly ONE EEPROM write for `op_mode="heat_dhw"`.
@@ -990,8 +995,8 @@ def test_fsm_p1_6_same_tick_min_off_to_dhw_single_eeprom_and_heattank_norm() -> 
     assert p3.eeprom_writes_24h == 1
 
 
-def test_fsm_p0_1_rollback_failed_steps_dhw_start_and_heat_ac() -> None:
-    """Fix P0-1: `rollback_failed_steps` restores Force DHW, EEPROM & Z1 throttle."""
+def test_fsm_rollback_failed_steps_dhw_start_and_z1_heat() -> None:
+    """`rollback_failed_steps` restores Force DHW, EEPROM budget, and Z1 throttle."""
     # 1. `"dhw_start"` dispatch failure restores EEPROM & retries Force DHW pulse!
     fsm_dhw = fsm_mod.HpExecutionFSM()
     it_dhw = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
@@ -1054,8 +1059,8 @@ def test_fsm_p0_1_rollback_failed_steps_dhw_start_and_heat_ac() -> None:
     assert p_up2.eeprom_writes_24h == eeprom_before + 1
 
 
-def test_fsm_h3_buffer_harvest_eeprom_cap_keeps_failsafes_active() -> None:
-    """Fix H3: EEPROM cap blocking CV start in BUFFER_HARVEST still runs failsafes."""
+def test_fsm_buffer_harvest_eeprom_cap_keeps_failsafes_active() -> None:
+    """EEPROM cap blocking CV start in BUFFER_HARVEST still runs harvest failsafes."""
     opts = cc.UserPlannerOptions(eeprom_daily_cap=40, min_off_s=60)
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
     it_cv = _intent(ts_utc=BASE_UTC, cv_run=True, open_zones=(_ZK.WK,))
@@ -1131,8 +1136,8 @@ def test_fsm_h3_buffer_harvest_eeprom_cap_keeps_failsafes_active() -> None:
     assert p_none.ec_pump_cmd is False
 
 
-def test_fsm_h4_pvc_trip_valve_safety_and_reason_code() -> None:
-    """Fix H4: PVC trip skips WK hold, drains if no preopened non-WK, logs reason."""
+def test_fsm_pvc_trip_valve_safety_and_reason_code() -> None:
+    """PVC trip skips WK hold, drains if no preopened non-WK, and logs reason."""
     opts = cc.UserPlannerOptions(min_run_s=60)
 
     # 1. WK pre-opened + SLAAPKAMER newly opened (<228 s) -> PVC trip drains directly!
@@ -1209,8 +1214,8 @@ def test_fsm_h4_pvc_trip_valve_safety_and_reason_code() -> None:
     assert _ZK.SLAAPKAMER not in p_sw.valve_cmds
 
 
-def test_pipeline_h5_dhw_exit_without_seen_tank_no_false_completion() -> None:
-    """Fix H5: Exiting DHW_RUNNING without Tank must not stamp completion."""
+def test_pipeline_dhw_exit_without_seen_tank_no_false_completion() -> None:
+    """Exiting DHW_RUNNING without seeing Tank must not stamp DHW completion."""
     opts = cc.UserPlannerOptions()
     fsm = fsm_mod.HpExecutionFSM(opts)
     mhi = mhi_mod.MhiAcGuard()
@@ -1244,8 +1249,68 @@ def test_pipeline_h5_dhw_exit_without_seen_tank_no_false_completion() -> None:
     assert r1.dhw_runtime.last_dhw_completed_utc is None
 
 
-def test_fsm_h7_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> None:
-    """Fix H7: Mid-defrost restart hold, heat+pump CV/SK restore, SK defrost shift."""
+@pytest.mark.parametrize(
+    ("veto_kwargs", "expected_state"),
+    [
+        ({"defrost": True}, _ES.DEFROST_HOLD),
+        ({"cooling": True}, _ES.COOLING_PASSTHROUGH),
+        ({"heishamon_online": False}, _ES.SAFE_HOLD),
+    ],
+)
+def test_pipeline_dhw_veto_does_not_stamp_completion(
+    veto_kwargs: dict[str, bool],
+    expected_state: _ES,
+) -> None:
+    """Defrost/cooling/offline veto in DHW_RUNNING must not stamp DHW completed."""
+    opts = cc.UserPlannerOptions()
+    fsm = fsm_mod.HpExecutionFSM(opts)
+    mhi = mhi_mod.MhiAcGuard()
+    dhw_intent = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
+
+    r0 = execution_pipeline.step_domain_execution(
+        fsm,
+        mhi,
+        cc.DhwRuntimeState(),
+        dhw_intent,
+        _tel(
+            ts_utc=BASE_UTC,
+            wp_threeway_valve="Tank",
+            op_mode="Heat+DHW",
+            f_comp=35.0,
+        ),
+        opts,
+        BASE_UTC,
+        0.0,
+    )
+    assert r0.step_plan.fsm_state is _ES.DHW_RUNNING
+    assert fsm.dhw_seen_tank is True
+
+    # Veto fires while 3-way valve reads "Room" (and even if caller passed flag).
+    r1 = execution_pipeline.step_domain_execution(
+        fsm,
+        mhi,
+        r0.dhw_runtime,
+        dhw_intent,
+        _tel(
+            ts_utc=BASE_UTC + 60,
+            wp_threeway_valve="Room",
+            op_mode="Heat+DHW",
+            dhw_top=46.0,
+            dhw_ntc=45.0,
+            **veto_kwargs,
+        ),
+        opts,
+        BASE_UTC + 60,
+        60.0,
+        tank_just_completed=True,
+    )
+    assert r1.step_plan.fsm_state is expected_state
+    assert fsm.dhw_just_completed is False
+    assert r1.dhw_runtime.last_dhw_completed_utc is None
+
+
+def test_fsm_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> None:
+    """Mid-defrost restart hold, heat+pump CV/SK restore, and SK defrost shift."""
     # 1. Restart mid-defrost (defrost_ended_utc=None, defrost=False) keeps 300 s hold.
     fsm_def = fsm_mod.HpExecutionFSM()
     fsm_def.restore_from_persistence(
@@ -1351,8 +1416,8 @@ def test_fsm_h7_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> No
     )
 
 
-def test_fsm_m_idle_off_none_op_mode_and_drain_2s_retry() -> None:
-    """Fix M: IDLE_OFF skips heat_only write on op_mode=None; drain retries at 2.0 s."""
+def test_fsm_idle_off_none_op_mode_and_drain_2s_retry() -> None:
+    """IDLE_OFF skips heat_only write on op_mode=None; drain retries at 2.0 s."""
     fsm = fsm_mod.HpExecutionFSM()
     p_none = fsm.step(
         _intent(),
@@ -1390,17 +1455,17 @@ def test_fsm_m_idle_off_none_op_mode_and_drain_2s_retry() -> None:
 
 
 # ============================================================================
-# 2. MhiAcGuard — P0-1, P1-6a, P1-6b, C1 Reacquire
+# 2. MhiAcGuard — Defrost Freeze, Restart Safety, Rollback & Reacquire
 # ============================================================================
 
 
-def test_mhi_ac_guard_p0_1_p1_6a_p1_6b_and_c1_reacquire() -> None:
-    """Tests MHI defrost freeze (P0-1), restart safety (P1-6a), fan case (P1-6b), C1."""
+def test_mhi_ac_guard_defrost_restart_fan_case_and_reacquire() -> None:
+    """Verifies MHI defrost freeze, restart safety, fan case norm, and reacquire."""
     guard = mhi_mod.MhiAcGuard()
     t0 = int(datetime(2026, 1, 15, 11, 0, tzinfo=_CET).astimezone(UTC).timestamp())
     t_2300 = int(datetime(2026, 1, 15, 23, 0, tzinfo=_CET).astimezone(UTC).timestamp())
 
-    # P1-6a: First tick after HA restart sees live AC "heat" -> adopts observed_mode,
+    # First tick after HA restart sees live AC "heat" -> adopts observed_mode,
     # NO false IR override!
     it_heat = _office_intent(
         mode=_OM.AC_MAINTAIN,
@@ -1413,10 +1478,10 @@ def test_mhi_ac_guard_p0_1_p1_6a_p1_6b_and_c1_reacquire() -> None:
         it_heat, _tel(ac_mode="heat", ac_temp=20.0, ac_fan="Low"), t0, 0.0
     )
     assert r_boot.override_active is False
-    # P1-6b: "Low" normalized to "low" -> matches desired, so NO redundant command!
+    # "Low" normalized to "low" -> matches desired, so NO redundant command!
     assert r_boot.command is None
 
-    # P0-1: ac_defrosting=True freezes MHI without false override on live deviation!
+    # ac_defrosting=True freezes MHI without false override on live deviation!
     r_def = guard.step(
         it_heat,
         _tel(ac_mode="off", ac_temp=18.0, ac_fan="QUIET ", ac_defrost=True),
@@ -1436,7 +1501,7 @@ def test_mhi_ac_guard_p0_1_p1_6a_p1_6b_and_c1_reacquire() -> None:
     assert r_ir.command is None
     assert r_ir.reason is _RC.OFFICE_OVERRIDE
 
-    # C1: At 23:00 expiry with live AC still "heat" & intent "off" -> sends OFF cleanly,
+    # At 23:00 expiry with live AC still "heat" & intent "off" -> sends OFF cleanly,
     # NO self-relatch!
     it_off = _office_intent(mode=_OM.OFF, hvac_mode="off", send_command=True)
     r_exp = guard.step(
@@ -1445,7 +1510,7 @@ def test_mhi_ac_guard_p0_1_p1_6a_p1_6b_and_c1_reacquire() -> None:
     assert r_exp.override_active is False
     assert r_exp.command == cc.MhiAcCommand(hvac_mode="off")
 
-    # C1 via explicit clear_override=True while live is "heat" & intent is "off".
+    # Reacquire via explicit clear_override=True while live is "heat" & intent is "off".
     guard.restore_override(t_2300 + 86400)
     r_clr = guard.step(
         it_off,
@@ -1468,8 +1533,8 @@ def test_mhi_ac_guard_p0_1_p1_6a_p1_6b_and_c1_reacquire() -> None:
     assert r_grace.override_active is False
 
 
-def test_mhi_ac_guard_p0_1_rollback_failed_command_and_restart_ir_detection() -> None:
-    """Fix P0-1/P1-6: rollback blocks false IR override; restore detects restart IR."""
+def test_mhi_ac_guard_rollback_failed_command_and_restart_ir_detection() -> None:
+    """Failed command rollback blocks false IR override; restore detects restart IR."""
     t0 = int(datetime(2026, 1, 15, 11, 0, tzinfo=_CET).astimezone(UTC).timestamp())
     t_2300 = int(datetime(2026, 1, 15, 23, 0, tzinfo=_CET).astimezone(UTC).timestamp())
     it_heat = _office_intent(
@@ -1522,8 +1587,94 @@ def test_mhi_ac_guard_p0_1_rollback_failed_command_and_restart_ir_detection() ->
     assert r_ok.command is None
 
 
+def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() -> None:
+    """MhiAcGuard: None temp/fan, clear_override rollback, and send_command."""
+    guard = mhi_mod.MhiAcGuard()
+    t0 = _utc_ts(2026, 1, 15, 10, 0)
+    it_heat = cc.OfficeAcIntent(
+        mode=_OM.AC_MAINTAIN,
+        hvac_mode="heat",
+        target_temp_c=20.0,
+        fan_mode="low",
+        swing_mode="lowest",
+        request_floor_valve=False,
+        send_command=True,
+        override_respected=False,
+        reason=_RC.OFFICE_AC_MAINTAIN,
+    )
+
+    tel_heat = _tel(ts_utc=t0, ac_mode="heat", ac_temp=20.0, ac_fan="low")
+    res_boot = guard.step(it_heat, tel_heat, t0, 0.0)
+    assert res_boot.override_active is False
+
+    # 1. Transient ESPHome reconnect (None temp or fan) must NOT latch override.
+    res_none_temp = guard.step(
+        it_heat,
+        replace(tel_heat, ts_utc=t0 + 60, ac_target_temp_c=None),
+        t0 + 60,
+        60.0,
+    )
+    assert res_none_temp.override_active is False
+    res_none_fan = guard.step(
+        it_heat,
+        replace(tel_heat, ts_utc=t0 + 120, ac_fan_mode=None),
+        t0 + 120,
+        120.0,
+    )
+    assert res_none_fan.override_active is False
+
+    # 2. clear_override() drops rollback snapshot so failed rollback cannot undo it.
+    g_clr = mhi_mod.MhiAcGuard()
+    r_send = g_clr.step(
+        it_heat,
+        _tel(ts_utc=t0, ac_mode="off", ac_temp=None, ac_fan=None),
+        t0,
+        0.0,
+    )
+    assert r_send.command is not None
+    g_clr.clear_override()
+    g_clr.rollback_failed_command()
+    assert g_clr.last_sent_cmd is None
+    assert g_clr.override_until_utc is None
+
+    # 3. _reacquire_pending respects send_command=False unless clear_override=True.
+    it_off_nosend = cc.OfficeAcIntent(
+        mode=_OM.OFF,
+        hvac_mode="off",
+        target_temp_c=None,
+        fan_mode=None,
+        swing_mode=None,
+        request_floor_valve=False,
+        send_command=False,
+        override_respected=False,
+        reason=_RC.OFFICE_OVERRIDE,
+    )
+    g_reacq = mhi_mod.MhiAcGuard()
+    g_reacq.restore_override(t0 + 60)
+    r_exp = g_reacq.step(
+        it_off_nosend,
+        replace(tel_heat, ts_utc=t0 + 60),
+        t0 + 60,
+        60.0,
+    )
+    assert r_exp.override_active is False
+    assert r_exp.command is None
+
+    # Explicit clear_override=True still emits OFF even when send_command=False.
+    g_reacq.restore_override(t0 + 3600)
+    r_explicit = g_reacq.step(
+        it_off_nosend,
+        replace(tel_heat, ts_utc=t0 + 120),
+        t0 + 120,
+        120.0,
+        clear_override=True,
+    )
+    assert r_explicit.override_active is False
+    assert r_explicit.command == cc.MhiAcCommand(hvac_mode="off")
+
+
 # ============================================================================
-# 3. kpi_tracker — KPI 1/2/3, Ops-Reset Guard, Midnight Rollover
+# 3. kpi_tracker — EPEX/Starts/Comfort KPIs, Ops-Reset Guard & Midnight Rollover
 # ============================================================================
 
 
@@ -1595,8 +1746,83 @@ def test_kpi_tracker_all_three_kpis_ops_reset_guard_and_midnight_rollover() -> N
     assert snap2.epex_weighted_ct_kwh == pytest.approx(5.0)  # Fallback < 0.05 kWh
 
 
+def test_kpi_tracker_ignores_backward_ntp_jump_across_midnight() -> None:
+    """KPI tracker: backward NTP jump across midnight preserves `history_7d`."""
+    t_day1 = time_utils.local_wall_to_utc(2026, 1, 15, 12, 0)
+    t_day2_start = time_utils.local_wall_to_utc(2026, 1, 16, 0, 0) + 10
+    t_ntp_back = time_utils.local_wall_to_utc(2026, 1, 15, 23, 59) + 50
+    t_day2_next = t_day2_start + 40
+
+    st = cc.KpiState()
+    st = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day1,
+        dt_s=900.0,
+        p_kaal_eur_kwh=0.10,
+        wp_power_el_w=1000.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=10,
+    )
+    st = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day1 + 900,
+        dt_s=900.0,
+        p_kaal_eur_kwh=0.10,
+        wp_power_el_w=1000.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,  # +3 starts on Day 1
+    )
+    st_day2 = kpi_tracker.update_kpi_state(
+        st,
+        now_utc=t_day2_start,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,
+    )
+    assert len(st_day2.history_7d) == 1
+    assert st_day2.history_7d[0].day_local == "2026-01-15"
+    assert st_day2.history_7d[0].starts_today == 3
+
+    # Backward NTP jump (00:00:10 -> 23:59:50) followed by forward tick (00:00:50).
+    st_back = kpi_tracker.update_kpi_state(
+        st_day2,
+        now_utc=t_ntp_back,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=13,
+    )
+    assert st_back.today.day_local == "2026-01-16"
+    assert len(st_back.history_7d) == 1
+    assert st_back.history_7d[0].starts_today == 3
+
+    st_recovered = kpi_tracker.update_kpi_state(
+        st_back,
+        now_utc=t_day2_next,
+        dt_s=60.0,
+        p_kaal_eur_kwh=0.15,
+        wp_power_el_w=0.0,
+        ac_power_el_w=0.0,
+        sonoff_power_w=0.0,
+        wp_ops_counter=14,
+    )
+    assert st_recovered.today.day_local == "2026-01-16"
+    assert st_recovered.today.starts_today == 1
+    assert len(st_recovered.history_7d) == 1
+    assert st_recovered.history_7d[0].day_local == "2026-01-15"
+    assert st_recovered.history_7d[0].starts_today == 3
+    assert st_recovered.history_7d[0].epex_weighted_den == pytest.approx(0.5)
+
+
 # ============================================================================
-# 4. End-to-End Pure-Python Domain Pipeline (`planning_pipeline`) & AST Purity
+# 4. End-to-End Pure-Python Domain Pipeline (`planning_pipeline`)
 # ============================================================================
 
 

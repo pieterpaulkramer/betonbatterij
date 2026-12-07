@@ -43,7 +43,7 @@ from ..control_contracts import (
     ZoneProfile,
     estimate_office_ac_preheat_lead_time_min,
 )
-from . import forecast_bridge
+from . import forecast_bridge, nl_calendar
 
 EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 UNMODELED_LEAD_MIN_M: int = 30
@@ -104,7 +104,7 @@ def _is_schedule_active(
         _slot_evaluation_ts_utc(ts_utc),
         tz_name,
     )
-    is_workday = forecast_bridge.resolve_workday_flag(
+    is_workday = nl_calendar.resolve_workday_flag(
         local_dt.date(),
         ref_today,
         ha_workday_today=ha_workday_today,
