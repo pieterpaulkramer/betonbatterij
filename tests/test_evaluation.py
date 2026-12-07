@@ -23,6 +23,7 @@ import datetime
 import json
 import math
 import pathlib
+from collections.abc import Sequence
 from typing import Any
 
 from custom_components.betonbatterij import const
@@ -802,7 +803,7 @@ def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
     n_raw = 10 * const.STEPS_PER_DAY
     n_tot = n_lts + n_raw
     t0 = 1_760_000_000
-    cols: dict[str, list[float | int]] = {
+    cols: dict[str, Sequence[float | int]] = {
         "ts_utc": [t0 + k * const.DT_STEP_S for k in range(n_tot)],
         "flags": [const.FLAG_LTS_BACKFILL] * n_lts + [0] * n_raw,
     }

@@ -18,14 +18,12 @@ from collections.abc import Mapping
 from typing import Any
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 _LOCAL_HA_DIR = pathlib.Path(__file__).resolve().parent.parent
-if str(_LOCAL_HA_DIR) not in sys.path:
-    sys.path.insert(0, str(_LOCAL_HA_DIR))
+if __name__ == "__main__" and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from custom_components.betonbatterij import house_config  # noqa: E402
-from scripts import ha_client  # noqa: E402
+from local_ha_test.scripts import ha_client  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
 

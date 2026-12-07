@@ -1,5 +1,5 @@
-# Example HA schedule helper matching the planned Layer 2 attic-office schedule.
-# Extra mock packages for Layer 2 actuators (e.g. template switches/climates)
+# Example HA schedule helper for the attic-office schedule.
+# Extra mock packages for virtual actuators (e.g. template switches/climates)
 # can be dropped into this `config/packages/` directory at any time.
 
 schedule:

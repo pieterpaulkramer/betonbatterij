@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import math
-import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from homeassistant.components import recorder as rec_mod
+from homeassistant.components.recorder import history as hist_mod
+from homeassistant.components.recorder import statistics as stat_mod
 
 from custom_components.betonbatterij.const import (
     AC_MODE_COOL,
@@ -22,6 +24,7 @@ from custom_components.betonbatterij.const import (
     FLAG_AC_COOL_KT,
     FLAG_LTS_BACKFILL,
 )
+from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.ha_bridge import backfill, maintenance
 from custom_components.betonbatterij.ha_bridge.backfill import (
@@ -334,27 +337,12 @@ async def test_backfill_does_not_call_hass_states_get_from_executor_thread(
         states=_StatesStub(),
     )
 
-    ha_mod = ModuleType("homeassistant")
-    comp_mod = ModuleType("homeassistant.components")
-    rec_mod = ModuleType("homeassistant.components.recorder")
-    hist_mod = ModuleType("homeassistant.components.recorder.history")
-    stat_mod = ModuleType("homeassistant.components.recorder.statistics")
-    stat_mod.statistics_during_period = lambda *_args, **_kwargs: {}  # type: ignore[attr-defined]
-    hist_mod.get_significant_states = lambda *_args, **_kwargs: {}  # type: ignore[attr-defined]
-    rec_mod.get_instance = lambda _hass: _RecInstanceStub()  # type: ignore[attr-defined]
-    rec_mod.history = hist_mod  # type: ignore[attr-defined]
-    rec_mod.statistics = stat_mod  # type: ignore[attr-defined]
-    comp_mod.recorder = rec_mod  # type: ignore[attr-defined]
-    ha_mod.components = comp_mod  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "homeassistant", ha_mod)
-    monkeypatch.setitem(sys.modules, "homeassistant.components", comp_mod)
-    monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", rec_mod)
-    monkeypatch.setitem(
-        sys.modules, "homeassistant.components.recorder.history", hist_mod
+    monkeypatch.setattr(rec_mod, "get_instance", lambda _hass: _RecInstanceStub())
+    monkeypatch.setattr(
+        hist_mod, "get_significant_states", lambda *_args, **_kwargs: {}
     )
-    monkeypatch.setitem(
-        sys.modules, "homeassistant.components.recorder.statistics", stat_mod
+    monkeypatch.setattr(
+        stat_mod, "statistics_during_period", lambda *_args, **_kwargs: {}
     )
 
     rb = ColumnarRingBuffer(chunk_rows=16, num_chunks=2)
@@ -422,8 +410,8 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
                 "mode": plan.mode,
             }
 
-        def get_zone_snapshot(self, zone: str) -> Any:
-            return real_eng_for_snaps.get_zone_snapshot(zone)  # type: ignore[arg-type]
+        def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
+            return real_eng_for_snaps.get_zone_snapshot(zone)
 
         def to_state_dict(self) -> dict[str, Any]:
             return {"episode_bank": {}}
@@ -510,8 +498,8 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
             self.applied_expected_epoch = expected_param_epoch
             self.refreshed_snapshots = True
 
-        def get_zone_snapshot(self, zone: str) -> Any:
-            return base_eng.get_zone_snapshot(zone)  # type: ignore[arg-type]
+        def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
+            return base_eng.get_zone_snapshot(zone)
 
         def to_state_dict(self) -> dict[str, Any]:
             return {"episode_bank": {}}

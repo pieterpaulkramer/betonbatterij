@@ -6,9 +6,6 @@
 # Optional RPi 4 resource-constrained emulation profile:
 #   docker compose -f local_ha_test/docker-compose.yml --profile rpi4 up -d
 #
-# Optional Mosquitto MQTT broker for future Layer 2 virtual actuator tests:
-#   docker compose -f local_ha_test/docker-compose.yml --profile laag2 up -d
-#
 # Optional official Home Assistant Hassfest validator (no running HA required):
 #   docker compose -f local_ha_test/docker-compose.yml --profile lint run --rm -T hassfest
 
@@ -57,16 +54,6 @@ services:
       timeout: 3s
       retries: 24
       start_period: 15s
-
-  mosquitto:
-    container_name: betonbatterij-mqtt-test
-    image: eclipse-mosquitto:2
-    profiles: ["laag2"]
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:${MQTT_PORT:-1883}:1883"
-    volumes:
-      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
 
   hassfest:
     image: ${HASSFEST_IMAGE:-ghcr.io/home-assistant/hassfest:latest}

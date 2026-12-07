@@ -35,7 +35,12 @@ from custom_components.betonbatterij import (
     datetime as dt_platform,
 )
 from custom_components.betonbatterij.device_info import register_hub_device
-from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain import (
+    contracts,
+)
+from custom_components.betonbatterij.domain import (
+    control_contracts as cc,
+)
 from custom_components.betonbatterij.domain.twin import cop_model
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.ha_bridge import status_formatting
@@ -939,8 +944,9 @@ def _assert_no_stuttering_prefixes(lang_name: str, payload: Mapping[str, Any]) -
 
 def test_smart_throttled_sensor_deadband_and_heartbeats() -> None:
     """Verify deadband, zero-clamp, idle heartbeat, and availability transitions."""
+    _hass, _entry, coord = make_coordinator(entry_id="test_entry")
     temp_sensor = sensor.SmartThrottledSensor(
-        coordinator=None,  # type: ignore[arg-type]
+        coordinator=coord,
         entry_id="test_entry",
         object_id="woonkamer_geschatte_vloertemperatuur",
         translation_key="woonkamer_geschatte_vloertemperatuur",
@@ -965,7 +971,7 @@ def test_smart_throttled_sensor_deadband_and_heartbeats() -> None:
     assert temp_sensor.available is True
 
     dist_sensor = sensor.SmartThrottledSensor(
-        coordinator=None,
+        coordinator=coord,
         entry_id="test_entry",
         object_id="woonkamer_ongeplande_warmtelast",
         translation_key="woonkamer_ongeplande_warmtelast",
@@ -984,7 +990,7 @@ def test_smart_throttled_sensor_deadband_and_heartbeats() -> None:
     assert dist_sensor.native_value == 18
 
     q_sensor = sensor.SmartThrottledSensor(
-        coordinator=None,
+        coordinator=coord,
         entry_id="test_entry",
         object_id="woonkamer_vloer_afgiftevermogen",
         translation_key="woonkamer_vloer_afgiftevermogen",
@@ -1325,8 +1331,8 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
                 "buf_bot_offset_c": 0.1,
             }
 
-        def get_zone_fit_summary(self, zone: str) -> dict[str, Any]:
-            summary = base_eng.get_zone_fit_summary(zone)  # type: ignore[arg-type]
+        def get_zone_fit_summary(self, zone: contracts.ZoneId) -> dict[str, Any]:
+            summary = base_eng.get_zone_fit_summary(zone)
             summary["fisher_1sigma_std"] = {"h_loss_w_k": float("nan")}
             summary["correlation_matrix"] = {"h_loss_w_k": {"c_air_j_k": float("inf")}}
             summary["overall_6h"] = {"rmse_end_c": float("nan")}

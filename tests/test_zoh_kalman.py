@@ -39,8 +39,10 @@ def _matmul6_dec(
     y: list[list[decimal.Decimal]],
 ) -> list[list[decimal.Decimal]]:
     """Multiplies two `6x6` `Decimal` matrices."""
+    zero = decimal.Decimal(0)
     return [
-        [sum(x[i][k] * y[k][j] for k in range(6)) for j in range(6)] for i in range(6)
+        [sum((x[i][k] * y[k][j] for k in range(6)), zero) for j in range(6)]
+        for i in range(6)
     ]
 
 
@@ -733,7 +735,13 @@ class TestEngineColdStartAndPreprocessingGuards:
 
     def test_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
         ts0 = _utc_ts(2026, 1, 20, 0, 0)
-        ts_list = [ts0, ts0 + 300, ts0 + 300 + 90000, ts0 + 300 + 90000, ts0 + 90000]
+        ts_list: list[float | int] = [
+            ts0,
+            ts0 + 300,
+            ts0 + 300 + 90000,
+            ts0 + 300 + 90000,
+            ts0 + 90000,
+        ]
         clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
         cols: dict[str, list[float | int]] = {
             "ts_utc": ts_list,
@@ -818,7 +826,7 @@ class TestEngineColdStartAndPreprocessingGuards:
         hist = preprocessing.preprocess_history_columns(cols)
         tape = kalman_tape.get_zone_tape(hist, "wk")
         # Force tiny measurement variance to stress innovation guard & Joseph form.
-        stressed_tape = dataclasses.replace(tape, r_v=tuple(1e-15 for _ in tape.r_v))
+        stressed_tape = dataclasses.replace(tape, r_v=[1e-15 for _ in tape.r_v])
         params = domain_priors.DAY1_PRIORS_WK
         states_fast = kalman_tape.reconstruct_states_on_tape(stressed_tape, params)
         assert len(states_fast) == n

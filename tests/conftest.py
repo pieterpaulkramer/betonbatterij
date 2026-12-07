@@ -363,8 +363,62 @@ class StubTwin:
             t_out_c, rh_out_pct, t_sup_values, self._cop_params
         )
 
-    def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
+    def get_zone_snapshot(self, zone: contracts.ZoneId) -> contracts.ZoneSnapshot:
         raise NotImplementedError
+
+    def compile_horizon_stepper(
+        self,
+        zone: contracts.ZoneId,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        dt_s: float = 900.0,
+    ) -> contracts.CompiledHorizonStepper:
+        raise NotImplementedError
+
+    def estimate_coast_duration(
+        self,
+        zone: contracts.ZoneId,
+        floor_temp_min_air_c: float,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        initial_state: contracts.ThermalState | None = None,
+        dt_s: float = 300.0,
+    ) -> contracts.CoastEstimate:
+        raise NotImplementedError
+
+    def estimate_preheat_lead_time(
+        self,
+        zone: contracts.ZoneId,
+        target_temp_c: float,
+        exog_forecast: Sequence[contracts.ExogenousStepInput],
+        t_supply_sec_c: float = 30.0,
+        q_fh_max_w: float | None = None,
+        p_el_ac_w: float = 0.0,
+        initial_state: contracts.ThermalState | None = None,
+        max_surface_temp_c: float = 27.5,
+        dt_s: float = 300.0,
+    ) -> contracts.PreheatEstimate:
+        raise NotImplementedError
+
+    def tcap_min_thermal_power_w(self, t_out_c: float, t_sup_c: float) -> float:
+        raise NotImplementedError
+
+    def estimate_total_sink_capacity_w(
+        self,
+        t_supply_sec_c: float,
+        open_zones: Sequence[str] | Mapping[str, float],
+        v_prim_l_min: float | None = None,
+        *,
+        apply_regime2_mixing: bool | None = None,
+    ) -> float:
+        raise NotImplementedError
+
+    def get_unmodeled_floor_proxies(self) -> dict[str, float]:
+        raise NotImplementedError
+
+    def effective_k_hx_by_group_w_k(self) -> Mapping[str, float]:
+        raise NotImplementedError
+
+    def capture_planning_snapshot(self) -> contracts.ThermalTwinProtocol:
+        return self
 
 
 def seed_house_states(

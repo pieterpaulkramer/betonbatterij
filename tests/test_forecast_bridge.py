@@ -940,7 +940,7 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     cache_before = dict(twin.get_interfloor_cache())
     ex_wk_closed, ex_kt = forecast_bridge.project_horizon_exogenous(
         hf_cool,
-        twin,  # type: ignore[arg-type]
+        twin,
         current_screen_small_pos=0.0,
         current_screen_large_pos=0.0,
         live_room_temps_c={"slaapkamer": 18.0, "badkamer": 22.0},
@@ -949,13 +949,13 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     )
     ex_wk_open, _ = forecast_bridge.project_horizon_exogenous(
         hf_cool,
-        twin,  # type: ignore[arg-type]
+        twin,
         current_screen_small_pos=100.0,
         current_screen_large_pos=100.0,
     )
     ex_wk_warm, _ = forecast_bridge.project_horizon_exogenous(
         hf_warm,
-        twin,  # type: ignore[arg-type]
+        twin,
         current_screen_small_pos=0.0,
         current_screen_large_pos=0.0,
     )
@@ -981,7 +981,7 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     # Custom twin PV geometry halves kWp -> higher inferred irradiance.
     ex_wk_half, _ = forecast_bridge.project_horizon_exogenous(
         hf_cool,
-        StubTwin(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5),  # type: ignore[arg-type]
+        StubTwin(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5),
     )
     assert ex_wk_half[0].i_sol_wm2 > 1.5 * ex_wk_open[0].i_sol_wm2
 
@@ -1269,8 +1269,9 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
 def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     """Verifies vacation preheat (`19.5 °C`, `dt_s=900`, `27 °C`) & werkkamer_1e."""
 
-    class _SpyTwin:
+    class _SpyTwin(StubTwin):
         def __init__(self) -> None:
+            super().__init__()
             self.calls: list[dict[str, Any]] = []
 
         def estimate_preheat_lead_time(
@@ -1334,7 +1335,7 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
         },
         schedules_by_entity=_standard_schedules(),
         vacation_return_utc=t_return,
-        twin=spy,  # type: ignore[arg-type]
+        twin=spy,
         exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
         exog_kt=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
     )

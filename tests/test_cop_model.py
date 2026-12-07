@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
@@ -253,7 +254,7 @@ class TestP1FlankAndCopCalibration:
                 t_cursor += const.DT_STEP_S
             append_idle(3, t_o)
 
-        cols_winter = {
+        cols_winter: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": flags,
             "f_comp_hz": f_comp,
@@ -286,11 +287,11 @@ class TestP1FlankAndCopCalibration:
         )
 
         # Warm spring week (`T_out = 12°C`) must retain learned `beta_defrost`.
-        spring_cols = dict(
-            cols_winter,
-            t_out_dak_c=[12.0] * len(ts_utc),
-            rh_out_pct=[65.0] * len(ts_utc),
-        )
+        spring_cols: dict[str, Sequence[float | int]] = {
+            **cols_winter,
+            "t_out_dak_c": [12.0] * len(ts_utc),
+            "rh_out_pct": [65.0] * len(ts_utc),
+        }
         spring_p_prim = [
             cop_model.predict_cop_cv(true_params, 12.0, t_sup[i], 65.0)
             * (p_raw[i] + fitted_w.delta_p_wp_bias_w)
@@ -439,7 +440,7 @@ class TestP1FlankAndCopCalibration:
         n = 37  # 3 full hours
         ts_utc = [t0 + k * 300 for k in range(n)]
 
-        explicit_cols: dict[str, list[float | int]] = {
+        explicit_cols: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": [const.FLAG_LTS_BACKFILL] * n,
             "f_comp_hz": [0.0] * 4 + [22.0] * 20 + [0.0] * 13,
@@ -458,8 +459,12 @@ class TestP1FlankAndCopCalibration:
         )
         assert diag_exp["n_cv_runs"] == 0
 
-        gap_cols = dict(explicit_cols, flags=[0] * n)
-        gap_cols["flags"][10] = const.FLAG_GAP_BRIDGED
+        gap_flags = [0] * n
+        gap_flags[10] = const.FLAG_GAP_BRIDGED
+        gap_cols: dict[str, Sequence[float | int]] = {
+            **explicit_cols,
+            "flags": gap_flags,
+        }
         _, diag_gap = cop_model.fit_cop_parameters(gap_cols, priors.DAY1_COP_PARAMS)
         # Splitting a 20-step run at step 10 leaves 6 + 13 steps (1 valid run)
         assert diag_gap["n_cv_runs"] == 1
@@ -798,7 +803,7 @@ class TestP1FlankAndCopCalibration:
                 p_p1.append(300.0 + p_el)
                 t_cur += const.DT_STEP_S
 
-        cols = {
+        cols: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": flags,
             "f_comp_hz": f_comp,
@@ -818,15 +823,14 @@ class TestP1FlankAndCopCalibration:
 
         # Single mild 4.0°C / 75% RH run (`phi = 0.019`): fisher_beta < 0.05 * tau_0
         # so winter-learned `beta_defrost` must remain preserved from `fit1`.
-        mild_cols = dict(
-            cols,
-            t_out_dak_c=[4.0 if i < 17 else 10.0 for i in range(len(ts_utc))],
-            rh_out_pct=[75.0] * len(ts_utc),
-        )
+        mild_t_out = [4.0 if i < 17 else 10.0 for i in range(len(ts_utc))]
+        mild_cols: dict[str, Sequence[float | int]] = {
+            **cols,
+            "t_out_dak_c": mild_t_out,
+            "rh_out_pct": [75.0] * len(ts_utc),
+        }
         mild_p_prim = [
-            cop_model.predict_cop_cv(
-                true_p, mild_cols["t_out_dak_c"][i], t_sup[i], 75.0
-            )
+            cop_model.predict_cop_cv(true_p, mild_t_out[i], t_sup[i], 75.0)
             * (p_raw[i] + true_p.delta_p_wp_bias_w)
             if f_comp[i] > 0
             else 0.0

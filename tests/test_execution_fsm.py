@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -1258,7 +1258,7 @@ def test_pipeline_dhw_exit_without_seen_tank_no_false_completion() -> None:
     ],
 )
 def test_pipeline_dhw_veto_does_not_stamp_completion(
-    veto_kwargs: dict[str, bool],
+    veto_kwargs: dict[str, Any],
     expected_state: _ES,
 ) -> None:
     """Defrost/cooling/offline veto in DHW_RUNNING must not stamp DHW completed."""
@@ -1642,8 +1642,8 @@ def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() 
         mode=_OM.OFF,
         hvac_mode="off",
         target_temp_c=None,
-        fan_mode=None,
-        swing_mode=None,
+        fan_mode="quiet",
+        swing_mode="lowest",
         request_floor_valve=False,
         send_command=False,
         override_respected=False,

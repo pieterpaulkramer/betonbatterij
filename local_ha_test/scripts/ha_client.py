@@ -347,19 +347,38 @@ class LocalHomeAssistantClient:
             self._auth_cache_path,
         )
 
-    def api_get(self, path: str, *, expect_json: bool = True) -> Any:
-        """Perform an authenticated GET request with 401 token refresh retry."""
+    def _authed_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any | None = None,
+        expect_json: bool = True,
+    ) -> Any:
+        """Perform an authenticated request with one 401 token-refresh retry."""
         try:
             return self._raw_request(
-                "GET", path, use_auth=True, expect_json=expect_json
+                method,
+                path,
+                json_body=json_body,
+                use_auth=True,
+                expect_json=expect_json,
             )
         except HomeAssistantAPIError as err:
             if err.status_code == 401 and self._refresh_token:
                 self._refresh_access_token()
                 return self._raw_request(
-                    "GET", path, use_auth=True, expect_json=expect_json
+                    method,
+                    path,
+                    json_body=json_body,
+                    use_auth=True,
+                    expect_json=expect_json,
                 )
             raise
+
+    def api_get(self, path: str, *, expect_json: bool = True) -> Any:
+        """Perform an authenticated GET request with 401 token refresh retry."""
+        return self._authed_request("GET", path, expect_json=expect_json)
 
     def api_post(
         self,
@@ -369,35 +388,13 @@ class LocalHomeAssistantClient:
         expect_json: bool = True,
     ) -> Any:
         """Perform an authenticated POST request with 401 token refresh retry."""
-        try:
-            return self._raw_request(
-                "POST",
-                path,
-                json_body=payload,
-                use_auth=True,
-                expect_json=expect_json,
-            )
-        except HomeAssistantAPIError as err:
-            if err.status_code == 401 and self._refresh_token:
-                self._refresh_access_token()
-                return self._raw_request(
-                    "POST",
-                    path,
-                    json_body=payload,
-                    use_auth=True,
-                    expect_json=expect_json,
-                )
-            raise
+        return self._authed_request(
+            "POST", path, json_body=payload, expect_json=expect_json
+        )
 
     def api_delete(self, path: str) -> Any:
-        """Perform an authenticated DELETE request."""
-        try:
-            return self._raw_request("DELETE", path, use_auth=True)
-        except HomeAssistantAPIError as err:
-            if err.status_code == 401 and self._refresh_token:
-                self._refresh_access_token()
-                return self._raw_request("DELETE", path, use_auth=True)
-            raise
+        """Perform an authenticated DELETE request with 401 token refresh retry."""
+        return self._authed_request("DELETE", path)
 
     def get_states(self) -> list[dict[str, Any]]:
         """Fetch all Home Assistant entity states."""

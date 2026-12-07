@@ -31,6 +31,7 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
+from tests.conftest import StubTwin
 from tests.conftest import utc_ts as _utc_ts
 
 LIVE_24L_FLOWS: dict[str, float] = {
@@ -100,31 +101,6 @@ class _SpyTwin:
 
     def get_zone_snapshot(self, zone: contracts.ZoneId) -> contracts.ZoneSnapshot:
         return self._inner.get_zone_snapshot(zone)
-
-    def simulate_step(
-        self,
-        zone: contracts.ZoneId,
-        state: contracts.ThermalState | None,
-        exog: contracts.ExogenousStepInput,
-        actuator: contracts.ActuatorStepInput | None = None,
-        dt_s: float = 300.0,
-        step_index: int = 0,
-    ) -> contracts.SimulationStepResult:
-        return self._inner.simulate_step(zone, state, exog, actuator, dt_s, step_index)
-
-    def simulate_horizon(
-        self,
-        zone: contracts.ZoneId,
-        exog_forecast: Sequence[contracts.ExogenousStepInput],
-        actuators: (
-            Sequence[contracts.ActuatorStepInput] | contracts.ActuatorStepInput | None
-        ) = None,
-        initial_state: contracts.ThermalState | None = None,
-        dt_s: float = 300.0,
-    ) -> list[contracts.SimulationStepResult]:
-        return self._inner.simulate_horizon(
-            zone, exog_forecast, actuators, initial_state, dt_s
-        )
 
     def compile_horizon_stepper(
         self,
@@ -206,11 +182,6 @@ class _SpyTwin:
             apply_regime2_mixing=apply_regime2_mixing,
         )
 
-    def predict_cop_cv(
-        self, t_out_c: float, t_sup_c: float, rh_out_pct: float = 80.0
-    ) -> float:
-        return self._inner.predict_cop_cv(t_out_c, t_sup_c, rh_out_pct)
-
     def predict_cop_cv_grid(
         self,
         t_out_c: float,
@@ -233,22 +204,11 @@ class _SpyTwin:
     def get_unmodeled_floor_proxies(self) -> dict[str, float]:
         return self._inner.get_unmodeled_floor_proxies()
 
-    def get_flow_rates_l_min(self) -> dict[str, float]:
-        return self._inner.get_flow_rates_l_min()
-
     def effective_k_hx_by_group_w_k(self) -> Mapping[str, float]:
         return self._inner.effective_k_hx_by_group_w_k()
 
-    def zone_flow_l_min(self, zone_key: str) -> float:
-        return self._inner.zone_flow_l_min(zone_key)
-
-    def capture_planning_snapshot(self) -> contracts.TwinPlanningSnapshot:
+    def capture_planning_snapshot(self) -> contracts.ThermalTwinProtocol:
         return self._inner.capture_planning_snapshot()
-
-    def export_solver_model(
-        self, zone: contracts.ZoneId, dt_s: float = 1800.0
-    ) -> contracts.LinearizedDiscreteModel:
-        return self._inner.export_solver_model(zone, dt_s)
 
 
 def _make_twin(
@@ -1201,7 +1161,8 @@ def test_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
     wk1_sched = cc.WeeklySchedule(
         days={d: (cc.TimeBlock(540, 1020),) for d in range(7)}
     )
-    schedules = {prof_wk1.schedule_entity_id: wk1_sched}
+    assert prof_wk1.schedule_entity_id is not None
+    schedules: dict[str, cc.WeeklySchedule] = {prof_wk1.schedule_entity_id: wk1_sched}
     ts_0830 = time_utils.local_wall_to_utc(2026, 2, 10, 8, 30)
     mode = cc.EffectiveModeSnapshot(
         configured_mode=_MODE.SLIM,
@@ -1308,11 +1269,13 @@ def test_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
 def test_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() -> None:
     """Unreachable short horizon uses `unmodeled_fallback_min`, not 90 min."""
 
-    class _ShortUnreachableTwin:
-        def estimate_preheat_lead_time(self, **_: Any) -> contracts.PreheatEstimate:
+    class _ShortUnreachableTwin(StubTwin):
+        def estimate_preheat_lead_time(
+            self, *_args: Any, **_kwargs: Any
+        ) -> contracts.PreheatEstimate:
             return contracts.PreheatEstimate(
                 reachable=False,
-                lead_time_min=60.0,
+                lead_time_min=60,
                 predicted_t_air_end_c=16.2,
                 predicted_t_floor_end_c=17.5,
                 total_thermal_energy_kwh=1.5,
@@ -1332,7 +1295,7 @@ def test_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() ->
         options=opts,
         live_states={_ZK.WK: _live(_ZK.WK, t_air_c=15.5)},
         vacation_return_utc=t_now + 12 * 3600,
-        twin=_ShortUnreachableTwin(),  # type: ignore[arg-type]
+        twin=_ShortUnreachableTwin(),
         exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=0.0) for _ in range(4)),
     )
     lead_min = schedule_projection.compute_wk_vacation_lead_min(ctx)

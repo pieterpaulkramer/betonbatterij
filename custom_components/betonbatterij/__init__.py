@@ -1,7 +1,7 @@
 """BetonBatterij Home Assistant Custom Integration.
 
 Runtime `homeassistant.*` imports are guarded strictly on `ModuleNotFoundError`
-so offline standalone scripts (`mock_house.py`, `e2e_smoke_test.py`) and
+so offline standalone scripts (`mock_house.py`) and
 pure-Python `domain/` imports succeed without Home Assistant while real Home
 Assistant Core setups fail loudly on any renamed API symbol.
 """

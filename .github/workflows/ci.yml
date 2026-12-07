@@ -38,7 +38,7 @@ jobs:
       - name: Lint (Ruff)
         run: python -m ruff check custom_components tests local_ha_test/scripts
       - name: Type check (Mypy)
-        run: python -m mypy custom_components/betonbatterij
+        run: python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
       - name: Run offline unit tests
         run: python -m pytest -v
 
@@ -69,7 +69,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: pyproject.toml
       - name: Install pytest
-        run: python -m pip install --upgrade pip pytest==9.2.0
+        run: python -m pip install --upgrade pip pytest==9.2.0 voluptuous==0.15.2
       - name: Prepare writable export directory for Linux bind mount
         run: |
           mkdir -p local_ha_test/share/betonbatterij_export

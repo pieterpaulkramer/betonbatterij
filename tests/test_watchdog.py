@@ -242,14 +242,15 @@ def test_watchdog_frozen_sensor_latch_recovery_and_missing_entity_offline() -> N
     """Verify frozen-sensor latch/recovery & missing (`None`) entity offline checks."""
     now_utc = 1_770_000_000
     hass = FakeHass()
+    esphome_1e_id = "binary_sensor.esphome_1e_status"
     e = replace(
         house_config.HOUSE_ENTITIES,
-        esphome_1e_status="binary_sensor.esphome_1e_status",
+        esphome_1e_status=esphome_1e_id,
     )
     rooms = dict(house_config.ROOM_SENSORS)
     rooms["wk"] = replace(rooms["wk"], resolution_c=0.01)  # High-res: 7200 s
     seed_house_states(hass, now_utc, entities=e, room_sensors=rooms)
-    hass.states.set(e.esphome_1e_status, "on")
+    hass.states.set(esphome_1e_id, "on")
 
     wd = watchdog.WatchdogManager(hass, e, rooms)
 
@@ -278,7 +279,7 @@ def test_watchdog_frozen_sensor_latch_recovery_and_missing_entity_offline() -> N
 
     # Missing (`None`) entities count as OFFLINE
     hass.states.remove(rooms["badkamer"].temp_entity_id)
-    hass.states.remove(e.esphome_1e_status)
+    hass.states.remove(esphome_1e_id)
     hass.states.remove(e.wp_outlet_temp)
     r4 = wd.check_1m(now_utc + 7500, 8500.0)
     assert r4.zone_health[cc.ZoneKey.BADKAMER].offline is True
@@ -442,11 +443,12 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
         "energyzero", SimpleNamespace(entry_id="ez_kwh_entry", state="loaded")
     )
     ez_calls: list[dict[str, Any]] = []
-    hass.services.register(
-        "energyzero",
-        "get_energy_prices",
-        lambda payload: (ez_calls.append(dict(payload)), {"prices": {}})[1],
-    )
+
+    def _record_ez_call(payload: dict[str, Any]) -> dict[str, Any]:
+        ez_calls.append(dict(payload))
+        return {"prices": {}}
+
+    hass.services.register("energyzero", "get_energy_prices", _record_ez_call)
     hass.states.set(
         house_config.HOUSE_ENTITIES.weather_entity,
         "cloudy",
