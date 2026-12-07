@@ -96,7 +96,7 @@ def _update_comfort(
     return comfort_hits_by_zone, comfort_totals_by_zone, recorded_any
 
 
-def update_kpi_state(
+def update_kpi_state(  # noqa: PLR0913
     state: KpiState,
     *,
     now_utc: int,

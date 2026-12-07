@@ -327,7 +327,7 @@ def _evaluate_active_comfort_ac(
     )
 
 
-def evaluate_hybrid_office(
+def evaluate_hybrid_office(  # noqa: PLR0913
     *,
     now_utc: int,
     kt_demand: ZoneDemand,

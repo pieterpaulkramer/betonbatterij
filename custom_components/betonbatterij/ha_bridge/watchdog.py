@@ -113,30 +113,19 @@ class WatchdogManager:
         hass: HomeAssistant,
         entities: HouseEntityConfig = HOUSE_ENTITIES,
         room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
-        *,
-        sensor_offline_heating_s: float = REPAIR_SENSOR_OFFLINE_HEATING_S,
-        sensor_offline_idle_s: float = REPAIR_SENSOR_OFFLINE_IDLE_S,
-        hardware_offline_repair_s: float = REPAIR_HARDWARE_OFFLINE_S,
-        hardware_online_clear_s: float = REPAIR_HARDWARE_ONLINE_CLEAR_S,
-        heishamon_offline_grace_s: float = HEISHAMON_OFFLINE_GRACE_S,
-        heating_mode_mismatch_s: float = REPAIR_HEATING_MODE_MISMATCH_S,
-        forecast_outage_s: float = REPAIR_FORECAST_OUTAGE_S,
-        eeprom_clear_threshold: int = REPAIR_EEPROM_CLEAR_THRESHOLD_DEFAULT,
     ) -> None:
         """Initialize the watchdog manager and monotonic duration trackers."""
         self.hass = hass
         self.entities = entities
         self.room_sensors = dict(room_sensors)
-        self.sensor_offline_heating_s = max(3600.0, float(sensor_offline_heating_s))
-        self.sensor_offline_idle_s = max(
-            self.sensor_offline_heating_s, float(sensor_offline_idle_s)
-        )
-        self.hardware_offline_repair_s = max(60.0, float(hardware_offline_repair_s))
-        self.hardware_online_clear_s = max(0.0, float(hardware_online_clear_s))
-        self.heishamon_offline_grace_s = max(0.0, float(heishamon_offline_grace_s))
-        self.heating_mode_mismatch_s = max(0.0, float(heating_mode_mismatch_s))
-        self.forecast_outage_s = max(3600.0, float(forecast_outage_s))
-        self.eeprom_clear_threshold = max(0, int(eeprom_clear_threshold))
+        self.sensor_offline_heating_s = REPAIR_SENSOR_OFFLINE_HEATING_S
+        self.sensor_offline_idle_s = REPAIR_SENSOR_OFFLINE_IDLE_S
+        self.hardware_offline_repair_s = REPAIR_HARDWARE_OFFLINE_S
+        self.hardware_online_clear_s = REPAIR_HARDWARE_ONLINE_CLEAR_S
+        self.heishamon_offline_grace_s = HEISHAMON_OFFLINE_GRACE_S
+        self.heating_mode_mismatch_s = REPAIR_HEATING_MODE_MISMATCH_S
+        self.forecast_outage_s = REPAIR_FORECAST_OUTAGE_S
+        self.eeprom_clear_threshold = REPAIR_EEPROM_CLEAR_THRESHOLD_DEFAULT
         self._temp_sig: dict[ZoneKey, tuple[float, int | None]] = {}
         self._temp_mono: dict[ZoneKey, float] = {}
         self._hum_sig: dict[ZoneKey, tuple[float, int | None]] = {}
@@ -455,37 +444,30 @@ class WatchdogManager:
         self._registry_synced = True
         return len(stale_ids)
 
-    @callback
-    def reconcile_repairs(self, signals: RepairSignals) -> tuple[str, ...]:
-        """Reconcile the 5 real HA Repair classes idempotently on monotonic timers."""
-        if not self._registry_synced:
-            self._active_issues |= self._discover_registry_issues()
-            self._registry_synced = True
+    def _collect_desired_repairs(
+        self, signals: RepairSignals
+    ) -> dict[str, tuple[IssueSeverity, str, dict[str, str] | None]]:
         monotonic_s = float(signals.monotonic_s)
         desired: dict[str, tuple[IssueSeverity, str, dict[str, str] | None]] = {}
-        if signals.is_heating_season:
-            sensor_offline_limit_s = self.sensor_offline_heating_s
-        else:
-            sensor_offline_limit_s = self.sensor_offline_idle_s
-
-        for zone_key, unhealthy_since_mono_s in list(
-            self._sensor_unhealthy_mono.items()
-        ):
-            if (monotonic_s - unhealthy_since_mono_s) >= sensor_offline_limit_s:
-                issue_id = f"{REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}{zone_key}"
-                desired[issue_id] = (
+        sensor_limit_s = (
+            self.sensor_offline_heating_s
+            if signals.is_heating_season
+            else self.sensor_offline_idle_s
+        )
+        for zone_key, unhealthy_since in list(self._sensor_unhealthy_mono.items()):
+            if (monotonic_s - unhealthy_since) >= sensor_limit_s:
+                desired[f"{REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX}{zone_key}"] = (
                     IssueSeverity.WARNING,
                     "sensor_offline",
                     {"zone": str(zone_key)},
                 )
-        for hw_key, offline_since_mono_s in list(self._hw_offline_mono.items()):
+        for hw_key, offline_since in list(self._hw_offline_mono.items()):
             issue_id = f"{REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX}{hw_key}"
-            exceeded_offline_threshold = (
+            exceeded = (
                 hw_key not in self._hw_online_mono
-                and (monotonic_s - offline_since_mono_s)
-                >= self.hardware_offline_repair_s
+                and (monotonic_s - offline_since) >= self.hardware_offline_repair_s
             )
-            if exceeded_offline_threshold or issue_id in self._active_issues:
+            if exceeded or issue_id in self._active_issues:
                 desired[issue_id] = (
                     IssueSeverity.ERROR,
                     "hardware_offline",
@@ -506,19 +488,29 @@ class WatchdogManager:
                     "cap": str(int(signals.eeprom_daily_cap)),
                 },
             )
+        self._evaluate_timed_repairs(signals, monotonic_s, desired)
+        return desired
 
-        if isinstance(signals.wp_heating_mode, str):
-            normalized_heating_mode = signals.wp_heating_mode.strip().lower()
-        else:
-            normalized_heating_mode = ""
-        if (
+    def _evaluate_timed_repairs(
+        self,
+        signals: RepairSignals,
+        monotonic_s: float,
+        desired: dict[str, tuple[IssueSeverity, str, dict[str, str] | None]],
+    ) -> None:
+        normalized_mode = (
+            signals.wp_heating_mode.strip().lower()
+            if isinstance(signals.wp_heating_mode, str)
+            else ""
+        )
+        mismatch_active = (
             signals.active_control
             and not signals.is_summer
             and not signals.wp_cooling_active
-            and normalized_heating_mode
-            and normalized_heating_mode not in OFFLINE_HA_STATES
-            and normalized_heating_mode != "direct"
-        ):
+            and bool(normalized_mode)
+            and normalized_mode not in OFFLINE_HA_STATES
+            and normalized_mode != "direct"
+        )
+        if mismatch_active:
             if self._heating_mode_mismatch_mono is None:
                 self._heating_mode_mismatch_mono = monotonic_s
             if (
@@ -547,6 +539,14 @@ class WatchdogManager:
         else:
             self._forecast_fallback_mono = None
 
+    @callback
+    def reconcile_repairs(self, signals: RepairSignals) -> tuple[str, ...]:
+        """Reconcile the 5 real HA Repair classes idempotently on monotonic timers."""
+        if not self._registry_synced:
+            self._active_issues |= self._discover_registry_issues()
+            self._registry_synced = True
+
+        desired = self._collect_desired_repairs(signals)
         for issue_id, (severity, translation_key, placeholders) in desired.items():
             if issue_id not in self._active_issues:
                 _LOGGER.warning(

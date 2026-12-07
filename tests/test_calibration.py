@@ -25,7 +25,7 @@ import dataclasses
 import datetime
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -1327,15 +1327,13 @@ def test_subregime_min_veto_windows_and_pure_holdout_before(
     sunny_n_windows = 2
 
     def _fake_eval(
-        columns: Any,
+        _columns: Any,
         zone: contracts.ZoneId,
         params_eval: contracts.ZoneParameters,
-        params_prior: contracts.ZoneParameters,
-        flow_rates_l_min: Any = None,
+        *_args: Any,
         k_hx_by_group: Any = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> contracts.ZoneEvaluationReport:
-        del columns, params_prior, flow_rates_l_min, kwargs
         seen_khx_calls.append(
             float((k_hx_by_group or {}).get("wk", params_eval.k_hx_w_k))
         )
@@ -2070,19 +2068,19 @@ def test_auto_weekly_khx_single_damping_consistency(
     monkeypatch.setattr(
         zone_calibration,
         "calibrate_k_hx_robust",
-        lambda *args, **kwargs: {
+        lambda *_args, **_kwargs: {
             g: old_khx[g] + 100.0 for g in const.ALL_HYDRAULIC_GROUPS
         },
     )
     monkeypatch.setattr(
         zone_calibration,
         "check_seasonal_calibration_gate",
-        lambda *args, **kwargs: (True, "ok"),
+        lambda *_args, **_kwargs: (True, "ok"),
     )
     monkeypatch.setattr(
         episode_bank,
         "extract_clean_regime_windows",
-        lambda *args, **kwargs: [
+        lambda *_args, **_kwargs: [
             episode_bank.TrainingWindow(
                 regime="night", k0=100, length_steps=36, quality_score=1.0
             )
@@ -2090,12 +2088,10 @@ def test_auto_weekly_khx_single_damping_consistency(
     )
 
     def _stub_solver(
-        residual_fn: Callable[[Sequence[float]], list[float]],
+        *_args: Any,
         theta0: Sequence[float],
-        *args: Any,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> huber_lm.SolverResult:
-        del residual_fn, args, kwargs
         p = len(theta0)
         return huber_lm.SolverResult(
             theta=list(theta0),
@@ -2118,13 +2114,12 @@ def test_auto_weekly_khx_single_damping_consistency(
     monkeypatch.setattr(huber_lm, "solve_box_huber_lm", _stub_solver)
 
     def _stub_eval(
-        columns: Mapping[str, Sequence[float | int]],
+        _columns: Mapping[str, Sequence[float | int]],
         zone: contracts.ZoneId,
         params_eval: contracts.ZoneParameters,
-        *args: Any,
-        **kwargs: Any,
+        *_args: Any,
+        **_kwargs: Any,
     ) -> contracts.ZoneEvaluationReport:
-        del columns, args, kwargs
         ref_khx = old_wk if zone == "wk" else old_kt
         is_before = abs(params_eval.k_hx_w_k - ref_khx) <= 1e-6
         j_val = 0.50 if is_before else 0.30
@@ -2151,7 +2146,7 @@ def test_auto_weekly_khx_single_damping_consistency(
     monkeypatch.setattr(
         cop_model,
         "fit_cop_parameters",
-        lambda columns, current_params, **kwargs: (current_params, {}),
+        lambda *_args, current_params, **_kwargs: (current_params, {}),
     )
 
     plan = eng.compute_calibration_plan(cols, ctx, mode="auto_weekly")

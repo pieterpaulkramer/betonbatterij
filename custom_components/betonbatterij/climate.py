@@ -362,10 +362,6 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
         )
         override_active = (not global_stop) and (
             active_override is not None
-            or (
-                snapshot is not None
-                and self._zone_key in snapshot.active_override_zones
-            )
             or (zone_intent is not None and zone_intent.override_active)
             or mhi_override_active
         )
@@ -380,8 +376,11 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
                 override_until_utc = zone_intent.override_until_utc
 
         if override_until_utc is not None:
+            tz_name = (
+                snapshot.tz_name if snapshot is not None else self.coordinator.tz_name
+            )
             override_until: str | None = time_utils.utc_to_local_dt(
-                override_until_utc, self.coordinator.tz_name
+                override_until_utc, tz_name
             ).isoformat()
         else:
             override_until = None

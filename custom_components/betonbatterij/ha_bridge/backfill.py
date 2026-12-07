@@ -37,7 +37,7 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .accumulator import (
+from .accumulator_core import (
     WindowAccumulatorCore,
     collect_watched_entity_ids,
     convert_power_to_w,
@@ -287,6 +287,23 @@ def replay_backfill_into_engine(
     return rows_added
 
 
+def _infer_lts_ac_mode(
+    p_ac_w: float, t_kt: float, t_out_ref: float
+) -> tuple[float, int]:
+    """Infer attic split-AC mode code and cooling flag from LTS telemetry."""
+    if p_ac_w <= 40.0:
+        return AC_MODE_OFF, 0
+    if (math.isfinite(t_kt) and t_kt >= 22.5) or (
+        math.isfinite(t_out_ref) and t_out_ref >= 17.0
+    ):
+        return AC_MODE_COOL, FLAG_AC_COOL_KT
+    if (not math.isfinite(t_out_ref) or t_out_ref < 15.0) and (
+        not math.isfinite(t_kt) or t_kt < 21.5
+    ):
+        return AC_MODE_HEAT, 0
+    return AC_MODE_OTHER, 0
+
+
 def _build_lts_row_at(
     ts: int,
     lookups: Mapping[str, _LtsSeriesLookup],
@@ -297,10 +314,7 @@ def _build_lts_row_at(
     prev_buf_bot: float | None,
 ) -> dict[str, float | int] | None:
     def _s(eid: str | None, default: float = float("nan")) -> float:
-        if not eid:
-            return default
-        lkp = lookups.get(eid)
-        if lkp is None:
+        if not eid or (lkp := lookups.get(eid)) is None:
             return default
         val = lkp.sample(ts)
         return val if val is not None else default
@@ -310,90 +324,60 @@ def _build_lts_row_at(
         if cfg is None:
             return float("nan")
         if cfg.swap_timestamp_utc is not None and ts < cfg.swap_timestamp_utc:
-            if cfg.pre_swap_temp_entity_id:
-                return _s(cfg.pre_swap_temp_entity_id)
-            return float("nan")
+            return (
+                _s(cfg.pre_swap_temp_entity_id)
+                if cfg.pre_swap_temp_entity_id
+                else float("nan")
+            )
         return _s(cfg.temp_entity_id)
+
+    def _power_w(
+        eid: str | None, *, default_unit: str = "W", fallback: float = 0.0
+    ) -> float:
+        raw = _s(eid, fallback)
+        if not math.isfinite(raw):
+            return float("nan")
+        return max(0.0, convert_power_to_w(raw, lts_units.get(eid or ""), default_unit))
 
     t_wk = _room_t("wk")
     t_kt = _room_t("kantoor")
     t_dak = _s(entities.outdoor_temp_dak)
     t_hm = _s(entities.wp_outside_temp)
-    any_out = math.isfinite(t_dak) or math.isfinite(t_hm)
-    if not any_out or (not math.isfinite(t_wk) and not math.isfinite(t_kt)):
+    if (not math.isfinite(t_dak) and not math.isfinite(t_hm)) or (
+        not math.isfinite(t_wk) and not math.isfinite(t_kt)
+    ):
         return None
 
     v_prim_raw = _s(entities.wp_pump_flow)
     v_prim = max(0.0, v_prim_raw) if math.isfinite(v_prim_raw) else 0.0
     t_wp_out = _s(entities.wp_outlet_temp)
     t_wp_in = _s(entities.wp_inlet_temp)
-    if math.isfinite(v_prim_raw) and math.isfinite(t_wp_out) and math.isfinite(t_wp_in):
-        p_prim_th_w = WATER_POWER_FACTOR_W_PER_LMIN_K * v_prim * (t_wp_out - t_wp_in)
-    else:
-        p_prim_th_w = float("nan")
-
-    wp_el_raw = _s(entities.wp_power_consumption, 0.0)
-    p_wp_el_w = max(
-        0.0,
-        convert_power_to_w(
-            wp_el_raw, lts_units.get(entities.wp_power_consumption), "W"
-        ),
-    )
-
-    p1_cons_raw = _s(entities.p1_power_consumed_kw, float("nan"))
-    p1_prod_raw = _s(entities.p1_power_produced_kw, float("nan"))
-    if math.isfinite(p1_cons_raw) or math.isfinite(p1_prod_raw):
-        cons_w = (
-            convert_power_to_w(
-                p1_cons_raw,
-                lts_units.get(entities.p1_power_consumed_kw),
-                "kW",
-            )
-            if math.isfinite(p1_cons_raw)
-            else 0.0
-        )
-        prod_w = (
-            convert_power_to_w(
-                p1_prod_raw,
-                lts_units.get(entities.p1_power_produced_kw),
-                "kW",
-            )
-            if math.isfinite(p1_prod_raw)
-            else 0.0
-        )
-        p_p1_net_w = cons_w - prod_w
-    else:
-        p_p1_net_w = float("nan")
-
-    pv_raw = _s(entities.pv_power_w, 0.0)
-    p_pv_w = max(
-        0.0, convert_power_to_w(pv_raw, lts_units.get(entities.pv_power_w), "W")
-    )
-    ac_raw = _s(entities.ac_kantoor_power_w, 0.0)
-    p_ac_w = max(
-        0.0,
-        convert_power_to_w(ac_raw, lts_units.get(entities.ac_kantoor_power_w), "W"),
-    )
-    grow_raw = _s(entities.growlights_kantoor_power_w, 0.0)
-    p_grow_w = max(
-        0.0,
-        convert_power_to_w(
-            grow_raw, lts_units.get(entities.growlights_kantoor_power_w), "W"
-        ),
-    )
-    desk_raw = _s(entities.desk_kantoor_power_w)
-    p_desk_w = (
-        max(
-            0.0,
-            convert_power_to_w(
-                desk_raw,
-                lts_units.get(entities.desk_kantoor_power_w or ""),
-                "W",
-            ),
-        )
-        if math.isfinite(desk_raw)
+    p_prim_th_w = (
+        WATER_POWER_FACTOR_W_PER_LMIN_K * v_prim * (t_wp_out - t_wp_in)
+        if math.isfinite(v_prim_raw)
+        and math.isfinite(t_wp_out)
+        and math.isfinite(t_wp_in)
         else float("nan")
     )
+
+    p_wp_el_w = _power_w(entities.wp_power_consumption)
+    p1_cons_w = _power_w(
+        entities.p1_power_consumed_kw, default_unit="kW", fallback=float("nan")
+    )
+    p1_prod_w = _power_w(
+        entities.p1_power_produced_kw, default_unit="kW", fallback=float("nan")
+    )
+    p_p1_net_w = (
+        (p1_cons_w if math.isfinite(p1_cons_w) else 0.0)
+        - (p1_prod_w if math.isfinite(p1_prod_w) else 0.0)
+        if math.isfinite(p1_cons_w) or math.isfinite(p1_prod_w)
+        else float("nan")
+    )
+
+    p_pv_w = _power_w(entities.pv_power_w)
+    p_ac_w = _power_w(entities.ac_kantoor_power_w)
+    p_grow_w = _power_w(entities.growlights_kantoor_power_w)
+    p_desk_w = _power_w(entities.desk_kantoor_power_w, fallback=float("nan"))
 
     buf_top_end = _s(entities.buf_top_temp)
     buf_top_start = prev_buf_top if prev_buf_top is not None else buf_top_end
@@ -404,29 +388,16 @@ def _build_lts_row_at(
     u_pump = 1.0 if heating_active else 0.0
     u_bg = 1.0 if heating_active else 0.0
 
-    flags = FLAG_AANWEZIG | FLAG_LTS_BACKFILL
-    if math.isfinite(t_wk):
-        flags |= FLAG_VALID_WK
-    if math.isfinite(t_kt):
-        flags |= FLAG_VALID_KT
-    if u_pump > 0.01:
-        flags |= FLAG_PUMP_SEC_ON
-
     t_out_ref = t_dak if math.isfinite(t_dak) else t_hm
-    if p_ac_w > 40.0:
-        if (math.isfinite(t_kt) and t_kt >= 22.5) or (
-            math.isfinite(t_out_ref) and t_out_ref >= 17.0
-        ):
-            ac_mode_code = AC_MODE_COOL
-            flags |= FLAG_AC_COOL_KT
-        elif (not math.isfinite(t_out_ref) or t_out_ref < 15.0) and (
-            not math.isfinite(t_kt) or t_kt < 21.5
-        ):
-            ac_mode_code = AC_MODE_HEAT
-        else:
-            ac_mode_code = AC_MODE_OTHER
-    else:
-        ac_mode_code = AC_MODE_OFF
+    ac_mode_code, ac_cool_flag = _infer_lts_ac_mode(p_ac_w, t_kt, t_out_ref)
+    flags = (
+        FLAG_AANWEZIG
+        | FLAG_LTS_BACKFILL
+        | (FLAG_VALID_WK if math.isfinite(t_wk) else 0)
+        | (FLAG_VALID_KT if math.isfinite(t_kt) else 0)
+        | (FLAG_PUMP_SEC_ON if u_pump > 0.01 else 0)
+        | ac_cool_flag
+    )
 
     row = make_empty_raw_row(ts, flags)
     row.update(

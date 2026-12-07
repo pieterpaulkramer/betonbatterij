@@ -50,7 +50,7 @@ from custom_components.betonbatterij.domain.twin import (
     solar_weather,
     zoh_kalman,
 )
-from custom_components.betonbatterij.ha_bridge import coordinator, watchdog
+from custom_components.betonbatterij.ha_bridge import execution_helpers, watchdog
 
 # ---------------------------------------------------------------------------
 # Canonical physical & schedule constants (100% HACS-neutral, zero PII)
@@ -236,8 +236,7 @@ def build_scenario(
                 screen_small_pos=100.0,
                 screen_large_pos=100.0,
                 pv_stale=False,
-                lat_deg=priors.LATITUDE_DEG,
-                lon_deg=priors.LONGITUDE_DEG,
+                site_geometry=priors.DEFAULT_SITE_GEOMETRY,
             )
             pt = dataclasses.replace(
                 raw_pt, i_sol_wk_wm2=i_sol_wk, i_sol_kt_wm2=i_sol_kt
@@ -398,9 +397,8 @@ def build_faults_and_life_scenario(duration_days: int = 3) -> SimScenario:
     """Cold winter period for sequential outages, hardware faults & life events."""
 
     def _pt(
-        ts_utc: int, local_dt: datetime.datetime, day_float: float
+        ts_utc: int, local_dt: datetime.datetime, _day_float: float
     ) -> WeatherPricePoint:
-        del day_float
         hour_f = local_dt.hour + local_dt.minute / 60.0
         diurnal = math.cos(2.0 * math.pi * (hour_f - 4.0) / 24.0)
         cloud = 0.80
@@ -444,9 +442,8 @@ def build_severe_frost_away_scenario(duration_hours: int = 16) -> SimScenario:
     """Severe `-8 °C` Away frost starting Sun 22:00 -> return Mon 12:00 CET."""
 
     def _pt(
-        ts_utc: int, local_dt: datetime.datetime, day_float: float
+        ts_utc: int, local_dt: datetime.datetime, _day_float: float
     ) -> WeatherPricePoint:
-        del day_float
         hour_f = local_dt.hour + local_dt.minute / 60.0
         t_out = -8.0 - 0.8 * math.cos(2.0 * math.pi * (hour_f - 4.0) / 24.0)
         cloud = 0.75
@@ -687,6 +684,20 @@ class SimulatedHousePlant:
         """Returns measured air temp (frozen if `zk` is in `stale_zones`)."""
         return self.stale_zones.get(zk, self.zone_air_temp_true(zk))
 
+    def _apply_mhi_ac_cmd(self, cmd: cc.MhiAcCommand) -> None:
+        """Apply an MHI split-AC command to the simulated attic unit."""
+        self.ac_hvac_mode = cmd.hvac_mode
+        if cmd.hvac_mode == "off":
+            self.ac_target_temp_c = None
+            self.ac_fan_mode = None
+            return
+        if cmd.target_temp_c is not None:
+            self.ac_target_temp_c = float(cmd.target_temp_c)
+        if cmd.fan_mode is not None:
+            self.ac_fan_mode = cmd.fan_mode
+        if cmd.swing_mode is not None:
+            self.ac_swing_mode = cmd.swing_mode
+
     def apply_step_plan(self, step_plan: cc.ActuatorStepPlan) -> None:
         """Applies one `ActuatorStepPlan` from `step_domain_execution`."""
         if step_plan.wp_z1_mode_cmd is not None:
@@ -712,18 +723,7 @@ class SimulatedHousePlant:
                 self.valve_cmd[zk] = bool(open_cmd)
 
         if step_plan.mhi_ac_cmd is not None and self.ac_available:
-            cmd = step_plan.mhi_ac_cmd
-            self.ac_hvac_mode = cmd.hvac_mode
-            if cmd.hvac_mode == "off":
-                self.ac_target_temp_c = None
-                self.ac_fan_mode = None
-            else:
-                if cmd.target_temp_c is not None:
-                    self.ac_target_temp_c = float(cmd.target_temp_c)
-                if cmd.fan_mode is not None:
-                    self.ac_fan_mode = cmd.fan_mode
-                if cmd.swing_mode is not None:
-                    self.ac_swing_mode = cmd.swing_mode
+            self._apply_mhi_ac_cmd(step_plan.mhi_ac_cmd)
 
         if step_plan.sonoff_cmd is not None:
             self.sonoff_heater_on = bool(step_plan.sonoff_cmd)
@@ -1809,7 +1809,7 @@ class _ClosedLoopRunner:
     def _run_planning_step(
         self, now_utc: int, weather: WeatherPricePoint, minute_idx: int
     ) -> None:
-        self.ctrl.runtime = coordinator.prune_expired_runtime(
+        self.ctrl.runtime = execution_helpers.prune_expired_runtime(
             self.ctrl.runtime, now_utc
         )
         updated_cache = refresh_forecast_cache(
@@ -2038,7 +2038,7 @@ class _ClosedLoopRunner:
         self, weather: WeatherPricePoint, now_utc: int, mono_s: float
     ) -> None:
         assert self.last_plan_out is not None
-        self.ctrl.runtime = coordinator.prune_expired_runtime(
+        self.ctrl.runtime = execution_helpers.prune_expired_runtime(
             self.ctrl.runtime, now_utc
         )
         guests_dhw = dhw_planner.resolve_guests_dhw_target(
@@ -2051,7 +2051,7 @@ class _ClosedLoopRunner:
         )
         clear_ac_now = self.ctrl.clear_ac_override_once
         self.ctrl.clear_ac_override_once = False
-        eff_intent = coordinator.patch_1m_intent(
+        eff_intent = execution_helpers.patch_1m_intent(
             self.last_plan_out.control_intent,
             self.last_plan_out.mode,
             self.plant.build_watchdog_result(),

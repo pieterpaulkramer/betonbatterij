@@ -582,7 +582,7 @@ def _select_dhw_and_cv_plan(
     return selected_cv_plan, selected_candidate, cv_eval_calls
 
 
-def plan_dhw_and_cv(
+def plan_dhw_and_cv(  # noqa: PLR0913
     *,
     forecast: HorizonForecast,
     twin: contracts.ThermalTwinProtocol,

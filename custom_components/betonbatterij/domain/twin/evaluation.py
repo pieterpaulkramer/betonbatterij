@@ -699,7 +699,7 @@ def _collect_kt_1h_ac_errors(
         reg_prior["airco_heating_1h"].append(e_prior_ac)
 
 
-def evaluate_14d_hindcast(
+def evaluate_14d_hindcast(  # noqa: PLR0913
     columns: Mapping[str, Sequence[float | int]],
     zone: contracts.ZoneId,
     params_eval: contracts.ZoneParameters,

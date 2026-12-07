@@ -39,7 +39,7 @@ class DomainExecutionResult:
     mhi_last_sent_cmd: MhiAcCommand | None = None
 
 
-def step_domain_execution(
+def step_domain_execution(  # noqa: PLR0913
     fsm: hp_execution_fsm.HpExecutionFSM,
     mhi_guard: mhi_ac_guard.MhiAcGuard,
     dhw_rt: DhwRuntimeState,

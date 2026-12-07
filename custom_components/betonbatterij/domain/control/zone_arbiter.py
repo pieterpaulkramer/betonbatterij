@@ -853,7 +853,7 @@ def _build_off_or_lockout_intent(
     )
 
 
-def arbitrate(
+def arbitrate(  # noqa: PLR0913
     *,
     demands: Mapping[zones.ZoneKey, ZoneDemand],
     live_zones: Mapping[zones.ZoneKey, ZoneLiveState],

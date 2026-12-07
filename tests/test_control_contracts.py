@@ -957,7 +957,9 @@ def test_coordinator_snapshot_defaults_and_json_export() -> None:
         kt=_make_zone_snapshot("kantoor", t0),
         mode=mode,
         day_plan=day_plan,
-        active_override_zones=(cc.ZoneKey.WK,),
+        zone_overrides={
+            cc.ZoneKey.WK: cc.ManualTempOverride(cc.ZoneKey.WK, 21.5, t0, t0 + 3600)
+        },
         heartbeat_utc=t0,
         status_summary_nl="Slim laden",
         dhw_active=True,
@@ -971,6 +973,7 @@ def test_coordinator_snapshot_defaults_and_json_export() -> None:
             )
         },
     )
+    assert full.active_override_zones == (cc.ZoneKey.WK,)
     json.dumps(cc.to_jsonable(full), allow_nan=False)
 
     with pytest.raises(FrozenInstanceError):
@@ -1033,3 +1036,38 @@ def test_version_parity_house_config_compat_and_safety_invariants(
         "heatpump_state" not in n for n in entity_fields | desired_fields | step_fields
     )
     assert all(not n.startswith("schedule_") for n in entity_fields)
+
+
+def test_zone_and_cop_parameter_roundtrip_and_twin_protocol() -> None:
+    """Verifies ZoneParameters/CopParameters serialization & ThermalTwinProtocol."""
+    from custom_components.betonbatterij.domain.twin import engine, priors
+
+    assert pytest.approx(0.1) == const.FLOW_RATE_MIN_L_MIN
+    assert pytest.approx(25.0) == const.FLOW_RATE_MAX_L_MIN
+    assert pytest.approx(10_800.0) == const.MAX_RESTART_BRIDGE_GAP_S
+
+    p_dict = priors.DAY1_PRIORS_WK.to_dict()
+    assert contracts.ZoneParameters.from_dict(p_dict) == priors.DAY1_PRIORS_WK
+    corrupt: dict[str, Any] = {
+        **p_dict,
+        "h_loss_w_k": float("nan"),
+        "a_sol_m2": "not-a-number",
+        "c_floor_wh_k": True,
+    }
+    assert (
+        contracts.ZoneParameters.from_dict(corrupt, defaults=priors.DAY1_PRIORS_WK)
+        == priors.DAY1_PRIORS_WK
+    )
+    with pytest.raises(ValueError, match="Missing or non-finite ZoneParameters field"):
+        contracts.ZoneParameters.from_dict({"h_loss_w_k": 50.0})
+
+    c_dict = priors.DAY1_COP_PARAMS.to_dict()
+    assert contracts.CopParameters.from_dict(c_dict) == priors.DAY1_COP_PARAMS
+    assert (
+        contracts.CopParameters.from_dict({"eta_carnot_cv": float("inf")})
+        == priors.DAY1_COP_PARAMS
+    )
+
+    eng = engine.DigitalTwinEngine()
+    assert isinstance(eng, contracts.ThermalTwinProtocol)
+    assert eng.get_zone_snapshot("wk").warmup_remaining_min == 0

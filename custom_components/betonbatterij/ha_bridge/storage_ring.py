@@ -185,24 +185,10 @@ class ColumnarRingBuffer:
         self.dirty_slots.add(slot)
         return slot
 
-    def get_columns(
-        self, max_rows: int = RINGBUFFER_ROWS
-    ) -> dict[str, list[float | int]]:
-        """Extract up to `max_rows` rows ordered chronologically oldest->newest.
-
-        Args:
-            max_rows: Maximum number of most-recent valid rows to return.
-
-        Returns:
-            Dictionary mapping all 60 `RINGBUFFER_ALL_COLS` names to lists.
-        """
-        if max_rows <= 0 or self._row_count == 0:
-            return {col: [] for col in RINGBUFFER_ALL_COLS}
-
+    def _ordered_valid_indices(self, max_rows: int) -> list[int]:
         ts_arr = self._int_cols["ts_utc"]
         cap = self.capacity
         w_idx = self._write_idx
-
         if self._is_monotonic:
             target = min(max_rows, self._row_count)
             rev_indices: list[int] = []
@@ -213,24 +199,35 @@ class ColumnarRingBuffer:
                     if len(rev_indices) == target:
                         break
             rev_indices.reverse()
-            valid_indices = rev_indices
-        else:
-            valid_indices = []
-            is_monotonic = True
-            prev_ts = 0
-            for step in range(cap):
-                pos = (w_idx + step) % cap
-                ts_val = ts_arr[pos]
-                if ts_val > 0:
-                    if ts_val < prev_ts:
-                        is_monotonic = False
-                    prev_ts = ts_val
-                    valid_indices.append(pos)
-            if not is_monotonic:
-                valid_indices.sort(key=lambda i: ts_arr[i])
-            if len(valid_indices) > max_rows:
-                valid_indices = valid_indices[-max_rows:]
+            return rev_indices
 
+        valid_indices: list[int] = []
+        is_monotonic = True
+        prev_ts = 0
+        for step in range(cap):
+            pos = (w_idx + step) % cap
+            ts_val = ts_arr[pos]
+            if ts_val > 0:
+                if ts_val < prev_ts:
+                    is_monotonic = False
+                prev_ts = ts_val
+                valid_indices.append(pos)
+        if not is_monotonic:
+            valid_indices.sort(key=lambda i: ts_arr[i])
+        return (
+            valid_indices[-max_rows:]
+            if len(valid_indices) > max_rows
+            else valid_indices
+        )
+
+    def get_columns(
+        self, max_rows: int = RINGBUFFER_ROWS
+    ) -> dict[str, list[float | int]]:
+        """Extract up to `max_rows` rows ordered chronologically oldest->newest."""
+        if max_rows <= 0 or self._row_count == 0:
+            return {col: [] for col in RINGBUFFER_ALL_COLS}
+
+        valid_indices = self._ordered_valid_indices(max_rows)
         if not valid_indices:
             return {col: [] for col in RINGBUFFER_ALL_COLS}
 
@@ -296,6 +293,70 @@ class ColumnarRingBuffer:
         """Compress and checksum one weekly chunk (`slot` in `0..num_chunks-1`)."""
         return self.compress_chunk_bytes(slot, self.snapshot_chunk_bytes(slot))
 
+    def _validate_and_decompress_chunk(
+        self, slot: int, payload: Mapping[str, Any], expected_raw_nbytes: int
+    ) -> bytes:
+        if not isinstance(payload, Mapping):
+            raise ValueError("Payload is not a mapping")
+        if payload.get("format_version") != CHUNK_FORMAT_VERSION:
+            raise ValueError("Unsupported chunk format_version")
+        if payload.get("chunk_rows") != self.chunk_rows:
+            raise ValueError("Chunk row count mismatch")
+        if payload.get("n_int_cols") != len(RINGBUFFER_INT_COLS) or (
+            payload.get("n_float_cols") != len(RINGBUFFER_FLOAT_COLS)
+        ):
+            raise ValueError("Chunk column count mismatch")
+
+        b64_str = payload["data_b64"]
+        if not isinstance(b64_str, str):
+            raise ValueError("data_b64 must be an ASCII string")
+        compressed = base64.b64decode(b64_str.encode("ascii"), validate=True)
+
+        expected_crc = int(payload["crc32"]) & 0xFFFFFFFF
+        actual_crc = zlib.crc32(compressed) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ValueError(
+                f"CRC32 mismatch on chunk {slot}: "
+                f"expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            )
+
+        raw_bytes = zlib.decompress(compressed)
+        if len(raw_bytes) != expected_raw_nbytes:
+            raise ValueError(
+                f"Decompressed byte length mismatch on chunk {slot}: "
+                f"expected {expected_raw_nbytes}, got {len(raw_bytes)}"
+            )
+        if "raw_crc32" in payload:
+            expected_raw_crc = int(payload["raw_crc32"]) & 0xFFFFFFFF
+            actual_raw_crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+            if actual_raw_crc != expected_raw_crc:
+                raise ValueError("Decompressed raw_crc32 mismatch")
+        return raw_bytes
+
+    @staticmethod
+    def _unpack_chunk_columns(
+        raw_bytes: bytes, bytes_per_col: int
+    ) -> tuple[dict[str, array], dict[str, array]]:
+        offset = 0
+        decoded_ints: dict[str, array] = {}
+        for col in RINGBUFFER_INT_COLS:
+            int_arr = array("I")
+            int_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
+            if sys.byteorder != "little":
+                int_arr.byteswap()
+            decoded_ints[col] = int_arr
+            offset += bytes_per_col
+
+        decoded_floats: dict[str, array] = {}
+        for col in RINGBUFFER_FLOAT_COLS:
+            float_arr = array("f")
+            float_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
+            if sys.byteorder != "little":
+                float_arr.byteswap()
+            decoded_floats[col] = float_arr
+            offset += bytes_per_col
+        return decoded_ints, decoded_floats
+
     def decode_chunk(
         self,
         slot: int,
@@ -303,15 +364,7 @@ class ColumnarRingBuffer:
         *,
         recompute_cursors: bool = True,
     ) -> bool:
-        """Decode one weekly chunk, zero-recovering gracefully on corruption.
-
-        Args:
-            slot: Target weekly chunk index (`0 .. num_chunks - 1`).
-            payload: JSON dictionary loaded from `Store`.
-
-        Returns:
-            `True` if decoded cleanly, `False` if corrupted and zero-recovered.
-        """
+        """Decode one weekly chunk, zero-recovering gracefully on corruption."""
         if not 0 <= slot < self.num_chunks:
             raise ValueError(f"Invalid chunk slot {slot}")
         start = slot * self.chunk_rows
@@ -320,62 +373,12 @@ class ColumnarRingBuffer:
         expected_raw_nbytes = len(RINGBUFFER_ALL_COLS) * bytes_per_col
 
         try:
-            if not isinstance(payload, Mapping):
-                raise ValueError("Payload is not a mapping")
-            if payload.get("format_version") != CHUNK_FORMAT_VERSION:
-                raise ValueError("Unsupported chunk format_version")
-            if payload.get("chunk_rows") != self.chunk_rows:
-                raise ValueError("Chunk row count mismatch")
-            if payload.get("n_int_cols") != len(RINGBUFFER_INT_COLS) or (
-                payload.get("n_float_cols") != len(RINGBUFFER_FLOAT_COLS)
-            ):
-                raise ValueError("Chunk column count mismatch")
-
-            b64_str = payload["data_b64"]
-            if not isinstance(b64_str, str):
-                raise ValueError("data_b64 must be an ASCII string")
-            compressed = base64.b64decode(b64_str.encode("ascii"), validate=True)
-
-            expected_crc = int(payload["crc32"]) & 0xFFFFFFFF
-            actual_crc = zlib.crc32(compressed) & 0xFFFFFFFF
-            if actual_crc != expected_crc:
-                raise ValueError(
-                    f"CRC32 mismatch on chunk {slot}: "
-                    f"expected {expected_crc:#010x}, got {actual_crc:#010x}"
-                )
-
-            raw_bytes = zlib.decompress(compressed)
-            if len(raw_bytes) != expected_raw_nbytes:
-                raise ValueError(
-                    f"Decompressed byte length mismatch on chunk {slot}: "
-                    f"expected {expected_raw_nbytes}, got {len(raw_bytes)}"
-                )
-
-            if "raw_crc32" in payload:
-                expected_raw_crc = int(payload["raw_crc32"]) & 0xFFFFFFFF
-                actual_raw_crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
-                if actual_raw_crc != expected_raw_crc:
-                    raise ValueError("Decompressed raw_crc32 mismatch")
-
-            offset = 0
-            decoded_ints: dict[str, array] = {}
-            for col in RINGBUFFER_INT_COLS:
-                int_arr = array("I")
-                int_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
-                if sys.byteorder != "little":
-                    int_arr.byteswap()
-                decoded_ints[col] = int_arr
-                offset += bytes_per_col
-
-            decoded_floats: dict[str, array] = {}
-            for col in RINGBUFFER_FLOAT_COLS:
-                float_arr = array("f")
-                float_arr.frombytes(raw_bytes[offset : offset + bytes_per_col])
-                if sys.byteorder != "little":
-                    float_arr.byteswap()
-                decoded_floats[col] = float_arr
-                offset += bytes_per_col
-
+            raw_bytes = self._validate_and_decompress_chunk(
+                slot, payload, expected_raw_nbytes
+            )
+            decoded_ints, decoded_floats = self._unpack_chunk_columns(
+                raw_bytes, bytes_per_col
+            )
         except (
             KeyError,
             TypeError,

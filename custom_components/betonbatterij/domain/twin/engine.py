@@ -906,7 +906,7 @@ class TwinPlanningSnapshot(_ThermalTwinBase):
 class DigitalTwinEngine(_ThermalTwinBase):
     """Complete pure-Python Digital Twin facade for `ha_bridge` & planners."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         params_wk: contracts.ZoneParameters | None = None,
         params_kt: contracts.ZoneParameters | None = None,
@@ -1270,11 +1270,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 screen_small_pos=parsed.screen_small_pos,
                 screen_large_pos=parsed.screen_large_pos,
                 pv_stale=bool(fl & const.FLAG_PV_FALLBACK),
-                lat_deg=self.latitude_deg,
-                lon_deg=self.longitude_deg,
-                pv_peak_kwp=self.pv_peak_kwp,
-                pv_tilt_deg=self.pv_tilt_deg,
-                pv_azimuth_deg=self.pv_azimuth_deg,
+                site_geometry=self.site_geometry,
             )
             i_sol_wk = max(0.0, i_wk_raw)
             i_sol_kt = max(0.0, i_kt_raw)

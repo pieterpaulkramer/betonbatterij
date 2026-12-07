@@ -986,6 +986,11 @@ def _extract_weather_and_solar_series(
     tau_screen_wk = [1.0] * n
     pv_fallback = [False] * n
 
+    site_geometry = contracts.SiteGeometry(
+        latitude_deg=lat_deg,
+        longitude_deg=lon_deg,
+        pv_geometry=pv,
+    )
     flags_seq = columns.get("flags")
     t_dak_seq = columns.get("t_out_dak_c")
     t_wea_seq = columns.get("t_out_weather_c")
@@ -1085,11 +1090,7 @@ def _extract_weather_and_solar_series(
                 screen_small_pos=scr_s_raw[k],
                 screen_large_pos=scr_l_raw[k],
                 pv_stale=pv_fb_flag,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                pv_peak_kwp=pv.peak_kwp,
-                pv_tilt_deg=pv.tilt_deg,
-                pv_azimuth_deg=pv.azimuth_deg,
+                site_geometry=site_geometry,
             )
         i_sol_wk_wm2[k] = max(0.0, i_wk)
         i_sol_kt_wm2[k] = max(0.0, i_kt)

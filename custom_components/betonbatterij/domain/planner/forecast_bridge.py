@@ -791,7 +791,7 @@ def _merge_solar_cache(
     return merged_solar_wh, effective_solar_period_s, resolved_solar_fetched_utc
 
 
-def merge_forecast_cache(
+def merge_forecast_cache(  # noqa: PLR0913
     existing: ForecastCacheSnapshot | None,
     *,
     now_utc: int,
@@ -1129,11 +1129,15 @@ def project_horizon_exogenous(
     if not horizon.slots:
         return (), ()
 
-    lat_deg = _finite_or(twin.latitude_deg, priors.LATITUDE_DEG)
-    lon_deg = _finite_or(twin.longitude_deg, priors.LONGITUDE_DEG)
-    pv_peak_kwp = _finite_or(twin.pv_peak_kwp, priors.PV_PEAK_KWP)
-    pv_tilt_deg = _finite_or(twin.pv_tilt_deg, priors.PV_TILT_DEG)
-    pv_azimuth_deg = _finite_or(twin.pv_azimuth_deg, priors.PV_AZIMUTH_DEG)
+    site_geometry = contracts.SiteGeometry(
+        latitude_deg=_finite_or(twin.latitude_deg, priors.LATITUDE_DEG),
+        longitude_deg=_finite_or(twin.longitude_deg, priors.LONGITUDE_DEG),
+        pv_geometry=contracts.PvGeometry(
+            peak_kwp=_finite_or(twin.pv_peak_kwp, priors.PV_PEAK_KWP),
+            tilt_deg=_finite_or(twin.pv_tilt_deg, priors.PV_TILT_DEG),
+            azimuth_deg=_finite_or(twin.pv_azimuth_deg, priors.PV_AZIMUTH_DEG),
+        ),
+    )
     wk_upper_boundary_c, kt_lower_boundary_c = (
         solar_weather.compute_interfloor_boundaries(
             room_temps_c=live_room_temps_c or {},
@@ -1171,11 +1175,7 @@ def project_horizon_exogenous(
                 screen_small_pos=screen_small,
                 screen_large_pos=screen_large,
                 pv_stale=False,
-                lat_deg=lat_deg,
-                lon_deg=lon_deg,
-                pv_peak_kwp=pv_peak_kwp,
-                pv_tilt_deg=pv_tilt_deg,
-                pv_azimuth_deg=pv_azimuth_deg,
+                site_geometry=site_geometry,
             )
         )
         planned_1e_heat_w = 0.0

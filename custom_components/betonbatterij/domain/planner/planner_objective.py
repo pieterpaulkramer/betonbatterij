@@ -193,7 +193,7 @@ def air_ceiling_c(t_warm_anchor_c: float) -> float:
     return unclamped_ceiling_c
 
 
-def check_guardrails_step(
+def check_guardrails_step(  # noqa: PLR0913
     t_air_c: float,
     t_surf_c: float,
     t_surf_before_c: float,

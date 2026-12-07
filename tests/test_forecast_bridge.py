@@ -1289,9 +1289,11 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
                 {
                     "zone": zone,
                     "target_temp_c": target_temp_c,
+                    "exog_len": len(exog_forecast),
                     "t_supply_sec_c": t_supply_sec_c,
                     "q_fh_max_w": q_fh_max_w,
                     "p_el_ac_w": p_el_ac_w,
+                    "has_initial_state": initial_state is not None,
                     "max_surface_temp_c": max_surface_temp_c,
                     "dt_s": dt_s,
                 }

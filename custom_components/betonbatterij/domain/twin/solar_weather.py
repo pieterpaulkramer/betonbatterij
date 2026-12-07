@@ -23,7 +23,7 @@ from typing import Any
 
 from custom_components.betonbatterij import const
 
-from .. import primitives
+from .. import contracts, primitives
 from . import priors
 
 INTERFLOOR_HOLD_MAX_S: int = 43_200  # 12 h soft hold for 1st-floor ZHA sensors.
@@ -288,11 +288,7 @@ def project_solar_irradiance(
     screen_large_pos: float = 100.0,
     *,
     pv_stale: bool = False,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
-    pv_peak_kwp: float | None = None,
-    pv_tilt_deg: float | None = None,
-    pv_azimuth_deg: float | None = None,
+    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
 ) -> tuple[float, float, float, bool]:
     """Projects roof PV output onto living-room glazing and attic roof planes.
 
@@ -311,14 +307,8 @@ def project_solar_irradiance(
         screen_small_pos: Small exterior screen opening (`0..100`, `100 = open`).
         screen_large_pos: Large exterior screen opening (`0..100`, `100 = open`).
         pv_stale: True when PV telemetry has been stale for more than 20 min.
-        lat_deg: Observer latitude in degrees North.
-        lon_deg: Observer longitude in degrees East.
-        pv_peak_kwp: Optional PV reference peak capacity [kWp] (defaults to
-            `priors.PV_PEAK_KWP`).
-        pv_tilt_deg: Optional PV reference tilt [deg] in `[0, 90]` (defaults
-            to `priors.PV_TILT_DEG`).
-        pv_azimuth_deg: Optional PV reference azimuth [deg] in `[0, 360]`
-            (defaults to `priors.PV_AZIMUTH_DEG`).
+        site_geometry: Site latitude/longitude and optional PV panel geometry
+            (defaults to `priors.DEFAULT_SITE_GEOMETRY`).
 
     Returns:
         A tuple `(i_sol_wk_wm2, i_sol_kt_wm2, tau_screen_wk, pv_fallback_used)`,
@@ -370,10 +360,18 @@ def project_solar_irradiance(
     if p_eff_w <= 0.0:
         return 0.0, 0.0, eta_scr_dir, pv_fallback_used
 
-    elev_deg, az_deg = solar_position(ts_utc, lat_deg=lat_deg, lon_deg=lon_deg)
+    elev_deg, az_deg = solar_position(
+        ts_utc,
+        lat_deg=site_geometry.latitude_deg,
+        lon_deg=site_geometry.longitude_deg,
+    )
     if elev_deg <= 0.0:
         return 0.0, 0.0, eta_scr_dir, pv_fallback_used
 
+    pv = site_geometry.pv_geometry
+    pv_peak_kwp = pv.peak_kwp if pv is not None else None
+    pv_tilt_deg = pv.tilt_deg if pv is not None else None
+    pv_azimuth_deg = pv.azimuth_deg if pv is not None else None
     eff_pv_kwp = (
         float(pv_peak_kwp)
         if primitives.is_finite_float(pv_peak_kwp) and float(pv_peak_kwp) > 0.0

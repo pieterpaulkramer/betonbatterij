@@ -303,9 +303,15 @@ class TestSolarPvGeometryOverride:
             solar_weather.project_solar_irradiance(
                 ts_mar,
                 p_pv_w=4000.0,
-                pv_peak_kwp=priors.PV_PEAK_KWP,
-                pv_tilt_deg=priors.PV_TILT_DEG,
-                pv_azimuth_deg=priors.PV_AZIMUTH_DEG,
+                site_geometry=contracts.SiteGeometry(
+                    latitude_deg=priors.LATITUDE_DEG,
+                    longitude_deg=priors.LONGITUDE_DEG,
+                    pv_geometry=contracts.PvGeometry(
+                        peak_kwp=priors.PV_PEAK_KWP,
+                        tilt_deg=priors.PV_TILT_DEG,
+                        azimuth_deg=priors.PV_AZIMUTH_DEG,
+                    ),
+                ),
             )
         )
         assert i_wk_explicit_same == pytest.approx(i_wk_default, rel=1e-12)
@@ -320,15 +326,29 @@ class TestSolarPvGeometryOverride:
         i_wk_dec_alt, _, _, _ = solar_weather.project_solar_irradiance(
             ts_dec,
             p_pv_w=2400.0,
-            pv_peak_kwp=5.5,
-            pv_tilt_deg=38.0,
-            pv_azimuth_deg=180.0,
+            site_geometry=contracts.SiteGeometry(
+                latitude_deg=priors.LATITUDE_DEG,
+                longitude_deg=priors.LONGITUDE_DEG,
+                pv_geometry=contracts.PvGeometry(
+                    peak_kwp=5.5, tilt_deg=38.0, azimuth_deg=180.0
+                ),
+            ),
         )
         assert i_wk_dec_alt != pytest.approx(i_wk_dec_default, rel=0.04)
 
         # Scaling kWp alone (5.5 vs 5.74) increases inferred irradiance directly.
         i_wk_kwp_only, _, _, _ = solar_weather.project_solar_irradiance(
-            ts_mar, p_pv_w=4000.0, pv_peak_kwp=5.5
+            ts_mar,
+            p_pv_w=4000.0,
+            site_geometry=contracts.SiteGeometry(
+                latitude_deg=priors.LATITUDE_DEG,
+                longitude_deg=priors.LONGITUDE_DEG,
+                pv_geometry=contracts.PvGeometry(
+                    peak_kwp=5.5,
+                    tilt_deg=priors.PV_TILT_DEG,
+                    azimuth_deg=priors.PV_AZIMUTH_DEG,
+                ),
+            ),
         )
         assert i_wk_kwp_only > i_wk_default * 1.03
 
@@ -517,7 +537,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
 
         solver_called = False
 
-        def _fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
             nonlocal solver_called
             solver_called = True
             raise AssertionError("LM solver must not run when inhibited")
@@ -1054,7 +1074,17 @@ class TestSummerFilteringAndCustomPvGeometry:
             ts_mar, p_pv_w=2400.0
         )
         wk_half, kt_half, _, _ = solar_weather.project_solar_irradiance(
-            ts_mar, p_pv_w=1200.0, pv_peak_kwp=priors.PV_PEAK_KWP * 0.5
+            ts_mar,
+            p_pv_w=1200.0,
+            site_geometry=contracts.SiteGeometry(
+                latitude_deg=priors.LATITUDE_DEG,
+                longitude_deg=priors.LONGITUDE_DEG,
+                pv_geometry=contracts.PvGeometry(
+                    peak_kwp=priors.PV_PEAK_KWP * 0.5,
+                    tilt_deg=priors.PV_TILT_DEG,
+                    azimuth_deg=priors.PV_AZIMUTH_DEG,
+                ),
+            ),
         )
         assert wk_half == pytest.approx(wk_2x, rel=1e-12)
         assert kt_half == pytest.approx(kt_2x, rel=1e-12)

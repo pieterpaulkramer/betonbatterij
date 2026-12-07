@@ -35,7 +35,7 @@ from ..domain.twin import (
     solar_weather,
 )
 from ..house_config import HouseEntityConfig, RoomSensorConfig
-from .accumulator import convert_power_to_w, is_wp_floor_cooling_active
+from .accumulator_core import convert_power_to_w, is_wp_floor_cooling_active
 from .row_utils import OFFLINE_HA_STATES, parse_threeway_valve
 
 if TYPE_CHECKING:

@@ -443,9 +443,12 @@ class BetonBatterijOptionsFlow(OptionsFlow):
                     merged_zone_profiles[stored_zone_key] = dict(stored_zone_cfg)
         existing_zone_cfg = merged_zone_profiles.get(zone_key, {})
         merged_zone_profiles[zone_key] = {**existing_zone_cfg, **zone_update}
-        return self._merge_and_create_entry(
-            {const.CONF_ZONE_PROFILES: merged_zone_profiles}
-        )
+        merged_options = {
+            **current_options,
+            const.CONF_ZONE_PROFILES: merged_zone_profiles,
+        }
+        merged_options.pop("zone_settings", None)
+        return self.async_create_entry(data=merged_options)
 
     async def async_step_init(
         self,

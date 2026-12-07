@@ -1089,7 +1089,7 @@ def _score_holdout_before_and_after(
     return holdout_before, holdout_after
 
 
-def calibrate_zone(
+def calibrate_zone(  # noqa: PLR0913
     columns: Mapping[str, Sequence[float | int]],
     zone: contracts.ZoneId,
     current_params: contracts.ZoneParameters,

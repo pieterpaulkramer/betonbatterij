@@ -946,7 +946,7 @@ class ZoneKalmanEstimator:
 
         return k0, k1, k2
 
-    def step(
+    def step(  # noqa: PLR0913
         self,
         ts_utc: int,
         dt_s: float,

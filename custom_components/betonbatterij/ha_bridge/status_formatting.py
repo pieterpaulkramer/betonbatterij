@@ -1,20 +1,26 @@
-"""Single owner of Dutch Home Assistant UI status strings.
+"""Single owner of Dutch Home Assistant UI status strings and sensor presenters.
 
-Maps all canonical `ReasonCode` values to concise Dutch text and formats Hub
-status, day-plan state, and per-zone thermostat reasons (`<= 255` chars).
-Zero `homeassistant.*` imports (`"requirements": []`).
+Maps all canonical `ReasonCode` values to concise Dutch text, formats Hub
+status, day-plan state, DHW status, and per-zone thermostat reasons (`<= 255`
+chars), and builds pure `CoordinatorSnapshot`-driven sensor attribute payloads
+and chart slot arrays. Zero `homeassistant.*` imports (`"requirements": []`).
 """
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from types import MappingProxyType
+from typing import Any
 
+from .. import const
 from ..domain import (
     primitives,
     time_utils,
 )
 from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
     ActiveTarget,
     ActuatorStepPlan,
     DayPlan,
@@ -27,9 +33,11 @@ from ..domain.control_contracts import (
     ReasonCode,
     SensorLockout,
     SystemMode,
+    ValveIntentKind,
     ZoneDemand,
     ZoneIntent,
 )
+from .snapshot import CoordinatorSnapshot
 
 MAX_HA_STATE_LEN: int = 255
 _DEFAULT_NL: str = "Status onbekend"
@@ -96,6 +104,20 @@ _FSM_NL: Mapping[ExecutionState, str] = MappingProxyType(
         ExecutionState.MIN_OFF_COOLDOWN: REASON_CODE_NL[ReasonCode.MIN_OFF_COOLDOWN],
     }
 )
+_SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "skip_already_hot": "Boiler op temperatuur",
+        "skip_away": "Gepauzeerd (afwezig)",
+        "skip_min_interval": "Recent opgewarmd — wacht op volgend venster",
+    }
+)
+
+
+def round_finite(value: Any, ndigits: int = 2) -> float | None:
+    """Round finite numeric values, returning `None` for missing/non-finite."""
+    if not primitives.is_finite_float(value):
+        return None
+    return round(float(value), ndigits)
 
 
 def reason_to_nl(reason: ReasonCode | str | None) -> str:
@@ -281,11 +303,426 @@ def format_day_plan_state(
     return f"{n_blocks} {block_unit_label}"[:MAX_HA_STATE_LEN]
 
 
+# ---------------------------------------------------------------------------
+# Pure `CoordinatorSnapshot` Presenters & Chart Slot Serialization
+# ---------------------------------------------------------------------------
+
+
+def _forecast_quality_str(snapshot: CoordinatorSnapshot) -> str | None:
+    return (
+        str(snapshot.forecast_quality)
+        if snapshot.forecast_quality is not None
+        else None
+    )
+
+
+def serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
+    """Serialize day-plan quarter-hour slots for frontend chart attributes."""
+    if day_plan is None or not day_plan.slots:
+        return []
+    return [
+        {
+            "ts_ms": slot.ts_utc * 1000,
+            "epex_ct": (
+                round_finite(slot.p_kaal_eur_kwh * 100.0, 2)
+                if primitives.is_finite_float(slot.p_kaal_eur_kwh)
+                else None
+            ),
+            "eff_heat_ct": round_finite(slot.eff_heat_ct_kwh, 2),
+            "cv_active": int(slot.wp_active and not slot.dhw_reserved),
+            "t_sup_c": slot.t_sup_c,
+            "dhw_active": int(slot.dhw_reserved),
+            "legionella_active": int(slot.legionella_planned),
+        }
+        for slot in day_plan.slots
+    ]
+
+
+def format_status_value(snapshot: CoordinatorSnapshot) -> str:
+    """Return the Hub status sensor native value (`<= 255` chars)."""
+    return (snapshot.status_summary_nl or "Initialiseren...").strip()[:MAX_HA_STATE_LEN]
+
+
+def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build Hub status sensor attributes purely from `CoordinatorSnapshot`."""
+    sp = snapshot.step_plan
+    fsm_state = str(sp.fsm_state if sp is not None else ExecutionState.IDLE_OFF)
+    eeprom_writes_24h = sp.eeprom_writes_24h if sp is not None else 0
+
+    zone_intents = (
+        snapshot.control_intent.zone_intents
+        if snapshot.control_intent is not None
+        else {}
+    )
+    zone_summary: dict[str, dict[str, Any]] = {}
+    for zone_key in CANONICAL_ZONE_KEYS:
+        zone_live = snapshot.zone_live_states.get(zone_key)
+        zone_intent = zone_intents.get(zone_key)
+        zone_summary[str(zone_key)] = {
+            "t_air_c": round_finite(zone_live.t_air_c, 2) if zone_live else None,
+            "t_set_c": (
+                round_finite(zone_intent.t_set_display_c, 1) if zone_intent else None
+            ),
+            "valve_open": (
+                zone_intent.valve_open
+                if zone_intent is not None
+                else (zone_live.valve_open if zone_live is not None else False)
+            ),
+            "valve_intent": (
+                str(zone_intent.kind) if zone_intent else str(ValveIntentKind.OFF)
+            ),
+            "hvac_action": str(zone_intent.hvac_action) if zone_intent else "idle",
+            "sensor_stale": zone_live.sensor_stale if zone_live else False,
+            "reason_code": str(zone_intent.reason) if zone_intent else "",
+        }
+
+    return {
+        "fsm_details": {
+            "fsm_state": fsm_state,
+            "system_mode": str(snapshot.mode.effective_mode),
+            "active_control": snapshot.active_control,
+            "eeprom_writes_24h": eeprom_writes_24h,
+            "eeprom_daily_cap": snapshot.eeprom_daily_cap,
+            "eeprom_budget_warning": sp.eeprom_warning if sp is not None else False,
+            "eeprom_budget_exhausted": sp.eeprom_cap_hit if sp is not None else False,
+            "heating_mode_mismatch": (
+                sp.heating_mode_mismatch if sp is not None else False
+            ),
+            "cooling_passthrough": snapshot.mode.cooling_active,
+            "secondary_harvest_active": (
+                sp is not None and sp.fsm_state is ExecutionState.BUFFER_HARVEST
+            ),
+            "ac_override_active": snapshot.mhi_override_active,
+            "reasons": [str(r) for r in sp.reasons] if sp is not None else [],
+        },
+        "fsm_state": fsm_state,
+        "eeprom_writes_24h": eeprom_writes_24h,
+        "zone_summary": zone_summary,
+        "forecast_quality": _forecast_quality_str(snapshot),
+    }
+
+
+def format_dagplan_value(snapshot: CoordinatorSnapshot) -> str:
+    """Return the Hub day-plan sensor native value."""
+    return format_day_plan_state(snapshot.day_plan, snapshot.mode)
+
+
+def build_dagplan_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build Hub day-plan sensor attributes purely from `CoordinatorSnapshot`."""
+    day_plan = snapshot.day_plan
+    dhw_plan = snapshot.dhw_plan
+    leg_plan = snapshot.legionella_plan
+    buffer_harvesting_allowed = (
+        snapshot.control_intent.buffer_harvesting_allowed
+        if snapshot.control_intent is not None
+        else True
+    )
+
+    if dhw_plan is not None:
+        dhw_block = dhw_plan.block
+        dhw_plan_attrs: dict[str, Any] = {
+            "action": dhw_plan.action,
+            "planned_start_utc": dhw_block.start_utc if dhw_block is not None else None,
+            "planned_end_utc": dhw_block.end_utc if dhw_block is not None else None,
+            "target_temp_c": round_finite(dhw_plan.target_temp_c, 1),
+            "estimated_cop": round_finite(dhw_plan.estimated_cop, 2),
+            "estimated_cost_eur": round_finite(dhw_plan.estimated_cost_eur, 3),
+            "max_interval_forced": dhw_plan.max_interval_forced,
+            "buffer_harvesting_allowed": buffer_harvesting_allowed,
+            "reason": str(dhw_plan.reason),
+        }
+    else:
+        dhw_plan_attrs = {}
+
+    if leg_plan is not None:
+        leg_block = leg_plan.block
+        leg_plan_attrs: dict[str, Any] = {
+            "action": leg_plan.action,
+            "planned_start_utc": leg_block.start_utc if leg_block is not None else None,
+            "planned_end_utc": leg_block.end_utc if leg_block is not None else None,
+            "cutoff_temp_c": round_finite(leg_plan.cutoff_temp_c, 1),
+            "estimated_cost_eur": round_finite(leg_plan.estimated_cost_eur, 3),
+            "last_60c_utc": leg_plan.last_60c_utc,
+            "due_deadline_utc": leg_plan.due_deadline_utc,
+            "reason": str(leg_plan.reason),
+        }
+    else:
+        leg_plan_attrs = {}
+
+    best_start_utc = day_plan.best_block_start_utc if day_plan is not None else None
+    best_start_local = (
+        f"{time_utils.utc_to_local_dt(best_start_utc, snapshot.tz_name):%H:%M}"
+        if best_start_utc is not None
+        else None
+    )
+    has_slots = day_plan is not None and bool(day_plan.slots)
+    return {
+        "slots": serialize_plan_slots(day_plan),
+        "objective": (
+            primitives.to_jsonable(day_plan.objective) if day_plan is not None else {}
+        ),
+        "eff_heat_now_ct_kwh": (
+            round_finite(day_plan.eff_heat_now_ct_kwh, 2)
+            if day_plan is not None
+            else None
+        ),
+        "best_block_eff_heat_ct_kwh": (
+            round_finite(day_plan.best_block_eff_heat_ct_kwh, 2)
+            if day_plan is not None
+            else None
+        ),
+        "best_block_start_local": best_start_local,
+        "best_block_start_utc": best_start_utc,
+        "forecast_quality": _forecast_quality_str(snapshot),
+        "dhw_plan": dhw_plan_attrs,
+        "legionella_plan": leg_plan_attrs,
+        "horizon_start_utc": (
+            day_plan.slots[0].ts_utc if day_plan is not None and has_slots else None
+        ),
+        "horizon_end_utc": (
+            day_plan.slots[-1].ts_utc + const.DT_PLAN_S
+            if day_plan is not None and has_slots
+            else None
+        ),
+        "param_epoch": day_plan.param_epoch if day_plan is not None else None,
+        "total_est_eur": (
+            round_finite(day_plan.objective.energy_ct / 100.0, 2)
+            if day_plan is not None
+            else None
+        ),
+    }
+
+
+def build_kpi_epex_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any] | None:
+    """Build KPI 1 (weighted EPEX price) sensor attributes."""
+    kpi = snapshot.kpi
+    if kpi is None:
+        return None
+    return {
+        "daily_avg_ct_kwh": round_finite(kpi.epex_day_avg_ct_kwh, 2),
+        "saving_pct": round_finite(kpi.epex_savings_pct, 1),
+        "rolling_7d_weighted_ct_kwh": round_finite(kpi.epex_weighted_7d_ct_kwh, 2),
+        "delta_ct_kwh": round_finite(kpi.epex_delta_ct_kwh, 2),
+        "rolling_7d_day_avg_ct_kwh": round_finite(kpi.epex_day_avg_7d_ct_kwh, 2),
+        "rolling_7d_saving_pct": round_finite(kpi.epex_savings_7d_pct, 1),
+    }
+
+
+def build_kpi_starts_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build KPI 2 (compressor starts) sensor attributes."""
+    if snapshot.kpi is None:
+        return {"rolling_7d_avg_starts": None}
+    return {"rolling_7d_avg_starts": round_finite(snapshot.kpi.starts_7d_avg, 2)}
+
+
+def build_kpi_comfort_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any] | None:
+    """Build KPI 3 (comfort band percentage) sensor attributes."""
+    kpi = snapshot.kpi
+    if kpi is None:
+        return None
+    return {
+        "wk_comfort_pct": round_finite(kpi.comfort_wk_pct, 1),
+        "active_zones_comfort_pct": round_finite(kpi.comfort_active_pct, 1),
+        "wk_comfort_7d_pct": round_finite(kpi.comfort_wk_7d_pct, 1),
+        "active_zones_comfort_7d_pct": round_finite(kpi.comfort_active_7d_pct, 1),
+        "per_zone_pct": {
+            str(zone_key): round_finite(pct, 1)
+            for zone_key, pct in kpi.comfort_per_zone_pct.items()
+        },
+        "measured_quarters": kpi.comfort_measured_quarters,
+    }
+
+
+def format_sww_status_value(snapshot: CoordinatorSnapshot) -> str:
+    """Format the DHW (Warmtapwater) status sensor Dutch label."""
+    dhw_plan = snapshot.dhw_plan
+    leg_plan = snapshot.legionella_plan
+
+    if snapshot.dhw_active or (
+        dhw_plan is not None and dhw_plan.action == "hold_active_wp"
+    ):
+        if dhw_plan is not None:
+            return f"Warmtapwater wordt opgewarmd ({dhw_plan.target_temp_c:.0f} °C)"
+        return "Warmtapwater wordt opgewarmd"
+
+    if snapshot.legionella_active or (
+        leg_plan is not None and leg_plan.action == "hold_active_sonoff"
+    ):
+        return "Legionellacyclus actief (extern element)"
+
+    if dhw_plan is None:
+        return "Wacht op SWW-planning"
+
+    if dhw_plan.action == "schedule_wp":
+        if dhw_plan.block is not None:
+            local_dt = time_utils.utc_to_local_dt(
+                dhw_plan.block.start_utc, snapshot.tz_name
+            )
+            return f"Gepland om {local_dt:%H:%M} ({dhw_plan.target_temp_c:.0f} °C)"
+        return "Warmtapwater gepland"
+
+    if leg_plan is not None and leg_plan.action == "schedule_sonoff":
+        if leg_plan.block is not None:
+            local_leg = time_utils.utc_to_local_dt(
+                leg_plan.block.start_utc, snapshot.tz_name
+            )
+            return f"Legionellacyclus gepland om {local_leg:%H:%M}"
+        return reason_to_nl(ReasonCode.LEGIONELLA_PLANNED)
+
+    return _SWW_IDLE_LABELS.get(dhw_plan.action, reason_to_nl(dhw_plan.reason))
+
+
+def build_sww_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build DHW status sensor attributes purely from `CoordinatorSnapshot`."""
+    dhw_plan = snapshot.dhw_plan
+    if dhw_plan is not None:
+        action: str | None = dhw_plan.action
+        target_temp_c = round_finite(dhw_plan.target_temp_c, 1)
+    else:
+        action = None
+        target_temp_c = round_finite(snapshot.dhw_base_target_c, 1)
+
+    buffer_harvesting_allowed = (
+        snapshot.control_intent.buffer_harvesting_allowed
+        if snapshot.control_intent is not None
+        else True
+    )
+    if snapshot.t_dhw_top_c is not None or snapshot.t_dhw_bot_c is not None:
+        raw_top = snapshot.t_dhw_top_c
+        raw_bot = snapshot.t_dhw_bot_c
+    elif dhw_plan is not None:
+        raw_top = dhw_plan.estimated_start_temp_c
+        raw_bot = None
+    else:
+        raw_top = None
+        raw_bot = None
+
+    hours_since_last_run: float | None = (
+        round(
+            max(
+                0.0,
+                (snapshot.heartbeat_utc - snapshot.last_dhw_completed_utc) / 3600.0,
+            ),
+            1,
+        )
+        if snapshot.heartbeat_utc is not None
+        and snapshot.last_dhw_completed_utc is not None
+        else None
+    )
+    return {
+        "action": action,
+        "t_dhw_target_c": target_temp_c,
+        "buffer_harvesting_allowed": buffer_harvesting_allowed,
+        "t_dhw_top_c": round_finite(raw_top, 1),
+        "t_dhw_bot_c": round_finite(raw_bot, 1),
+        "hours_since_last_run": hours_since_last_run,
+    }
+
+
+def build_sww_slot_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build DHW planned-slot sensor attributes purely from `CoordinatorSnapshot`."""
+    dhw_plan = snapshot.dhw_plan
+    end_iso = (
+        datetime.fromtimestamp(dhw_plan.block.end_utc, tz=UTC).isoformat()
+        if dhw_plan is not None and dhw_plan.block is not None
+        else None
+    )
+
+    est_epex_ct_kwh: float | None = None
+    if (
+        dhw_plan is not None
+        and primitives.is_finite_float(dhw_plan.estimated_energy_th_kwh)
+        and primitives.is_finite_float(dhw_plan.estimated_cop)
+        and primitives.is_finite_float(dhw_plan.estimated_cost_eur)
+        and dhw_plan.estimated_energy_th_kwh > 0.0
+        and dhw_plan.estimated_cop > 0.0
+    ):
+        estimated_el_kwh = dhw_plan.estimated_energy_th_kwh / dhw_plan.estimated_cop
+        est_epex_ct_kwh = round(
+            (dhw_plan.estimated_cost_eur / estimated_el_kwh) * 100.0, 2
+        )
+
+    return {
+        "end_utc": end_iso,
+        "est_epex_ct_kwh": est_epex_ct_kwh,
+        "target_c": (
+            round_finite(dhw_plan.target_temp_c, 1) if dhw_plan is not None else None
+        ),
+        "reason_nl": reason_to_nl(dhw_plan.reason) if dhw_plan is not None else "",
+    }
+
+
+def build_legionella_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
+    """Build Legionella last-60 °C sensor attributes."""
+    leg_plan = snapshot.legionella_plan
+    last_60c_utc = snapshot.last_legionella_60c_utc
+    now_utc = (
+        snapshot.heartbeat_utc
+        if snapshot.heartbeat_utc is not None
+        else int(time.time())
+    )
+    return {
+        "next_planned_utc": (
+            leg_plan.block.start_utc
+            if leg_plan is not None and leg_plan.block is not None
+            else None
+        ),
+        "days_since_60c": (
+            round(max(0.0, (now_utc - last_60c_utc) / 86400.0), 2)
+            if last_60c_utc is not None
+            else None
+        ),
+        "action": leg_plan.action if leg_plan is not None else None,
+    }
+
+
+def build_lading_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any] | None:
+    """Build thermal battery charge (`%`) sensor attributes."""
+    battery = snapshot.battery_charge
+    if battery is None:
+        return None
+    return {
+        "usable_kwh": round_finite(battery.usable_kwh, 2),
+        "coast_hours": round_finite(battery.coast_hours, 2),
+        "t_floor_c": round_finite(battery.t_floor_now_c, 2),
+        "t_surface_c": round_finite(snapshot.wk.t_surface_est_c, 2),
+        "t_floor_empty_eff_c": round_finite(battery.t_floor_empty_eff_c, 2),
+        "t_floor_max_eff_c": round_finite(battery.t_floor_max_eff_c, 2),
+        "t_floor_max_pvc_c": round_finite(battery.t_floor_max_pvc_c, 2),
+    }
+
+
+def build_autonomie_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any] | None:
+    """Build thermal coasting autonomy (`h`) sensor attributes."""
+    battery = snapshot.battery_charge
+    if battery is None:
+        return None
+    return {
+        "coast_horizon_capped": battery.coast_horizon_capped,
+        "peak_coast_t_air_c": round_finite(battery.peak_coast_t_air_c, 2),
+    }
+
+
 __all__ = [
     "MAX_HA_STATE_LEN",
     "REASON_CODE_NL",
+    "build_autonomie_attrs",
+    "build_dagplan_attrs",
+    "build_kpi_comfort_attrs",
+    "build_kpi_epex_attrs",
+    "build_kpi_starts_attrs",
+    "build_lading_attrs",
+    "build_legionella_attrs",
+    "build_status_attrs",
+    "build_sww_slot_attrs",
+    "build_sww_status_attrs",
+    "format_dagplan_value",
     "format_day_plan_state",
     "format_hub_status_nl",
+    "format_status_value",
+    "format_sww_status_value",
     "format_zone_reason_nl",
     "reason_to_nl",
+    "round_finite",
+    "serialize_plan_slots",
 ]

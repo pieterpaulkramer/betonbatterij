@@ -249,14 +249,13 @@ def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
 
     def _shoulder_hook(
         now_utc: int,
-        mono_s: float,
+        _mono_s: float,
         plant: SimulatedHousePlant,
-        fsm: hp_execution_fsm.HpExecutionFSM,
-        mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
         nonlocal boost_done
-        del mono_s, fsm, mhi_guard
         if not boost_done and boost_start <= now_utc < boost_end:
             if plant.t_dhw_top_c >= 65.0:
                 plant.sonoff_heater_on = False
@@ -331,14 +330,13 @@ def test_sonoff_legionella_mutex_and_thermal_session_latch() -> None:
 
     def _sonoff_latch_hook(
         now_utc: int,
-        mono_s: float,
+        _mono_s: float,
         plant: SimulatedHousePlant,
-        fsm: hp_execution_fsm.HpExecutionFSM,
-        mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
         nonlocal latch_retrigger_seen, latched_utc
-        del mono_s, fsm, mhi_guard
         if ctrl.runtime.dhw.legionella_session_latched and latched_utc is None:
             latched_utc = now_utc
             # Cool tank slightly to 60.8 °C (still >= cutoff - 2 K = 60.0 °C):
@@ -399,11 +397,10 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
         mono_s: float,
         plant: SimulatedHousePlant,
         fsm: hp_execution_fsm.HpExecutionFSM,
-        mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
         nonlocal cooking_start_utc, cooking_run_started_mono
-        del mhi_guard
 
         # (a) 28-hour EPEX outage.
         if now_utc == outage_start:
@@ -548,15 +545,14 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
 
     def _frost_hook(
         now_utc: int,
-        mono_s: float,
+        _mono_s: float,
         plant: SimulatedHousePlant,
-        fsm: hp_execution_fsm.HpExecutionFSM,
-        mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
         nonlocal min_wk_away, min_kt_away, peak_wk_preheat
         nonlocal wk_at_return, kt_at_return, dhw_at_return
-        del mono_s, fsm, mhi_guard
         if now_utc < vac_return_utc:
             min_wk_away = min(min_wk_away, plant.state_wk.t_air_c)
             min_kt_away = min(min_kt_away, plant.state_kt.t_air_c)
