@@ -23,6 +23,7 @@ from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
     ActiveTarget,
     ActuatorStepPlan,
+    ControlIntent,
     DayPlan,
     DhwPlan,
     EffectiveModeSnapshot,
@@ -162,8 +163,15 @@ def _format_active_heating_status_nl(
     mode: EffectiveModeSnapshot,
     day_plan: DayPlan | None,
     step_plan: ActuatorStepPlan | None,
+    *,
+    control_intent: ControlIntent | None = None,
 ) -> str:
-    supply_temp_c = step_plan.desired.wp_z1_target_c if step_plan is not None else None
+    if step_plan is not None:
+        supply_temp_c = step_plan.desired.wp_z1_target_c
+    elif control_intent is not None:
+        supply_temp_c = control_intent.t_sup_target_c
+    else:
+        supply_temp_c = None
     current_slot = day_plan.current_slot if day_plan is not None else None
     is_epex_charging = (
         mode.effective_mode is SystemMode.SLIM
@@ -217,6 +225,7 @@ def format_hub_status_nl(
     step_plan: ActuatorStepPlan | None,
     *,
     active_control: bool,
+    control_intent: ControlIntent | None = None,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> str:
     """Format the Hub's primary Dutch status sentence (`<= 255` chars)."""
@@ -224,6 +233,7 @@ def format_hub_status_nl(
     fsm_state = (
         step_plan.fsm_state if step_plan is not None else ExecutionState.IDLE_OFF
     )
+    intent_fallback = control_intent if step_plan is None else None
     effective_mode = mode.effective_mode
 
     if fsm_state is ExecutionState.SAFE_HOLD:
@@ -235,12 +245,18 @@ def format_hub_status_nl(
         status_text = "Koelstand actief — verwarming gepauzeerd"
     elif fsm_state in (ExecutionState.DEFROST_HOLD, ExecutionState.SUMMER_EXERCISE):
         status_text = _FSM_NL[fsm_state]
-    elif (step_plan is not None and step_plan.desired.sonoff_heater_on) or (
-        leg_plan is not None and leg_plan.action == "hold_active_sonoff"
+    elif intent_fallback is not None and intent_fallback.summer_exercise_requested:
+        status_text = _FSM_NL[ExecutionState.SUMMER_EXERCISE]
+    elif (
+        (step_plan is not None and step_plan.desired.sonoff_heater_on)
+        or (intent_fallback is not None and intent_fallback.legionella_heater_requested)
+        or (leg_plan is not None and leg_plan.action == "hold_active_sonoff")
     ):
         status_text = REASON_CODE_NL[ReasonCode.LEGIONELLA_ACTIVE]
-    elif fsm_state is ExecutionState.DHW_RUNNING or (
-        dhw_plan is not None and dhw_plan.action == "hold_active_wp"
+    elif (
+        fsm_state is ExecutionState.DHW_RUNNING
+        or (intent_fallback is not None and intent_fallback.dhw_run_requested)
+        or (dhw_plan is not None and dhw_plan.action == "hold_active_wp")
     ):
         if effective_mode is SystemMode.ZOMER:
             status_text = "Zomerstand — warmtapwater wordt opgewarmd"
@@ -252,8 +268,10 @@ def format_hub_status_nl(
         ExecutionState.CV_RUNNING,
         ExecutionState.START_KICK,
         ExecutionState.VALVE_PREOPEN,
-    ):
-        status_text = _format_active_heating_status_nl(mode, day_plan, step_plan)
+    ) or (intent_fallback is not None and intent_fallback.cv_run_requested):
+        status_text = _format_active_heating_status_nl(
+            mode, day_plan, step_plan, control_intent=intent_fallback
+        )
     else:
         status_text = _format_idle_status_nl(
             mode, day_plan, dhw_plan, fsm_state, tz_name

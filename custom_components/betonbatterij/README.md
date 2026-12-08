@@ -1,6 +1,6 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration (**`v0.3.1`**, minimum Home Assistant
+Home Assistant custom integration (**`v0.3.2`**, minimum Home Assistant
 **`2026.11.0`**) implementing the **BetonBatterij Digital Twin & EPEX
 Controller** for 9-zone hydronic underfloor heating, Panasonic T-CAP direct-mode
 control, 300 L DHW/legionella scheduling, and hybrid attic-office split-AC

@@ -1384,3 +1384,114 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
         cop_fit._attr_extra_state_attributes["buffer_offsets"]["buf_top_offset_c"]
         is None
     )
+
+
+def test_format_hub_status_nl_uses_control_intent_in_shadow_mode() -> None:
+    """In shadow mode (`step_plan=None`), hub status reflects `ControlIntent`."""
+    now_utc = 1_770_026_400
+    _hass, _entry, coord = make_coordinator(entry_id="fmt_shadow_entry")
+    pop = make_populated_snapshot(coord, now_utc)
+    assert pop.day_plan is not None
+    assert pop.step_plan is not None
+    assert pop.control_intent is not None
+
+    epex_plan = pop.day_plan
+    flat_plan = replace(pop.day_plan, has_live_epex_prices=False)
+    idle_intent = replace(
+        pop.control_intent,
+        cv_run_requested=False,
+        t_sup_target_c=None,
+        dhw_run_requested=False,
+        legionella_heater_requested=False,
+        summer_exercise_requested=False,
+    )
+
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=replace(
+                idle_intent, cv_run_requested=True, t_sup_target_c=30
+            ),
+        )
+        == "[Sturing uit] Voorverwarmen op goedkope stroom (30 °C)"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            flat_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=replace(
+                idle_intent, cv_run_requested=True, t_sup_target_c=28
+            ),
+        )
+        == "[Sturing uit] Verwarmt vloer op 28 °C"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=replace(idle_intent, dhw_run_requested=True),
+        )
+        == "[Sturing uit] Warmtapwater wordt opgewarmd"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=replace(idle_intent, legionella_heater_requested=True),
+        )
+        == "[Sturing uit] Legionellacyclus actief (element)"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=replace(idle_intent, summer_exercise_requested=True),
+        )
+        == "[Sturing uit] Zomerstand — klepgymnastiek actief"
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            None,
+            active_control=False,
+            control_intent=idle_intent,
+        )
+        == "[Sturing uit] Op temperatuur — gepland dalblok om 11:00"
+    )
+    # Active `step_plan` remains authoritative over `control_intent`.
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            epex_plan,
+            None,
+            None,
+            pop.step_plan,
+            active_control=True,
+            control_intent=idle_intent,
+        )
+        == "Voorverwarmen op goedkope stroom (29 °C)"
+    )

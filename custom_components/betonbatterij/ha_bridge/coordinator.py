@@ -405,6 +405,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             legionella_plan,
             self.last_step_plan,
             active_control=runtime.active_control,
+            control_intent=self.last_control_intent,
             tz_name=self.tz_name,
         )
         return CoordinatorSnapshot(

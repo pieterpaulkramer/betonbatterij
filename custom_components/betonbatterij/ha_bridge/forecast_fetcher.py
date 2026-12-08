@@ -85,6 +85,12 @@ def _is_missing_price_data_error(err: Exception) -> bool:
     )
 
 
+def _format_exc(err: BaseException) -> str:
+    """Return non-empty exception text, falling back to the exception type name."""
+    msg = str(err).strip()
+    return msg if msg else type(err).__name__
+
+
 def _is_unrecoverable_epex_error(err: Exception) -> bool:
     """Return True for errors where an immediate hourly retry cannot succeed."""
     if isinstance(err, TimeoutError):
@@ -415,14 +421,19 @@ class ForecastFetcher:
                 covers_tomorrow = forecast_bridge.epex_covers_tomorrow(
                     cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
                 )
+                covers_today = forecast_bridge.epex_covers_today(
+                    cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
+                )
                 cached_epex_fetched_utc = cache.epex_fetched_utc
             else:
                 covers_tomorrow = False
+                covers_today = False
                 cached_epex_fetched_utc = None
             is_poll_due = forecast_bridge.should_poll_epex(
                 int(now_utc),
                 cached_epex_fetched_utc,
                 covers_tomorrow=covers_tomorrow,
+                covers_today=covers_today,
                 tz_name=self.tz_name,
             )
             if not is_poll_due or (
@@ -456,19 +467,21 @@ class ForecastFetcher:
             return quarter_prices, "quarter"
         if quarter_err is not None:
             if _is_unrecoverable_epex_error(quarter_err):
-                _LOGGER.warning("EnergyZero fetch failed: %s", quarter_err)
+                _LOGGER.warning("EnergyZero fetch failed: %s", _format_exc(quarter_err))
                 self._record_epex_failure(now_utc)
                 return None
             _LOGGER.warning(
                 "EnergyZero quarter fetch failed (%s); falling back to hourly",
-                quarter_err,
+                _format_exc(quarter_err),
             )
 
         hourly_prices, hourly_err = await self._async_call_epex_interval(
             entry_id, start_utc, end_candidates, interval="hour"
         )
         if hourly_err is not None and not hourly_prices:
-            _LOGGER.warning("EnergyZero hourly fallback fetch failed: %s", hourly_err)
+            _LOGGER.warning(
+                "EnergyZero hourly fallback fetch failed: %s", _format_exc(hourly_err)
+            )
             self._record_epex_failure(now_utc)
             return None
         expanded_prices, effective_resolution = forecast_bridge.normalize_epex_prices(
@@ -529,7 +542,9 @@ class ForecastFetcher:
                 {"entity_id": entity_id, "type": "hourly"},
             )
         except Exception as err:
-            _LOGGER.warning("Weather forecast fetch failed for %s: %s", entity_id, err)
+            _LOGGER.warning(
+                "Weather forecast fetch failed for %s: %s", entity_id, _format_exc(err)
+            )
             return None
         anchors = _parse_weather_response(service_response, entity_id, wind_unit)
         if not anchors:
@@ -592,7 +607,7 @@ class ForecastFetcher:
                 )
         except Exception as err:
             self._last_solar_poll_mono = current_mono_s
-            _LOGGER.warning("Forecast.Solar fetch failed: %s", err)
+            _LOGGER.warning("Forecast.Solar fetch failed: %s", _format_exc(err))
             return None
         self._last_solar_poll_mono = current_mono_s
         solar_wh, period_s = _parse_solar_response(service_response, entry_id)
@@ -635,7 +650,9 @@ class ForecastFetcher:
                 "schedule", "get_schedule", {"entity_id": unique_ids}
             )
         except Exception as err:
-            _LOGGER.warning("Schedule fetch failed for %s: %s", unique_ids, err)
+            _LOGGER.warning(
+                "Schedule fetch failed for %s: %s", unique_ids, _format_exc(err)
+            )
             return None
         parsed = _parse_schedules_response(service_response)
         if not parsed:
@@ -696,7 +713,7 @@ class ForecastFetcher:
                 _LOGGER.warning(
                     "%s forecast fetch raised unexpectedly: %s",
                     source_name,
-                    fetch_outcome,
+                    _format_exc(fetch_outcome),
                 )
                 fetched[source_name] = None
             else:

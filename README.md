@@ -1,6 +1,6 @@
 # BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling (Home Assistant)
 
-**BetonBatterij `v0.3.1`** is een zelflerende Digital Twin en
+**BetonBatterij `v0.3.2`** is een zelflerende Digital Twin en
 EPEX/kWh-verwarmingsregelaar voor multizone vloerverwarming en warmtapwater in
 Home Assistant (**minimum HA `2026.11.0`**). De volledige integratie draait op
 100% pure Python standaardbibliotheek (`"requirements": []`, geen `numpy` of
@@ -105,7 +105,7 @@ ______________________________________________________________________
 
 | Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                        |
 | :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.1`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                             |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.2`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                             |
 | [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                  |
 | [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (17 modules): coordinator, `execution_helpers`, maintenance, 5-lock hiërarchie, 90d ringbuffer, backfill, forecast-fetcher en actuator-barrières. |
 | [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                  |

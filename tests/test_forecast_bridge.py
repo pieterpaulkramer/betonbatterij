@@ -764,7 +764,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     assert hf_hr.quality is cc.ForecastQuality.FULL
     assert hf_hr.slots[5].p_kaal_eur_kwh == pytest.approx(0.09)
 
-    # Retry schedule 13:05 / 13:30 / 14:05 / 15:05 + 3h normal refresh.
+    # Retry schedule 13:05 / 13:30 / 14:05 / 15:05 + 12h normal refresh + 00:00 skip.
     day = datetime.date(2026, 2, 10)
     fetched = _local_utc(day, 12, 0)
     assert (
@@ -784,18 +784,40 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
             forecast_bridge.should_poll_epex(trig + 300, fetched, covers_tomorrow=False)
             is False
         )
+    today_23 = _local_utc(day, 23, 0)
     tmrw_23 = _local_utc(day + datetime.timedelta(days=1), 23, 0)
+    assert forecast_bridge.epex_covers_today({today_23 - 900: 0.1}, fetched) is False
+    assert forecast_bridge.epex_covers_today({today_23: 0.1}, fetched) is True
     assert forecast_bridge.epex_covers_tomorrow({tmrw_23 - 900: 0.1}, fetched) is False
     assert forecast_bridge.epex_covers_tomorrow({tmrw_23: 0.1}, fetched) is True
+    next_day = day + datetime.timedelta(days=1)
     assert (
         forecast_bridge.should_poll_epex(
-            _local_utc(day, 18, 4), fetched, covers_tomorrow=True
+            _local_utc(next_day, 3, 4), fetched, covers_tomorrow=True
         )
         is False
     )
     assert (
         forecast_bridge.should_poll_epex(
-            _local_utc(day, 18, 5), fetched, covers_tomorrow=True
+            _local_utc(next_day, 3, 5), fetched, covers_tomorrow=True
+        )
+        is True
+    )
+    assert (
+        forecast_bridge.should_poll_epex(
+            _local_utc(next_day, 0, 0),
+            fetched,
+            covers_tomorrow=False,
+            covers_today=True,
+        )
+        is False
+    )
+    assert (
+        forecast_bridge.should_poll_epex(
+            _local_utc(next_day, 0, 0),
+            fetched,
+            covers_tomorrow=False,
+            covers_today=False,
         )
         is True
     )

@@ -13,7 +13,7 @@ import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .. import (
@@ -55,7 +55,7 @@ START_ANCHOR_MAX_DELTA_C: float = 2.5
 START_ANCHOR_DECAY_SLOTS: int = 4
 CACHE_PRUNE_GRACE_S: int = 3600
 
-EPEX_NORMAL_REFRESH_S: int = 10_800
+EPEX_NORMAL_REFRESH_S: int = 43_200
 EPEX_RETRY_LOCAL_TIMES: tuple[tuple[int, int], ...] = (
     (13, 5),
     (13, 30),
@@ -342,19 +342,16 @@ def normalize_epex_prices(
     return aligned_prices_utc, resolution
 
 
-def epex_covers_tomorrow(
+def _epex_covers_local_date(
     epex_prices_utc: Mapping[int, float],
-    now_utc: int,
+    target_date: date,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> bool:
-    """True when at least one finite price exists at/beyond tomorrow 23:00."""
-    tomorrow_date = time_utils.utc_to_local_dt(now_utc, tz_name).date() + timedelta(
-        days=1
-    )
+    """True when at least one finite price exists at/beyond `target_date` 23:00."""
     required_ts_utc = time_utils.local_wall_to_utc(
-        tomorrow_date.year,
-        tomorrow_date.month,
-        tomorrow_date.day,
+        target_date.year,
+        target_date.month,
+        target_date.day,
         23,
         0,
         tz_name,
@@ -365,11 +362,34 @@ def epex_covers_tomorrow(
     )
 
 
+def epex_covers_today(
+    epex_prices_utc: Mapping[int, float],
+    now_utc: int,
+    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+) -> bool:
+    """True when at least one finite price exists at/beyond today 23:00."""
+    today_date = time_utils.utc_to_local_dt(now_utc, tz_name).date()
+    return _epex_covers_local_date(epex_prices_utc, today_date, tz_name)
+
+
+def epex_covers_tomorrow(
+    epex_prices_utc: Mapping[int, float],
+    now_utc: int,
+    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+) -> bool:
+    """True when at least one finite price exists at/beyond tomorrow 23:00."""
+    tomorrow_date = time_utils.utc_to_local_dt(now_utc, tz_name).date() + timedelta(
+        days=1
+    )
+    return _epex_covers_local_date(epex_prices_utc, tomorrow_date, tz_name)
+
+
 def should_poll_epex(
     now_utc: int,
     epex_fetched_utc: int | None,
     *,
     covers_tomorrow: bool,
+    covers_today: bool = False,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
 ) -> bool:
     """Returns True when an EnergyZero day-ahead poll is due at `now_utc`."""
@@ -398,6 +418,8 @@ def should_poll_epex(
 
     if latest_due_trigger_utc is not None:
         return epex_fetched_utc < latest_due_trigger_utc
+    if covers_today:
+        return False
     return epex_fetched_utc < time_utils.local_midnight_utc(now_utc, tz_name)
 
 

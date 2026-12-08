@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from datetime import time as dt_time
 from types import SimpleNamespace
@@ -446,3 +447,51 @@ async def test_forecast_solar_cancelled_error_does_not_lock_out_polling(
     with pytest.raises(asyncio.CancelledError):
         await fetcher.async_fetch_solar(1_770_026_400, now_mono=500.0)
     assert fetcher._last_solar_poll_mono is None
+
+
+@pytest.mark.anyio
+async def test_forecast_fetcher_epex_timeout_logging_and_midnight_skip(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Empty `TimeoutError` logs type name and 00:00 poll skips when covered."""
+    hass = FakeHass()
+    hass.config_entries.add(
+        "energyzero",
+        SimpleNamespace(entry_id="ez_loaded", state="loaded"),
+    )
+    fetcher = forecast_fetcher.ForecastFetcher(
+        hass,
+        house_config.HOUSE_ENTITIES,
+        tz_name="Europe/Amsterdam",
+        monotonic=lambda: 1000.0,
+    )
+    calls: list[dict[str, Any]] = []
+
+    def _ez_timeout(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(dict(payload))
+        raise TimeoutError()
+
+    hass.services.register("energyzero", "get_energy_prices", _ez_timeout)
+
+    # 1. Midnight with yesterday's cache covering all of today -> no poll.
+    t_fetched = time_utils.local_wall_to_utc(2026, 12, 5, 14, 5, "Europe/Amsterdam")
+    t_midnight = time_utils.local_wall_to_utc(2026, 12, 6, 0, 0, "Europe/Amsterdam")
+    today_23 = time_utils.local_wall_to_utc(2026, 12, 6, 23, 0, "Europe/Amsterdam")
+    cache_today_ok = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={today_23: 0.20},
+        epex_fetched_utc=t_fetched,
+    )
+    assert await fetcher.async_fetch_epex(t_midnight, cache=cache_today_ok) is None
+    assert len(calls) == 0
+
+    # 2. Forced bare `TimeoutError()` logs class name, not empty string.
+    with caplog.at_level(
+        logging.WARNING,
+        logger="custom_components.betonbatterij.ha_bridge.forecast_fetcher",
+    ):
+        assert await fetcher.async_fetch_epex(t_midnight, force=True) is None
+    assert len(calls) == 1
+    assert any(
+        "EnergyZero fetch failed: TimeoutError" in rec.getMessage()
+        for rec in caplog.records
+    )
