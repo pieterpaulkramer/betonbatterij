@@ -11,6 +11,11 @@ from ..const import DT_STEP_S
 
 MIN_PLAUSIBLE_UTC_EPOCH: int = 1_704_067_200
 
+__all__ = [
+    "MIN_PLAUSIBLE_UTC_EPOCH",
+    "ClockJumpGuard",
+]
+
 
 class ClockJumpGuard:
     """Guard against pre-NTP epochs and NTP wall-clock jumps on RTC-less RPi 4.
@@ -46,10 +51,6 @@ class ClockJumpGuard:
         self.ntp_synced: bool = False
         self.rejected_ticks: int = 0
 
-    def reset_monotonic(self, t_mono: float) -> None:
-        """Anchor the monotonic clock reference."""
-        self.last_mono = float(t_mono)
-
     def record_bridged_utc(self, bridged_utc: int, t_mono: float) -> None:
         """Advance accepted UTC floor after restart-gap bridging or backfill."""
         if bridged_utc > self.last_accepted_utc and bridged_utc >= self.min_valid_utc:
@@ -70,10 +71,11 @@ class ClockJumpGuard:
         Returns:
             A tuple `(accepted, ts_utc, dt_mono_s)`.
         """
-        if self.last_mono is None:
-            dt_mono = float(DT_STEP_S)
-        else:
-            dt_mono = max(0.0, float(t_mono) - self.last_mono)
+        dt_mono = (
+            float(DT_STEP_S)
+            if self.last_mono is None
+            else max(0.0, float(t_mono) - self.last_mono)
+        )
         self.last_mono = float(t_mono)
 
         ts_int = round(float(wall_utc))

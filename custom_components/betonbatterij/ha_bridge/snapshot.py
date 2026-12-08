@@ -1,7 +1,7 @@
 """Typed DataUpdateCoordinator snapshot payload for BetonBatterij.
 
-Lives in `ha_bridge/` (outside `domain/`) because it aggregates Layer-1 and
-Layer-2a state specifically for Home Assistant entity platforms. Zero
+Lives in `ha_bridge/` (outside `domain/`) because it aggregates twin and
+control state specifically for Home Assistant entity platforms. Zero
 `homeassistant.*` imports (`"requirements": []`).
 """
 
@@ -11,18 +11,32 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from custom_components.betonbatterij.domain import contracts
-from custom_components.betonbatterij.domain import layer2_contracts as l2
+from ..domain import contracts, time_utils
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    ActuatorStepPlan,
+    BatteryChargeTelemetry,
+    ControlIntent,
+    DayPlan,
+    DhwPlan,
+    EffectiveModeSnapshot,
+    ForecastQuality,
+    KpiSnapshot,
+    LegionellaPlan,
+    ZoneKey,
+    ZoneLiveState,
+    ZoneOverride,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class CoordinatorSnapshot:
-    """Typed `DataUpdateCoordinator[CoordinatorSnapshot]` payload (L1 + L2a)."""
+    """Typed `DataUpdateCoordinator[CoordinatorSnapshot]` payload (twin + control)."""
 
     wk: contracts.ZoneSnapshot
     kt: contracts.ZoneSnapshot
-    mode: l2.EffectiveModeSnapshot
-    forecast_quality: l2.ForecastQuality | None = None
+    mode: EffectiveModeSnapshot
+    forecast_quality: ForecastQuality | None = None
     fit_sensor_generation: int = 0
     auto_calibrate_enabled: bool = True
     ringbuffer_rows: int = 0
@@ -31,16 +45,15 @@ class CoordinatorSnapshot:
     guests_active: bool = False
     guests_until_utc: int | None = None
     vacation_return_utc: int | None = None
-    day_plan: l2.DayPlan | None = None
-    battery_charge: l2.BatteryChargeTelemetry | None = None
-    dhw_plan: l2.DhwPlan | None = None
-    legionella_plan: l2.LegionellaPlan | None = None
-    control_intent: l2.ControlIntent | None = None
-    step_plan: l2.ActuatorStepPlan | None = None
-    kpi: l2.KpiSnapshot | None = None
+    day_plan: DayPlan | None = None
+    battery_charge: BatteryChargeTelemetry | None = None
+    dhw_plan: DhwPlan | None = None
+    legionella_plan: LegionellaPlan | None = None
+    control_intent: ControlIntent | None = None
+    step_plan: ActuatorStepPlan | None = None
+    kpi: KpiSnapshot | None = None
     active_problem_codes: tuple[str, ...] = ()
-    active_override_zones: tuple[l2.ZoneKey, ...] = ()
-    zone_overrides: Mapping[l2.ZoneKey, l2.ZoneOverride] = field(
+    zone_overrides: Mapping[ZoneKey, ZoneOverride] = field(
         default_factory=lambda: MappingProxyType({})
     )
     mhi_override_active: bool = False
@@ -50,9 +63,37 @@ class CoordinatorSnapshot:
     last_legionella_60c_utc: int | None = None
     dhw_active: bool = False
     legionella_active: bool = False
-    zone_live_states: Mapping[l2.ZoneKey, l2.ZoneLiveState] = field(
-        default_factory=dict
+    zone_live_states: Mapping[ZoneKey, ZoneLiveState] = field(
+        default_factory=lambda: MappingProxyType({})
     )
+    tz_name: str = time_utils.DEFAULT_TZ_NAME
+    eeprom_daily_cap: int = 40
+    dhw_base_target_c: float = 52.0
+    last_dhw_completed_utc: int | None = None
+    t_dhw_top_c: float | None = None
+    t_dhw_bot_c: float | None = None
+
+    def __post_init__(self) -> None:
+        """Freeze mapping fields into immutable `MappingProxyType` views."""
+        if not isinstance(self.zone_overrides, MappingProxyType):
+            object.__setattr__(
+                self, "zone_overrides", MappingProxyType(dict(self.zone_overrides))
+            )
+        if not isinstance(self.zone_live_states, MappingProxyType):
+            object.__setattr__(
+                self,
+                "zone_live_states",
+                MappingProxyType(dict(self.zone_live_states)),
+            )
+
+    @property
+    def active_override_zones(self) -> tuple[ZoneKey, ...]:
+        """Return canonical-ordered zone keys that currently have an active override."""
+        return tuple(
+            zone_key
+            for zone_key in CANONICAL_ZONE_KEYS
+            if zone_key in self.zone_overrides
+        )
 
 
 __all__ = ["CoordinatorSnapshot"]

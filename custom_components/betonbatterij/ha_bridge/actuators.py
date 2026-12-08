@@ -10,17 +10,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..domain import layer2_contracts as l2
+from homeassistant.core import HomeAssistant
+
+from ..domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    ActuatorStepPlan,
+    DhwOperatingModeIntent,
+    ExecutionTelemetry,
+    ManifoldNodeId,
+    MhiAcCommand,
+    ZoneKey,
+)
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from ._ha_compat import HomeAssistant
+from .ha_state_reader import get_state
+from .row_utils import OFFLINE_HA_STATES
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
-_OFFLINE_STATES: frozenset[str] = frozenset({"unavailable", "unknown"})
-_OP_MODE_MATCH: Mapping[l2.DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
+_ACTUATOR_APPLY_BUDGET_S: float = 20.0
+_OP_MODE_MATCH: Mapping[DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
     "heat_dhw": (
         (
@@ -53,17 +65,12 @@ class ActuatorAdapter:
         """Initialize the actuator adapter bound to `entities`."""
         self.hass = hass
         self.entities = entities
-
-    def _state_obj(self, entity_id: str) -> Any:
-        states = getattr(self.hass, "states", None)
-        if states is None:
-            return None
-        return states.get(entity_id)
+        self._apply_deadline_mono: float | None = None
 
     def _online_valves(
         self,
-        zone_key: l2.ZoneKey,
-        offline_manifolds: frozenset[l2.ManifoldNodeId],
+        zone_key: ZoneKey,
+        offline_manifolds: frozenset[ManifoldNodeId],
     ) -> tuple[str, ...]:
         if zone_key.manifold_node_id in offline_manifolds:
             return ()
@@ -71,11 +78,12 @@ class ActuatorAdapter:
         for entity_id in self.entities.zone_valves.get(zone_key, ()):
             if not entity_id:
                 continue
-            ha_state = self._state_obj(entity_id)
-            if ha_state is not None:
-                normalized_state = str(getattr(ha_state, "state", "")).strip().lower()
-                if normalized_state in _OFFLINE_STATES:
-                    continue
+            ha_state = get_state(self.hass, entity_id)
+            if (
+                ha_state is not None
+                and str(ha_state.state).strip().lower() in OFFLINE_HA_STATES
+            ):
+                continue
             online_entity_ids.append(entity_id)
         return tuple(online_entity_ids)
 
@@ -86,7 +94,8 @@ class ActuatorAdapter:
         targets: Sequence[str],
         default: str,
     ) -> str:
-        attrs = getattr(self._state_obj(entity_id), "attributes", None)
+        ha_state = get_state(self.hass, entity_id)
+        attrs = ha_state.attributes if ha_state is not None else None
         available_options = attrs.get(attr_name) if isinstance(attrs, Mapping) else None
         if isinstance(available_options, (list, tuple)):
             for target in targets:
@@ -100,8 +109,8 @@ class ActuatorAdapter:
 
     def _build_ac_calls(
         self,
-        ac_command: l2.MhiAcCommand,
-        live_telemetry: l2.ExecutionTelemetry,
+        ac_command: MhiAcCommand,
+        live_telemetry: ExecutionTelemetry,
     ) -> list[_ServiceCall]:
         ac_entity_id = self.entities.ac_kantoor_climate
         if ac_command.hvac_mode == "off":
@@ -177,25 +186,92 @@ class ActuatorAdapter:
                 )
         return step_calls
 
-    def _build_steps(
+    def _collect_valve_ids(
         self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
-    ) -> dict[str, list[_ServiceCall]]:
-        entities = self.entities
+        plan: ActuatorStepPlan,
+        offline_manifolds: frozenset[ManifoldNodeId],
+    ) -> tuple[list[str], list[str]]:
         open_ids: list[str] = []
         close_ids: list[str] = []
-        for zone_key in l2.CANONICAL_ZONE_KEYS:
+        for zone_key in CANONICAL_ZONE_KEYS:
             if zone_key not in plan.valve_cmds:
                 continue
-            online_ids = self._online_valves(zone_key, live_telemetry.offline_manifolds)
+            online_ids = self._online_valves(zone_key, offline_manifolds)
             if plan.valve_cmds[zone_key]:
                 open_ids.extend(online_ids)
             else:
                 close_ids.extend(online_ids)
-        unique_open_ids = list(dict.fromkeys(open_ids))
-        unique_close_ids = list(dict.fromkeys(close_ids))
+        return list(dict.fromkeys(open_ids)), list(dict.fromkeys(close_ids))
 
+    def _append_heatpump_steps(
+        self,
+        steps: dict[str, list[_ServiceCall]],
+        plan: ActuatorStepPlan,
+    ) -> None:
+        entities = self.entities
+        if plan.wp_operating_mode_cmd is not None:
+            match_targets, default_option = _OP_MODE_MATCH[plan.wp_operating_mode_cmd]
+            resolved_option = self._resolve_option(
+                entities.wp_operating_mode, "options", match_targets, default_option
+            )
+            service_call: _ServiceCall = (
+                "select",
+                "select_option",
+                {"entity_id": entities.wp_operating_mode, "option": resolved_option},
+            )
+            target_step = (
+                "dhw_start"
+                if plan.wp_operating_mode_cmd in ("heat_dhw", "dhw_only")
+                else "dhw_safe"
+            )
+            steps[target_step].append(service_call)
+        if plan.wp_force_dhw_cmd:
+            steps["dhw_start"].append(
+                ("switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch})
+            )
+        if plan.wp_dhw_target_cmd is not None:
+            steps["dhw_safe"].append(
+                (
+                    "water_heater",
+                    "set_temperature",
+                    {
+                        "entity_id": entities.wp_water_heater,
+                        "temperature": int(plan.wp_dhw_target_cmd),
+                    },
+                )
+            )
+        if plan.wp_z1_mode_cmd == "heat":
+            steps["z1_heat"].append(
+                (
+                    "climate",
+                    "set_hvac_mode",
+                    {"entity_id": entities.wp_z1_climate, "hvac_mode": "heat"},
+                )
+            )
+        if plan.wp_z1_target_cmd is not None:
+            # Hard physical safety clamp: <= 34 °C protects concrete slab / PVC
+            # adhesive from overtemp; >= 24 °C avoids low-delta-T HP faults.
+            clamped_target_c = max(24, min(34, int(plan.wp_z1_target_cmd)))
+            steps["z1_heat"].append(
+                (
+                    "climate",
+                    "set_temperature",
+                    {
+                        "entity_id": entities.wp_z1_climate,
+                        "temperature": clamped_target_c,
+                    },
+                )
+            )
+
+    def _build_steps(
+        self,
+        plan: ActuatorStepPlan,
+        live_telemetry: ExecutionTelemetry,
+    ) -> dict[str, list[_ServiceCall]]:
+        entities = self.entities
+        unique_open_ids, unique_close_ids = self._collect_valve_ids(
+            plan, live_telemetry.offline_manifolds
+        )
         steps: dict[str, list[_ServiceCall]] = {
             "sonoff_off": [],
             "z1_off": [],
@@ -204,7 +280,7 @@ class ActuatorAdapter:
             "pump_on": [],
             "dhw_start": [],
             "dhw_safe": [],
-            "heat_ac": [],
+            "z1_heat": [],
             "mhi_ac": [],
             "valves_close": [],
             "sonoff_on": [],
@@ -245,56 +321,7 @@ class ActuatorAdapter:
             steps["sonoff_on"].append(
                 ("switch", "turn_on", {"entity_id": entities.sonoff_dhw_heater_switch})
             )
-
-        if plan.wp_operating_mode_cmd is not None:
-            match_targets, default_option = _OP_MODE_MATCH[plan.wp_operating_mode_cmd]
-            resolved_option = self._resolve_option(
-                entities.wp_operating_mode, "options", match_targets, default_option
-            )
-            service_call: _ServiceCall = (
-                "select",
-                "select_option",
-                {"entity_id": entities.wp_operating_mode, "option": resolved_option},
-            )
-            if plan.wp_operating_mode_cmd in ("heat_dhw", "dhw_only"):
-                steps["dhw_start"].append(service_call)
-            else:
-                steps["dhw_safe"].append(service_call)
-        if plan.wp_force_dhw_cmd:
-            steps["dhw_start"].append(
-                ("switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch})
-            )
-        if plan.wp_dhw_target_cmd is not None:
-            steps["dhw_safe"].append(
-                (
-                    "water_heater",
-                    "set_temperature",
-                    {
-                        "entity_id": entities.wp_water_heater,
-                        "temperature": int(plan.wp_dhw_target_cmd),
-                    },
-                )
-            )
-        if plan.wp_z1_mode_cmd == "heat":
-            steps["heat_ac"].append(
-                (
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": entities.wp_z1_climate, "hvac_mode": "heat"},
-                )
-            )
-        if plan.wp_z1_target_cmd is not None:
-            clamped_target_c = max(24, min(34, int(plan.wp_z1_target_cmd)))
-            steps["heat_ac"].append(
-                (
-                    "climate",
-                    "set_temperature",
-                    {
-                        "entity_id": entities.wp_z1_climate,
-                        "temperature": clamped_target_c,
-                    },
-                )
-            )
+        self._append_heatpump_steps(steps, plan)
         if plan.mhi_ac_cmd is not None:
             steps["mhi_ac"].extend(
                 self._build_ac_calls(plan.mhi_ac_cmd, live_telemetry)
@@ -302,11 +329,26 @@ class ActuatorAdapter:
         return steps
 
     async def _async_call(
-        self, domain: str, service: str, payload: dict[str, Any]
+        self,
+        domain: str,
+        service: str,
+        payload: dict[str, Any],
     ) -> bool:
+        timeout_s = _ACTUATOR_CALL_TIMEOUT_S
+        if self._apply_deadline_mono is not None:
+            remaining_s = self._apply_deadline_mono - time.monotonic()
+            if remaining_s <= 0.0:
+                _LOGGER.warning(
+                    "Actuator %s.%s skipped for %s: apply deadline exceeded",
+                    domain,
+                    service,
+                    payload.get("entity_id"),
+                )
+                return False
+            timeout_s = min(timeout_s, remaining_s)
         _LOGGER.debug("Dispatching actuator %s.%s: %s", domain, service, payload)
         try:
-            async with asyncio.timeout(_ACTUATOR_CALL_TIMEOUT_S):
+            async with asyncio.timeout(timeout_s):
                 await self.hass.services.async_call(
                     domain, service, payload, blocking=True
                 )
@@ -321,112 +363,126 @@ class ActuatorAdapter:
             )
             return False
 
-    async def _dispatch_all(self, step_calls: Sequence[_ServiceCall]) -> bool:
+    async def _dispatch_all(
+        self,
+        step_calls: Sequence[_ServiceCall],
+    ) -> bool:
         all_succeeded = True
         for domain, service, payload in step_calls:
             call_succeeded = await self._async_call(domain, service, payload)
             all_succeeded = call_succeeded and all_succeeded
         return all_succeeded
 
-    async def _async_apply_shutdowns(
+    async def _dispatch_step(
         self,
+        step_name: str,
         steps: Mapping[str, list[_ServiceCall]],
         failed_steps: set[str],
-    ) -> tuple[bool, bool]:
-        """Run Step 1 safety shutdowns (Sonoff mutex -> z1 off -> EC pump off)."""
-        sonoff_off_failed = bool(steps["sonoff_off"]) and not await self._dispatch_all(
-            steps["sonoff_off"]
-        )
-        if sonoff_off_failed:
-            failed_steps.add("sonoff_off")
-        if steps["z1_off"] and not await self._dispatch_all(steps["z1_off"]):
-            failed_steps.add("z1_off")
-        pump_off_failed = bool(steps["pump_off"]) and not await self._dispatch_all(
-            steps["pump_off"]
-        )
-        if pump_off_failed:
-            failed_steps.add("pump_off")
-        return sonoff_off_failed, pump_off_failed
-
-    async def _async_apply_valves_open_and_pump(
-        self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
-        steps: Mapping[str, list[_ServiceCall]],
-        failed_steps: set[str],
+        *,
+        blocked_reason: str | None = None,
     ) -> bool:
-        """Run Steps 2-3: open valves and start EC pump behind Barrier 3."""
-        want_open = any(should_open is True for should_open in plan.valve_cmds.values())
-        valve_open_failed = (want_open and not steps["valves_open"]) or (
-            bool(steps["valves_open"])
-            and not await self._dispatch_all(steps["valves_open"])
-        )
-        if valve_open_failed:
-            failed_steps.add("valves_open")
-        any_open = any(
-            live_telemetry.valve_open_by_zone.get(zone_key, False)
-            for zone_key in l2.CANONICAL_ZONE_KEYS
-            if zone_key.manifold_node_id not in live_telemetry.offline_manifolds
-        )
-        if steps["pump_on"]:
-            if valve_open_failed and not any_open:
-                _LOGGER.warning(
+        """Dispatch `steps[step_name]`, returning True if blocked or failed."""
+        step_calls = steps[step_name]
+        if not step_calls:
+            return False
+        if blocked_reason is not None:
+            _LOGGER.warning("%s", blocked_reason)
+            failed_steps.add(step_name)
+            return True
+        if not await self._dispatch_all(step_calls):
+            failed_steps.add(step_name)
+            return True
+        return False
+
+    async def async_apply(
+        self,
+        plan: ActuatorStepPlan,
+        *,
+        live_telemetry: ExecutionTelemetry,
+        active_control: bool = False,
+    ) -> frozenset[str]:
+        """Apply `plan` via single-point `active_control` gate with 4 hard barriers.
+
+        Steps execute sequentially with four physical failure barriers:
+        - Barrier 1 (`sonoff_off` -> `dhw_start`): blocks WP DHW start if the
+          2.8 kW Sonoff failed to turn off (Phase-2 breaker mutex with 3 kW WP
+          backup heater).
+        - Barrier 2 (`pump_off` -> `valves_close`): blocks closing valves if the
+          EC pump failed to stop or remains running with no remaining flow path
+          (prevents deadheading the secondary pump).
+        - Barrier 3 (`valves_open` -> `pump_on`): blocks starting the EC pump if
+          opening valves failed and no online valve is already open (deadhead).
+        - Barrier 4 (`dhw_safe` -> `sonoff_on`): blocks energizing the Sonoff
+          element if switching WP out of DHW (`heat_only`) failed (Phase-2 mutex).
+        """
+        if not active_control:
+            return frozenset()  # Single-point gate: strictly 0 HA service calls!
+
+        steps = self._build_steps(plan, live_telemetry)
+        failed_steps: set[str] = set()
+        self._apply_deadline_mono = time.monotonic() + _ACTUATOR_APPLY_BUDGET_S
+        try:
+            # Step 1: Safety shutdowns (Sonoff mutex -> z1 off -> EC pump off).
+            sonoff_off_failed = await self._dispatch_step(
+                "sonoff_off", steps, failed_steps
+            )
+            await self._dispatch_step("z1_off", steps, failed_steps)
+            pump_off_failed = await self._dispatch_step("pump_off", steps, failed_steps)
+
+            # Step 2: Open valves (fail closed when requested valves are all offline).
+            want_open = any(
+                should_open is True for should_open in plan.valve_cmds.values()
+            )
+            if want_open and not steps["valves_open"]:
+                failed_steps.add("valves_open")
+                valve_open_failed = True
+            else:
+                valve_open_failed = await self._dispatch_step(
+                    "valves_open", steps, failed_steps
+                )
+
+            # Step 3: Start EC pump behind Barrier 3 (never dead-head closed valves).
+            any_open = any(
+                live_telemetry.valve_open_by_zone.get(zone_key, False)
+                for zone_key in CANONICAL_ZONE_KEYS
+                if zone_key.manifold_node_id not in live_telemetry.offline_manifolds
+            )
+            await self._dispatch_step(
+                "pump_on",
+                steps,
+                failed_steps,
+                blocked_reason=(
                     "Barrier 3 aborted EC pump start: "
                     "valve turn_on failed and no valve is open"
-                )
-                failed_steps.add("pump_on")
-            elif not await self._dispatch_all(steps["pump_on"]):
-                failed_steps.add("pump_on")
-        return valve_open_failed
+                    if valve_open_failed and not any_open
+                    else None
+                ),
+            )
 
-    async def _async_apply_heat_sources(
-        self,
-        steps: Mapping[str, list[_ServiceCall]],
-        failed_steps: set[str],
-        *,
-        sonoff_off_failed: bool,
-    ) -> bool:
-        """Run Steps 4-6: WP DHW start (Barrier 1), DHW safe, z1 heat, split-AC."""
-        if steps["dhw_start"]:
-            if sonoff_off_failed:
-                _LOGGER.warning(
+            # Steps 4-6: Heat sources (WP DHW behind Barrier 1, DHW safe, z1 heat, AC).
+            await self._dispatch_step(
+                "dhw_start",
+                steps,
+                failed_steps,
+                blocked_reason=(
                     "Barrier 1 aborted WP DHW start: "
                     "Sonoff turn_off failed (2.8 kW + 3 kW mutex)"
-                )
-                failed_steps.add("dhw_start")
-            elif not await self._dispatch_all(steps["dhw_start"]):
-                failed_steps.add("dhw_start")
-        dhw_safe_failed = bool(steps["dhw_safe"]) and not await self._dispatch_all(
-            steps["dhw_safe"]
-        )
-        if dhw_safe_failed:
-            failed_steps.add("dhw_safe")
-        if steps["heat_ac"] and not await self._dispatch_all(steps["heat_ac"]):
-            failed_steps.add("heat_ac")
-        if steps["mhi_ac"] and not await self._dispatch_all(steps["mhi_ac"]):
-            failed_steps.add("mhi_ac")
-        return dhw_safe_failed
+                    if sonoff_off_failed
+                    else None
+                ),
+            )
+            dhw_safe_failed = await self._dispatch_step("dhw_safe", steps, failed_steps)
+            await self._dispatch_step("z1_heat", steps, failed_steps)
+            await self._dispatch_step("mhi_ac", steps, failed_steps)
 
-    async def _async_apply_valves_close_and_sonoff(
-        self,
-        plan: l2.ActuatorStepPlan,
-        live_telemetry: l2.ExecutionTelemetry,
-        steps: Mapping[str, list[_ServiceCall]],
-        failed_steps: set[str],
-        *,
-        pump_off_failed: bool,
-        valve_open_failed: bool,
-        dhw_safe_failed: bool,
-    ) -> None:
-        """Run Steps 7-8: close valves (Barrier 2) and Sonoff ON (Barrier 4)."""
-        if steps["valves_close"]:
+            # Step 7: Close valves behind Barrier 2 (never dead-head running pump).
             remaining_open_valves = any(
                 (
                     live_telemetry.valve_open_by_zone.get(zone_key, False)
                     or (plan.valve_cmds.get(zone_key) is True and not valve_open_failed)
                 )
                 and plan.valve_cmds.get(zone_key) is not False
-                for zone_key in l2.CANONICAL_ZONE_KEYS
+                for zone_key in CANONICAL_ZONE_KEYS
                 if zone_key.manifold_node_id not in live_telemetry.offline_manifolds
             )
             pump_still_on_deadhead = (
@@ -434,58 +490,36 @@ class ActuatorAdapter:
                 and live_telemetry.ec_pump_on is True
                 and (not remaining_open_valves or not plan.desired.ec_pump_on)
             )
-            if pump_off_failed or pump_still_on_deadhead:
-                abort_reason = (
-                    "EC pump turn_off failed"
-                    if pump_off_failed
-                    else "EC pump is still running"
+            close_blocked_reason: str | None = None
+            if pump_off_failed:
+                close_blocked_reason = (
+                    "Barrier 2 aborted valve closures: EC pump turn_off failed"
                 )
-                _LOGGER.warning("Barrier 2 aborted valve closures: %s", abort_reason)
-                failed_steps.add("valves_close")
-            elif not await self._dispatch_all(steps["valves_close"]):
-                failed_steps.add("valves_close")
-        if steps["sonoff_on"]:
-            if dhw_safe_failed:
-                _LOGGER.warning(
+            elif pump_still_on_deadhead:
+                close_blocked_reason = (
+                    "Barrier 2 aborted valve closures: EC pump is still running"
+                )
+            await self._dispatch_step(
+                "valves_close",
+                steps,
+                failed_steps,
+                blocked_reason=close_blocked_reason,
+            )
+
+            # Step 8: Sonoff ON behind Barrier 4 (WP DHW safe-mode mutex).
+            await self._dispatch_step(
+                "sonoff_on",
+                steps,
+                failed_steps,
+                blocked_reason=(
                     "Barrier 4 aborted Sonoff start: "
                     "WP DHW safe-mode switch failed (mutex)"
-                )
-                failed_steps.add("sonoff_on")
-            elif not await self._dispatch_all(steps["sonoff_on"]):
-                failed_steps.add("sonoff_on")
-
-    async def async_apply(
-        self,
-        plan: l2.ActuatorStepPlan,
-        *,
-        live_telemetry: l2.ExecutionTelemetry,
-        active_control: bool = False,
-    ) -> frozenset[str]:
-        """Apply `plan` via single-point `active_control` gate with hard barriers."""
-        if not active_control:
-            return frozenset()  # Single-point gate: strictly 0 HA service calls!
-
-        steps = self._build_steps(plan, live_telemetry)
-        failed_steps: set[str] = set()
-
-        sonoff_off_failed, pump_off_failed = await self._async_apply_shutdowns(
-            steps, failed_steps
-        )
-        valve_open_failed = await self._async_apply_valves_open_and_pump(
-            plan, live_telemetry, steps, failed_steps
-        )
-        dhw_safe_failed = await self._async_apply_heat_sources(
-            steps, failed_steps, sonoff_off_failed=sonoff_off_failed
-        )
-        await self._async_apply_valves_close_and_sonoff(
-            plan,
-            live_telemetry,
-            steps,
-            failed_steps,
-            pump_off_failed=pump_off_failed,
-            valve_open_failed=valve_open_failed,
-            dhw_safe_failed=dhw_safe_failed,
-        )
+                    if dhw_safe_failed
+                    else None
+                ),
+            )
+        finally:
+            self._apply_deadline_mono = None
         return frozenset(failed_steps)
 
 

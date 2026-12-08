@@ -1,7 +1,7 @@
-"""ConfigFlow and 4-menu OptionsFlow for BetonBatterij (Layer 1 + Layer 2a).
+"""ConfigFlow and 4-menu OptionsFlow for BetonBatterij.
 
 Handles single-instance 1-click onboarding (`BetonBatterijConfigFlow`) seeding
-Layer 1 manifold rotameter flow rates, and the 4-menu `BetonBatterijOptionsFlow`
+manifold rotameter flow rates, and the 4-menu `BetonBatterijOptionsFlow`
 (`zones`, `hydraulics`, `comfort_and_seasons`, `hardware_limits`) with
 non-destructive `{**self._current_options(), **updates}` merge semantics.
 
@@ -12,7 +12,7 @@ to keep a single source of truth.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,8 +27,12 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from . import const
-from .domain import zones
-from .domain.layer2_contracts import (
+from .domain import (
+    primitives,
+    state_codec,
+    zones,
+)
+from .domain.control_contracts import (
     OptimizationGoal,
     UserPlannerOptions,
     ZoneArchetype,
@@ -114,12 +118,26 @@ _HARDWARE_SPECS: tuple[_NumFieldSpec, ...] = (
 )
 
 
-def _num_range(
+def _num_selector(
     min_value: float | int,
     max_value: float | int,
-    coerce_type: type[float] | type[int] = float,
+    *,
+    step: float | int,
 ) -> Any:
-    return vol.All(vol.Coerce(coerce_type), vol.Range(min=min_value, max=max_value))
+    return selector.NumberSelector(
+        selector.NumberSelectorConfig(
+            min=min_value,
+            max=max_value,
+            step=step,
+            mode=selector.NumberSelectorMode.BOX,
+        )
+    )
+
+
+def _spec_step(field_spec: _NumFieldSpec) -> float | int:
+    if field_spec.coerce_type is int:
+        return 1
+    return 0.1 if field_spec.ndigits <= 1 else 0.01
 
 
 def _fields_schema(
@@ -134,10 +152,10 @@ def _fields_schema(
             getattr(planner_options, field_spec.attr_name)
         )
         schema_fields[vol.Required(field_spec.option_key, default=default_value)] = (
-            _num_range(
+            _num_selector(
                 field_spec.min_value,
                 field_spec.max_value,
-                field_spec.coerce_type,
+                step=_spec_step(field_spec),
             )
         )
     return vol.Schema(schema_fields)
@@ -177,31 +195,36 @@ def _zone_suggested(
         suggested_values["bathroom_bonus_enabled"] = bool(
             zone_profile.bathroom_bonus_enabled
         )
-    if zone_spec.twin_zone_id is None:
+    if not zone_spec.has_twin_model:
         suggested_values["preheat_rate_c_per_h"] = float(
             zone_profile.preheat_rate_c_per_h
         )
     return suggested_values
 
 
-def _validate_comfort_and_seasons(
-    updated_options: dict[str, Any],
-) -> dict[str, str]:
-    summer_exit_c = updated_options[const.CONF_SUMMER_EXIT_C]
-    summer_enter_c = updated_options[const.CONF_SUMMER_ENTER_C]
-    if summer_exit_c >= summer_enter_c:
-        return {const.CONF_SUMMER_EXIT_C: "summer_exit_must_be_below_enter"}
-    return {}
+def _parse_numeric_fields(
+    user_input: Mapping[str, Any], field_specs: tuple[_NumFieldSpec, ...]
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    for field_spec in field_specs:
+        value = float(user_input[field_spec.option_key])
+        updates[field_spec.option_key] = (
+            round(value)
+            if field_spec.coerce_type is int
+            else round(value, field_spec.ndigits)
+        )
+    return updates
 
 
-def _validate_hardware_limits(
-    updated_options: dict[str, Any],
-) -> dict[str, str]:
-    dhw_guest_target_c = updated_options[const.CONF_DHW_GUEST_TARGET_C]
-    dhw_base_target_c = updated_options[const.CONF_DHW_BASE_TARGET_C]
-    if dhw_guest_target_c < dhw_base_target_c:
-        return {const.CONF_DHW_GUEST_TARGET_C: "invalid_dhw_targets"}
-    return {}
+def _numeric_suggested(
+    planner_options: UserPlannerOptions, field_specs: tuple[_NumFieldSpec, ...]
+) -> dict[str, Any]:
+    return {
+        field_spec.option_key: field_spec.coerce_type(
+            getattr(planner_options, field_spec.attr_name)
+        )
+        for field_spec in field_specs
+    }
 
 
 def build_hydraulics_options_schema(
@@ -215,8 +238,8 @@ def build_hydraulics_options_schema(
         default_flow = float(
             options_map.get(option_key, const.DEFAULT_FLOW_RATES_L_MIN[hydraulic_group])
         )
-        schema_fields[vol.Required(option_key, default=default_flow)] = _num_range(
-            const.FLOW_RATE_MIN_L_MIN, const.FLOW_RATE_MAX_L_MIN
+        schema_fields[vol.Required(option_key, default=default_flow)] = _num_selector(
+            const.FLOW_RATE_MIN_L_MIN, const.FLOW_RATE_MAX_L_MIN, step=0.1
         )
     return vol.Schema(schema_fields)
 
@@ -237,54 +260,49 @@ def build_zone_select_schema() -> Any:
 
 
 def build_zone_edit_schema(
-    zone_key: str, current_options: Mapping[str, Any] | None = None
+    zone_key: str,
+    current_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build archetype-aware schema for editing one zone's comfort profile.
-
-    Hides irrelevant fields per `ZoneArchetype` / `ZoneSpec`:
-    - `use_workday`: only for non-guest work-/schedule-eligible zones.
-    - `bathroom_bonus_enabled`: only for `ZoneArchetype.BADKAMER`.
-    - `preheat_rate_c_per_h`: only when `twin_zone_id is None`.
-    """
-    planner_options = UserPlannerOptions.from_options(current_options)
+    """Build archetype-aware schema for editing one zone's comfort profile."""
+    planner_options = state_codec.decode_planner_options(current_options)
     resolved_zone_key, zone_profile = _resolve_zone_profile(zone_key, planner_options)
     zone_spec = resolved_zone_key.spec
-    min_air_c = zones.EMERGENCY_MIN_AIR_C
+    min_air_c = primitives.EMERGENCY_MIN_AIR_C
     schema_fields: dict[Any, Any] = {
         vol.Required(
             "comfort_temp_c",
-            default=max(min_air_c, float(zone_profile.comfort_temp_c)),
-        ): _num_range(min_air_c, 24.0),
+            default=max(min_air_c, zone_profile.comfort_temp_c),
+        ): _num_selector(min_air_c, 24.0, step=0.1),
         vol.Required(
             "inactive_temp_c",
-            default=max(min_air_c, float(zone_profile.inactive_temp_c)),
-        ): _num_range(min_air_c, 22.0),
+            default=max(min_air_c, zone_profile.inactive_temp_c),
+        ): _num_selector(min_air_c, 22.0, step=0.1),
         vol.Required(
             "away_temp_c",
-            default=max(min_air_c, float(zone_profile.away_temp_c)),
-        ): _num_range(min_air_c, 19.0),
+            default=max(min_air_c, zone_profile.away_temp_c),
+        ): _num_selector(min_air_c, 19.0, step=0.1),
         vol.Optional("schedule_entity_id"): selector.EntitySelector(
             selector.EntitySelectorConfig(domain="schedule")
         ),
     }
     if _zone_supports_workday(zone_spec):
-        schema_fields[
-            vol.Required("use_workday", default=bool(zone_profile.use_workday))
-        ] = bool
+        schema_fields[vol.Required("use_workday", default=zone_profile.use_workday)] = (
+            bool
+        )
     if zone_spec.archetype is ZoneArchetype.BADKAMER:
         schema_fields[
             vol.Required(
                 "bathroom_bonus_enabled",
-                default=bool(zone_profile.bathroom_bonus_enabled),
+                default=zone_profile.bathroom_bonus_enabled,
             )
         ] = bool
-    if zone_spec.twin_zone_id is None:
+    if not zone_spec.has_twin_model:
         schema_fields[
             vol.Required(
                 "preheat_rate_c_per_h",
-                default=float(zone_profile.preheat_rate_c_per_h),
+                default=zone_profile.preheat_rate_c_per_h,
             )
-        ] = _num_range(0.1, 3.0)
+        ] = _num_selector(0.1, 3.0, step=0.05)
     return vol.Schema(schema_fields)
 
 
@@ -292,7 +310,7 @@ def build_comfort_and_seasons_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build schema for the `comfort_and_seasons` submenu (6 options)."""
-    planner_options = UserPlannerOptions.from_options(current_options)
+    planner_options = state_codec.decode_planner_options(current_options)
     return _fields_schema(
         planner_options,
         _COMFORT_SPECS,
@@ -316,7 +334,7 @@ def build_hardware_limits_schema(
 ) -> Any:
     """Build schema for the `hardware_limits` submenu (6 options)."""
     return _fields_schema(
-        UserPlannerOptions.from_options(current_options), _HARDWARE_SPECS
+        state_codec.decode_planner_options(current_options), _HARDWARE_SPECS
     )
 
 
@@ -334,9 +352,9 @@ class BetonBatterijConfigFlow(ConfigFlow, domain=const.DOMAIN):  # type: ignore[
         self._abort_if_unique_id_configured()
         if user_input is not None:
             seeded_options = {
-                const.FLOW_OPTION_KEYS[hydraulic_group]: float(
-                    const.DEFAULT_FLOW_RATES_L_MIN[hydraulic_group]
-                )
+                const.FLOW_OPTION_KEYS[hydraulic_group]: const.DEFAULT_FLOW_RATES_L_MIN[
+                    hydraulic_group
+                ]
                 for hydraulic_group in const.ALL_HYDRAULIC_GROUPS
             }
             return self.async_create_entry(
@@ -347,54 +365,32 @@ class BetonBatterijConfigFlow(ConfigFlow, domain=const.DOMAIN):  # type: ignore[
     @staticmethod
     @callback
     def async_get_options_flow(
-        config_entry: ConfigEntry,
+        config_entry: ConfigEntry,  # noqa: ARG004
     ) -> BetonBatterijOptionsFlow:
         """Return the 4-menu OptionsFlow handler."""
-        del config_entry
         return BetonBatterijOptionsFlow()
 
 
 class BetonBatterijOptionsFlow(OptionsFlow):
     """4-menu OptionsFlow with non-destructive `{**existing, **updates}` merge."""
 
-    def __init__(self, config_entry: ConfigEntry | None = None) -> None:
-        """Initialize the options flow with optional test-entry fallback."""
-        self._fallback_entry = config_entry
+    def __init__(self) -> None:
+        """Initialize the options flow."""
         self._selected_zone: str = "wk"
 
-    def _get_entry(self) -> ConfigEntry | None:
-        try:
-            entry = getattr(self, "config_entry", None)
-            if entry is not None:
-                return entry
-        except ValueError:
-            pass
-        return self._fallback_entry
-
     def _current_options(self) -> dict[str, Any]:
-        entry = self._get_entry()
-        if entry is None:
-            return {}
-        raw_options = getattr(entry, "options", None)
-        if isinstance(raw_options, Mapping):
-            return dict(raw_options)
-        return {}
+        return dict(self.config_entry.options)
 
     def _merge_and_create_entry(self, updates: Mapping[str, Any]) -> ConfigFlowResult:
-        return self.async_create_entry(
-            title="", data={**self._current_options(), **updates}
-        )
-
-    def _apply_suggested(self, schema: Any, suggested_values: Mapping[str, Any]) -> Any:
-        if hasattr(self, "add_suggested_values_to_schema"):
-            return self.add_suggested_values_to_schema(schema, suggested_values)
-        return schema
+        return self.async_create_entry(data={**self._current_options(), **updates})
 
     def _save_zone_edit(
-        self, zone_key: str, user_input: Mapping[str, Any]
+        self,
+        zone_key: str,
+        user_input: Mapping[str, Any],
     ) -> ConfigFlowResult:
         current_options = self._current_options()
-        planner_options = UserPlannerOptions.from_options(current_options)
+        planner_options = state_codec.decode_planner_options(current_options)
         resolved_zone_key, zone_profile = _resolve_zone_profile(
             zone_key, planner_options
         )
@@ -429,81 +425,36 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             "use_workday": use_workday,
             "bathroom_bonus_enabled": bathroom_bonus_enabled,
         }
-        if zone_spec.twin_zone_id is None:
+        if not zone_spec.has_twin_model:
             preheat_rate = user_input.get(
                 "preheat_rate_c_per_h", zone_profile.preheat_rate_c_per_h
             )
             zone_update["preheat_rate_c_per_h"] = round(float(preheat_rate), 2)
 
-        raw_zone_settings = current_options.get(const.CONF_ZONE_SETTINGS)
-        merged_zone_settings: dict[str, dict[str, Any]] = {}
-        if isinstance(raw_zone_settings, Mapping):
-            for stored_zone_key, stored_zone_cfg in raw_zone_settings.items():
+        raw_zone_profiles = current_options.get(
+            const.CONF_ZONE_PROFILES
+        ) or current_options.get("zone_settings")
+        merged_zone_profiles: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_zone_profiles, Mapping):
+            for stored_zone_key, stored_zone_cfg in raw_zone_profiles.items():
                 if isinstance(stored_zone_key, str) and isinstance(
                     stored_zone_cfg, Mapping
                 ):
-                    merged_zone_settings[stored_zone_key] = dict(stored_zone_cfg)
-        existing_zone_cfg = merged_zone_settings.get(zone_key, {})
-        merged_zone_settings[zone_key] = {**existing_zone_cfg, **zone_update}
-        return self._merge_and_create_entry(
-            {const.CONF_ZONE_SETTINGS: merged_zone_settings}
-        )
-
-    async def _async_step_numeric_submenu(
-        self,
-        step_id: str,
-        field_specs: tuple[_NumFieldSpec, ...],
-        schema_fn: Callable[[Mapping[str, Any] | None], Any],
-        validate_fn: Callable[[dict[str, Any]], dict[str, str]],
-        user_input: dict[str, Any] | None,
-        *,
-        extra_updates: Mapping[str, Any] | None = None,
-        extra_suggested: Mapping[str, Any] | None = None,
-    ) -> ConfigFlowResult:
-        errors: dict[str, str] = {}
-        current_options = self._current_options()
-        if user_input is not None:
-            updated_options: dict[str, Any] = (
-                dict(extra_updates) if extra_updates else {}
-            )
-            for field_spec in field_specs:
-                raw_value = user_input[field_spec.option_key]
-                if field_spec.coerce_type is int:
-                    updated_options[field_spec.option_key] = int(raw_value)
-                else:
-                    updated_options[field_spec.option_key] = round(
-                        float(raw_value), field_spec.ndigits
-                    )
-            errors = validate_fn(updated_options)
-            if not errors:
-                return self._merge_and_create_entry(updated_options)
-
-        planner_options = UserPlannerOptions.from_options(current_options)
-        if user_input is not None:
-            suggested_values: dict[str, Any] = dict(user_input)
-        else:
-            suggested_values = {
-                **(dict(extra_suggested) if extra_suggested else {}),
-                **{
-                    field_spec.option_key: field_spec.coerce_type(
-                        getattr(planner_options, field_spec.attr_name)
-                    )
-                    for field_spec in field_specs
-                },
-            }
-        return self.async_show_form(
-            step_id=step_id,
-            data_schema=self._apply_suggested(
-                schema_fn(current_options), suggested_values
-            ),
-            errors=errors,
-        )
+                    merged_zone_profiles[stored_zone_key] = dict(stored_zone_cfg)
+        existing_zone_cfg = merged_zone_profiles.get(zone_key, {})
+        merged_zone_profiles[zone_key] = {**existing_zone_cfg, **zone_update}
+        merged_options = {
+            **current_options,
+            const.CONF_ZONE_PROFILES: merged_zone_profiles,
+        }
+        merged_options.pop("zone_settings", None)
+        return self.async_create_entry(data=merged_options)
 
     async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
     ) -> ConfigFlowResult:
         """Display the 4-category OptionsFlow menu."""
-        del user_input
         return self.async_show_menu(
             step_id="init", menu_options=list(OPTIONS_MENU_STEPS)
         )
@@ -545,7 +496,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
                 return self._save_zone_edit(zone_key, user_input)
 
         current_options = self._current_options()
-        planner_options = UserPlannerOptions.from_options(current_options)
+        planner_options = state_codec.decode_planner_options(current_options)
         resolved_zone_key, zone_profile = _resolve_zone_profile(
             zone_key, planner_options
         )
@@ -553,15 +504,21 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             suggested_values: dict[str, Any] = dict(user_input)
         else:
             suggested_values = _zone_suggested(resolved_zone_key.spec, zone_profile)
+        lang = self.hass.config.language if self.hass is not None else "nl"
+        display_names = (
+            const.ZONE_DISPLAY_NAMES_NL
+            if lang.lower().startswith("nl")
+            else const.ZONE_DISPLAY_NAMES_EN
+        )
         return self.async_show_form(
             step_id="zone_edit",
-            data_schema=self._apply_suggested(
+            data_schema=self.add_suggested_values_to_schema(
                 build_zone_edit_schema(zone_key, current_options),
                 suggested_values,
             ),
             errors=errors,
             description_placeholders={
-                "zone_name": const.ZONE_DISPLAY_NAMES_NL.get(zone_key, zone_key)
+                "zone_name": display_names.get(zone_key, zone_key)
             },
         )
 
@@ -581,7 +538,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         current_options = self._current_options()
         return self.async_show_form(
             step_id="hydraulics",
-            data_schema=self._apply_suggested(
+            data_schema=self.add_suggested_values_to_schema(
                 build_hydraulics_options_schema(current_options),
                 current_options,
             ),
@@ -591,33 +548,61 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage optimization goal, upper-zone offsets, and Summer hysteresis."""
-        planner_options = UserPlannerOptions.from_options(self._current_options())
-        extra_updates: dict[str, Any] | None = None
+        errors: dict[str, str] = {}
         if user_input is not None:
-            raw_goal = str(user_input[const.CONF_OPTIMIZATION_GOAL])
-            extra_updates = {
-                const.CONF_OPTIMIZATION_GOAL: str(OptimizationGoal(raw_goal))
+            updates = {
+                const.CONF_OPTIMIZATION_GOAL: str(
+                    OptimizationGoal(str(user_input[const.CONF_OPTIMIZATION_GOAL]))
+                ),
+                **_parse_numeric_fields(user_input, _COMFORT_SPECS),
             }
-        return await self._async_step_numeric_submenu(
-            "comfort_and_seasons",
-            _COMFORT_SPECS,
-            build_comfort_and_seasons_schema,
-            _validate_comfort_and_seasons,
-            user_input,
-            extra_updates=extra_updates,
-            extra_suggested={
-                const.CONF_OPTIMIZATION_GOAL: str(planner_options.optimization_goal)
-            },
+            if updates[const.CONF_SUMMER_EXIT_C] >= updates[const.CONF_SUMMER_ENTER_C]:
+                errors[const.CONF_SUMMER_EXIT_C] = "summer_exit_must_be_below_enter"
+            else:
+                return self._merge_and_create_entry(updates)
+
+        current_options = self._current_options()
+        if user_input is not None:
+            suggested_values: dict[str, Any] = dict(user_input)
+        else:
+            planner_options = state_codec.decode_planner_options(current_options)
+            suggested_values = {
+                const.CONF_OPTIMIZATION_GOAL: str(planner_options.optimization_goal),
+                **_numeric_suggested(planner_options, _COMFORT_SPECS),
+            }
+        return self.async_show_form(
+            step_id="comfort_and_seasons",
+            data_schema=self.add_suggested_values_to_schema(
+                build_comfort_and_seasons_schema(current_options), suggested_values
+            ),
+            errors=errors,
         )
 
     async def async_step_hardware_limits(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage EEPROM protection, DHW targets, and legionella/watchdog."""
-        return await self._async_step_numeric_submenu(
-            "hardware_limits",
-            _HARDWARE_SPECS,
-            build_hardware_limits_schema,
-            _validate_hardware_limits,
-            user_input,
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            updates = _parse_numeric_fields(user_input, _HARDWARE_SPECS)
+            if (
+                updates[const.CONF_DHW_GUEST_TARGET_C]
+                < updates[const.CONF_DHW_BASE_TARGET_C]
+            ):
+                errors[const.CONF_DHW_GUEST_TARGET_C] = "invalid_dhw_targets"
+            else:
+                return self._merge_and_create_entry(updates)
+
+        current_options = self._current_options()
+        if user_input is not None:
+            suggested_values: dict[str, Any] = dict(user_input)
+        else:
+            planner_options = state_codec.decode_planner_options(current_options)
+            suggested_values = _numeric_suggested(planner_options, _HARDWARE_SPECS)
+        return self.async_show_form(
+            step_id="hardware_limits",
+            data_schema=self.add_suggested_values_to_schema(
+                build_hardware_limits_schema(current_options), suggested_values
+            ),
+            errors=errors,
         )

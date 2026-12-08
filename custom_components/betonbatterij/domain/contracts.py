@@ -1,46 +1,38 @@
-"""Immutable domain contracts and Layer-2 protocol for BetonBatterij.
+"""Immutable domain contracts and thermal-twin protocol for BetonBatterij.
 
-This is a pure leaf module with zero internal package imports and zero
+Pure leaf module depending only on `domain/primitives.py` with zero
 `homeassistant.*`, `numpy`, or `scipy` dependencies. All state, parameter,
 forecast, and evaluation records are immutable (`frozen=True, slots=True`)
-dataclasses, and `ThermalTwinProtocol` defines the read-only Layer-2 boundary.
+dataclasses, and `ThermalTwinProtocol` defines the read-only planner/control boundary.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
-type ZoneId = Literal["wk", "kt"]
+from . import primitives
 
-type CompiledZohRow = tuple[
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-    float,
-]
+type ZoneId = Literal["wk", "kantoor"]
 
 
-def _parse_finite_float(raw: Any) -> float | None:
-    """Returns `float(raw)` if `raw` is a finite non-boolean number, else None."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        fval = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return fval if math.isfinite(fval) else None
+class CompiledZohRow(NamedTuple):
+    """Pre-discretized single-step 3x3 ZOH coefficients and exogenous terms."""
+
+    a00: float
+    a01: float
+    a02: float
+    a10: float
+    a11: float
+    a12: float
+    a22: float
+    b0_qfh: float
+    b1_qfh: float
+    b0_qac: float
+    b1_qac: float
+    ex_air: float
+    ex_fl: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +59,7 @@ class ThermalState:
     Attributes:
         t_air_c: Estimated or measured room air temperature [°C].
         t_floor_c: Estimated concrete slab core temperature [°C].
-        d_est_w: Unmodeled air heat disturbance [W] (OU decay `tau_d = 1.8 h`).
+        d_est_w: Unmodeled air heat disturbance [W] (OU decay `tau_d_h`).
     """
 
     t_air_c: float
@@ -91,7 +83,6 @@ class ZoneParameters:
         eta_ac: Net split-AC thermal efficiency at desk height @ 7 °C [-].
         k_hx_w_k: Calibrated floor pipe heat transfer coefficient [W/K].
         h_up_w_k: Upward ceiling conductance [W/K].
-        c_wind: Wind sensitivity factor above 3.0 m/s [s/m].
     """
 
     c_air_wh_k: float
@@ -105,7 +96,6 @@ class ZoneParameters:
     eta_ac: float
     k_hx_w_k: float
     h_up_w_k: float = 0.0
-    c_wind: float = 0.0
 
     def to_dict(self) -> dict[str, float]:
         """Serializes all scalar parameters to a plain `dict[str, float]`."""
@@ -139,7 +129,7 @@ class ZoneParameters:
             )
         kwargs: dict[str, float] = {}
         for f in fields(cls):
-            parsed = _parse_finite_float(raw.get(f.name))
+            parsed = primitives.parse_finite_float(raw.get(f.name))
             if parsed is not None:
                 kwargs[f.name] = parsed
             elif defaults is not None:
@@ -193,7 +183,7 @@ class CopParameters:
             return base
         kwargs: dict[str, float] = {}
         for f in fields(cls):
-            parsed = _parse_finite_float(raw.get(f.name))
+            parsed = primitives.parse_finite_float(raw.get(f.name))
             kwargs[f.name] = (
                 parsed if parsed is not None else float(getattr(base, f.name))
             )
@@ -231,7 +221,7 @@ class BufferSensorOffsets:
             return base
         kwargs: dict[str, float] = {}
         for f in fields(cls):
-            parsed = _parse_finite_float(raw.get(f.name))
+            parsed = primitives.parse_finite_float(raw.get(f.name))
             kwargs[f.name] = (
                 parsed if parsed is not None else float(getattr(base, f.name))
             )
@@ -239,11 +229,35 @@ class BufferSensorOffsets:
 
 
 @dataclass(frozen=True, slots=True)
-class ZoneSnapshot:
-    """Real-time O(1) readout of a modeled zone for HA sensors and Layer 2.
+class PvGeometry:
+    """Reference PV array geometry for solar irradiance inversion.
 
     Attributes:
-        zone: Zone identifier (`"wk"` or `"kt"`).
+        peak_kwp: Installed PV reference peak capacity [kWp].
+        tilt_deg: PV roof tilt angle [deg] (`0..90`).
+        azimuth_deg: PV roof azimuth angle [deg] (`180` = South).
+    """
+
+    peak_kwp: float
+    tilt_deg: float
+    azimuth_deg: float
+
+
+@dataclass(frozen=True, slots=True)
+class SiteGeometry:
+    """Geographic observer coordinates and optional reference PV geometry."""
+
+    latitude_deg: float
+    longitude_deg: float
+    pv_geometry: PvGeometry | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneSnapshot:
+    """Real-time O(1) readout of a modeled zone for HA sensors and planner.
+
+    Attributes:
+        zone: Zone identifier (`"wk"` or `"kantoor"`).
         ts_utc: UTC epoch timestamp of the latest processed step [s].
         state: Latest posterior 3-state vector `[T_air, T_floor, d_est]`.
         t_surface_est_c: Estimated PVC floor surface temperature [°C].
@@ -312,7 +326,7 @@ class SimulationStepResult:
 
 @dataclass(frozen=True, slots=True)
 class PreheatEstimate:
-    """Lead-time estimate for scheduled comfort targets (Layer 2)."""
+    """Lead-time estimate for scheduled comfort targets."""
 
     reachable: bool
     lead_time_min: int
@@ -323,7 +337,7 @@ class PreheatEstimate:
 
 @dataclass(frozen=True, slots=True)
 class CoastEstimate:
-    """Passive coasting and slab overshoot estimate at `Q_fh = 0` (Layer 2)."""
+    """Passive coasting and slab overshoot estimate at `Q_fh = 0`."""
 
     coast_duration_min: int
     min_t_air_horizon_c: float
@@ -331,26 +345,11 @@ class CoastEstimate:
 
 
 @dataclass(frozen=True, slots=True)
-class LinearizedDiscreteModel:
-    """Discrete 2x2 state-space `x_{k+1} = Phi*x_k + Gamma_fh*Q_fh + Gamma_ac*P_ac`."""
-
-    zone: ZoneId
-    dt_s: float
-    phi_2x2: tuple[tuple[float, float], tuple[float, float]]
-    gamma_fh: tuple[float, float]
-    gamma_ac_el_ref: tuple[float, float]
-    steady_loss_total_w_k: float
-    effective_tau_coast_h: float
-    gamma_cal: float = 1.0
-    k_hx_eff_w_k: float = 0.0
-
-
-@dataclass(frozen=True, slots=True)
 class CompiledHorizonStepper:
-    """Pre-discretized zero-allocation ZOH horizon stepper compiled by Layer 1.
+    """Pre-discretized zero-allocation ZOH horizon stepper compiled by the twin.
 
-    Encapsulates Layer-1 3x3 ZOH state-transition matrices and exogenous input
-    contributions across a fixed horizon so Layer-2 planners evaluate hundreds
+    Encapsulates 3x3 ZOH state-transition matrices and exogenous input
+    contributions across a fixed horizon so planners evaluate hundreds
     of actuator schedules in pure float arithmetic without importing
     `zoh_kalman.py` or hardcoding internal `B_d` column layouts.
 
@@ -368,10 +367,6 @@ class CompiledHorizonStepper:
     k_hx_eff_w_k: float
     gamma_surface: float
     _rows: tuple[CompiledZohRow, ...] = field(repr=False)
-
-    def surface_temp(self, t_air: float, t_floor: float) -> float:
-        """Estimates top-of-PVC floor surface temperature [°C]."""
-        return t_air + self.gamma_surface * (t_floor - t_air)
 
     def step(
         self,
@@ -474,14 +469,6 @@ class ZoneEvaluationReport:
 
 
 @dataclass(frozen=True, slots=True)
-class ParameterPosteriorMemory:
-    """Bayesian precision-weighted seasonal posterior parameter memory."""
-
-    mean: dict[str, float]
-    precision: dict[str, float]
-
-
-@dataclass(frozen=True, slots=True)
 class CalibrationZoneOutcome:
     """Outcome of a manual or weekly batch calibration for a single zone."""
 
@@ -504,11 +491,11 @@ class CalibrationZoneOutcome:
 
 @runtime_checkable
 class ThermalTwinProtocol(Protocol):
-    """Read-only structural protocol defining the Layer-1 -> Layer-2 contract.
+    """Read-only structural protocol defining the twin -> planner/control contract.
 
-    Layer-2 optimization and MPC consumers interact with `DigitalTwinEngine`
-    exclusively through these side-effect-free query, rollout, and solver
-    export methods.
+    Planner and control consumers interact with `DigitalTwinEngine`
+    exclusively through these side-effect-free query, rollout, and
+    horizon-stepper methods.
     """
 
     @property
@@ -557,29 +544,6 @@ class ThermalTwinProtocol(Protocol):
 
     def get_zone_snapshot(self, zone: ZoneId) -> ZoneSnapshot:
         """Returns the latest O(1) immutable `ZoneSnapshot` for `zone`."""
-        ...
-
-    def simulate_step(
-        self,
-        zone: ZoneId,
-        state: ThermalState | None,
-        exog: ExogenousStepInput,
-        actuator: ActuatorStepInput | None = None,
-        dt_s: float = 300.0,
-        step_index: int = 0,
-    ) -> SimulationStepResult:
-        """Executes one side-effect-free forward ZOH step from `state`."""
-        ...
-
-    def simulate_horizon(
-        self,
-        zone: ZoneId,
-        exog_forecast: Sequence[ExogenousStepInput],
-        actuators: (Sequence[ActuatorStepInput] | ActuatorStepInput | None) = None,
-        initial_state: ThermalState | None = None,
-        dt_s: float = 300.0,
-    ) -> list[SimulationStepResult]:
-        """Runs a side-effect-free multi-step ZOH rollout over `exog_forecast`."""
         ...
 
     def compile_horizon_stepper(
@@ -636,15 +600,6 @@ class ThermalTwinProtocol(Protocol):
         """Estimates total secondary floor heat uptake [W] across `open_zones`."""
         ...
 
-    def predict_cop_cv(
-        self,
-        t_out_c: float,
-        t_sup_c: float,
-        rh_out_pct: float = 80.0,
-    ) -> float:
-        """Predicts calibrated space-heating COP for `(t_out_c, t_sup_c, rh)`."""
-        ...
-
     def predict_cop_cv_grid(
         self,
         t_out_c: float,
@@ -668,37 +623,10 @@ class ThermalTwinProtocol(Protocol):
         """Returns defensive copy of 1-node slab proxies [°C] for 8 groups."""
         ...
 
-    def get_flow_rates_l_min(self) -> dict[str, float]:
-        """Returns defensive copy of active rotameter flow rates [L/min]."""
-        ...
-
     def effective_k_hx_by_group_w_k(self) -> Mapping[str, float]:
         """Returns gamma-calibrated effective pipe conductances [W/K]."""
         ...
 
-    def zone_flow_l_min(self, zone_key: str) -> float:
-        """Returns total secondary manifold flow [L/min] for `zone_key`."""
-        ...
-
-    def capture_planning_snapshot(self) -> TwinPlanningSnapshot:
+    def capture_planning_snapshot(self) -> ThermalTwinProtocol:
         """Captures a frozen, thread-safe read-only planning snapshot."""
         ...
-
-    def export_solver_model(
-        self,
-        zone: ZoneId,
-        dt_s: float = 1800.0,
-    ) -> LinearizedDiscreteModel:
-        """Exports linearized 2x2 ZOH matrices for external MILP/MPC solvers."""
-        ...
-
-
-@runtime_checkable
-class TwinPlanningSnapshot(ThermalTwinProtocol, Protocol):
-    """Frozen, thread-safe read-only `ThermalTwinProtocol` planning snapshot.
-
-    The concrete immutable dataclass implementation lives in `domain/engine.py`
-    (`DigitalTwinEngine.capture_planning_snapshot()`), allowing Layer-2 modules
-    to type against `contracts.TwinPlanningSnapshot` without importing
-    `domain/engine.py`.
-    """

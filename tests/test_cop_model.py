@@ -1,40 +1,28 @@
-"""Offline verification suite for Component 6 heat-pump COP and P1 bias model.
+"""Offline verification suite for heat-pump COP and P1 bias model.
 
 Verifies thermodynamic monotonicity, frost penalty bell around `+1 °C`, the
 two-stage `51.0 °C` DHW backup-heater kink, nocturnal P1 flank bias recovery,
-and Choice D2 frost-memory retention across warm spring weeks.
+and frost-memory retention across warm spring weeks.
 """
 
 from __future__ import annotations
 
-import datetime
 import itertools
 import math
+from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
     priors,
 )
-
-
-def _utc_ts(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int = 0,
-) -> int:
-    """Creates a UTC Unix timestamp in seconds."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
+from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
+from tests.conftest import utc_ts as _utc_ts
 
 
 class TestCopPhysicsAndMonotonicity:
@@ -117,7 +105,7 @@ class TestCopPhysicsAndMonotonicity:
 
 
 class TestP1FlankAndCopCalibration:
-    """Verifies nocturnal P1 flank recovery and Choice D2 COP calibration."""
+    """Verifies nocturnal P1 flank recovery and MAP COP calibration."""
 
     def test_calibrate_p1_power_bias_recovers_clean_night_flanks(self) -> None:
         true_bias_w = 165.0
@@ -179,7 +167,7 @@ class TestP1FlankAndCopCalibration:
         assert est_bias is not None
         assert est_bias == pytest.approx(true_bias_w, abs=3.0)
 
-    def test_fit_cop_parameters_recovery_and_d2_frost_memory(self) -> None:
+    def test_fit_cop_parameters_recovery_and_frost_memory(self) -> None:
         true_params = contracts.CopParameters(
             eta_carnot_cv=0.53,
             beta_defrost=0.25,
@@ -266,7 +254,7 @@ class TestP1FlankAndCopCalibration:
                 t_cursor += const.DT_STEP_S
             append_idle(3, t_o)
 
-        cols_winter = {
+        cols_winter: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": flags,
             "f_comp_hz": f_comp,
@@ -278,8 +266,8 @@ class TestP1FlankAndCopCalibration:
             "t_dhw_top_c": t_dhw_top,
             "p_p1_net_w": p_p1,
         }
-        fitted_w, mem_w, diag_w = cop_model.fit_cop_parameters(
-            cols_winter, priors.DAY1_COP_PARAMS, memory=None
+        fitted_w, diag_w = cop_model.fit_cop_parameters(
+            cols_winter, priors.DAY1_COP_PARAMS
         )
 
         assert diag_w["n_cv_runs"] == 8
@@ -299,11 +287,11 @@ class TestP1FlankAndCopCalibration:
         )
 
         # Warm spring week (`T_out = 12°C`) must retain learned `beta_defrost`.
-        spring_cols = dict(
-            cols_winter,
-            t_out_dak_c=[12.0] * len(ts_utc),
-            rh_out_pct=[65.0] * len(ts_utc),
-        )
+        spring_cols: dict[str, Sequence[float | int]] = {
+            **cols_winter,
+            "t_out_dak_c": [12.0] * len(ts_utc),
+            "rh_out_pct": [65.0] * len(ts_utc),
+        }
         spring_p_prim = [
             cop_model.predict_cop_cv(true_params, 12.0, t_sup[i], 65.0)
             * (p_raw[i] + fitted_w.delta_p_wp_bias_w)
@@ -312,9 +300,7 @@ class TestP1FlankAndCopCalibration:
             for i in range(len(ts_utc))
         ]
         spring_cols["p_prim_th_w"] = spring_p_prim
-        fitted_s, _, _ = cop_model.fit_cop_parameters(
-            spring_cols, fitted_w, memory=mem_w
-        )
+        fitted_s, _ = cop_model.fit_cop_parameters(spring_cols, fitted_w)
         assert fitted_s.beta_defrost == pytest.approx(fitted_w.beta_defrost, abs=1e-6)
 
     def test_cv_requires_60min_steady_run_while_dhw_keeps_20min_min(
@@ -414,7 +400,7 @@ class TestP1FlankAndCopCalibration:
             return cols
 
         cols_45m = _build_runs(cv_steps=9, dhw_steps=5)
-        fit_short, _, diag_short = cop_model.fit_cop_model(
+        fit_short, diag_short = cop_model.fit_cop_parameters(
             cols_45m, priors.DAY1_COP_PARAMS
         )
         assert diag_short["n_cv_runs"] == 0
@@ -427,7 +413,7 @@ class TestP1FlankAndCopCalibration:
         )
 
         cols_60m = _build_runs(cv_steps=12, dhw_steps=5)
-        fit_steady, _, diag_steady = cop_model.fit_cop_model(
+        fit_steady, diag_steady = cop_model.fit_cop_parameters(
             cols_60m, priors.DAY1_COP_PARAMS
         )
         assert diag_steady["n_cv_runs"] == 6
@@ -439,7 +425,7 @@ class TestP1FlankAndCopCalibration:
         old_train = _build_runs(cv_steps=12, start_ts=_utc_ts(2025, 11, 1, 8, 0))
         eval_recent = _build_runs(cv_steps=12, start_ts=_utc_ts(2026, 1, 20, 8, 0))
         combined = {k: list(old_train[k]) + list(eval_recent[k]) for k in old_train}
-        _, _, diag_eval = cop_model.fit_cop_model(
+        _, diag_eval = cop_model.fit_cop_parameters(
             old_train,
             priors.DAY1_COP_PARAMS,
             eval_columns=combined,
@@ -454,7 +440,7 @@ class TestP1FlankAndCopCalibration:
         n = 37  # 3 full hours
         ts_utc = [t0 + k * 300 for k in range(n)]
 
-        explicit_cols: dict[str, list[float | int]] = {
+        explicit_cols: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": [const.FLAG_LTS_BACKFILL] * n,
             "f_comp_hz": [0.0] * 4 + [22.0] * 20 + [0.0] * 13,
@@ -468,19 +454,25 @@ class TestP1FlankAndCopCalibration:
             "p_p1_net_w": [150.0 + (760.0 if 4 <= k < 24 else 0.0) for k in range(n)],
         }
         assert cop_model.calibrate_p1_power_bias(explicit_cols) is None
-        _, _, diag_exp = cop_model.fit_cop_model(explicit_cols, priors.DAY1_COP_PARAMS)
+        _, diag_exp = cop_model.fit_cop_parameters(
+            explicit_cols, priors.DAY1_COP_PARAMS
+        )
         assert diag_exp["n_cv_runs"] == 0
 
-        gap_cols = dict(explicit_cols, flags=[0] * n)
-        gap_cols["flags"][10] = const.FLAG_GAP_BRIDGED
-        _, _, diag_gap = cop_model.fit_cop_model(gap_cols, priors.DAY1_COP_PARAMS)
+        gap_flags = [0] * n
+        gap_flags[10] = const.FLAG_GAP_BRIDGED
+        gap_cols: dict[str, Sequence[float | int]] = {
+            **explicit_cols,
+            "flags": gap_flags,
+        }
+        _, diag_gap = cop_model.fit_cop_parameters(gap_cols, priors.DAY1_COP_PARAMS)
         # Splitting a 20-step run at step 10 leaves 6 + 13 steps (1 valid run)
         assert diag_gap["n_cv_runs"] == 1
 
     def test_predict_live_expected_cop_idle_0hz_dhw_and_buffer_offsets(
         self,
     ) -> None:
-        """F2: idle 0 Hz prefers offset `t_buf_top_*` over `t_wp_out`."""
+        """Idle 0 Hz prefers offset `t_buf_top_*` over `t_wp_out`."""
         day1 = priors.DAY1_COP_PARAMS
         offsets = contracts.BufferSensorOffsets(
             buf_top_offset_c=1.2,
@@ -661,7 +653,7 @@ class TestP1FlankAndCopCalibration:
                 p_p1.append(150.0 + p_el)
                 t_cur += const.DT_STEP_S
 
-        fitted, _, diag = cop_model.fit_cop_parameters(
+        fitted, diag = cop_model.fit_cop_parameters(
             {
                 "ts_utc": ts_utc,
                 "flags": flags,
@@ -736,9 +728,17 @@ class TestP1FlankAndCopCalibration:
             c_carnot = ((t_evap + 273.15) + lift) / lift
             phi = cop_model.frost_penalty_factor(t_o, rh)
             y_obs = 0.45 * c_carnot * (1.0 - 0.85 * phi)
-            runs_bound.append((idx, t_o, t_s, rh, y_obs))
+            runs_bound.append(
+                cop_model._CvRunSample(
+                    ts_end_utc=idx,
+                    t_out_c=t_o,
+                    t_sup_c=t_s,
+                    rh_out_pct=rh,
+                    cop_obs=y_obs,
+                )
+            )
 
-        eta_fit, beta_fit, _f_eta, f_beta = cop_model._fit_cv_carnot_huber(
+        eta_fit, beta_fit, _f_eta, _f_beta = cop_model._fit_cv_carnot_huber(
             runs_bound, mu_d1, tau_d1
         )
         assert beta_fit == pytest.approx(bnd_beta.upper, abs=1e-6)
@@ -747,33 +747,20 @@ class TestP1FlankAndCopCalibration:
         sigma_cop = 0.20
         inv_var = 1.0 / (sigma_cop * sigma_cop)
         g0_check = tau_d1["eta_carnot_cv"] * (eta_fit - mu_d1["eta_carnot_cv"])
-        for _, t_o, t_s, rh, y_obs in runs_bound:
-            t_evap = t_o - 4.0
-            lift = max(14.0, (t_s + 3.0) - t_evap)
+        for sample in runs_bound:
+            t_evap = sample.t_out_c - 4.0
+            lift = max(14.0, (sample.t_sup_c + 3.0) - t_evap)
             c_carnot = ((t_evap + 273.15) + lift) / lift
-            phi = cop_model.frost_penalty_factor(t_o, rh)
+            phi = cop_model.frost_penalty_factor(sample.t_out_c, sample.rh_out_pct)
             j0 = c_carnot * (1.0 - beta_fit * phi)
-            err = eta_fit * j0 - y_obs
+            err = eta_fit * j0 - sample.cop_obs
             z = abs(err) / sigma_cop
             w = 1.0 if z <= 1.35 else 1.35 / z
             g0_check += w * inv_var * err * j0
         assert abs(g0_check) < 1e-3
 
-        # 2. Boundary-pinned `beta_defrost` keeps Day-1 precision (no wall lock-in).
-        _, _, mem_tau_beta = cop_model._update_cop_memory_entry(
-            "beta_defrost",
-            beta_fit,
-            f_beta,
-            0.18,
-            None,
-            tau_d1["beta_defrost"],
-            tau_d1["beta_defrost"],
-        )
-        assert mem_tau_beta == pytest.approx(tau_d1["beta_defrost"], rel=1e-9)
-
-        # 3. Repeated `fit_cop_parameters` on the same overlapping dataset must be
-        #    idempotent (no additive double-counting of precision or prior drift)
-        #    and a single mild 4°C/75% run must NOT wipe winter `beta_defrost`.
+        # 2. Repeated `fit_cop_parameters` on the same dataset is idempotent
+        #    and a single mild 4°C/75% run preserves winter `beta_defrost`.
         ts_utc: list[int] = []
         flags: list[int] = []
         f_comp: list[float] = []
@@ -816,7 +803,7 @@ class TestP1FlankAndCopCalibration:
                 p_p1.append(300.0 + p_el)
                 t_cur += const.DT_STEP_S
 
-        cols = {
+        cols: dict[str, Sequence[float | int]] = {
             "ts_utc": ts_utc,
             "flags": flags,
             "f_comp_hz": f_comp,
@@ -828,31 +815,47 @@ class TestP1FlankAndCopCalibration:
             "t_dhw_top_c": [48.0] * len(ts_utc),
             "p_p1_net_w": p_p1,
         }
-        fit1, mem1, _ = cop_model.fit_cop_parameters(cols, priors.DAY1_COP_PARAMS)
-        fit2, mem2, _ = cop_model.fit_cop_parameters(cols, fit1, memory=mem1)
+        fit1, _ = cop_model.fit_cop_parameters(cols, priors.DAY1_COP_PARAMS)
+        fit2, _ = cop_model.fit_cop_parameters(cols, fit1)
         assert fit2.eta_carnot_cv == pytest.approx(fit1.eta_carnot_cv, abs=1e-6)
         assert fit2.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)
         assert fit2.delta_p_wp_bias_w == pytest.approx(fit1.delta_p_wp_bias_w, abs=1e-6)
-        assert mem2.precision["eta_carnot_cv"] == pytest.approx(
-            mem1.precision["eta_carnot_cv"], rel=1e-6
-        )
 
         # Single mild 4.0°C / 75% RH run (`phi = 0.019`): fisher_beta < 0.05 * tau_0
-        # so winter-learned `beta_defrost` must remain preserved from `mem1`.
-        mild_cols = dict(
-            cols,
-            t_out_dak_c=[4.0 if i < 17 else 10.0 for i in range(len(ts_utc))],
-            rh_out_pct=[75.0] * len(ts_utc),
-        )
+        # so winter-learned `beta_defrost` must remain preserved from `fit1`.
+        mild_t_out = [4.0 if i < 17 else 10.0 for i in range(len(ts_utc))]
+        mild_cols: dict[str, Sequence[float | int]] = {
+            **cols,
+            "t_out_dak_c": mild_t_out,
+            "rh_out_pct": [75.0] * len(ts_utc),
+        }
         mild_p_prim = [
-            cop_model.predict_cop_cv(
-                true_p, mild_cols["t_out_dak_c"][i], t_sup[i], 75.0
-            )
+            cop_model.predict_cop_cv(true_p, mild_t_out[i], t_sup[i], 75.0)
             * (p_raw[i] + true_p.delta_p_wp_bias_w)
             if f_comp[i] > 0
             else 0.0
             for i in range(len(ts_utc))
         ]
         mild_cols["p_prim_th_w"] = mild_p_prim
-        fit_mild, _, _ = cop_model.fit_cop_parameters(mild_cols, fit1, memory=mem1)
+        fit_mild, _ = cop_model.fit_cop_parameters(mild_cols, fit1)
         assert fit_mild.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)
+
+    def test_cop_fit_sensor_delegates_to_domain_cop_model(self) -> None:
+        """COP fit sensor delegates live expected COP to `DigitalTwinEngine`."""
+        eng = engine.DigitalTwinEngine(cop_params=priors.DAY1_COP_PARAMS)
+        coord_stub = SimpleNamespace(
+            fit_sensor_generation=1,
+            engine=eng,
+            last_raw_row={
+                "t_out_dak_c": 1.0,
+                "t_wp_out_c": 28.0,
+                "rh_out_pct": 95.0,
+            },
+        )
+        sensor = BetonBatterijCopFitSensor(
+            coordinator=coord_stub,  # type: ignore[arg-type]
+            entry_id="test_entry",
+        )
+        got = sensor._compute_live_expected_cop()
+        expected = cop_model.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
+        assert got == pytest.approx(expected, abs=1e-9)

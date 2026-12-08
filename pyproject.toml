@@ -1,8 +1,19 @@
 [project]
 name = "betonbatterij"
-version = "0.3.0"
+version = "0.3.1"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "anyio==4.16.0",
+    "voluptuous==0.15.2",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "mdformat==1.0.0",
+    "mdformat-gfm==1.0.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -38,19 +49,37 @@ select = [
     "SIM",
     "PIE",
     "PT",
+    "ERA",
+    "T20",
+    "DTZ",
+    "TRY201",
+    "SLF001",
+    "ARG",
+    "PLR0913",
 ]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 20
 
+[tool.ruff.lint.pylint]
+max-args = 10
+
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = ["S101", "SLF001", "PLR0913"]
 
 [tool.mypy]
 python_version = "3.12"
 explicit_package_bases = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+warn_unreachable = false
 
 [[tool.mypy.overrides]]
 module = [

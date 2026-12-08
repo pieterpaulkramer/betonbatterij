@@ -350,6 +350,27 @@
   "exceptions": {
     "entry_not_loaded": {
       "message": "De BetonBatterij-integratie is momenteel niet geladen."
+    },
+    "heating_disabled": {
+      "message": "Verwarmen is uitgeschakeld voor zone {zone} zolang modus {mode} actief is."
+    },
+    "unsupported_hvac_mode": {
+      "message": "Niet-ondersteunde HVAC-modus {mode} voor zone {zone}."
+    },
+    "invalid_temperature": {
+      "message": "Ongeldige temperatuur {temperature} voor zone {zone}."
+    },
+    "unsupported_preset_mode": {
+      "message": "Niet-ondersteunde voorinstelling {preset} voor zone {zone}."
+    },
+    "invalid_comfort_value": {
+      "message": "Ongeldige comfortwaarde {value}."
+    },
+    "unsupported_system_mode": {
+      "message": "Niet-ondersteunde systeemmodus {option}."
+    },
+    "invalid_datetime": {
+      "message": "Datum/tijd verwacht, maar {type} ontvangen."
     }
   }
 }

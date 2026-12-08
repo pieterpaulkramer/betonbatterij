@@ -10,35 +10,23 @@ open-window gate, nocturnal anchoring, 48h replay, and restart gap bridging.
 from __future__ import annotations
 
 import dataclasses
-import datetime
 import decimal
 import math
 
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.twin import (
     engine,
+    evaluation,
+    hydraulics,
+    kalman_tape,
     preprocessing,
     zoh_kalman,
 )
-from custom_components.betonbatterij.domain import priors as domain_priors
-
-
-def _utc_ts(
-    year: int,
-    month: int,
-    day: int,
-    hour: int,
-    minute: int = 0,
-) -> int:
-    """Creates a UTC Unix timestamp in seconds."""
-    return int(
-        datetime.datetime(
-            year, month, day, hour, minute, tzinfo=datetime.UTC
-        ).timestamp()
-    )
+from custom_components.betonbatterij.domain.twin import priors as domain_priors
+from tests.conftest import utc_ts as _utc_ts
 
 
 def _to_dec(val: float | int) -> decimal.Decimal:
@@ -51,8 +39,10 @@ def _matmul6_dec(
     y: list[list[decimal.Decimal]],
 ) -> list[list[decimal.Decimal]]:
     """Multiplies two `6x6` `Decimal` matrices."""
+    zero = decimal.Decimal(0)
     return [
-        [sum(x[i][k] * y[k][j] for k in range(6)) for j in range(6)] for i in range(6)
+        [sum((x[i][k] * y[k][j] for k in range(6)), zero) for j in range(6)]
+        for i in range(6)
     ]
 
 
@@ -189,7 +179,6 @@ class TestZohDiscretizationAndPhysics:
         ad, bd, qd = zoh_kalman.discretize_zoh_3x3(
             priors,
             dt_s=dt_s,
-            v_wind_ms=2.5,
             sigma_d_w=110.0,
             u_pump=1.0,
             q_fh_w=1850.0,
@@ -595,42 +584,22 @@ class TestResolutionTobitAndKalmanGuards:
             )
         assert abs(est_replay.state.t_floor_c - t_sim.t_floor_c) < 0.02
 
-        est_gap = zoh_kalman.ZoneKalmanEstimator.from_dict(est_replay.to_dict())
-        t_after_2h = zoh_kalman.propagate_open_loop_step(
-            t_sim, new_params, exog, q_fh_w=2000.0, dt_s=7200.0
-        )
-        bridged = est_gap.bridge_restart_gap(
-            ts_utc=history[-1][0] + 7200,
-            dt_gap_s=7200.0,
-            exog_saved=exog,
-            exog_now=exog,
-            q_fh_saved_w=2000.0,
-            q_fh_now_w=2000.0,
-            q_ac_saved_w=0.0,
-            q_ac_now_w=0.0,
-            u_pump_avg=1.0,
-            t_air_meas_c=t_after_2h.t_air_c,
-        )
-        assert abs(bridged.t_floor_c - t_after_2h.t_floor_c) < 0.05
-
     def test_qd_basis_cached_linearity_equivalence_and_zero_qfh_misses(
         self,
     ) -> None:
         """`discretize_qd_basis_cached` matches Van Loan (<1e-12) & caches."""
         params = dataclasses.replace(
             domain_priors.DAY1_PRIORS_WK,
-            c_wind=0.08,
             h_loss_w_k=53.5,
             r_fh_k_kw=2.12,
         )
-        for dt_s, v_wind, sigma_d, u_pump, q_fh, q_vent in [
-            (300.0, 2.0, 110.0, 1.0, 2350.0, 0.0),
-            (300.0, 7.5, 280.0, 0.7, 940.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S),
-            (10800.0, 1.5, 20.0, 0.0, 0.0, 0.0),
-            (900.0, 5.2, 75.0, 1.0, 1825.0, 0.0),
+        for dt_s, sigma_d, u_pump, q_fh, q_vent in [
+            (300.0, 110.0, 1.0, 2350.0, 0.0),
+            (300.0, 280.0, 0.7, 940.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S),
+            (10800.0, 20.0, 0.0, 0.0, 0.0),
+            (900.0, 75.0, 1.0, 1825.0, 0.0),
         ]:
-            v_exc = max(0.0, v_wind - 3.0) if params.c_wind != 0.0 else 0.0
-            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(params, dt_s, v_exc)
+            g0, g1, g2 = zoh_kalman.discretize_qd_basis_cached(params, dt_s)
             for gm in (g0, g1, g2):
                 for i in range(3):
                     for j in range(3):
@@ -651,7 +620,6 @@ class TestResolutionTobitAndKalmanGuards:
             _, _, qd_fn = zoh_kalman.discretize_zoh_3x3(
                 params,
                 dt_s=dt_s,
-                v_wind_ms=v_wind,
                 sigma_d_w=sigma_d,
                 u_pump=u_pump,
                 q_fh_w=q_fh,
@@ -662,7 +630,7 @@ class TestResolutionTobitAndKalmanGuards:
                     qd_lin = qc00 * g0[i][j] + qc11 * g1[i][j] + qc22 * g2[i][j]
                     assert abs(qd_lin - qd_fn[i][j]) < 1e-12
 
-            if v_wind <= 3.0 and q_vent == 0.0:
+            if q_vent == 0.0:
                 _, _, qd_dec = _decimal_reference_zoh(
                     params, dt_s, sigma_d, u_pump, q_fh
                 )
@@ -675,7 +643,6 @@ class TestResolutionTobitAndKalmanGuards:
             zoh_kalman.discretize_zoh_3x3(
                 params,
                 dt_s=300.0,
-                v_wind_ms=2.2,
                 sigma_d_w=110.0,
                 u_pump=1.0,
                 q_fh_w=200.0 + 41.3 * step_idx,
@@ -686,9 +653,12 @@ class TestResolutionTobitAndKalmanGuards:
 
 
 class TestEngineColdStartAndPreprocessingGuards:
-    """Verifies K4 cold-start no-double-step, K5 dt guards, and H14 None rooms."""
+    """Verifies cold-start no-double-step, outage dt guards, and None room temps."""
 
-    def test_k4_cold_start_and_outage_do_not_double_step(self) -> None:
+    def test_cold_start_and_outage_do_not_double_step(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         eng = engine.DigitalTwinEngine()
         ts0 = _utc_ts(2026, 1, 20, 8, 0)
         row_heat: dict[str, float | int] = {
@@ -712,13 +682,13 @@ class TestEngineColdStartAndPreprocessingGuards:
         hyd_dts: list[float] = []
         orig_hyd_step = eng.hydraulics.step
 
-        def _spy_hyd_step(*args: object, **kwargs: object) -> object:
-            dt_arg = kwargs.get("dt_s", args[0] if args else None)
-            assert isinstance(dt_arg, (int, float))
-            hyd_dts.append(float(dt_arg))
-            return orig_hyd_step(*args, **kwargs)  # type: ignore[arg-type]
+        def _spy_hyd_step(
+            step_input: hydraulics.HydraulicStepInput,
+        ) -> hydraulics.HydraulicStepResult:
+            hyd_dts.append(float(step_input.dt_s))
+            return orig_hyd_step(step_input)
 
-        eng.hydraulics.step = _spy_hyd_step  # type: ignore[method-assign]
+        monkeypatch.setattr(eng.hydraulics, "step", _spy_hyd_step)
 
         # Expected exact cold_start equilibrium for wk
         ref_est = zoh_kalman.ZoneKalmanEstimator("wk", domain_priors.DAY1_PRIORS_WK)
@@ -743,14 +713,15 @@ class TestEngineColdStartAndPreprocessingGuards:
         assert hyd_dts[-1] == pytest.approx(float(const.DT_STEP_S))
         assert res0["t_floor_wk_c"] == pytest.approx(ref_est.state.t_floor_c, abs=1e-9)
         assert res0["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
-        assert len(eng.hindcast_wk.queue) == 1
-        assert int(eng.hindcast_wk.queue[0][0]) == 0
+        wk_hind = eng.zone_runtime("wk").hindcast
+        assert len(wk_hind) == 1
+        assert wk_hind.warmup_remaining_min == wk_hind.horizon_steps * 5
 
         # Normal 5m step advances estimator and hindcast
         row_next = dict(row_heat, ts_utc=ts0 + 300)
         eng.process_5m_window(row_next, dt_s=300.0)
         assert hyd_dts[-1] == pytest.approx(300.0)
-        assert len(eng.hindcast_wk.queue) == 2
+        assert len(wk_hind) == 2
 
         # >3h outage clears hindcast, cold-starts cleanly, and avoids 3h phantom step
         row_outage = dict(row_heat, ts_utc=ts0 + 300 + 14400)
@@ -760,11 +731,17 @@ class TestEngineColdStartAndPreprocessingGuards:
             ref_est.state.t_floor_c, abs=1e-9
         )
         assert res_out["d_est_wk_w"] == pytest.approx(0.0, abs=1e-9)
-        assert len(eng.hindcast_wk.queue) == 1
+        assert len(wk_hind) == 1
 
-    def test_k5_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
+    def test_preprocess_over_24h_outage_and_nonpositive_dt(self) -> None:
         ts0 = _utc_ts(2026, 1, 20, 0, 0)
-        ts_list = [ts0, ts0 + 300, ts0 + 300 + 90000, ts0 + 300 + 90000, ts0 + 90000]
+        ts_list: list[float | int] = [
+            ts0,
+            ts0 + 300,
+            ts0 + 300 + 90000,
+            ts0 + 300 + 90000,
+            ts0 + 90000,
+        ]
         clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
         cols: dict[str, list[float | int]] = {
             "ts_utc": ts_list,
@@ -790,7 +767,7 @@ class TestEngineColdStartAndPreprocessingGuards:
         )
         assert pir_san == [0.0, 0.0]
 
-    def test_h14_optional_room_temps_none_preserves_interfloor_hold_and_peer_fallback(
+    def test_optional_room_temps_none_preserves_interfloor_hold_and_peer_fallback(
         self,
     ) -> None:
         ts0 = _utc_ts(2026, 1, 20, 6, 0)
@@ -829,3 +806,51 @@ class TestEngineColdStartAndPreprocessingGuards:
         assert hist.t_up_wk_c[1] == pytest.approx(21.0)
         # After 12h: North peer fallback uses badkamer=21.0 -> (2*21 + 20 + 20)/4 = 20.5
         assert hist.t_up_wk_c[2] == pytest.approx(20.5)
+
+    def test_kalman_tape_fast_path_joseph_spd_matches_matrix_reference(self) -> None:
+        """Fast-path Joseph update stays finite, SPD, & matches matrix reference."""
+        ts0 = _utc_ts(2026, 1, 20, 0, 0)
+        n = 24
+        clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
+        cols: dict[str, list[float | int]] = {
+            "ts_utc": [ts0 + k * 300 for k in range(n)],
+            "flags": [clean_flag] * n,
+            "t_air_wk_c": [20.0 + 0.05 * math.sin(k * 0.4) for k in range(n)],
+            "t_air_kantoor_c": [19.0] * n,
+            "t_out_dak_c": [4.0] * n,
+            "u_pump_sec": [1.0] * n,
+            "u_eff_bg": [1.0] * n,
+            "t_buf_top_start_c": [30.0] * n,
+            "t_buf_top_end_c": [30.0] * n,
+        }
+        hist = preprocessing.preprocess_history_columns(cols)
+        tape = kalman_tape.get_zone_tape(hist, "wk")
+        # Force tiny measurement variance to stress innovation guard & Joseph form.
+        stressed_tape = dataclasses.replace(tape, r_v=[1e-15 for _ in tape.r_v])
+        params = domain_priors.DAY1_PRIORS_WK
+        states_fast = kalman_tape.reconstruct_states_on_tape(stressed_tape, params)
+        assert len(states_fast) == n
+        assert all(all(math.isfinite(v) for v in st) for st in states_fast)
+
+        # Standard tape matches matrix-form Joseph reference to 1e-11.
+        states_ref, _, _, _ = evaluation.reconstruct_kalman_states(hist, "wk", params)
+        states_std = kalman_tape.reconstruct_states_on_tape(tape, params)
+        for st_r, st_t in zip(states_ref, states_std, strict=True):
+            assert st_t[0] == pytest.approx(st_r.t_air_c, abs=1e-11)
+            assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
+            assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
+
+    def test_zone_kalman_from_dict_validates_zone_id(self) -> None:
+        """Rejects legacy `'kt'`, unknown, or `None` zones instead of `'wk'`."""
+        est_kt = zoh_kalman.ZoneKalmanEstimator("kantoor", domain_priors.DAY1_PRIORS_KT)
+        restored_kt = zoh_kalman.ZoneKalmanEstimator.from_dict(est_kt.to_dict())
+        assert restored_kt.zone == "kantoor"
+
+        payload_no_zone = est_kt.to_dict()
+        payload_no_zone.pop("zone")
+        assert zoh_kalman.ZoneKalmanEstimator.from_dict(payload_no_zone).zone == "wk"
+
+        for bad_zone in ("kt", "invalid", None):
+            bad_payload = dict(est_kt.to_dict(), zone=bad_zone)
+            with pytest.raises(ValueError, match="Unsupported zone"):
+                zoh_kalman.ZoneKalmanEstimator.from_dict(bad_payload)

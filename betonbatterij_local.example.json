@@ -31,7 +31,6 @@
     "outdoor_temp_dak": "sensor.buitenthermometer_temperatuur",
     "outdoor_humidity_dak": "sensor.buitenthermometer_luchtvochtigheid",
     "weather_entity": "weather.home",
-    "sun_entity": "sun.sun",
     "pv_power_w": "sensor.pv_omvormer_vermogen",
     "pv_forecast_now_w": "sensor.power_production_now",
     "epex_price_eur_kwh": "sensor.epex_huidige_uurprijs",
@@ -63,8 +62,8 @@
     "wp_heating_mode": "sensor.panasonic_heat_pump_main_heating_mode",
     "wp_operations_counter": "sensor.panasonic_heat_pump_main_operations_counter",
     "wp_dhw_temp_ntc": "sensor.panasonic_heat_pump_main_dhw_temp",
-    "esphome_1e_status": "",
-    "esphome_2e_status": ""
+    "esphome_1e_status": null,
+    "esphome_2e_status": null
   },
   "room_sensors": {
     "wk": {

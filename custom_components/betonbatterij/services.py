@@ -12,9 +12,18 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import DOMAIN, RINGBUFFER_DAYS
-from .ha_bridge import _ha_compat as ha
 
 if TYPE_CHECKING:
     from .ha_bridge.coordinator import BetonBatterijCoordinator
@@ -41,78 +50,63 @@ class BetonBatterijServiceArgument(StrEnum):
     INCLUDE_EPISODE_BANK = "include_episode_bank"
 
 
-def _validate_days(value: Any) -> int:
-    """Validate optional `days` argument as a whole number in `1..RINGBUFFER_DAYS`."""
-    if isinstance(value, bool):
-        raise vol.Invalid("days must be an integer, not a boolean")
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            raise vol.Invalid("days must be a whole number")
-        days = int(value)
-    elif isinstance(value, int):
-        days = value
-    elif isinstance(value, str):
-        stripped = value.strip()
-        try:
-            parsed: int | float = float(stripped) if "." in stripped else int(stripped)
-        except ValueError as err:
-            raise vol.Invalid("days must be an integer") from err
-        if isinstance(parsed, float):
-            if not math.isfinite(parsed) or not parsed.is_integer():
-                raise vol.Invalid("days must be a whole number")
-            days = int(parsed)
-        else:
-            days = parsed
-    else:
-        raise vol.Invalid("days must be an integer")
-
-    if not 1 <= days <= RINGBUFFER_DAYS:
-        raise vol.Invalid(f"days must be between 1 and {RINGBUFFER_DAYS}")
-    return days
+def _reject_non_whole_or_bool(value: Any) -> Any:
+    """Reject booleans and fractional/non-finite floats before `cv.positive_int`."""
+    if isinstance(value, bool) or (
+        isinstance(value, float)
+        and (not math.isfinite(value) or not value.is_integer())
+    ):
+        raise vol.Invalid("days must be a whole number")
+    return value
 
 
 GET_TELEMETRY_SNAPSHOT_SCHEMA = vol.Schema(
     {
-        vol.Optional(BetonBatterijServiceArgument.DAYS): vol.Any(None, _validate_days),
+        vol.Optional(BetonBatterijServiceArgument.DAYS.value): vol.Any(
+            None,
+            vol.All(
+                _reject_non_whole_or_bool,
+                config_validation.positive_int,
+                vol.Range(min=1, max=RINGBUFFER_DAYS),
+            ),
+        ),
         vol.Optional(
-            BetonBatterijServiceArgument.INCLUDE_LTS, default=True
-        ): ha.config_validation.boolean,
+            BetonBatterijServiceArgument.INCLUDE_LTS.value, default=True
+        ): config_validation.boolean,
         vol.Optional(
-            BetonBatterijServiceArgument.INCLUDE_EPISODE_BANK, default=True
-        ): ha.config_validation.boolean,
+            BetonBatterijServiceArgument.INCLUDE_EPISODE_BANK.value, default=True
+        ): config_validation.boolean,
     },
     extra=vol.PREVENT_EXTRA,
 )
 
 
-def _resolve_loaded_coordinator(hass: ha.HomeAssistant) -> BetonBatterijCoordinator:
+def _resolve_loaded_coordinator(hass: HomeAssistant) -> BetonBatterijCoordinator:
     """Return the active coordinator for the loaded config entry or raise."""
     loaded = hass.config_entries.async_loaded_entries(DOMAIN)
     if not loaded:
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
-    coordinator: BetonBatterijCoordinator | None = getattr(
-        loaded[0], "runtime_data", None
-    )
+    coordinator: BetonBatterijCoordinator | None = loaded[0].runtime_data
     if coordinator is None:
-        raise ha.ServiceValidationError(
+        raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="entry_not_loaded",
         )
     return coordinator
 
 
-@ha.callback
-def async_setup_services(hass: ha.HomeAssistant) -> None:
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
     """Register integration-level BetonBatterij actions idempotently."""
     if hass.services.has_service(DOMAIN, BetonBatterijService.GET_TELEMETRY_SNAPSHOT):
         return
 
     async def async_handle_get_telemetry_snapshot(
-        call: ha.ServiceCall,
-    ) -> ha.ServiceResponse:
+        call: ServiceCall,
+    ) -> ServiceResponse:
         """Return a PII-free, compressed RingBuffer + engine state snapshot."""
         coordinator = _resolve_loaded_coordinator(hass)
         days: int | None = call.data.get(BetonBatterijServiceArgument.DAYS)
@@ -126,11 +120,11 @@ def async_setup_services(hass: ha.HomeAssistant) -> None:
             include_episode_bank=include_episode_bank,
         )
 
-    ha.async_register_admin_service(
+    async_register_admin_service(
         hass,
         DOMAIN,
         BetonBatterijService.GET_TELEMETRY_SNAPSHOT,
         async_handle_get_telemetry_snapshot,
         schema=GET_TELEMETRY_SNAPSHOT_SCHEMA,
-        supports_response=ha.SupportsResponse.ONLY,
+        supports_response=SupportsResponse.ONLY,
     )

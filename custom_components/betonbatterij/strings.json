@@ -350,6 +350,27 @@
   "exceptions": {
     "entry_not_loaded": {
       "message": "BetonBatterij integration is not currently loaded."
+    },
+    "heating_disabled": {
+      "message": "Heating is disabled for zone {zone} while {mode} mode is active."
+    },
+    "unsupported_hvac_mode": {
+      "message": "Unsupported HVAC mode {mode} for zone {zone}."
+    },
+    "invalid_temperature": {
+      "message": "Invalid temperature {temperature} for zone {zone}."
+    },
+    "unsupported_preset_mode": {
+      "message": "Unsupported preset mode {preset} for zone {zone}."
+    },
+    "invalid_comfort_value": {
+      "message": "Invalid comfort value {value}."
+    },
+    "unsupported_system_mode": {
+      "message": "Unsupported system mode {option}."
+    },
+    "invalid_datetime": {
+      "message": "Expected a datetime value, got {type}."
     }
   }
 }

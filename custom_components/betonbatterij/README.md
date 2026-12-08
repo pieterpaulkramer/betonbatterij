@@ -1,206 +1,110 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration implementing the **BetonBatterij Layer-1
-Digital Twin** (`v0.1.1`) for hydronic underfloor heating and heat-pump thermal
-modeling (`2R2C` + exact `3x3` ZOH Kalman filtering, secondary manifold
-hydraulics, Carnot COP curves, 14-day hindcast evaluation, and autonomous MAP
-parameter identification).
+Home Assistant custom integration (**`v0.3.1`**, minimum Home Assistant
+**`2026.11.0`**) implementing the **BetonBatterij Digital Twin & EPEX
+Controller** for 9-zone hydronic underfloor heating, Panasonic T-CAP direct-mode
+control, 300 L DHW/legionella scheduling, and hybrid attic-office split-AC
+management.
 
-The integration runs with `"requirements": []` in `manifest.json` (pure Python
-standard library only) and guards `homeassistant.*` imports so the domain and
-bridge unit test suites execute offline in seconds.
+The integration ships with `"requirements": []` in `manifest.json` (100% Python
+standard library — zero `numpy` or `scipy` dependencies) and clean architectural
+boundaries verified by AST tests in
+[`tests/test_architectural_boundaries.py`](../../tests/test_architectural_boundaries.py).
 
-## 1. Three-Layer Architecture & Strict Dependency Rules
+## 1. Layered Architecture & Dependency Rules
 
-BetonBatterij is organized into three strict horizontal layers plus two shared
-pure-Python leaf modules (`house_config.py` and `const.py`):
+BetonBatterij is structured as a strict acyclic DAG across four layers:
 
 ```mermaid
 flowchart TD
-    ha_layer["HA Platforms (__init__, config_flow, sensor, switch, button, diagnostics)"]
-    bridge["ha_bridge/ (Coordinator, Accumulator, Backfill, 3-Store Persistence, RingBuffer, ClockGuard)"]
-    domain["domain/ (Pure-Python Physics, ZOH Kalman, Hydraulics, COP, Hindcast, Calibration, DigitalTwinEngine)"]
-    house_cfg["house_config.py (Shared HA-Free Leaf: Entity IDs, Room Sensors, JSON Loader)"]
-    const_mod["const.py (Pure Leaf: Domain IDs, Flags, 60-Col Schema, Bounds)"]
+    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py)"]
+    bridge["ha_bridge/ (17 modules: coordinator, execution_helpers, maintenance, accumulator, storage, actuators)"]
+    domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
+    root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
-    ha_layer --> bridge
-    ha_layer --> domain
-    ha_layer --> house_cfg
-    ha_layer --> const_mod
+    ha_ui --> bridge
+    ha_ui --> domain
+    ha_ui --> root_cfg
     bridge --> domain
-    bridge --> house_cfg
-    bridge --> const_mod
-    domain --> const_mod
+    bridge --> root_cfg
+    domain --> root_cfg
 ```
 
-### Dependency & Purity Rules (AST-Enforced)
+*(Note: within `domain/`, only `domain/twin/` modules import `const.py`;
+`house_config.py` is pure Python stdlib with zero `domain/` imports.)*
 
-- **`domain/` purity:** Zero `homeassistant.*`, `numpy`, `scipy`, or
-  `house_config` imports anywhere in `domain/` (including inside function bodies
-  and `TYPE_CHECKING` blocks), and a strict acyclic intra-package import DAG.
-  See [`domain/README.md`](domain/README.md) for the complete mathematical core,
-  module DAG, and physics invariants.
-- **`house_config.py` isolation:** Zero `homeassistant.*` or `domain/` imports;
-  owns only HA entity ID defaults and local JSON override loading, while all
-  physical building priors live exclusively in `domain/priors.py`.
-- **`ha_bridge/` boundary:** Owns all Home Assistant async I/O, event-bus
-  aggregation, Recorder/LTS backfill, 3-store persistence, lock hierarchy, and
-  periodic scheduling, while keeping its pure-Python primitives free of
-  top-level `homeassistant.*` imports. Delegates all thermal, hydraulic, COP,
-  and optimization math to `domain/`. See
-  [`ha_bridge/README.md`](ha_bridge/README.md) for lock ordering, RingBuffer
-  semantics, and backfill parity.
-- **No cross-module private coupling:**
-  `tests/test_structural_boundaries_and_bugs.py` enforces AST guards preventing
-  `ha_bridge/coordinator.py`, `sensor.py`, `house_config.py`, and
-  `domain/evaluation.py` from violating layer boundaries or reaching into
-  private helpers or internal attributes of sibling layers.
+### AST-Enforced Invariants (`tests/test_architectural_boundaries.py`)
 
-## 2. Root Module Responsibilities
+- **Pure `domain/`:** Zero `homeassistant.*`, `ha_bridge`, `house_config`,
+  `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`, `subprocess`,
+  `pathlib`, `os`, `csv`, or `gzip` imports anywhere in `domain/`, zero barrel
+  imports in any `domain/**/__init__.py`, and a strictly acyclic DAG. See
+  [`domain/README.md`](domain/README.md).
+- **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
+  zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
+  definitions, and local JSON override loading; all physical building constants
+  live in `domain/twin/priors.py`.
+- **Single-point actuator exclusivity:** Only `ha_bridge/actuators.py` is
+  allowed to invoke heating, valve, EC-pump, DHW operating-mode, split-AC, or
+  Sonoff service calls, gated behind `active_control=True` and four physical
+  failure barriers. The heat pump's main power switch (`heatpump_state`) is
+  architecturally unreachable so built-in freeze protection remains intact. See
+  [`ha_bridge/README.md`](ha_bridge/README.md).
+- **Translation parity & privacy:** `strings.json` equals `translations/en.json`
+  byte-for-byte with full key parity against `translations/nl.json`, and tracked
+  `.py`/`.json`/`.md` files are scanned for PII, hardware IDs, LAN IPs, and
+  precise coordinates.
 
-| Module            | Owns                                                                                                                                                                                                                                                                                                                                           | Does NOT Own                                                                                                                                                          |
-| :---------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `__init__.py`     | `async_setup_entry` / `async_unload_entry`, options-update listener forwarding rotameter flow updates, guarded `PLATFORMS` list, and public `async_get_engine(hass)` entrypoint for Layer 2.                                                                                                                                                  | Coordinator scheduling, entity definitions, persistence I/O, or thermal physics.                                                                                      |
-| `const.py`        | Pure-Python leaf constants: `DOMAIN`, `VERSION`, 300 s grid timings, `MAX_RESTART_BRIDGE_GAP_S`, `FLOW_RATE_*` bounds, storage keys, `ALL_HYDRAULIC_GROUPS` / `FLOW_OPTION_KEYS` / `DEFAULT_FLOW_RATES_L_MIN`, 17 status bitmask `FLAG_*` constants, AC mode codes, and the canonical 60-column RingBuffer schema (`2` uint32 + `58` float32). | `homeassistant.*` imports, physical building priors (`domain/priors.py`), or entity IDs (`house_config.py`).                                                          |
-| `house_config.py` | Generic placeholder `HouseEntityConfig` and `ROOM_SENSORS` mappings, `RoomSensorConfig` (including swap history fields), `LOCAL_CONFIG_FILENAME`, and `load_house_config()` for optional local JSON overrides.                                                                                                                                 | Home Assistant runtime state, `homeassistant.*` imports, `domain/` imports or physical priors (`domain/priors.py`), or real site-specific entity IDs in tracked code. |
-| `config_flow.py`  | Single-instance 1-click `BetonBatterijConfigFlow` (seeding default rotameter flows) and `BetonBatterijOptionsFlow` with `build_hydraulics_options_schema()` validating all 10 hydraulic groups against `[FLOW_RATE_MIN_L_MIN, FLOW_RATE_MAX_L_MIN]`.                                                                                            | Coordinator setup, epsilon-NTU `K_hx` rescaling (`domain/hydraulics.py`), or entity ID configuration.                                                                 |
-| `sensor.py`       | All 13 sensor entities: `SmartThrottledSensor` deadband/heartbeat Recorder throttling, `ZoneMetricThrottledSensor` + `ZONE_METRIC_SPECS` (10 zone telemetry sensors), `BetonBatterijZoneFitSensor` (2 diagnostic fit sensors), and `BetonBatterijCopFitSensor` (1 live CV-COP diagnostic sensor).                                              | Direct Carnot COP math (`domain/cop_model.py`), 14-day hindcast computation (`domain/evaluation.py`), or private engine mutation.                                     |
-| `switch.py`       | `BetonBatterijAutoKalibratieSwitch` (`switch.betonbatterij_auto_kalibratie`, `EntityCategory.CONFIG`, `RestoreEntity`) toggling weekly Sunday `03:15` auto-calibration via `coordinator.async_set_auto_calibrate()`.                                                                                                                           | Calibration scheduling logic or direct `.storage` persistence.                                                                                                        |
-| `button.py`       | Declarative `BUTTON_DESCRIPTIONS` and stateless `BetonBatterijActionButton` wrappers exposing manual calibration, parameter rollback, Day-1 prior reset, and CSV/JSON diagnostics export.                                                                                                                                                      | Lock management, executor dispatch, or domain calibration/export logic (`ha_bridge/coordinator.py`, `domain/`).                                                       |
-| `diagnostics.py`  | `async_get_config_entry_diagnostics()` returning a `sanitize_json_value`-cleaned, `async_redact_data`-redacted snapshot of coordinator config, clock guard, RingBuffer health, zone snapshots, COP parameters/diagnostics, and 14-day evaluation reports.                                                                                      | Raw entity-ID maps (`HOUSE_ENTITIES` / `ROOM_SENSORS`), raw 90-day RingBuffer rows, or private location coordinates.                                                  |
+## 2. Root & Platform Modules (16 Files)
 
-## 3. Home Assistant Entity Surface (18 Entities)
+### Core Integration Modules (8)
 
-All 18 entities attach to a single Home Assistant device via
-`device_info.build_hub_device_info(entry_id)` across the platforms, each declaring `PARALLEL_UPDATES = 0`.
+| Module            | Owns                                                                                                                                                                                                                                                                              | Does NOT Own                                                                                             |
+| :---------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------- |
+| `__init__.py`     | `BetonBatterijConfigEntry`, `PLATFORMS` (8 platforms), `async_setup_entry`, `async_unload_entry`, options-update listener, and standalone import guard for offline scripts.                                                                                                       | Coordinator scheduling, entity definitions, persistence I/O, or domain math.                             |
+| `const.py`        | Pure leaf constants: `DOMAIN`, `VERSION`, canonical zone keys & NL labels, 300 s / 900 s grid timings, 10 hydraulic groups & rotameter bounds, 17 `FLAG_*` bits, 60-col ringbuffer schema, and storage keys.                                                                      | `homeassistant.*` imports, entity IDs (`house_config.py`), or physical priors (`domain/twin/priors.py`). |
+| `house_config.py` | Pure stdlib `RoomSensorConfig`, `HouseEntityConfig` (cached `zone_valves` mapping), neutral placeholder `HOUSE_ENTITIES` / `ROOM_SENSORS`, and `load_house_config()`.                                                                                                             | `homeassistant.*` imports, `domain/` imports, or real site-specific entity IDs.                          |
+| `device_info.py`  | Synchronous `register_hub_device()` plus `DeviceInfo` builders for all **11 devices** (1 Hub, 1 DHW sub-device, 9 Zone sub-devices linked via `via_device_id`).                                                                                                                   | Entity registration or coordinator state mutation.                                                       |
+| `entity.py`       | Shared `BetonBatterijEntity(CoordinatorEntity[BetonBatterijCoordinator])` base class setting deterministic `entity_id`, `unique_id`, `has_entity_name=True`, and `DeviceInfo`.                                                                                                    | Platform-specific state publishing or domain formatting.                                                 |
+| `config_flow.py`  | 1-click single-instance `BetonBatterijConfigFlow` and 4-menu `BetonBatterijOptionsFlow` (`zones`, `hydraulics`, `comfort_and_seasons`, `hardware_limits`) with `NumberSelector` UI and non-destructive merge writing canonical `zone_profiles` (cleaning legacy `zone_settings`). | Runtime SSOT entities (`comfort_waarde`, `auto_kalibratie`) or entity ID overrides.                      |
+| `services.py`     | Registers `betonbatterij.get_telemetry_snapshot` (`SupportsResponse.ONLY`) with `vol.All(cv.positive_int, vol.Range(1, RINGBUFFER_DAYS))` validation.                                                                                                                             | Binary gzip+base64 wire encoding (`ha_bridge/telemetry_export.py`).                                      |
+| `diagnostics.py`  | `async_get_config_entry_diagnostics()` returning a JSON-sanitized, redacted (`TO_REDACT = {"latitude", "longitude", "unique_id", "entity_id", "schedule_entity_id"}`) snapshot with 19-key control section parity.                                                                | Raw `HOUSE_ENTITIES` / `ROOM_SENSORS` maps or raw 90-day ringbuffer rows.                                |
 
-### 3.1 Zone Telemetry Sensors — 10 `SmartThrottledSensor` Entities
+### Home Assistant Platform Modules (8 Platforms · 49 Entities)
 
-Defined declaratively via `ZONE_METRIC_SPECS` in `sensor.py` (5 for `wk` and 5
-for `kt`), reading immutable `ZoneSnapshot` records from coordinator updates:
+Every platform declares `PARALLEL_UPDATES = 0` and uses explicit deterministic
+`self.entity_id` slugs for stable dashboards and Docker E2E runs:
 
-- **Floor temperature (`°C`):** `woonkamer_geschatte_vloertemperatuur`,
-  `kantoor_geschatte_vloertemperatuur` (deadband `0.05 °C`, heartbeat `3600 s`;
-  exposes `t_surface_c` plus unrecorded `t_floor_std_c`,
-  `stored_slab_energy_wh`, and `sensor_stale`).
-- **PVC floor surface temperature (`°C`):**
-  `woonkamer_geschatte_pvc_oppervlaktetemperatuur`,
-  `kantoor_geschatte_pvc_oppervlaktetemperatuur` (deadband `0.05 °C`, heartbeat
-  `3600 s`).
-- **Unplanned heat load `d_est` (`W`):** `woonkamer_ongeplande_warmtelast`,
-  `kantoor_ongeplande_warmtelast` (deadband `25 W`, heartbeat `3600 s`, `15 W`
-  zero-clamp threshold, immediate zero-crossing writes; exposes
-  `open_window_active`).
-- **Floor heat output `Q_fh` (`W`):** `woonkamer_vloer_afgiftevermogen`
-  (deadband `50 W`), `kantoor_vloer_afgiftevermogen` (deadband `35 W`); both use
-  `900 s` active heartbeat, `21600 s` (`6 h`) idle-zero heartbeat, and immediate
-  zero-crossing writes.
-- **6-hour open-loop hindcast (`°C`):** `woonkamer_hindcast_6u`,
-  `kantoor_hindcast_6u` (deadband `0.05 °C`, heartbeat `1800 s`; exposes
-  `warmup_remaining_min`).
+| Platform           | Entities | Details                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| :----------------- | -------: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `climate.py`       |        9 | One `BetonBatterijZoneClimate` per canonical zone (`wk`, `slaapkamer`, `badkamer`, `werkkamer_1e`, `kamer_1e_midden`, `kamer_1e_zuid`, `kantoor`, `badkamer_boven`, `logeerkamer`), attached to its zone device; supports `HEAT`/`OFF`, atomic `set_temperature`, boost/auto presets, and translated `ServiceValidationError`.                                                                                                    |
+| `sensor.py`        |       24 | Unified `DeadbandThrottle` + class-level `_unrecorded_attributes`: 10 zone telemetry sensors (`wk` & `kantoor`: floor temp, PVC surface, `d_est`, `Q_fh`, 6h hindcast), 2 zone fit diagnostic sensors, 1 live CV-COP diagnostic sensor, 8 control/KPI/DHW sensors (`status`, `dagplan`, 3 KPIs, `sww_status`, `sww_gepland_slot`, `legionella_laatste_60c`), `lading` (`SoC%`), `autonomie` (coast hours), and 5-min `heartbeat`. |
+| `binary_sensor.py` |        4 | Table-driven `BetonBatterijBinarySensor`: `probleem` (`PROBLEM`), `override_actief`, `sww_actief`, and `legionella_actief` (DHW sub-device).                                                                                                                                                                                                                                                                                      |
+| `button.py`        |        5 | Uniform `BetonBatterijActionButton`: `herbereken_parameters`, `rollback_parameters`, `reset_parameters`, `exporteer_csv` (diagnostic), and `terug_op_slim` (clears overrides / resets to `slim`).                                                                                                                                                                                                                                 |
+| `switch.py`        |        3 | `auto_kalibratie` (`CONFIG`, `RestoreEntity`, weekly Sunday 03:15 calibration), `actieve_sturing` (non-`RestoreEntity`, fails safe `False` until runtime store confirms), and `logees`.                                                                                                                                                                                                                                           |
+| `datetime.py`      |        2 | `logees_tot` (guest mode auto-expiry) and `vakantie_terugkeer` (2-stage vacation preheat target) normalized via `dt_util.as_utc`.                                                                                                                                                                                                                                                                                                 |
+| `select.py`        |        1 | `systeem_modus` selecting `slim`, `afwezig`, or `zomer` (`SystemMode`).                                                                                                                                                                                                                                                                                                                                                           |
+| `number.py`        |        1 | `comfort_waarde` (`ct/(°C²·u)` comfort vs. EPEX trade-off slider).                                                                                                                                                                                                                                                                                                                                                                |
 
-`SmartThrottledSensor.evaluate_update()` suppresses redundant Recorder writes
-unless the sensor is publishing for the first time, toggling availability,
-crossing zero (when enabled), exceeding its deadband, or reaching its monotonic
-heartbeat interval.
+## 3. Local Entity Override Contract (`betonbatterij_local.json`)
 
-### 3.2 Zone Fit Diagnostic Sensors — 2 Entities
-
-- `sensor.betonbatterij_fit_woonkamer` (`wk`) and
-  `sensor.betonbatterij_fit_kantoor` (`kt`), both `EntityCategory.DIAGNOSTIC`,
-  reporting the 14-day 6-hour hindcast RMSE (`°C`, 2 decimals).
-- Gated on `coordinator.fit_sensor_generation` so they refresh only on startup,
-  the 6-hour maintenance/evaluation cycle (`4x/day`), and calibration, rollback,
-  or reset actions.
-- Expose heavy structured attributes (all listed in `_unrecorded_attributes` to
-  protect the Recorder database): `parameters_active`, `parameters_day1_prior`,
-  `fisher_1sigma_std`, `correlation_matrix`, `collinearity_warnings`,
-  `bound_warnings`, `regime_rmses`, `overall_6h`, `last_calibration`, and
-  `ringbuffer_rows`.
-
-### 3.3 Live CV-COP Fit Diagnostic Sensor — 1 Entity
-
-- `sensor.betonbatterij_fit_warmtepomp_cop` (`EntityCategory.DIAGNOSTIC`, unit
-  `"COP"`, 2 decimals).
-- Recalculates live expected space-heating COP on every 5-minute tick by
-  delegating to `engine.predict_live_expected_cop(row)` /
-  `domain.cop_model.predict_live_expected_cop_from_row()` (which guards against
-  DHW boiler water temperatures and post-DHW residual heat).
-- Writes to the state machine when `fit_sensor_generation` changes, when live
-  COP shifts by `>= 0.05`, or on a `3600 s` heartbeat; refreshes cached fitted
-  parameters (`eta_carnot_cv`, `beta_defrost`, `eta_carnot_dhw`,
-  `delta_p_wp_bias_w`), `live_expected_cop`, and `cop_diagnostics` whenever
-  `fit_sensor_generation` advances (all attributes unrecorded).
-
-### 3.4 Configuration Switch & Action Buttons — 5 Entities
-
-- **Switch (1):** `switch.betonbatterij_auto_kalibratie`
-  (`EntityCategory.CONFIG`, `RestoreEntity`) gates weekly Sunday `03:15`
-  automatic MAP calibration (defaults to `on` on first install and syncs back to
-  `.storage` via `coordinator.async_set_auto_calibrate`).
-- **Buttons (4):**
-  - `button.betonbatterij_herbereken_parameters` (`CONFIG`) — triggers manual
-    executor-backed MAP calibration.
-  - `button.betonbatterij_rollback_parameters` (`CONFIG`) — pops the previous
-    parameter snapshot from the 8-deep rollback stack and replays 48 h.
-  - `button.betonbatterij_reset_parameters` (`CONFIG`) — resets zone/COP/group
-    parameters to Day-1 physical priors and replays 48 h.
-  - `button.betonbatterij_exporteer_csv` (`DIAGNOSTIC`) — atomically exports
-    `telemetry_5m.csv` and `fit_report.json` to `EXPORT_DIR_DEFAULT`.
-
-## 4. Local Entity Override Contract (`betonbatterij_local.json`)
-
-Tracked integration code contains **zero** real site entity IDs or personal room
+Tracked repository files contain zero real site entity IDs or personal room
 names:
 
-- `house_config.py` ships neutral placeholder defaults (`HOUSE_ENTITIES` and
-  9-room `ROOM_SENSORS` using neutral 1st-floor keys `werkkamer_1e`,
-  `kamer_1e_midden`, and `kamer_1e_zuid`).
-- During startup, `BetonBatterijCoordinator` resolves
-  `hass.config.path("betonbatterij_local.json")` (outside `custom_components/`
-  so HACS updates never overwrite local mappings) and passes it to
-  `load_house_config()`.
-- Supported top-level JSON sections:
-  - `"entities"`: overrides any field on `HouseEntityConfig`, including optional
-    nullable sensors (`desk_kantoor_power_w`, `bg_manifold_supply_temp`,
-    `bg_manifold_return_temp`, `floor_surface_sensor_wk`) and scalar
-    `bg_manifold_return_offset_c`. Keys prefixed with `_` are ignored as
-    comments; unknown keys log a warning without failing startup.
-  - `"room_sensors"`: accepts either a temperature `entity_id` string or an
-    object with `temp_entity_id`, optional `humidity_entity_id`, and optional
-    historical sensor-swap metadata (`pre_swap_temp_entity_id`,
-    `swap_timestamp_utc`) for seamless 90-day backfill continuity.
-- **Diagnostics privacy guarantee:** `diagnostics.py` records only
-  `"local_config_loaded": bool(...)` alongside redacted
-  (`TO_REDACT = {"latitude", "longitude", "unique_id"}`) and
-  `sanitize_json_value`-sanitized model telemetry. It intentionally omits
-  `HOUSE_ENTITIES` and `ROOM_SENSORS` so local entity IDs and hardware
-  identifiers are never exported.
-
-## 5. Layer-2 Integration Entrypoint
-
-Layer-2 controllers, MPC/MILP schedulers, and optimization integrations must
-access Layer 1 strictly through the public entrypoint in `__init__.py` and the
-read-only `ThermalTwinProtocol` exported by `domain/__init__.py`:
-
-```python
-from custom_components.betonbatterij import async_get_engine
-from custom_components.betonbatterij.domain import ThermalTwinProtocol
-
-engine: ThermalTwinProtocol | None = async_get_engine(hass)
-if engine is not None:
-    snap_wk = engine.get_zone_snapshot("wk")
-    solver_model = engine.export_solver_model("wk", dt_s=1800.0)
-```
-
-- **What Layer 2 consumes:** O(1) immutable `ZoneSnapshot` readouts
-  (`get_zone_snapshot`), deterministic side-effect-free rollouts
-  (`simulate_step`, `simulate_horizon`), passive coasting and preheat lead-time
-  estimates (`estimate_coast_duration`, `estimate_preheat_lead_time`),
-  instantaneous floor sink capacity (`estimate_total_sink_capacity_w`),
-  calibrated COP curves (`predict_cop_cv`, `predict_cop_dhw`, `cop_params`), and
-  linearized 2x2 discrete solver matrices (`export_solver_model`).
-- **Decoupling boundary:** Layer 2 never imports `BetonBatterijCoordinator`,
-  never acquires coordinator locks, never reads or writes `.storage` or
-  `ColumnarRingBuffer`, and never mutates internal Kalman, hydraulic, or
-  calibration state.
+- At startup, `BetonBatterijCoordinator` reads
+  `hass.config.path("betonbatterij_local.json")` (outside `custom_components/`)
+  via `house_config.load_house_config()`.
+- Top-level `"entities"` overrides fields on `HouseEntityConfig` (including
+  optional nullable sensors such as `desk_kantoor_power_w`,
+  `bg_manifold_supply_temp`, `bg_manifold_return_temp`,
+  `floor_surface_sensor_wk`, `esphome_1e_status`, `esphome_2e_status`,
+  `energyzero_config_entry_id`, `forecast_solar_config_entry_id`, and PV
+  geometry `pv_forecast_peak_kwp`/`tilt_deg`/`azimuth_deg`). Keys prefixed with
+  `_` are ignored as comments.
+- Top-level `"room_sensors"` accepts either a temperature `entity_id` string or
+  an object with `temp_entity_id`, optional `humidity_entity_id`, `resolution_c`
+  (`0.01` or `0.1`), and optional historical sensor-swap fields
+  (`pre_swap_temp_entity_id`, `swap_timestamp_utc`) for seamless 90-day backfill
+  continuity.
+- `diagnostics.py` exposes only `"local_config_loaded": bool(...)` alongside
+  redacted telemetry — never raw entity-ID tables.

@@ -12,11 +12,39 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
+from homeassistant.components.climate import (
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
-from .device_info import build_zone_device_info, resolve_coordinator_hub_device_id
-from .domain import layer2_contracts, time_utils
-from .ha_bridge import _ha_compat as ha
+from .domain import (
+    primitives,
+    time_utils,
+)
+from .domain.control_contracts import (
+    CANONICAL_ZONE_KEYS,
+    BoostOverride,
+    ManualOffOverride,
+    ManualTempOverride,
+    OfficeAcIntent,
+    OfficeMode,
+    ReasonCode,
+    SystemMode,
+    ValveIntentKind,
+    ZoneIntent,
+    ZoneKey,
+    ZoneLiveState,
+    ZoneOverride,
+)
+from .entity import BetonBatterijEntity
 from .ha_bridge import status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -27,16 +55,16 @@ PARALLEL_UPDATES = 0
 
 _INTERNAL_CHARGE_KINDS = frozenset(
     {
-        layer2_contracts.ValveIntentKind.PREHEAT_EPEX,
-        layer2_contracts.ValveIntentKind.PREHEAT_BUNDLED,
-        layer2_contracts.ValveIntentKind.PREHEAT_URGENT,
-        layer2_contracts.ValveIntentKind.BATHROOM_BONUS,
+        ValveIntentKind.PREHEAT_EPEX,
+        ValveIntentKind.PREHEAT_BUNDLED,
+        ValveIntentKind.PREHEAT_URGENT,
+        ValveIntentKind.BATHROOM_BONUS,
     }
 )
 _PRIORITY_KINDS = frozenset(
     {
-        layer2_contracts.ValveIntentKind.STALE_LOCKOUT,
-        layer2_contracts.ValveIntentKind.FROST_GUARD,
+        ValveIntentKind.STALE_LOCKOUT,
+        ValveIntentKind.FROST_GUARD,
     }
 )
 
@@ -45,28 +73,25 @@ _PRIORITY_KINDS = frozenset(
 class _ZoneReasonDisplay:
     """Paired reason code and rendered Dutch explanation for a zone."""
 
-    code: layer2_contracts.ReasonCode
+    code: ReasonCode
     text_nl: str
 
 
-class BetonBatterijClimateEntity(
-    ha.CoordinatorEntity["BetonBatterijCoordinator"], ha.ClimateEntity
-):
+class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
     """Per-room BetonBatterij thermostat linked to a zone sub-device."""
 
-    _attr_has_entity_name = True
     _attr_translation_key = "zone_thermostat"
     _attr_min_temp = 15.0
     _attr_max_temp = 24.0
     _attr_target_temperature_step = 0.5
-    _attr_native_temperature_unit = ha.UnitOfTemperature.CELSIUS
-    _attr_hvac_modes: ClassVar[list[ha.HVACMode]] = [ha.HVACMode.HEAT, ha.HVACMode.OFF]
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.HEAT, HVACMode.OFF]
     _attr_preset_modes: ClassVar[list[str]] = ["none", "boost"]
     _attr_supported_features = (
-        ha.ClimateEntityFeature.TARGET_TEMPERATURE
-        | ha.ClimateEntityFeature.PRESET_MODE
-        | ha.ClimateEntityFeature.TURN_ON
-        | ha.ClimateEntityFeature.TURN_OFF
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.PRESET_MODE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
     )
     _unrecorded_attributes = frozenset(
         {
@@ -83,183 +108,181 @@ class BetonBatterijClimateEntity(
         self,
         coordinator: BetonBatterijCoordinator,
         entry_id: str,
-        zone_key: layer2_contracts.ZoneKey,
+        zone_key: ZoneKey,
     ) -> None:
         """Initialize the zone thermostat entity."""
-        super().__init__(coordinator)
-        self._zone_key: layer2_contracts.ZoneKey = zone_key
-        self.entity_id = f"climate.{DOMAIN}_{zone_key.value}"
-        self._attr_unique_id = f"{entry_id}_climate_{zone_key.value}"
-        self._attr_device_info = build_zone_device_info(
+        self._zone_key: ZoneKey = zone_key
+        super().__init__(
+            coordinator,
             entry_id,
-            zone_key.value,
-            via_device_id=resolve_coordinator_hub_device_id(coordinator, entry_id),
+            entity_id=f"climate.{DOMAIN}_{zone_key.value}",
+            unique_id=f"{entry_id}_climate_{zone_key.value}",
+            device_scope="zone",
+            zone_key=zone_key.value,
         )
-
-    def _snapshot(self) -> CoordinatorSnapshot | None:
-        snapshot: CoordinatorSnapshot | None = self.coordinator.data
-        return snapshot
 
     @staticmethod
     def _is_global_stop(snapshot: CoordinatorSnapshot | None) -> bool:
         if snapshot is None:
             return False
         return (
-            snapshot.mode.effective_mode == layer2_contracts.SystemMode.ZOMER
+            snapshot.mode.effective_mode == SystemMode.ZOMER
             or snapshot.mode.cooling_active
         )
 
     def _active_override(
         self, snapshot: CoordinatorSnapshot | None
-    ) -> layer2_contracts.ZoneOverride | None:
+    ) -> ZoneOverride | None:
         if snapshot is None or self._is_global_stop(snapshot):
             return None
         return snapshot.zone_overrides.get(self._zone_key)
 
     def _get_zone_intent(
         self, snapshot: CoordinatorSnapshot | None
-    ) -> layer2_contracts.ZoneIntent | None:
+    ) -> ZoneIntent | None:
         if snapshot is None or snapshot.control_intent is None:
             return None
         return snapshot.control_intent.zone_intents.get(self._zone_key)
 
     def _get_zone_live_state(
         self, snapshot: CoordinatorSnapshot | None
-    ) -> layer2_contracts.ZoneLiveState | None:
+    ) -> ZoneLiveState | None:
         if snapshot is None:
             return None
         return snapshot.zone_live_states.get(self._zone_key)
 
     def _get_office_ac_intent(
         self, snapshot: CoordinatorSnapshot | None
-    ) -> layer2_contracts.OfficeAcIntent | None:
+    ) -> OfficeAcIntent | None:
         if (
             snapshot is None
             or snapshot.control_intent is None
-            or self._zone_key != layer2_contracts.ZoneKey.KANTOOR
+            or self._zone_key != ZoneKey.KANTOOR
         ):
             return None
         return snapshot.control_intent.office_ac_intent
 
     def _ensure_heating_allowed(self) -> None:
         """Reject room heating commands while Summer or Cooling is active."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if snapshot is None or not self._is_global_stop(snapshot):
             return
         if snapshot.mode.cooling_active:
             stop_mode = "cooling"
         else:
             stop_mode = str(snapshot.mode.effective_mode)
-        raise ha.ServiceValidationError(
-            f"Heating disabled for '{self._zone_key.value}' during {stop_mode} mode"
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="heating_disabled",
+            translation_placeholders={
+                "zone": self._zone_key.value,
+                "mode": stop_mode,
+            },
         )
 
     @property
     def native_current_temperature(self) -> float | None:
         """Return live measured room air temperature rounded to 0.1 °C."""
-        zone_live_state = self._get_zone_live_state(self._snapshot())
-        if zone_live_state is None or not time_utils.is_finite_float(
+        zone_live_state = self._get_zone_live_state(self.snapshot)
+        if zone_live_state is None or not primitives.is_finite_float(
             zone_live_state.t_air_c
         ):
             return None
-        return round(float(zone_live_state.t_air_c), 1)
+        return round(zone_live_state.t_air_c, 1)
 
     @property
-    def hvac_mode(self) -> ha.HVACMode:
+    def hvac_mode(self) -> HVACMode:
         """Return `OFF` during Summer/Cooling or manual OFF, else `HEAT`."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
-            return ha.HVACMode.OFF
+            return HVACMode.OFF
         active_override = self._active_override(snapshot)
-        if isinstance(active_override, layer2_contracts.ManualOffOverride):
-            return ha.HVACMode.OFF
+        if isinstance(active_override, ManualOffOverride):
+            return HVACMode.OFF
         if isinstance(
             active_override,
-            (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
+            (ManualTempOverride, BoostOverride),
         ):
-            return ha.HVACMode.HEAT
+            return HVACMode.HEAT
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         manual_off_active = (
             zone_live_state is not None and zone_live_state.hvac_off
-        ) or (
-            zone_intent is not None
-            and zone_intent.reason == layer2_contracts.ReasonCode.MANUAL_OFF
-        )
+        ) or (zone_intent is not None and zone_intent.reason == ReasonCode.MANUAL_OFF)
         if manual_off_active:
-            return ha.HVACMode.OFF
-        return ha.HVACMode.HEAT
+            return HVACMode.OFF
+        return HVACMode.HEAT
 
     @property
     def preset_mode(self) -> str:
         """Return `"boost"` when room boost is active, else `"none"`."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return "none"
         active_override = self._active_override(snapshot)
-        if isinstance(active_override, layer2_contracts.BoostOverride):
+        if isinstance(active_override, BoostOverride):
             return "boost"
         if active_override is not None:
             return "none"
         zone_intent = self._get_zone_intent(snapshot)
-        if (
-            zone_intent is not None
-            and zone_intent.reason == layer2_contracts.ReasonCode.BOOST_ACTIVE
-        ):
+        if zone_intent is not None and zone_intent.reason == ReasonCode.BOOST_ACTIVE:
             return "boost"
         return "none"
 
     @property
     def native_target_temperature(self) -> float | None:
         """Return stable display target (`zone_override` or `t_set_display_c`)."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
             return None
         active_override = self._active_override(snapshot)
-        if isinstance(active_override, layer2_contracts.ManualOffOverride):
+        if isinstance(active_override, ManualOffOverride):
             return None
         if isinstance(
             active_override,
-            (layer2_contracts.ManualTempOverride, layer2_contracts.BoostOverride),
-        ) and time_utils.is_finite_float(active_override.target_temp_c):
-            return round(float(active_override.target_temp_c), 1)
+            (ManualTempOverride, BoostOverride),
+        ) and primitives.is_finite_float(active_override.target_temp_c):
+            return round(active_override.target_temp_c, 1)
         zone_intent = self._get_zone_intent(snapshot)
-        if zone_intent is not None and time_utils.is_finite_float(
+        if zone_intent is not None and primitives.is_finite_float(
             zone_intent.t_set_display_c
         ):
-            return round(float(zone_intent.t_set_display_c), 1)
+            return round(zone_intent.t_set_display_c, 1)
         return None
 
     @property
-    def hvac_action(self) -> ha.HVACAction:
+    def hvac_action(self) -> HVACAction:
         """Return thermal action (`preheating`/`heating`/`idle`/`off`)."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         if self._is_global_stop(snapshot):
-            return ha.HVACAction.OFF
+            return HVACAction.OFF
+        active_override = self._active_override(snapshot)
+        if isinstance(active_override, ManualOffOverride):
+            return HVACAction.OFF
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         office_ac_intent = self._get_office_ac_intent(snapshot)
         if zone_intent is not None:
-            action = ha.HVACAction(zone_intent.hvac_action)
+            action = HVACAction(zone_intent.hvac_action)
             if (
-                action == ha.HVACAction.IDLE
+                action == HVACAction.IDLE
                 and office_ac_intent is not None
                 and office_ac_intent.hvac_mode == "heat"
             ):
-                if office_ac_intent.mode == layer2_contracts.OfficeMode.AC_PREHEAT:
-                    return ha.HVACAction.PREHEATING
-                return ha.HVACAction.HEATING
+                if office_ac_intent.mode == OfficeMode.AC_PREHEAT:
+                    return HVACAction.PREHEATING
+                return HVACAction.HEATING
             return action
         if zone_live_state is not None and zone_live_state.hvac_off:
-            return ha.HVACAction.OFF
-        return ha.HVACAction.IDLE
+            return HVACAction.OFF
+        return HVACAction.IDLE
 
     def _resolve_reason_display(
         self,
         snapshot: CoordinatorSnapshot | None,
-        zone_intent: layer2_contracts.ZoneIntent | None,
-        zone_live_state: layer2_contracts.ZoneLiveState | None,
-        office_ac_intent: layer2_contracts.OfficeAcIntent | None,
+        zone_intent: ZoneIntent | None,
+        zone_live_state: ZoneLiveState | None,
+        office_ac_intent: OfficeAcIntent | None,
     ) -> _ZoneReasonDisplay:
         if snapshot is not None and self._is_global_stop(snapshot):
             return _ZoneReasonDisplay(
@@ -268,7 +291,7 @@ class BetonBatterijClimateEntity(
             )
         if zone_intent is not None and (
             zone_intent.kind in _PRIORITY_KINDS
-            or zone_intent.reason == layer2_contracts.ReasonCode.MANUAL_OFF
+            or zone_intent.reason == ReasonCode.MANUAL_OFF
         ):
             return _ZoneReasonDisplay(
                 code=zone_intent.reason,
@@ -278,10 +301,9 @@ class BetonBatterijClimateEntity(
             office_ac_intent is not None
             and (zone_intent is None or not zone_intent.valve_open)
             and (
-                office_ac_intent.mode != layer2_contracts.OfficeMode.OFF
+                office_ac_intent.mode != OfficeMode.OFF
                 or office_ac_intent.override_respected
-                or office_ac_intent.reason
-                == layer2_contracts.ReasonCode.OFFICE_AC_DEFROST
+                or office_ac_intent.reason == ReasonCode.OFFICE_AC_DEFROST
             )
         ):
             return _ZoneReasonDisplay(
@@ -294,11 +316,11 @@ class BetonBatterijClimateEntity(
                 text_nl=status_formatting.format_zone_reason_nl(zone_intent),
             )
         if zone_live_state is not None and zone_live_state.hvac_off:
-            fallback_reason = layer2_contracts.ReasonCode.MANUAL_OFF
+            fallback_reason = ReasonCode.MANUAL_OFF
         elif snapshot is not None:
             fallback_reason = snapshot.mode.reason
         else:
-            fallback_reason = layer2_contracts.ReasonCode.ON_TARGET
+            fallback_reason = ReasonCode.ON_TARGET
         return _ZoneReasonDisplay(
             code=fallback_reason,
             text_nl=status_formatting.reason_to_nl(fallback_reason),
@@ -307,7 +329,7 @@ class BetonBatterijClimateEntity(
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return compact zone telemetry and explanation attributes."""
-        snapshot = self._snapshot()
+        snapshot = self.snapshot
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
         office_ac_intent = self._get_office_ac_intent(snapshot)
@@ -316,12 +338,12 @@ class BetonBatterijClimateEntity(
         if (
             not self._is_global_stop(snapshot)
             and zone_intent is not None
-            and time_utils.is_finite_float(zone_intent.t_set_internal_c)
+            and primitives.is_finite_float(zone_intent.t_set_internal_c)
         ):
             internal_target_c = float(zone_intent.t_set_internal_c)
             differs_from_display = (
-                time_utils.is_finite_float(zone_intent.t_set_display_c)
-                and abs(internal_target_c - float(zone_intent.t_set_display_c)) > 1e-6
+                primitives.is_finite_float(zone_intent.t_set_display_c)
+                and abs(internal_target_c - zone_intent.t_set_display_c) > 1e-6
             )
             if zone_intent.kind in _INTERNAL_CHARGE_KINDS or differs_from_display:
                 internal_charge_target_c = round(internal_target_c, 1)
@@ -332,18 +354,14 @@ class BetonBatterijClimateEntity(
 
         global_stop = self._is_global_stop(snapshot)
         active_override = self._active_override(snapshot)
-        mhi_override_active = bool(
+        mhi_override_active = (
             not global_stop
-            and self._zone_key == layer2_contracts.ZoneKey.KANTOOR
+            and self._zone_key == ZoneKey.KANTOOR
             and snapshot is not None
             and snapshot.mhi_override_active
         )
-        override_active = (not global_stop) and bool(
+        override_active = (not global_stop) and (
             active_override is not None
-            or (
-                snapshot is not None
-                and self._zone_key in snapshot.active_override_zones
-            )
             or (zone_intent is not None and zone_intent.override_active)
             or mhi_override_active
         )
@@ -358,8 +376,11 @@ class BetonBatterijClimateEntity(
                 override_until_utc = zone_intent.override_until_utc
 
         if override_until_utc is not None:
+            tz_name = (
+                snapshot.tz_name if snapshot is not None else self.coordinator.tz_name
+            )
             override_until: str | None = time_utils.utc_to_local_dt(
-                override_until_utc, self.coordinator.tz_name
+                override_until_utc, tz_name
             ).isoformat()
         else:
             override_until = None
@@ -367,14 +388,14 @@ class BetonBatterijClimateEntity(
         if zone_intent is not None:
             valve_intent = zone_intent.kind.value
         else:
-            valve_intent = layer2_contracts.ValveIntentKind.OFF.value
+            valve_intent = ValveIntentKind.OFF.value
 
         if zone_live_state is not None:
-            sensor_stale = bool(zone_live_state.sensor_stale)
+            sensor_stale = zone_live_state.sensor_stale
         else:
-            sensor_stale = bool(
+            sensor_stale = (
                 zone_intent is not None
-                and zone_intent.kind == layer2_contracts.ValveIntentKind.STALE_LOCKOUT
+                and zone_intent.kind == ValveIntentKind.STALE_LOCKOUT
             )
 
         attributes: dict[str, Any] = {
@@ -387,49 +408,65 @@ class BetonBatterijClimateEntity(
             "valve_intent": valve_intent,
             "sensor_stale": sensor_stale,
         }
-        if self._zone_key == layer2_contracts.ZoneKey.KANTOOR:
+        if self._zone_key == ZoneKey.KANTOOR:
             if office_ac_intent is not None:
                 attributes["office_mode"] = office_ac_intent.mode.value
             else:
-                attributes["office_mode"] = layer2_contracts.OfficeMode.OFF.value
+                attributes["office_mode"] = OfficeMode.OFF.value
         return attributes
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Apply a manual room temperature override until local 23:00."""
         raw_hvac_mode = kwargs.get("hvac_mode")
+        parsed_mode: HVACMode | None = None
         if raw_hvac_mode is not None:
             mode_str = str(raw_hvac_mode)
-            try:
-                parsed_mode = ha.HVACMode(mode_str)
-            except ValueError as err:
-                raise ha.ServiceValidationError(
-                    f"Unsupported HVAC mode '{mode_str}' for zone "
-                    f"'{self._zone_key.value}'"
-                ) from err
-            await self.async_set_hvac_mode(parsed_mode)
-            if parsed_mode == ha.HVACMode.OFF:
+            if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="unsupported_hvac_mode",
+                    translation_placeholders={
+                        "mode": mode_str,
+                        "zone": self._zone_key.value,
+                    },
+                )
+            parsed_mode = HVACMode(mode_str)
+            if parsed_mode == HVACMode.OFF:
+                await self.async_set_hvac_mode(parsed_mode)
                 return
 
         raw_temperature = kwargs.get("temperature")
         if raw_temperature is None:
+            if parsed_mode is not None:
+                await self.async_set_hvac_mode(parsed_mode)
             return
+
         self._ensure_heating_allowed()
-        target_temp_c = time_utils.parse_finite_float(raw_temperature)
+        target_temp_c = primitives.parse_finite_float(raw_temperature)
         if target_temp_c is None:
-            raise ha.ServiceValidationError(
-                f"Invalid temperature for zone '{self._zone_key.value}': "
-                f"{raw_temperature!r}"
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_temperature",
+                translation_placeholders={
+                    "temperature": repr(raw_temperature),
+                    "zone": self._zone_key.value,
+                },
             )
+        # Single atomic mutation: ManualTempOverride also supersedes ManualOffOverride.
         await self.coordinator.async_set_zone_override(self._zone_key, target_temp_c)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Toggle `"boost"` (*Nu warm*, until 23:00) or `"none"`."""
         if preset_mode not in ("none", "boost"):
-            raise ha.ServiceValidationError(
-                f"Unsupported preset mode '{preset_mode}' for zone "
-                f"'{self._zone_key.value}'"
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unsupported_preset_mode",
+                translation_placeholders={
+                    "preset": str(preset_mode),
+                    "zone": self._zone_key.value,
+                },
             )
-        if self._is_global_stop(self._snapshot()):
+        if self._is_global_stop(self.snapshot):
             if preset_mode == "boost":
                 self._ensure_heating_allowed()
             return
@@ -437,16 +474,21 @@ class BetonBatterijClimateEntity(
             self._zone_key, cast(Literal["none", "boost"], preset_mode)
         )
 
-    async def async_set_hvac_mode(self, hvac_mode: ha.HVACMode) -> None:
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Switch this zone between `"heat"` and `"off"` (until local 23:00)."""
         mode_str = str(hvac_mode)
-        if mode_str not in (ha.HVACMode.HEAT, ha.HVACMode.OFF):
-            raise ha.ServiceValidationError(
-                f"Unsupported HVAC mode '{hvac_mode}' for zone '{self._zone_key.value}'"
+        if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unsupported_hvac_mode",
+                translation_placeholders={
+                    "mode": mode_str,
+                    "zone": self._zone_key.value,
+                },
             )
-        if mode_str == ha.HVACMode.HEAT:
+        if mode_str == HVACMode.HEAT:
             self._ensure_heating_allowed()
-        elif self._is_global_stop(self._snapshot()):
+        elif self._is_global_stop(self.snapshot):
             return
         await self.coordinator.async_set_zone_hvac_mode(
             self._zone_key, cast(Literal["heat", "off"], mode_str)
@@ -454,22 +496,21 @@ class BetonBatterijClimateEntity(
 
     async def async_turn_on(self) -> None:
         """Turn heating on for this zone (clears manual OFF override)."""
-        await self.async_set_hvac_mode(ha.HVACMode.HEAT)
+        await self.async_set_hvac_mode(HVACMode.HEAT)
 
     async def async_turn_off(self) -> None:
         """Turn heating off for this zone until local 23:00 ("Uit is uit")."""
-        await self.async_set_hvac_mode(ha.HVACMode.OFF)
+        await self.async_set_hvac_mode(HVACMode.OFF)
 
 
 async def async_setup_entry(
-    hass: ha.HomeAssistant,
+    hass: HomeAssistant,  # noqa: ARG001
     entry: BetonBatterijConfigEntry,
-    async_add_entities: ha.AddConfigEntryEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Register all 9 BetonBatterij zone climate entities."""
-    del hass
     coordinator = entry.runtime_data
     async_add_entities(
         BetonBatterijClimateEntity(coordinator, entry.entry_id, zone_key)
-        for zone_key in layer2_contracts.CANONICAL_ZONE_KEYS
+        for zone_key in CANONICAL_ZONE_KEYS
     )

@@ -1,10 +1,10 @@
-"""Home Assistant persistence lifecycle for BetonBatterij (Layer 1 & Layer 2a).
+"""Home Assistant persistence lifecycle for BetonBatterij.
 
 Encapsulates:
-- Layer 1 3-store lifecycle behind `BetonBatterijPersistence`: state store
+- Twin 3-store lifecycle behind `BetonBatterijPersistence`: state store
   (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
   and 14-chunk rotating ringbuffer store (`betonbatterij.ringbuffer_w00..13`).
-- Layer 2a atomic runtime state store behind `RuntimeStateStore`
+- Atomic runtime control store behind `RuntimeStateStore`
   (`betonbatterij.runtime_state`), failing safe to
   `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
   corrupt.
@@ -12,9 +12,13 @@ Encapsulates:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 
 from ..const import (
     RUNTIME_STORE_KEY,
@@ -23,10 +27,13 @@ from ..const import (
     STORAGE_KEY_STATE,
     STORAGE_VERSION,
 )
-from ..domain.layer2_contracts import RuntimePersistenceState
-from ..domain.time_utils import to_jsonable
-from ._ha_compat import HomeAssistant, Store
+from ..domain import state_codec
+from ..domain.control_contracts import RuntimePersistenceState
+from ..domain.primitives import to_jsonable
 from .storage_ring import ColumnarRingBuffer, HARingBufferStore
+
+if TYPE_CHECKING:
+    from ..domain.twin.engine import DigitalTwinEngine
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,16 +44,12 @@ __all__ = [
 ]
 
 
-def capture_engine_snapshot(engine: Any) -> tuple[dict[str, Any], Any]:
+def capture_engine_snapshot(engine: DigitalTwinEngine) -> tuple[dict[str, Any], Any]:
     """Capture `(engine_state_dict, episode_bank)` atomically from `engine`."""
     engine_dict = dict(engine.to_state_dict())
     episode_bank = engine_dict.pop("episode_bank", None)
-    if episode_bank is None and hasattr(engine, "episode_bank"):
-        eb_attr = engine.episode_bank
-        if hasattr(eb_attr, "to_dict"):
-            episode_bank = eb_attr.to_dict()
-        elif isinstance(eb_attr, (dict, list)):
-            episode_bank = eb_attr
+    if episode_bank is None:
+        episode_bank = engine.episode_bank.to_dict()
     return engine_dict, episode_bank
 
 
@@ -87,9 +90,11 @@ class BetonBatterijPersistence:
         Returns:
             Tuple `(state_payload, episode_payload, ringbuffer_row_count)`.
         """
-        state_payload = await self.state_store.async_load()
-        episode_payload = await self.episode_store.async_load()
-        row_count = await self.ring_store.async_load_all()
+        state_payload, episode_payload, row_count = await asyncio.gather(
+            self.state_store.async_load(),
+            self.episode_store.async_load(),
+            self.ring_store.async_load_all(),
+        )
         return state_payload, episode_payload, row_count
 
     async def async_save_snapshot(
@@ -100,48 +105,15 @@ class BetonBatterijPersistence:
         engine_state: Mapping[str, Any],
         episode_bank: Any = None,
     ) -> None:
-        """Persist a pre-captured atomic Layer 1 engine & episode snapshot."""
+        """Persist a pre-captured atomic twin engine & episode snapshot."""
         state_doc: dict[str, Any] = {
-            "last_ts_utc": int(last_ts_utc),
-            "auto_calibrate_enabled": bool(auto_calibrate_enabled),
+            "last_ts_utc": last_ts_utc,
+            "auto_calibrate_enabled": auto_calibrate_enabled,
             "engine": dict(engine_state),
         }
         await self.state_store.async_save(state_doc)
         if episode_bank is not None:
             await self.episode_store.async_save({"episode_bank": episode_bank})
-
-    async def async_save_state_and_episodes(
-        self,
-        engine: Any,
-        *,
-        last_ts_utc: int,
-        auto_calibrate_enabled: bool,
-    ) -> None:
-        """Persist engine state, preferences, and optional episode bank."""
-        engine_dict, episode_bank = capture_engine_snapshot(engine)
-        await self.async_save_snapshot(
-            last_ts_utc=last_ts_utc,
-            auto_calibrate_enabled=auto_calibrate_enabled,
-            engine_state=engine_dict,
-            episode_bank=episode_bank,
-        )
-
-    async def async_flush_all(
-        self,
-        engine: Any,
-        *,
-        last_ts_utc: int,
-        auto_calibrate_enabled: bool,
-    ) -> None:
-        """Persist dirty weekly ringbuffer chunks, engine state, and episodes."""
-        engine_dict, episode_bank = capture_engine_snapshot(engine)
-        await self.ring_store.async_save_dirty()
-        await self.async_save_snapshot(
-            last_ts_utc=last_ts_utc,
-            auto_calibrate_enabled=auto_calibrate_enabled,
-            engine_state=engine_dict,
-            episode_bank=episode_bank,
-        )
 
 
 class RuntimeStateStore:
@@ -162,11 +134,11 @@ class RuntimeStateStore:
         key: str = RUNTIME_STORE_KEY,
         version: int = RUNTIME_STORE_VERSION,
     ) -> None:
-        """Initialize the atomic store for Layer 2a runtime state."""
+        """Initialize the atomic store for runtime control state."""
         self._store: Store[dict[str, Any]] = Store(
             hass,
-            int(version),
-            str(key),
+            version,
+            key,
             atomic_writes=True,
             serialize_in_event_loop=False,
         )
@@ -218,7 +190,7 @@ class RuntimeStateStore:
             return state
 
         try:
-            state = RuntimePersistenceState.from_dict(raw)
+            state = state_codec.decode_runtime_state(raw)
         except Exception as err:
             _LOGGER.warning(
                 "Failed to parse %s payload (%s); starting fail-safe paused "
@@ -254,7 +226,7 @@ class RuntimeStateStore:
             if self._latest_state is not None
             else RuntimePersistenceState(active_control=False)
         )
-        return to_jsonable(state.to_dict())
+        return dict(to_jsonable(state.to_dict()))
 
     def schedule_save(
         self,

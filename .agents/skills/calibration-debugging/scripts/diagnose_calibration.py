@@ -32,10 +32,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from custom_components.betonbatterij import const  # noqa: E402
-from custom_components.betonbatterij.domain import (  # noqa: E402
-    calibration,
-    contracts,
+from custom_components.betonbatterij.domain import contracts  # noqa: E402
+from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     engine,
+    episode_bank,
     preprocessing,
     priors,
 )
@@ -145,7 +145,7 @@ def build_engine(
     eng = engine.DigitalTwinEngine(flow_rates_l_min=sr["flow_rates_l_min"])
     eng.load_state_dict(sr["engine_state"])
     if eb_dict is not None:
-        eng.episode_bank = calibration.SeasonalEpisodeBank.from_dict(eb_dict)
+        eng.episode_bank = episode_bank.SeasonalEpisodeBank.from_dict(eb_dict)
     return eng
 
 
@@ -255,21 +255,21 @@ def run_summary(
 
     if eb_dict is not None:
         print("\n=== SEASONAL EPISODE BANK (SAVED -> RELOADED) ===")
-        bank = calibration.SeasonalEpisodeBank.from_dict(eb_dict)
+        bank = episode_bank.SeasonalEpisodeBank.from_dict(eb_dict)
         buckets = eb_dict.get("buckets", {})
-        for zone_id in ("wk", "kt"):
-            z_id: contracts.ZoneId = "wk" if zone_id == "wk" else "kt"
-            saved_z = buckets.get(zone_id, {})
+        for z_id in ("wk", "kantoor"):
+            zone_typed: contracts.ZoneId = "wk" if z_id == "wk" else "kantoor"
+            saved_z = buckets.get(z_id, {})
             regs = (
                 ("night", "heat", "solar")
-                if zone_id == "wk"
+                if z_id == "wk"
                 else ("night", "heat", "solar", "ac")
             )
             parts = [
-                f"{r}:{len(saved_z.get(r, []))}->{len(bank.get_episodes(z_id, r))}"
+                f"{r}:{len(saved_z.get(r, []))}->{len(bank.get_episodes(zone_typed, r))}"
                 for r in regs
             ]
-            print(f"  {zone_id.upper()}: " + ", ".join(parts))
+            print(f"  {z_id.upper()}: " + ", ".join(parts))
 
     _print_column_coverage(columns, raw_start)
 
@@ -280,15 +280,15 @@ def run_summary(
     print(f"\n=== OFFLINE CALIBRATION RESULT ({elapsed:.2f}s) ===")
     print(
         f"  accepted_any={res['accepted_any']} "
-        f"(wk={res['accepted_wk']}, kt={res['accepted_kt']})"
+        f"(wk={res['accepted_wk']}, kantoor={res['accepted_kantoor']})"
     )
 
-    for z_key in ("wk", "kt"):
-        z_id = "wk" if z_key == "wk" else "kt"
+    for z_key in ("wk", "kantoor"):
+        zone_typed = "wk" if z_key == "wk" else "kantoor"
         out: contracts.CalibrationZoneOutcome = res[f"outcome_{z_key}"]
         po = out.params_old
         pc = out.params_candidate
-        hits = _bound_hits_for_params(z_id, pc)
+        hits = _bound_hits_for_params(zone_typed, pc)
         print(f"\n--- ZONE {z_key.upper()} (accepted={out.accepted}) ---")
         print(f"  reason:      {out.reason}")
         print(

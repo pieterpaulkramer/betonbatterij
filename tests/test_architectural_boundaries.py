@@ -1,0 +1,761 @@
+"""Architectural boundary, DAG purity, actuator safety, parity, and PII guards."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from homeassistant.helpers.restore_state import RestoreEntity
+
+from custom_components.betonbatterij import const, house_config
+from custom_components.betonbatterij import switch as switch_mod
+from custom_components.betonbatterij.domain import control_contracts
+from custom_components.betonbatterij.domain.twin import priors
+
+_PKG_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
+_DOMAIN_DIR = _PKG_DIR / "domain"
+
+_DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
+    "primitives": frozenset(),
+    "time_utils": frozenset(),
+    "zones": frozenset(),
+    "contracts": frozenset({"primitives"}),
+    "control_contracts": frozenset({"contracts", "primitives", "time_utils", "zones"}),
+    "state_codec": frozenset({"control_contracts", "primitives", "zones"}),
+}
+_PRIORS_CONSTANTS_ONLY_MODULES: frozenset[str] = frozenset(
+    {
+        "planner.forecast_bridge",
+        "planner.planning_pipeline",
+        "control.execution_pipeline",
+        "control.hp_execution_fsm",
+    }
+)
+_FORBIDDEN_MODEL_PRIOR_ATTRS: frozenset[str] = frozenset(
+    {
+        "DAY1_PRIORS_WK",
+        "DAY1_PRIORS_KT",
+        "DAY1_COP_PARAMS",
+        "DAY1_K_HX_BY_GROUP_W_K",
+        "PARAM_BOUNDS_WK",
+        "PARAM_BOUNDS_KT",
+    }
+)
+_PLANNING_PIPELINE_ALLOWED_CONTROL: frozenset[str] = frozenset(
+    {"control.mode_controller", "control.zone_arbiter", "control.hybrid_office"}
+)
+_ALL_HA_PLATFORM_FILES: tuple[str, ...] = (
+    "climate.py",
+    "sensor.py",
+    "select.py",
+    "number.py",
+    "datetime.py",
+    "binary_sensor.py",
+    "switch.py",
+    "button.py",
+)
+
+# Salted SHA-256 digests so ZERO personal names or real hardware IDs ever
+# appear in plaintext inside tracked repository files.
+_FORBIDDEN_PII_TOKEN_DIGESTS: frozenset[str] = frozenset(
+    {
+        "a49ff32f0e48f9cf200fed2327a414e02669c49aab76d26547e60372fa64890d",
+        "4b856551f7229324fd931396527b36ee9696601cc8cc82ebae1f596c117919a5",
+        "fc6114d8f24d19c710ff3f896192c294929b953330f9be767361873c330fd900",
+    }
+)
+_FORBIDDEN_HW_TOKEN_DIGESTS: frozenset[str] = frozenset(
+    {
+        "7dba37dde05151eb65f88297102e5b4cc44f651b79a0e7f84eff328d217b1fbd",
+        "acdb1ad4874499ca9faafd6b838cbeb450d93311d28ef665f9fc00dd379e1c99",
+        "83cb51b1ef0898f15a8e03ff5cf9806af71cd00947889fb86febecd9e5e18d2e",
+        "4e43d79667b3f0e7784941df0975e4010ceeb6b2ecdea7394bf34e5d285e1456",
+        "396a2ac85e930c51ca83a012b7eb9d08e8bc83b5ec4dd183854df927719a6dc6",
+        "052b01d10fbe7b79fe5851ea416112dce678e20ccb400229370a801157721aa5",
+        "d4299a57ae32622fcdb54849e25612a1c7f5284eb70d616216b849e352ff9e16",
+        "8d7343a6aba5543c746dbe67362208ff2d099040b64a7d60a377657ce5c71808",
+    }
+)
+
+
+def _find_forbidden_imports(
+    tree: ast.Module, filename: str, forbidden_modules: set[str]
+) -> list[str]:
+    """Return violation messages for forbidden imports in `tree`."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if set(alias.name.split(".")) & forbidden_modules:
+                    violations.append(
+                        f"{filename}:{node.lineno} imports {alias.name!r}"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod_parts = set(node.module.split(".")) if node.module else set()
+            if mod_parts & forbidden_modules:
+                violations.append(
+                    f"{filename}:{node.lineno} imports from {node.module!r}"
+                )
+            for alias in node.names:
+                if alias.name.split(".")[0] in forbidden_modules:
+                    violations.append(
+                        f"{filename}:{node.lineno} imports {alias.name!r} "
+                        f"from {node.module!r}"
+                    )
+    return violations
+
+
+def _find_import_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
+    """Detect all directed cycles in `graph` via 3-color DFS."""
+    color: dict[str, int] = dict.fromkeys(graph, 0)
+    cycles: list[list[str]] = []
+
+    def _dfs(node_name: str, stack: list[str]) -> None:
+        color[node_name] = 1
+        stack.append(node_name)
+        for dep in sorted(graph[node_name]):
+            if color[dep] == 1:
+                cycles.append([*stack[stack.index(dep) :], dep])
+            elif color[dep] == 0:
+                _dfs(dep, stack)
+        stack.pop()
+        color[node_name] = 2
+
+    for name in sorted(graph):
+        if color[name] == 0:
+            _dfs(name, [])
+    return cycles
+
+
+def _domain_mod_id(py_file: Path) -> str:
+    """Return dotted module id relative to `domain/` (e.g. `twin.engine`)."""
+    parts = list(py_file.relative_to(_DOMAIN_DIR).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts) if parts else "__init__"
+
+
+def _resolve_import_from_base(
+    node: ast.ImportFrom, cur_pkg_parts: list[str], domain_pkg: str
+) -> str | None:
+    if node.level == 0:
+        if node.module == domain_pkg:
+            return ""
+        if node.module and node.module.startswith(f"{domain_pkg}."):
+            return node.module[len(domain_pkg) + 1 :]
+        return None
+    up = node.level - 1
+    if up > len(cur_pkg_parts):
+        return None
+    prefix = cur_pkg_parts[: len(cur_pkg_parts) - up]
+    mod_parts = node.module.split(".") if node.module else []
+    return ".".join([*prefix, *mod_parts])
+
+
+def _is_type_checking_guard(node: ast.If) -> bool:
+    t = node.test
+    return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+        isinstance(t, ast.Attribute)
+        and t.attr == "TYPE_CHECKING"
+        and isinstance(t.value, ast.Name)
+        and t.value.id == "typing"
+    )
+
+
+def _extract_intra_domain_deps(
+    tree: ast.Module,
+    current_mod_id: str,
+    known_mod_ids: set[str],
+    domain_pkg: str,
+    *,
+    include_type_checking: bool = False,
+) -> set[str]:
+    """Extract qualified intra-domain module dependencies (abs + relative)."""
+    deps: set[str] = set()
+    cur_pkg_parts = (
+        [] if current_mod_id == "__init__" else current_mod_id.split(".")[:-1]
+    )
+
+    def _record(candidate: str) -> None:
+        parts = candidate.split(".")
+        while parts:
+            key = ".".join(parts)
+            if key in known_mod_ids:
+                deps.add(key)
+                return
+            parts.pop()
+
+    def _visit(node: ast.AST) -> None:
+        if (
+            not include_type_checking
+            and isinstance(node, ast.If)
+            and _is_type_checking_guard(node)
+        ):
+            for stmt in node.orelse:
+                _visit(stmt)
+            return
+        if isinstance(node, ast.ImportFrom):
+            base_rel = _resolve_import_from_base(node, cur_pkg_parts, domain_pkg)
+            if base_rel is not None:
+                if base_rel:
+                    _record(base_rel)
+                for alias in node.names:
+                    _record(f"{base_rel}.{alias.name}" if base_rel else alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith(f"{domain_pkg}."):
+                    _record(alias.name[len(domain_pkg) + 1 :])
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return deps
+
+
+def _check_subpackage_direction(
+    mod_id: str, rel_label: str, all_deps: set[str]
+) -> list[str]:
+    """Enforce the clean functional DAG across `domain/{leafs,twin,planner,control}`."""
+    if mod_id in _DOMAIN_LEAF_ALLOWED_DEPS:
+        extra = all_deps - _DOMAIN_LEAF_ALLOWED_DEPS[mod_id]
+        return (
+            [f"Leaf {rel_label} imports unexpected: {sorted(extra)}"] if extra else []
+        )
+
+    violations: list[str] = []
+    if mod_id.startswith("twin."):
+        bad = {d for d in all_deps if d.startswith(("planner.", "control."))}
+        if bad:
+            violations.append(
+                f"Twin {rel_label} imports planner/control: {sorted(bad)}"
+            )
+    elif mod_id.startswith("control."):
+        bad = {
+            d
+            for d in all_deps
+            if d.startswith("planner.")
+            or (d.startswith("twin.") and d != "twin.priors")
+        }
+        if bad:
+            violations.append(f"Control {rel_label} imports forbidden: {sorted(bad)}")
+    elif mod_id.startswith("planner."):
+        allowed_twin = {"twin.priors", "twin.solar_weather"}
+        allowed_ctrl = (
+            _PLANNING_PIPELINE_ALLOWED_CONTROL
+            if mod_id == "planner.planning_pipeline"
+            else frozenset()
+        )
+        bad = {
+            d
+            for d in all_deps
+            if (d.startswith("twin.") and d not in allowed_twin)
+            or (d.startswith("control.") and d not in allowed_ctrl)
+        }
+        if bad:
+            violations.append(f"Planner {rel_label} imports forbidden: {sorted(bad)}")
+    return violations
+
+
+def _check_planner_control_model_priors(
+    tree: ast.Module, mod_id: str, rel_label: str, all_deps: set[str]
+) -> list[str]:
+    """Ensure planner/control modules never import or reference twin model priors."""
+    if not mod_id.startswith(("planner.", "control.")) or "twin.priors" not in all_deps:
+        return []
+    if mod_id not in _PRIORS_CONSTANTS_ONLY_MODULES:
+        return [f"{rel_label} imports forbidden 'twin.priors'"]
+    return [
+        f"{rel_label}:{node.lineno} references model prior "
+        f"'{node.attr if isinstance(node, ast.Attribute) else node.id}'"
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _FORBIDDEN_MODEL_PRIOR_ATTRS
+        )
+        or (isinstance(node, ast.Name) and node.id in _FORBIDDEN_MODEL_PRIOR_ATTRS)
+    ]
+
+
+def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
+    """AST guards: domain purity, zero barrel imports, acyclic DAG & house_config."""
+    all_py = sorted(
+        p for p in _DOMAIN_DIR.rglob("*.py") if "__pycache__" not in p.parts
+    )
+    assert all_py
+    forbidden_modules = {
+        "homeassistant",
+        "ha_bridge",
+        "house_config",
+        "numpy",
+        "scipy",
+        "aiohttp",
+        "requests",
+        "urllib",
+        "socket",
+        "subprocess",
+        "pathlib",
+        "os",
+        "csv",
+        "gzip",
+    }
+
+    init_files = [p for p in all_py if p.name == "__init__.py"]
+    py_files = [p for p in all_py if p.name != "__init__.py"]
+    known_mod_ids = {_domain_mod_id(p) for p in py_files}
+
+    barrel_violations = [
+        f"{f.relative_to(_PKG_DIR).as_posix()}:{n.lineno} has forbidden barrel import"
+        for f in init_files
+        for n in ast.walk(ast.parse(f.read_text(encoding="utf-8"), filename=str(f)))
+        if isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
+    assert barrel_violations == []
+
+    actual_leafs = {m for m in known_mod_ids if "." not in m}
+    assert actual_leafs == set(_DOMAIN_LEAF_ALLOWED_DEPS)
+    assert all(
+        m.split(".")[0] in {"twin", "planner", "control"}
+        for m in known_mod_ids
+        if "." in m
+    )
+
+    domain_pkg = "custom_components.betonbatterij.domain"
+    graph: dict[str, set[str]] = {}
+    purity_violations: list[str] = []
+    direction_violations: list[str] = []
+
+    for py_file in py_files:
+        mod_id = _domain_mod_id(py_file)
+        rel_label = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        purity_violations.extend(
+            _find_forbidden_imports(tree, rel_label, forbidden_modules)
+        )
+        runtime_deps = _extract_intra_domain_deps(
+            tree, mod_id, known_mod_ids, domain_pkg, include_type_checking=False
+        )
+        runtime_deps.discard(mod_id)
+        graph[mod_id] = runtime_deps
+
+        all_deps = _extract_intra_domain_deps(
+            tree, mod_id, known_mod_ids, domain_pkg, include_type_checking=True
+        )
+        all_deps.discard(mod_id)
+        direction_violations.extend(
+            _check_subpackage_direction(mod_id, rel_label, all_deps)
+        )
+        direction_violations.extend(
+            _check_planner_control_model_priors(tree, mod_id, rel_label, all_deps)
+        )
+
+    assert purity_violations == []
+    assert direction_violations == []
+    assert _find_import_cycles(graph) == []
+
+    hc_path = _PKG_DIR / "house_config.py"
+    hc_tree = ast.parse(hc_path.read_text(encoding="utf-8"), filename=str(hc_path))
+    assert _find_forbidden_imports(hc_tree, "house_config.py", {"domain"}) == []
+
+
+def _ast_const_str(node: ast.AST | None) -> str | None:
+    return (
+        node.value
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        else None
+    )
+
+
+def _check_non_actuator_async_call(node: ast.Call, rel: str) -> str | None:
+    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+    dom_val = _ast_const_str(
+        node.args[0] if len(node.args) >= 1 else kw_map.get("domain")
+    )
+    svc_val = _ast_const_str(
+        node.args[1] if len(node.args) >= 2 else kw_map.get("service")
+    )
+    if rel == "ha_bridge/coordinator.py" and dom_val in ("input_boolean", "logbook"):
+        return None
+    if rel == "ha_bridge/maintenance.py" and (dom_val, svc_val) == ("logbook", "log"):
+        return None
+    if rel == "ha_bridge/forecast_fetcher.py":
+        ret_resp = kw_map.get("return_response")
+        if isinstance(ret_resp, ast.Constant) and ret_resp.value is True:
+            return None
+        return (
+            f"{rel}:{node.lineno} async_call must be read-only (return_response=True)"
+        )
+    return (
+        f"{rel}:{node.lineno} forbidden services.async_call ({dom_val!r}, {svc_val!r})"
+    )
+
+
+def _check_non_actuator_file(tree: ast.Module, rel: str) -> list[str]:
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "async_call"
+            and (err := _check_non_actuator_async_call(node, rel)) is not None
+        ):
+            violations.append(err)
+        if isinstance(node, ast.Tuple) and len(node.elts) >= 2:
+            d_str = _ast_const_str(node.elts[0])
+            s_str = _ast_const_str(node.elts[1])
+            if (
+                d_str is not None
+                and s_str is not None
+                and (
+                    (d_str in ("climate", "water_heater") and s_str.startswith("set_"))
+                    or (d_str == "switch" and s_str.startswith("turn_"))
+                    or (d_str == "select" and s_str == "select_option")
+                )
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno} forbidden tuple ({d_str!r}, {s_str!r})"
+                )
+    return violations
+
+
+def test_single_point_actuator_exclusivity() -> None:
+    """Only `ha_bridge/actuators.py` writes heating/DHW/valve/AC actuators."""
+    violations: list[str] = []
+    actuators_has_async_call = False
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        if rel == "ha_bridge/actuators.py":
+            actuators_has_async_call = any(
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "async_call"
+                for n in ast.walk(tree)
+            )
+            continue
+        violations.extend(_check_non_actuator_file(tree, rel))
+
+    assert actuators_has_async_call is True
+    assert violations == []
+
+
+def test_heatpump_state_unreachable_and_active_control_failsafe() -> None:
+    """`heatpump_state` is unreachable in code & active switch fails safe."""
+    assert not issubclass(switch_mod.BetonBatterijControlSwitch, RestoreEntity)
+    assert control_contracts.RuntimePersistenceState().active_control is False
+    active_desc = next(
+        d for d in switch_mod.L2_SWITCH_DESCRIPTIONS if d.key == "actieve_sturing"
+    )
+    active_sw = switch_mod.BetonBatterijControlSwitch(
+        SimpleNamespace(data=None),  # type: ignore[arg-type]
+        "guard_entry",
+        active_desc,
+    )
+    assert active_sw.is_on is False
+
+    checked_files = (
+        "domain/control_contracts.py",
+        "domain/control/hp_execution_fsm.py",
+        "domain/control/hp_guards.py",
+        "domain/control/sonoff_guard.py",
+        "domain/control/mhi_ac_guard.py",
+        "domain/control/execution_pipeline.py",
+        "domain/planner/planning_pipeline.py",
+        "ha_bridge/actuators.py",
+        "ha_bridge/coordinator.py",
+        "ha_bridge/execution_helpers.py",
+        "house_config.py",
+    )
+    forbidden_sub = "heatpump_" + "state"
+    violations: list[str] = []
+    for rel in checked_files:
+        path = _PKG_DIR / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        doc_ids = {
+            id(n.body[0].value)
+            for n in ast.walk(tree)
+            if isinstance(
+                n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and n.body
+            and isinstance(n.body[0], ast.Expr)
+            and isinstance(n.body[0].value, ast.Constant)
+            and isinstance(n.body[0].value.value, str)
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and forbidden_sub in node.id.lower():
+                violations.append(f"{rel}:{node.lineno} Name '{node.id}'")
+            elif isinstance(node, ast.Attribute) and forbidden_sub in node.attr.lower():
+                violations.append(f"{rel}:{node.lineno} Attribute '{node.attr}'")
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in doc_ids
+                and forbidden_sub in node.value.lower()
+            ):
+                violations.append(f"{rel}:{node.lineno} forbidden string constant")
+
+    assert violations == []
+
+
+def _scan_text_for_privacy_leaks(
+    text: str, *, rel_label: str, check_coords_and_lan_ip: bool = False
+) -> list[str]:
+    """Scan a single text payload for forbidden PII, hardware IDs, or leaks."""
+    findings: list[str] = []
+    generic_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("1wire_rom_hex", re.compile(r"(?<![0-9a-f])28[0-9a-f]{14}(?![0-9a-f])", re.I)),
+        ("esphome_mac_node", re.compile(r"esphome_" + r"web_[0-9a-f]{6}", re.I)),
+        (
+            "sonoff_device_id",
+            re.compile(r"(?<![0-9a-f])(?:sonoff_)?100[0-9a-f]{7}(?![0-9a-f])", re.I),
+        ),
+        (
+            "non_neutral_room",
+            re.compile(r"(?<![a-z])" + r"studeer" + r"kamer(?![a-z])", re.I),
+        ),
+    )
+    coord_re = re.compile(
+        r"(?<!\d)51\.(?!0{3,}\b)\d{3,}(?!\d)(?!\s*(?:°\s*C|deg\s*C|C\b|K\b))"
+    )
+    lan_ip_re = re.compile(
+        r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
+    )
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for category, pattern in generic_patterns:
+            if pattern.search(line):
+                findings.append(f"{rel_label}:{line_no} matched {category}")
+        if check_coords_and_lan_ip:
+            if coord_re.search(line):
+                findings.append(f"{rel_label}:{line_no} matched precise_latitude")
+            if lan_ip_re.search(line):
+                findings.append(f"{rel_label}:{line_no} matched private_lan_ip")
+        lower = line.lower()
+        for tok in set(re.findall(r"[a-z]+", lower)):
+            if (
+                hashlib.sha256(f"bb-pii:{tok}".encode()).hexdigest()
+                in _FORBIDDEN_PII_TOKEN_DIGESTS
+            ):
+                findings.append(
+                    f"{rel_label}:{line_no} matched forbidden_personal_name"
+                )
+        hw_tokens = set(re.findall(r"[a-z0-9]+", lower)) | set(
+            re.findall(r"[a-z0-9_]+", lower)
+        )
+        for tok in hw_tokens:
+            if (
+                hashlib.sha256(f"bb-hw:{tok}".encode()).hexdigest()
+                in _FORBIDDEN_HW_TOKEN_DIGESTS
+            ):
+                findings.append(f"{rel_label}:{line_no} matched forbidden_hardware_id")
+    return findings
+
+
+def _collect_privacy_scan_targets(repo_root: Path) -> list[tuple[Path, bool]]:
+    """Collect tracked `.py`, `.json`, and `.md` files with coordinate-check flags."""
+    targets: list[tuple[Path, bool]] = []
+    tree_specs = (
+        (_PKG_DIR, True),
+        (repo_root / "tests", False),
+        (repo_root / "local_ha_test" / "scripts", True),
+    )
+    for directory, strict_coords in tree_specs:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if (
+                "__pycache__" not in path.parts
+                and path.is_file()
+                and path.suffix in (".py", ".json", ".md")
+            ):
+                targets.append((path, strict_coords))
+    for md_dir in (repo_root, repo_root / "local_ha_test"):
+        if md_dir.is_dir():
+            targets.extend(
+                (p, True) for p in sorted(md_dir.glob("*.md")) if p.is_file()
+            )
+    example_cfg = repo_root / "betonbatterij_local.example.json"
+    if example_cfg.is_file():
+        targets.append((example_cfg, True))
+    return targets
+
+
+def test_tracked_pii_and_hardware_id_scanner() -> None:
+    """Public HACS privacy guard: zero PII, hardware IDs, LAN IPs, or exact coords."""
+    repo_root = Path(__file__).resolve().parents[1]
+    synthetic_leaks = (
+        f"sensor.owfs_28{'0' * 14}_temp\n"
+        f"switch.{'esphome_' + 'web_a1b2c3'}_relay\n"
+        f"switch.sonoff_100{'f' * 7}\n"
+        f"automation.verwarming_{'studeer' + 'kamer'}_uit\n"
+        "latitude = 51.4381\n"
+    )
+    assert (
+        len(
+            _scan_text_for_privacy_leaks(
+                synthetic_leaks, rel_label="<synthetic>", check_coords_and_lan_ip=True
+            )
+        )
+        >= 5
+    )
+    benign_temps = "dhw = 51.000 °C\nwarm = 51.234 °C\npeak = 51.500°C\nlat = 51.4\n"
+    assert (
+        _scan_text_for_privacy_leaks(
+            benign_temps, rel_label="<benign>", check_coords_and_lan_ip=True
+        )
+        == []
+    )
+
+    targets = _collect_privacy_scan_targets(repo_root)
+    assert targets
+    findings = [
+        hit
+        for file_path, strict_coords in targets
+        for hit in _scan_text_for_privacy_leaks(
+            file_path.read_text(encoding="utf-8"),
+            rel_label=file_path.relative_to(repo_root).as_posix(),
+            check_coords_and_lan_ip=strict_coords,
+        )
+    ]
+    assert findings == [], "Privacy/hardware-ID violations:\n" + "\n".join(findings)
+
+    assert const.CANONICAL_ZONE_KEYS == (
+        "wk",
+        "slaapkamer",
+        "badkamer",
+        "werkkamer_1e",
+        "kamer_1e_midden",
+        "kamer_1e_zuid",
+        "kantoor",
+        "badkamer_boven",
+        "logeerkamer",
+    )
+    assert set(house_config.ROOM_SENSORS.keys()) == set(const.CANONICAL_ZONE_KEYS)
+    assert (
+        house_config.HOUSE_ENTITIES.sonoff_dhw_heater_switch
+        == "switch.sww_extern_element"
+    )
+    assert (
+        house_config.HOUSE_ENTITIES.sonoff_dhw_power_w
+        == "sensor.sww_extern_element_vermogen"
+    )
+    assert (
+        house_config.HOUSE_ENTITIES.dhw_top_temp
+        == "sensor.sww_boiler_boven_temperatuur"
+    )
+    assert pytest.approx(51.4) == priors.LATITUDE_DEG
+    assert pytest.approx(5.5) == priors.LONGITUDE_DEG
+
+
+def test_ast_typing_and_import_hygiene_guards() -> None:
+    """Zero untyped `getattr(..., 'last_*'|twin)` or `except ImportError` HA stubs."""
+    violations: list[str] = []
+
+    # 1. Platforms & diagnostics: zero `getattr(..., 'last_*')`
+    for rel in (*_ALL_HA_PLATFORM_FILES, "diagnostics.py"):
+        tree = ast.parse((_PKG_DIR / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and (arg := _ast_const_str(node.args[1])) is not None
+                and arg.startswith("last_")
+            ):
+                violations.append(f"{rel}:{node.lineno} uses getattr(..., {arg!r})")
+
+    # 2. Domain: zero `getattr(twin, ...)`
+    for py_file in sorted(_DOMAIN_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_DOMAIN_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and node.args
+                and (
+                    (
+                        isinstance(node.args[0], ast.Name)
+                        and "twin" in node.args[0].id.lower()
+                    )
+                    or (
+                        isinstance(node.args[0], ast.Attribute)
+                        and "twin" in node.args[0].attr.lower()
+                    )
+                )
+            ):
+                violations.append(
+                    f"domain/{rel}:{node.lineno} uses {ast.unparse(node)}"
+                )
+
+    # 3. config_flow.py: zero `except ImportError` HA fallback stubs
+    cf_tree = ast.parse(
+        (_PKG_DIR / "config_flow.py").read_text(encoding="utf-8"),
+        filename="config_flow.py",
+    )
+    for node in ast.walk(cf_tree):
+        if isinstance(node, ast.ExceptHandler):
+            err_types = (
+                [node.type]
+                if isinstance(node.type, ast.Name)
+                else list(node.type.elts)
+                if isinstance(node.type, ast.Tuple)
+                else []
+            )
+            if node.type is None or any(
+                isinstance(el, ast.Name)
+                and el.id in ("ImportError", "ModuleNotFoundError")
+                for el in err_types
+            ):
+                violations.append(
+                    f"config_flow.py:{node.lineno} catches ImportError stub"
+                )
+
+    assert violations == []
+
+
+def test_hassfest_translations_parity_and_no_title_placeholders() -> None:
+    """Hassfest title placeholder check + exact strings/en/nl translation parity."""
+    strings_bytes = (_PKG_DIR / "strings.json").read_bytes()
+    en_bytes = (_PKG_DIR / "translations" / "en.json").read_bytes()
+    nl_bytes = (_PKG_DIR / "translations" / "nl.json").read_bytes()
+    assert strings_bytes == en_bytes
+
+    en_data = json.loads(en_bytes.decode("utf-8"))
+    nl_data = json.loads(nl_bytes.decode("utf-8"))
+
+    def _assert_same_key_tree(
+        left: Mapping[str, Any], right: Mapping[str, Any], path: str = ""
+    ) -> None:
+        assert set(left.keys()) == set(right.keys()), f"Key mismatch at {path or '/'}"
+        for key, left_val in left.items():
+            right_val = right[key]
+            sub = f"{path}.{key}" if path else key
+            if isinstance(left_val, Mapping) and isinstance(right_val, Mapping):
+                _assert_same_key_tree(left_val, right_val, sub)
+            else:
+                assert isinstance(left_val, str), sub
+                assert isinstance(right_val, str), sub
+
+    _assert_same_key_tree(en_data, nl_data)
+
+    placeholder_re = re.compile(r"\{[^{}]+\}")
+    for label, payload in (("en.json", en_data), ("nl.json", nl_data)):
+        for section in ("config", "options"):
+            for step_id, step_body in payload.get(section, {}).get("step", {}).items():
+                title = str(step_body.get("title", ""))
+                assert not placeholder_re.search(title), (
+                    f"{label} {section}.step.{step_id}.title={title!r}"
+                )

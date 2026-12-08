@@ -1,9 +1,9 @@
-"""Shared constants for the BetonBatterij integration (Layer 1 & Layer 2a).
+"""Shared constants for the BetonBatterij integration.
 
 Owns shared domain identifiers, storage keys, manifold rotameter option keys,
 status bitmask flags, the canonical 60-column RingBuffer schema (2 uint32 +
 58 float32), shared physical/runtime bounds (`FLOW_RATE_*`,
-`MAX_RESTART_BRIDGE_GAP_S`), and Layer 2a platform, zone, runtime store,
+`MAX_RESTART_BRIDGE_GAP_S`), and platform, zone, runtime store,
 HA Repairs, and OptionsFlow constants.
 
 Contains zero `homeassistant.*` imports so both `domain/` and offline tests can
@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.3.0"
+VERSION: str = "0.3.1"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",
@@ -42,8 +42,6 @@ STORAGE_KEY_EPISODE_BANK: str = "betonbatterij.episode_bank"
 STORAGE_KEY_RING_PREFIX: str = "betonbatterij.ringbuffer_w"
 EXPORT_DIR_DEFAULT: str = "/share/betonbatterij_export"
 
-OPT_FLOW_WK_L_MIN: str = "flow_wk_l_min"
-
 ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (
     "wk",
     "gang",
@@ -58,7 +56,7 @@ ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (
 )
 
 FLOW_OPTION_KEYS: dict[str, str] = {
-    "wk": OPT_FLOW_WK_L_MIN,
+    "wk": "flow_wk_l_min",
     "gang": "flow_gang_l_min",
     "slaapkamer": "flow_slaapkamer_l_min",
     "badkamer": "flow_badkamer_l_min",
@@ -173,7 +171,7 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
 RINGBUFFER_ALL_COLS: tuple[str, ...] = RINGBUFFER_INT_COLS + RINGBUFFER_FLOAT_COLS
 
 # ---------------------------------------------------------------------------
-# Layer 2a constants: zones, timing, atomic runtime store, Repairs & OptionsFlow
+# Control constants: zones, timing, atomic runtime store, Repairs & OptionsFlow
 # ---------------------------------------------------------------------------
 
 CANONICAL_ZONE_KEYS: tuple[str, ...] = (
@@ -227,18 +225,9 @@ REPAIR_ISSUE_EEPROM_DAILY_CAP: str = "eeprom_daily_cap"
 REPAIR_ISSUE_HEATING_MODE_MISMATCH: str = "heating_mode_mismatch"
 REPAIR_ISSUE_FORECAST_OUTAGE_24H: str = "forecast_outage_24h"
 
-REPAIR_ISSUE_CLASSES: tuple[str, ...] = (
-    REPAIR_ISSUE_SENSOR_OFFLINE_PREFIX,
-    REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX,
-    REPAIR_ISSUE_EEPROM_DAILY_CAP,
-    REPAIR_ISSUE_HEATING_MODE_MISMATCH,
-    REPAIR_ISSUE_FORECAST_OUTAGE_24H,
-)
-
 # OptionsFlow keys (4-menu OptionsFlow in config_flow.py)
-CONF_ZONE_SETTINGS: str = "zone_settings"
+CONF_ZONE_PROFILES: str = "zone_profiles"
 CONF_OPTIMIZATION_GOAL: str = "optimization_goal"
-CONF_COMFORT_VALUE_CT_H: str = "comfort_value_ct_per_c2h"
 CONF_BATHROOM_BONUS_DELTA_C: str = "bathroom_bonus_delta_c"
 CONF_SOLO_UPPER_DEFICIT_C: str = "solo_upper_deficit_c"
 CONF_SUMMER_ENTER_C: str = "summer_enter_72h_c"

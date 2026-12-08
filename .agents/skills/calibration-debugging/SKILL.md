@@ -6,7 +6,7 @@ description: >-
   data issues offline using live telemetry snapshots from
   `betonbatterij.get_telemetry_snapshot`. Activate when a calibration is
   rejected or degrades holdout metrics, when investigating why thermal (`wk`,
-  `kt`), `K_hx`, or `COP` parameters moved unexpectedly, or when validating
+  `kantoor`), `K_hx`, or `COP` parameters moved unexpectedly, or when validating
   calibration fixes against real telemetry before committing.
 ---
 
@@ -135,15 +135,15 @@ Work top-down so data artifacts are eliminated before tuning math or gates:
      internal-gain plug). Missing daytime internal gains during training are
      typically absorbed into `a_sol_m2` and then double-counted in holdout.
 3. **Mixed-Excitation Training Windows & LM Cost Imbalance**
-   - In a scratch script, inspect `calibration.extract_clean_regime_windows`
+   - In a scratch script, inspect `episode_bank.extract_clean_regime_windows`
      and `episode_bank` episodes to verify each regime isolates its target
      physics. In particular, check whether `"solar"` windows contain heavy
      active floor heating (`e_fh_wh`), which double-counts heating runs in both
      `heat` and `solar` and distorts `a_sol_m2`, `c_floor_wh_k`, and
      `r_fh_k_kw`.
    - Compare per-regime residuals and prior penalties (matching the exact
-     `huber_delta` and `fit_param_names` in `calibration.py`) between
-     `params_old`, `params_candidate`, and physical alternatives.
+     `huber_delta` and `fit_param_names` in `domain/twin/zone_calibration.py`)
+     between `params_old`, `params_candidate`, and physical alternatives.
 4. **Holdout Veto Anatomy & Error Cancellation**
    - When a sub-regime vetoes calibration, inspect the individual holdout
      rollout windows in a scratch script and count **distinct calendar days**,
@@ -159,8 +159,8 @@ Work top-down so data artifacts are eliminated before tuning math or gates:
 5. **Counterfactual Verification Before Editing Code**
    - Test candidate fixes with short in-memory counterfactual scripts in the
      scratch directory against the cached snapshot before modifying workspace
-     source files. Verify both `wk` and `kt` (plus `K_hx` and `COP`) improve
-     or stay stable without introducing bound pathologies.
+     source files. Verify both `wk` and `kantoor` (plus `K_hx` and `COP`)
+     improve or stay stable without introducing bound pathologies.
 
 ---
 

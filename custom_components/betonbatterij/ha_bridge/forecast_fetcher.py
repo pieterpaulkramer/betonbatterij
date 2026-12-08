@@ -1,7 +1,7 @@
-"""Async Home Assistant forecast service fetcher for BetonBatterij Layer 2a.
+"""Async Home Assistant forecast service fetcher for BetonBatterij.
 
 Isolates Home Assistant service I/O (`energyzero`, `weather`, `forecast_solar`,
-`schedule`) and `workday` reads from `domain/forecast_bridge.py`: enforces
+`schedule`) and `workday` reads from `domain/planner/forecast_bridge.py`: enforces
 `incl_vat=False`/`price_type="market"` with `quarter -> hour` fallback, emits
 typed `WeatherAnchor` (`km/h -> m/s` & `m/s`) and `WeeklySchedule`, applies
 unconditional `<= 1x/h` Forecast.Solar monotonic rate-limiting, detects the
@@ -14,18 +14,32 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-import math
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from datetime import date, timedelta
 from datetime import time as dt_time
 from typing import Any
 
-from ..domain import forecast_bridge, priors, time_utils
-from ..domain import layer2_contracts as l2
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+
+from ..domain import (
+    primitives,
+    state_codec,
+    time_utils,
+)
+from ..domain.control_contracts import (
+    HORIZON_MIN_SLOTS,
+    ForecastCacheSnapshot,
+    PriceResolution,
+    WeatherAnchor,
+    WeeklySchedule,
+)
+from ..domain.planner import forecast_bridge
+from ..domain.twin import priors
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from ._ha_compat import HomeAssistant, ServiceValidationError
+from .ha_state_reader import get_state, read_bool_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,13 +49,6 @@ SCHEDULES_MIN_POLL_S: int = 3600
 EPEX_RETRY_BACKOFF_S: tuple[int, ...] = (30, 120, 300)
 DEFAULT_SERVICE_TIMEOUT_S: float = 15.0
 SOLAR_QUERY_HORIZON_HOURS: int = 48
-_WIND_SCALE: Mapping[str, float] = {
-    "m/s": 1.0,
-    "mps": 1.0,
-    "km/h": 1.0 / 3.6,
-    "kmh": 1.0 / 3.6,
-    "kph": 1.0 / 3.6,
-}
 
 __all__ = [
     "DEFAULT_SERVICE_TIMEOUT_S",
@@ -88,55 +95,8 @@ def _is_unrecoverable_epex_error(err: Exception) -> bool:
 
 def _is_entry_loaded(entry: Any) -> bool:
     """Return True when a HA config entry's state represents LOADED (not NOT_LOADED)."""
-    entry_state = str(getattr(entry, "state", "")).strip().lower()
+    entry_state = str(entry.state).strip().lower()
     return entry_state == "loaded" or entry_state.endswith(".loaded")
-
-
-def _parse_ts_utc(raw_value: Any) -> int | None:
-    """Parse epoch seconds, `datetime`, or ISO-8601 string into UTC epoch [s]."""
-    if time_utils.is_finite_float(raw_value):
-        return math.floor(float(raw_value))
-    if isinstance(raw_value, datetime):
-        if raw_value.tzinfo is None:
-            dt_utc = raw_value.replace(tzinfo=UTC)
-        else:
-            dt_utc = raw_value.astimezone(UTC)
-        return math.floor(dt_utc.timestamp())
-    if not isinstance(raw_value, str):
-        return None
-    raw_text = raw_value.strip()
-    if not raw_text:
-        return None
-    try:
-        return int(raw_text)
-    except ValueError:
-        if raw_text.endswith(("Z", "z")):
-            iso_text = raw_text[:-1] + "+00:00"
-        else:
-            iso_text = raw_text
-        try:
-            parsed_dt = datetime.fromisoformat(iso_text)
-        except ValueError:
-            return None
-        if parsed_dt.tzinfo is None:
-            dt_utc = parsed_dt.replace(tzinfo=UTC)
-        else:
-            dt_utc = parsed_dt.astimezone(UTC)
-        return math.floor(dt_utc.timestamp())
-
-
-def _convert_wind_to_ms(raw_wind: float | None, unit: str | None) -> float:
-    """Convert Met.no/KNMI/Open-Meteo wind speed (`km/h` or `m/s`) to `m/s`."""
-    if raw_wind is None or raw_wind < 0.0:
-        return forecast_bridge.DEFAULT_WIND_MS
-    if isinstance(unit, str) and unit.strip():
-        normalized_unit = unit.strip().lower()
-    else:
-        normalized_unit = "m/s"
-    scale = _WIND_SCALE.get(normalized_unit)
-    if scale is None:
-        return forecast_bridge.DEFAULT_WIND_MS
-    return raw_wind * scale
 
 
 def _detect_solar_period_s(timestamps: Sequence[int]) -> int:
@@ -189,8 +149,8 @@ def _parse_epex_response(response: Any) -> dict[int, float]:
 
     parsed_prices: dict[int, float] = {}
     for raw_timestamp, raw_price in pairs:
-        parsed_ts_utc = _parse_ts_utc(raw_timestamp)
-        parsed_value = time_utils.parse_finite_float(raw_price)
+        parsed_ts_utc = forecast_bridge.parse_ts_utc(raw_timestamp)
+        parsed_value = primitives.parse_finite_float(raw_price)
         if parsed_ts_utc is not None and parsed_value is not None:
             aligned_ts_utc = forecast_bridge.align_to_quarter_utc(parsed_ts_utc)
             parsed_prices[aligned_ts_utc] = parsed_value
@@ -201,7 +161,7 @@ def _parse_weather_response(
     response: Any,
     entity_id: str,
     entity_wind_unit: str | None,
-) -> tuple[l2.WeatherAnchor, ...]:
+) -> tuple[WeatherAnchor, ...]:
     """Parse `weather.get_forecasts(type='hourly')` into typed `WeatherAnchor`s."""
     if not isinstance(response, Mapping):
         return ()
@@ -213,48 +173,16 @@ def _parse_weather_response(
     if not isinstance(raw_payload, Sequence) or isinstance(raw_payload, (str, bytes)):
         return ()
 
-    anchors: dict[int, l2.WeatherAnchor] = {}
+    default_wind_unit = entity_wind_unit or "m/s"
+    anchors: dict[int, WeatherAnchor] = {}
     for forecast_item in raw_payload:
         if not isinstance(forecast_item, Mapping):
             continue
-        anchor_ts_utc = _parse_ts_utc(
-            forecast_item.get("datetime") or forecast_item.get("ts_utc")
+        anchor = forecast_bridge.parse_weather_anchor(
+            forecast_item, wind_unit=default_wind_unit
         )
-        t_out_c = time_utils.parse_finite_float(forecast_item.get("temperature"))
-        if anchor_ts_utc is None or t_out_c is None:
-            continue
-        raw_condition = forecast_item.get("condition")
-        if isinstance(raw_condition, str):
-            condition = raw_condition.strip().lower()
-        else:
-            condition = ""
-        rh_pct, rh_source = forecast_bridge.resolve_rh_from_weather(
-            time_utils.parse_finite_float(forecast_item.get("humidity")),
-            condition,
-        )
-        cloud_cover_frac = forecast_bridge.resolve_cloud_cover_frac(
-            time_utils.parse_finite_float(forecast_item.get("cloud_coverage")),
-            condition,
-        )
-        row_wind_unit = forecast_item.get("wind_speed_unit")
-        if isinstance(row_wind_unit, str) and row_wind_unit.strip():
-            effective_wind_unit: str | None = row_wind_unit.strip()
-        else:
-            effective_wind_unit = entity_wind_unit
-        wind_speed_ms = _convert_wind_to_ms(
-            time_utils.parse_finite_float(forecast_item.get("wind_speed")),
-            effective_wind_unit,
-        )
-        forecast_rh_pct = rh_pct if rh_source == "forecast" else None
-        anchors[anchor_ts_utc] = l2.WeatherAnchor(
-            anchor_ts_utc,
-            t_out_c,
-            wind_speed_ms,
-            forecast_rh_pct,
-            rh_source,
-            cloud_cover_frac,
-            condition,
-        )
+        if anchor is not None:
+            anchors[anchor.ts_utc] = anchor
     return tuple(anchors[ts_key] for ts_key in sorted(anchors))
 
 
@@ -283,8 +211,8 @@ def _parse_solar_response(
 
     points: dict[int, float] = {}
     for raw_timestamp, raw_value in raw_map.items():
-        parsed_ts_utc = _parse_ts_utc(raw_timestamp)
-        parsed_value = time_utils.parse_finite_float(raw_value)
+        parsed_ts_utc = forecast_bridge.parse_ts_utc(raw_timestamp)
+        parsed_value = primitives.parse_finite_float(raw_value)
         if parsed_ts_utc is not None and parsed_value is not None:
             points[parsed_ts_utc] = max(0.0, parsed_value)
     if not points:
@@ -296,11 +224,11 @@ def _parse_solar_response(
     return points, period_s
 
 
-def _parse_schedules_response(response: Any) -> dict[str, l2.WeeklySchedule]:
+def _parse_schedules_response(response: Any) -> dict[str, WeeklySchedule]:
     """Parse `schedule.get_schedule` payload into typed `WeeklySchedule`s."""
     if not isinstance(response, Mapping):
         return {}
-    parsed: dict[str, l2.WeeklySchedule] = {}
+    parsed: dict[str, WeeklySchedule] = {}
     for entity_id, day_map in response.items():
         if not isinstance(entity_id, str) or not isinstance(day_map, Mapping):
             continue
@@ -324,7 +252,7 @@ def _parse_schedules_response(response: Any) -> dict[str, l2.WeeklySchedule]:
                 normalized_days[day_name] = normalized_blocks
             else:
                 normalized_days[day_name] = blocks
-        parsed[entity_id] = l2.WeeklySchedule.from_ha_schedule(normalized_days)
+        parsed[entity_id] = state_codec.decode_weekly_schedule(normalized_days)
     return parsed
 
 
@@ -348,8 +276,8 @@ class ForecastFetcher:
         self.service_timeout_s = max(1.0, float(service_timeout_s))
         self._monotonic = monotonic
 
-        ha_config = getattr(hass, "config", None)
-        config_tz = getattr(ha_config, "time_zone", None)
+        ha_config = hass.config
+        config_tz = ha_config.time_zone
         if isinstance(tz_name, str) and tz_name.strip():
             self.tz_name: str = tz_name.strip()
         elif isinstance(config_tz, str) and config_tz.strip():
@@ -357,10 +285,8 @@ class ForecastFetcher:
         else:
             self.tz_name = priors.TIMEZONE_NAME
 
-        config_lat = time_utils.parse_finite_float(getattr(ha_config, "latitude", None))
-        config_lon = time_utils.parse_finite_float(
-            getattr(ha_config, "longitude", None)
-        )
+        config_lat = primitives.parse_finite_float(ha_config.latitude)
+        config_lon = primitives.parse_finite_float(ha_config.longitude)
         if lat_deg is not None:
             self.lat_deg: float = float(lat_deg)
         elif config_lat is not None:
@@ -387,29 +313,17 @@ class ForecastFetcher:
     ) -> str | None:
         if isinstance(configured_id, str) and configured_id.strip():
             return configured_id.strip()
-        config_entries = getattr(self.hass, "config_entries", None)
-        async_entries = getattr(config_entries, "async_entries", None)
-        if not callable(async_entries):
-            return None
         try:
-            entries = list(async_entries(domain))
+            entries = list(self.hass.config_entries.async_entries(domain))
         except Exception as err:
             _LOGGER.debug("Could not discover %s config entry: %s", domain, err)
             return None
         for entry in entries:
-            candidate_entry_id = getattr(entry, "entry_id", None)
-            if (
-                isinstance(candidate_entry_id, str)
-                and candidate_entry_id
-                and _is_entry_loaded(entry)
-            ):
-                return candidate_entry_id
+            if entry.entry_id and _is_entry_loaded(entry):
+                return str(entry.entry_id)
         if not entries:
             return None
-        first_entry_id = getattr(entries[0], "entry_id", None)
-        if isinstance(first_entry_id, str) and first_entry_id:
-            return first_entry_id
-        return None
+        return str(entries[0].entry_id) if entries[0].entry_id else None
 
     async def _async_call_service(
         self, domain: str, service: str, data: dict[str, Any]
@@ -423,18 +337,7 @@ class ForecastFetcher:
 
     def read_workday_today(self) -> bool | None:
         """Read today's workday status from `binary_sensor.workday_sensor`."""
-        states = getattr(self.hass, "states", None)
-        if states is None:
-            return None
-        ha_state = states.get(self.entities.workday_sensor)
-        if ha_state is None:
-            return None
-        raw_state = str(getattr(ha_state, "state", "")).strip().lower()
-        if raw_state == "on":
-            return True
-        if raw_state == "off":
-            return False
-        return None
+        return read_bool_state(self.hass, self.entities.workday_sensor)
 
     def _record_epex_failure(self, now_utc: int) -> None:
         backoff_index = min(self._epex_fail_count, len(EPEX_RETRY_BACKOFF_S) - 1)
@@ -488,7 +391,7 @@ class ForecastFetcher:
                     parsed, resolution="hour_expanded"
                 )
                 future_slots = sum(1 for ts_utc in expanded if ts_utc >= start_utc)
-            if future_slots >= l2.HORIZON_MIN_SLOTS or not has_fallback:
+            if future_slots >= HORIZON_MIN_SLOTS or not has_fallback:
                 return best_prices, None
             _LOGGER.debug(
                 "EnergyZero %s response through tomorrow returned only %d future "
@@ -503,8 +406,8 @@ class ForecastFetcher:
         now_utc: int,
         *,
         force: bool = False,
-        cache: l2.ForecastCacheSnapshot | None = None,
-    ) -> tuple[dict[int, float], l2.PriceResolution] | None:
+        cache: ForecastCacheSnapshot | None = None,
+    ) -> tuple[dict[int, float], PriceResolution] | None:
         """Fetch market EPEX spot prices (`incl_vat=False`) with hour fallback."""
         start_utc = forecast_bridge.align_to_quarter_utc(now_utc)
         if not force:
@@ -546,7 +449,7 @@ class ForecastFetcher:
         )
         if (
             sum(1 for ts_utc in quarter_prices if ts_utc >= start_utc)
-            >= l2.HORIZON_MIN_SLOTS
+            >= HORIZON_MIN_SLOTS
         ):
             self._epex_fail_count = 0
             self._epex_next_retry_utc = None
@@ -573,7 +476,7 @@ class ForecastFetcher:
         )
         if (
             sum(1 for ts_utc in expanded_prices if ts_utc >= start_utc)
-            < l2.HORIZON_MIN_SLOTS
+            < HORIZON_MIN_SLOTS
         ):
             _LOGGER.warning("EnergyZero returned insufficient future prices")
             self._record_epex_failure(now_utc)
@@ -587,9 +490,9 @@ class ForecastFetcher:
         now_utc: int,
         *,
         force: bool = False,
-        cache: l2.ForecastCacheSnapshot | None = None,
+        cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
-    ) -> tuple[l2.WeatherAnchor, ...] | None:
+    ) -> tuple[WeatherAnchor, ...] | None:
         """Fetch hourly weather forecast and return typed `WeatherAnchor`s."""
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
         if (
@@ -610,9 +513,8 @@ class ForecastFetcher:
         )
         if not entity_id:
             return None
-        states = getattr(self.hass, "states", None)
-        ha_state = states.get(entity_id) if states is not None else None
-        attrs = getattr(ha_state, "attributes", None)
+        ha_state = get_state(self.hass, entity_id)
+        attrs = ha_state.attributes if ha_state is not None else None
         raw_wind_unit = (
             attrs.get("wind_speed_unit") if isinstance(attrs, Mapping) else None
         )
@@ -643,13 +545,13 @@ class ForecastFetcher:
         now_utc: int,
         *,
         force: bool = False,
-        cache: l2.ForecastCacheSnapshot | None = None,
+        cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
     ) -> tuple[dict[int, float], int] | None:
         """Fetch Forecast.Solar at `<= 1x/h` returning `(solar_wh_by_ts, period_s)`.
 
-        Records `_last_solar_poll_mono` in `finally` on every attempt (including
-        empty cache or error) and detects the true step period `[900|1800|3600]`.
+        Records `_last_solar_poll_mono` on completion or error (not on
+        `asyncio.CancelledError`) and detects the true step period `[900|1800|3600]`.
         """
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
         cached_solar_fetched_utc = (
@@ -689,10 +591,10 @@ class ForecastFetcher:
                     {"config_entry": entry_id, "resolution": "raw"},
                 )
         except Exception as err:
+            self._last_solar_poll_mono = current_mono_s
             _LOGGER.warning("Forecast.Solar fetch failed: %s", err)
             return None
-        finally:
-            self._last_solar_poll_mono = current_mono_s
+        self._last_solar_poll_mono = current_mono_s
         solar_wh, period_s = _parse_solar_response(service_response, entry_id)
         if not solar_wh:
             _LOGGER.debug("Forecast.Solar returned no valid energy/power points")
@@ -702,14 +604,12 @@ class ForecastFetcher:
     async def async_fetch_schedules(
         self,
         schedule_entity_ids: Sequence[str],
-        now_utc: int,
         *,
         force: bool = False,
-        cache: l2.ForecastCacheSnapshot | None = None,
+        cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
-    ) -> dict[str, l2.WeeklySchedule] | None:
+    ) -> dict[str, WeeklySchedule] | None:
         """Fetch weekly schedules via `schedule.get_schedule` as `WeeklySchedule`s."""
-        del now_utc
         unique_ids = sorted(
             {
                 entity_id.strip()
@@ -745,7 +645,7 @@ class ForecastFetcher:
 
     async def async_refresh_cache(
         self,
-        existing: l2.ForecastCacheSnapshot | None,
+        existing: ForecastCacheSnapshot | None,
         *,
         now_utc: int,
         schedule_entity_ids: Sequence[str] = (),
@@ -755,7 +655,7 @@ class ForecastFetcher:
         force_solar: bool = False,
         force_schedules: bool = False,
         now_mono: float | None = None,
-    ) -> l2.ForecastCacheSnapshot:
+    ) -> ForecastCacheSnapshot:
         """Poll due forecast sources concurrently and merge into cache snapshot."""
         start_utc = forecast_bridge.align_to_quarter_utc(now_utc)
         if existing is not None:
@@ -766,75 +666,53 @@ class ForecastFetcher:
             previously_covered_tomorrow = False
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
 
-        async def _no_epex() -> tuple[dict[int, float], l2.PriceResolution] | None:
-            return None
-
-        async def _no_schedules() -> dict[str, l2.WeeklySchedule] | None:
-            return None
-
+        tasks: dict[str, Awaitable[Any]] = {
+            "Weather": self.async_fetch_weather(
+                now_utc, force=force_weather, cache=existing, now_mono=current_mono_s
+            ),
+            "Solar": self.async_fetch_solar(
+                now_utc, force=force_solar, cache=existing, now_mono=current_mono_s
+            ),
+        }
         if fetch_epex:
-            epex_coro = self.async_fetch_epex(now_utc, force=force_epex, cache=existing)
-        else:
-            epex_coro = _no_epex()
-
+            tasks["EPEX"] = self.async_fetch_epex(
+                now_utc, force=force_epex, cache=existing
+            )
         if schedule_entity_ids:
-            schedules_coro = self.async_fetch_schedules(
+            tasks["Schedule"] = self.async_fetch_schedules(
                 schedule_entity_ids,
-                now_utc,
                 force=force_schedules,
                 cache=existing,
                 now_mono=current_mono_s,
             )
-        else:
-            schedules_coro = _no_schedules()
 
-        raw_epex, raw_weather, raw_solar, raw_schedules = await asyncio.gather(
-            epex_coro,
-            self.async_fetch_weather(
-                now_utc, force=force_weather, cache=existing, now_mono=current_mono_s
-            ),
-            self.async_fetch_solar(
-                now_utc, force=force_solar, cache=existing, now_mono=current_mono_s
-            ),
-            schedules_coro,
-            return_exceptions=True,
+        task_names = list(tasks)
+        outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        fetched: dict[str, Any] = {}
+        for source_name, fetch_outcome in zip(task_names, outcomes, strict=True):
+            if isinstance(fetch_outcome, BaseException):
+                if not isinstance(fetch_outcome, Exception):
+                    raise fetch_outcome
+                _LOGGER.warning(
+                    "%s forecast fetch raised unexpectedly: %s",
+                    source_name,
+                    fetch_outcome,
+                )
+                fetched[source_name] = None
+            else:
+                fetched[source_name] = fetch_outcome
+
+        epex_result: tuple[dict[int, float], PriceResolution] | None = fetched.get(
+            "EPEX"
         )
-        for fetch_outcome in (raw_epex, raw_weather, raw_solar, raw_schedules):
-            if isinstance(fetch_outcome, BaseException) and not isinstance(
-                fetch_outcome, Exception
-            ):
-                raise fetch_outcome
-
-        if isinstance(raw_epex, BaseException):
-            _LOGGER.warning("EPEX forecast fetch raised unexpectedly: %s", raw_epex)
-            epex_result = None
-        else:
-            epex_result = raw_epex
-
-        if isinstance(raw_weather, BaseException):
-            _LOGGER.warning(
-                "Weather forecast fetch raised unexpectedly: %s", raw_weather
-            )
-            weather_result = None
-        else:
-            weather_result = raw_weather
-
-        if isinstance(raw_solar, BaseException):
-            _LOGGER.warning("Solar forecast fetch raised unexpectedly: %s", raw_solar)
-            solar_result = None
-        else:
-            solar_result = raw_solar
-
-        if isinstance(raw_schedules, BaseException):
-            _LOGGER.warning("Schedule fetch raised unexpectedly: %s", raw_schedules)
-            schedules_result = None
-        else:
-            schedules_result = raw_schedules
+        weather_result: tuple[WeatherAnchor, ...] | None = fetched.get("Weather")
+        solar_result: tuple[dict[int, float], int] | None = fetched.get("Solar")
+        schedules_result: dict[str, WeeklySchedule] | None = fetched.get("Schedule")
 
         now_utc_int = int(now_utc)
         if epex_result is not None:
             new_epex: dict[int, float] | None = epex_result[0]
-            epex_resolution: l2.PriceResolution | None = epex_result[1]
+            epex_resolution: PriceResolution | None = epex_result[1]
             epex_fetched_utc: int | None = now_utc_int
         else:
             new_epex = None
