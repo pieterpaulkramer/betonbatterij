@@ -921,6 +921,8 @@ class WindowAccumulatorCore:
             self._wp_op_mode_state = (state_str or "").strip()
             self._sync_wp_mode_signals(t_mono, is_initial_seed=is_initial_seed)
         elif e.bg_manifold_return_temp and entity_id == e.bg_manifold_return_temp:
+            # Pre-offset t_bg_ret_c here; t_buf_top/bot_* stay raw in storage so
+            # dynamic BufferSensorOffsets calibration remains reversible.
             val = parse_finite_float(state_str)
             adj = val + e.bg_manifold_return_offset_c if val is not None else None
             self._signals["t_bg_ret_c"].update(adj, t_mono, is_valid=adj is not None)
@@ -1204,6 +1206,8 @@ class WindowAccumulatorCore:
             ("wp_z1_off", z1_off),
         ):
             acc = self._signals[key]
+            # Backfill 0.0 from window_start_t so a brief late-window glitch
+            # cannot claim 100% coverage and trip >= 0.5 mode flags.
             if not is_initial_seed and not acc.is_valid and t_mono > acc.window_start_t:
                 acc.update(0.0, acc.window_start_t, is_valid=True)
             acc.update(val, t_mono, is_valid=True)
@@ -1407,6 +1411,8 @@ class WindowAccumulatorCore:
                 "v_prim_l_min": max(0.0, sig(closed, "v_prim_l_min", 0.0)),
                 "t_wp_out_c": sig(closed, "t_wp_out_c", nan),
                 "t_wp_in_c": sig(closed, "t_wp_in_c", nan),
+                # Keep raw primary heat during DHW so COP fitting sees thermal
+                # output while CV hydraulics zeroes buffer injection.
                 "p_prim_th_w": (
                     hyd.p_prim_raw_w if (flags & FLAG_DHW_TANK) else hyd.p_prim_th_w
                 ),

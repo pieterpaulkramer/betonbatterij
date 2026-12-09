@@ -136,6 +136,7 @@ def reconstruct_min_guard_mono(
     """Reconstructs monotonic anchor conservatively (`-60 s`) for min-guards."""
     if event_utc is None:
         return None
+    # Subtract 60 s for NTP clock skew so min-run/min-off guards never end early.
     return mono_now - max(0.0, min(86_400.0, float(utc_now - event_utc) - 60.0))
 
 
@@ -145,6 +146,7 @@ def reconstruct_max_guard_mono(
     """Reconstructs monotonic anchor conservatively (`+60 s`) for max-guards."""
     if event_utc is None:
         return None
+    # Add 60 s for NTP clock skew so max-duration guards never overshoot.
     return mono_now - max(60.0, min(86_400.0, float(utc_now - event_utc) + 60.0))
 
 

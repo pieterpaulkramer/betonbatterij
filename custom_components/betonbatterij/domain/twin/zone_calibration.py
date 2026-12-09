@@ -444,6 +444,7 @@ def calibrate_k_hx_robust(
 
     def _clamp_khx(group_name: str, raw_val: float) -> float:
         scaled_day1_g = _scaled_day1_khx(group_name)
+        # Cap by physical heat-exchanger effectiveness (epsilon <= 0.85).
         cap_g = min(
             1.65 * scaled_day1_g,
             0.85 * flows[group_name] * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
@@ -990,6 +991,8 @@ def _fit_zone_map_parameters(
     for name, bnd in active_bounds.items():
         tau_0 = 1.0 / max(1e-12, bnd.prior_std * bnd.prior_std)
         info_j = max(0.0, float(fisher_map.get(name, 0.0)))
+        # Keep current_params when Fisher info is below 5% of prior precision so
+        # unexcited parameters do not drift back toward Day-1 priors.
         raw_val = (
             float(getattr(current_params, name))
             if info_j < FISHER_GATE_REL_THRESHOLD * tau_0
@@ -1248,6 +1251,7 @@ def calibrate_zone(  # noqa: PLR0913
         active_bounds,
         param_names,
     )
+    # Avoid double EMA damping when K_hx was already damped upstream.
     params_candidate = (
         params_map_raw
         if mode == "manual"

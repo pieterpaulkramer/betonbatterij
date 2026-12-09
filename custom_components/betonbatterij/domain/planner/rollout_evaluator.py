@@ -657,6 +657,9 @@ class RolloutEvaluator:
         start_idx = 0
 
         prefixes = self.passive_cost_prefixes
+        # Exact skip to block_start: with WP initially off there is no harvest,
+        # so slots 0..block_start-1 match the passive baseline (zero guardrail
+        # breach vs baseline), and soft violations are skipped when allow_abort.
         if (
             allow_abort
             and use_baseline
@@ -896,6 +899,8 @@ class RolloutEvaluator:
             state.total_energy_ct += thermal.slot_energy_ct
             state.total_switch_ct += thermal.slot_switch_ct
 
+            # Abortable search drops infeasible candidates and ignores soft
+            # deg-h for valid ones; full eval (allow_abort=False) needs them.
             if not allow_abort:
                 pvc_v, air_v = _accumulate_soft_violations(
                     state.surface_temp_c,

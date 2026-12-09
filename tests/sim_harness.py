@@ -2,7 +2,7 @@
 
 Drives the unmodified digital twin (`DigitalTwinEngine`), 15-minute planning
 pipeline (`planning_pipeline.run_planning_pipeline`), 1-minute intent patcher
-(`coordinator.patch_1m_intent`), and 1-minute execution pipeline
+(`execution_helpers.patch_1m_intent`), and 1-minute execution pipeline
 (`execution_pipeline.step_domain_execution`, `HpExecutionFSM`, `MhiAcGuard`,
 `sonoff_guard`) against a pure-Python physical house and heat-pump plant
 (`SimulatedHousePlant`).

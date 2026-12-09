@@ -255,7 +255,8 @@ def _discretize_ab_full(
     h_up = params.h_up_w_k
     h_down = params.h_down_w_k
 
-    # Scaled A_tilde_c = S * A_c * S^-1 with S = diag(1, 1, 1e-3).
+    # Balance state units (W -> kW for d_est) via S = diag(1, 1, 1e-3) so
+    # A_tilde_c = S * A_c * S^-1 keeps the Taylor norm well-conditioned.
     ta00 = -(h_fh + h_oa + h_up) / c_air
     ta01 = h_fh / c_air
     ta02 = 1000.0 / c_air
@@ -360,6 +361,8 @@ def _lyapunov_van_loan_3x3(
             a_next = _matmul3(a_h, a_h)
             a_h, q_h = a_next, q_next
 
+    # Unscale covariance from kW back to W via Q_d = S^-1 * Q_tilde * S^-1
+    # (1e3 on d_est cross-covariances, 1e6 on d_est variance).
     q01 = 0.5 * (q_h[0][1] + q_h[1][0])
     q02 = 0.5 * (q_h[0][2] + q_h[2][0]) * 1.0e3
     q12 = 0.5 * (q_h[1][2] + q_h[2][1]) * 1.0e3
@@ -442,6 +445,7 @@ def discretize_zoh_3x3(
     qc00 = Q_AIR_BASE_K2_S + max(0.0, float(q_air_vent))
     u_p = max(0.0, min(1.0, float(u_pump)))
     qf = float(q_fh_w)
+    # Add 8% relative hydraulic power uncertainty correlated over TAU_HYDR_S.
     qc11 = (
         Q_FLOOR_IDLE_K2_S
         + u_p * (Q_FLOOR_PUMP_K2_S - Q_FLOOR_IDLE_K2_S)
@@ -575,6 +579,8 @@ def compute_cold_start_floor(
         - q_ac_w
         - params.alpha_sol * params.a_sol_m2 * exog.i_sol_wm2
     )
+    # Quasi-steady slow-manifold slab init: air and floor cool together at
+    # -q_tot_net / c_tot, avoiding a false zero-drift steady-state bias.
     c_tot_wh_k = params.c_air_wh_k + params.c_floor_wh_k
     q_tot_net = (
         q_air_loss
@@ -587,6 +593,8 @@ def compute_cold_start_floor(
     if u_pump <= 0.5:
         return t_floor_passive, 0.25
 
+    # With the pump running, the slab is mid-transient: blend passive and
+    # pipe-heating equilibria 50/50 and widen initial floor variance to 1.0 K^2.
     q_sol_floor = (1.0 - params.alpha_sol) * params.a_sol_m2 * exog.i_sol_wm2
     if primitives.is_finite_float(t_buf_top_c):
         k_hx = params.k_hx_w_k * min(1.0, float(u_pump))

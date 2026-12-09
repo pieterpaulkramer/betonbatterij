@@ -1296,6 +1296,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
         t_dn_wk = priors.T_GROUND_MEAN_C
         t_top_cal = parsed.t_buf_top_end_c + self._buffer_offsets.buf_top_offset_c
 
+        # Build ex_base_wk before hydraulics.step so cold-start can initialize
+        # t_floor first, then add hyd_res.q_leak_1e_to_wk_w afterwards.
         ex_base_wk = contracts.ExogenousStepInput(
             t_out_c=t_out_c,
             v_wind_ms=parsed.v_wind_ms,

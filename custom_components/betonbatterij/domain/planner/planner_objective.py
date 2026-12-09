@@ -72,6 +72,8 @@ def effective_heat_price_ct_kwh(
 
     effective_cop = max(1.0, cop)
     effective_cop_ref = max(1.0, cop_ref)
+    # Divide negative EPEX by fixed cop_ref so negative prices never reward
+    # low-COP waste; eps_cop / effective_cop keeps higher COP strictly cheaper.
     positive_term_ct = (100.0 * positive_price_eur_kwh + eps_cop) / effective_cop
     negative_term_ct = (100.0 * negative_price_eur_kwh) / effective_cop_ref
     return positive_term_ct + negative_term_ct
@@ -171,6 +173,8 @@ def compute_lambda_term_ct_kwh_th(
             )
     if not positive_heat_prices_ct:
         return 0.0
+    # Discount below median heat price (0.85x, capped) so terminal slab credit
+    # cannot invent artificial horizon-boundary arbitrage profit.
     raw_value = LAMBDA_TERM_ETA_OPS * statistics.median(positive_heat_prices_ct)
     return max(0.0, min(LAMBDA_TERM_MAX_CT_KWH, raw_value))
 
@@ -305,6 +309,7 @@ def compute_battery_charge_telemetry(
     thermal_state = initial_state if initial_state is not None else wk_snapshot.state
 
     day_comfort_temp_c = float(t_comfort_day_c)
+    # Empty horizon () reads only gamma_surface without compiling forecast steps.
     gamma_surface = twin.compile_horizon_stepper("wk", (), dt_s=dt_s).gamma_surface
 
     floor_empty_temp_c = compute_floor_equilibrium_temp_c(

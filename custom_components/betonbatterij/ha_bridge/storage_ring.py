@@ -189,6 +189,8 @@ class ColumnarRingBuffer:
         ts_arr = self._int_cols["ts_utc"]
         cap = self.capacity
         w_idx = self._write_idx
+        # Fast path walks backward from _write_idx in O(1) per requested row;
+        # out-of-order writes clear _is_monotonic and fall back to a full sort.
         if self._is_monotonic:
             target = min(max_rows, self._row_count)
             rev_indices: list[int] = []
@@ -247,6 +249,9 @@ class ColumnarRingBuffer:
 
         return result
 
+    # Chunk wire layout: little-endian column-major RINGBUFFER_INT_COLS then
+    # RINGBUFFER_FLOAT_COLS (4 B/cell, chunk_rows contiguous per column),
+    # compressed with zlib level 3, dual crc32 (compressed + raw), and base64.
     def snapshot_chunk_bytes(self, slot: int) -> bytes:
         """Copy one weekly chunk's raw little-endian bytes for off-loop encoding."""
         if not 0 <= slot < self.num_chunks:
