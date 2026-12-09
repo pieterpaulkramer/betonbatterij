@@ -40,7 +40,7 @@ jobs:
       - name: Type check (Mypy)
         run: python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
       - name: Markdown format check (mdformat)
-        run: python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/ha_bridge/README.md
+        run: python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/ha_bridge/README.md
       - name: Run offline unit tests
         run: python -m pytest -v
 

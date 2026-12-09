@@ -384,6 +384,8 @@ def _build_lts_row_at(
     buf_bot_end = _s(entities.buf_bot_temp)
     buf_bot_start = prev_buf_bot if prev_buf_bot is not None else buf_bot_end
 
+    # LTS lacks valve states; attribute heating above 250 W to ground-floor
+    # only and leave all upper-zone valves at 0.0.
     heating_active = math.isfinite(p_prim_th_w) and p_prim_th_w > 250.0
     u_pump = 1.0 if heating_active else 0.0
     u_bg = 1.0 if heating_active else 0.0
@@ -480,6 +482,8 @@ def _fetch_recorder_lts_points(
     """Query Recorder Long-Term Statistics (`hour` and `5minute`) on executor."""
     lts_points: dict[str, list[tuple[int, float]]] = {}
     watched_set = set(watched_ids)
+    # Order matters: _LtsSeriesLookup deduplicates equal timestamps last-wins,
+    # so appending 5minute after hour lets higher-resolution points overwrite.
     for period in ("hour", "5minute"):
         try:
             stats_map = recorder_statistics.statistics_during_period(

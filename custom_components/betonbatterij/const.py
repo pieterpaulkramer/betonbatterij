@@ -133,6 +133,7 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
     "p_prim_th_w",  # Sub-5m integrated 69.73 * V_prim * (T_out - T_in) [W]
     "f_comp_hz",
     "p_wp_raw_el_w",
+    # Raw uncalibrated buffer temps (dynamic BufferSensorOffsets applied later)
     "t_buf_top_start_c",
     "t_buf_top_end_c",
     "t_buf_bot_start_c",  # Raw uncalibrated bottom sensor at t0 [°C]
@@ -156,8 +157,10 @@ RINGBUFFER_FLOAT_COLS: tuple[str, ...] = (
     "pir_occ_kt",
     "p_growlights_kt_w",
     "t_bg_sup_c",
+    # Pre-offset at ingestion by bg_manifold_return_offset_c (unlike buffers)
     "t_bg_ret_c",
     "t_floor_surf_meas_wk_c",
+    # Downstream DigitalTwinEngine outputs populated after raw ingestion
     "t_floor_wk_c",
     "d_est_wk_w",
     "q_fh_wk_w",
@@ -216,6 +219,7 @@ HORIZON_NOMINAL_MIN_SLOTS: int = 48
 HORIZON_MAX_SLOTS: int = 144
 
 RUNTIME_STORE_KEY: str = "betonbatterij.runtime_state"
+# Version mismatch fails safe to paused (active_control=False) on load.
 RUNTIME_STORE_VERSION: int = 2
 
 # Home Assistant Repairs issue IDs / prefixes (5 hard fault classes)

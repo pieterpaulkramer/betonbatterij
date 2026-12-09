@@ -161,6 +161,8 @@ def _persisted_runtime_fingerprint(
         if forecast_cache is not None
         else None
     )
+    # Quantize per-tick DHW streaks and strip t_out_72h_ring below so normal
+    # 1-minute ticks do not dirty the fingerprint and wear the SD card.
     quantized_hot_streak_s = (
         primitives.DHW_HOT_SKIP_HOLD_S
         if state.dhw.dhw_hot_streak_s >= primitives.DHW_HOT_SKIP_HOLD_S
@@ -197,7 +199,28 @@ def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]
 
 
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
-    """Central multi-rate coordinator for BetonBatterij."""
+    """Central multi-rate coordinator for BetonBatterij.
+
+    Five-lock hierarchy (strict acquisition order, no global processing lock):
+    - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
+      backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
+      rollback, and Day-1 reset (``maintenance.py``).
+    - R2 ``_planner_lock``: Serializes 15-minute receding-horizon planning
+      ticks. Independent of ``_execution_lock`` — never nested with it.
+    - R2 ``_execution_lock``: Serializes 1-minute / 5 s drain ticks,
+      ``async_set_active_control``, MHI-clearing overrides
+      (``serialize_execution=True``), and shutdown drain. Stays held across
+      ``ActuatorAdapter.async_apply`` (bounded by the 20 s budget) and
+      failed-step rollback; non-conflicting UI edits skip it, and
+      ``reconcile_repairs()`` / ``async_persist_runtime_state()`` run outside
+      it so disk I/O never blocks execution.
+    - Leaf ``_runtime_save_lock``: Serializes coalesced atomic writes to
+      ``betonbatterij.runtime_state`` (always acquired outside
+      ``_execution_lock``).
+    - Leaf ``_layer1_save_lock``: Captures twin/episode snapshots and
+      serializes writes to ``betonbatterij.state``,
+      ``betonbatterij.episode_bank``, and dirty weekly ringbuffer chunks.
+    """
 
     config_entry: ConfigEntry
 
@@ -1212,6 +1235,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 mode_changed=mode_changed,
             )
 
+        # Run repairs and persistence outside _execution_lock so disk I/O and
+        # repair updates never block actuator ticks or nest _runtime_save_lock.
         problem_codes = self.watchdog_manager.reconcile_repairs(repair_signals)
         if not self.is_shut_down():
             if problem_codes != self.active_problem_codes:
@@ -1493,6 +1518,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     # --- 2-Way Presence Sync & UI Mutators ---
 
     async def _async_on_presence_change(self, event: Event) -> None:
+        # Guard against self-echoes with both context IDs (exact match) and a
+        # 3 s window (covers HA/integration updates that drop our context ID).
         if (
             self.is_shut_down()
             or time.monotonic() < self._presence_sync_suppress_until_mono
@@ -1800,6 +1827,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 clear_only_cls=clear_only_cls,
             )
 
+        # Serialize MHI clears under _execution_lock so an in-flight tick cannot
+        # overwrite the cleared guard state or miss _pending_clear_ac_override.
         await self._async_ui_edit(_apply, serialize_execution=should_clear_mhi)
 
     async def async_set_zone_override(
@@ -1959,6 +1988,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 runtime_snapshot = self.runtime_state
                 runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
                 await self.runtime_store.async_save(runtime_snapshot)
+                # Coalesce concurrent edits via frozen-dataclass identity.
                 if self.runtime_state is runtime_snapshot:
                     self._last_persisted_rt_fp = runtime_fingerprint
                     return
@@ -2013,6 +2043,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if candidate_task is not None and not candidate_task.done()
         ]
         for task in tasks:
+            # Let an active 5 s pump-drain follow-up finish closing valves cleanly.
             if task.get_name() != drain_task_name:
                 task.cancel()
         for task in tasks:

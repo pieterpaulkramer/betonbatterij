@@ -303,6 +303,8 @@ class HpExecutionFSM:
         )
         if telemetry.wp_cooling_active:
             return ExecutionState.COOLING_PASSTHROUGH
+        # Compensation-curve mode turns Z1 writes into curve shifts (-5..+5)
+        # instead of absolute °C targets; hold safe until back in "direct".
         if not telemetry.heishamon_online or telemetry.wp_heating_mode != "direct":
             return ExecutionState.SAFE_HOLD
         if telemetry.dhw.threeway_valve == "Tank":
@@ -401,6 +403,8 @@ class HpExecutionFSM:
             ctx.add_reason(ReasonCode.WP_COOLING)
             return True
 
+        # In compensation-curve mode, Z1 writes shift the curve (-5..+5)
+        # rather than setting absolute °C; refuse writes via SAFE_HOLD.
         if not tel.heishamon_online or tel.wp_heating_mode != "direct":
             self._state = ExecutionState.SAFE_HOLD
             ctx.add_reason(ReasonCode.SAFE_HOLD)
@@ -445,6 +449,9 @@ class HpExecutionFSM:
         self._last_clock = (monotonic_s, now_utc)
         self._dhw_just_completed = False
         self._begin_tick_rollback(now_utc)
+        # Planner refreshes every 15 min while FSM ticks every 1 min: latch the
+        # completed intent timestamp so stale `dhw_run_requested` cannot
+        # immediately re-trigger DHW until a newer intent arrives.
         if (
             self._dhw_completed_intent_utc is not None
             and intent.generated_utc != self._dhw_completed_intent_utc
@@ -868,6 +875,8 @@ class HpExecutionFSM:
             self._dhw_comp_ran or ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ
         )
 
+        # Safe during primary DHW: the parallel 200 L buffer decouples the
+        # primary Tank loop from the secondary EC-pump/floor-heating loop.
         if self._harvest.secondary_active:
             harvest_zones = self._harvest.filter_safe_valves(
                 ctx.open_online_zones, ctx.telemetry, ctx.intent, self.options

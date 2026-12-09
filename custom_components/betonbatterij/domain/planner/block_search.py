@@ -888,6 +888,8 @@ def _apply_hysteresis(
         and prev_plan.param_epoch == context.param_epoch
         and prev_plan.mode.effective_mode is context.effective_mode
         and prev_plan.has_live_epex_prices == context.has_live_epex_prices
+        # Bypass hysteresis when the horizon jumps >= 12 h (48 slots), e.g.
+        # once day-ahead EPEX prices publish, so new slots are optimized freely.
         and (len(context.slots) - len(prev_plan.slots)) < 48
         and prev_eval.valid
         and prev_eval.objective.emergency_violation_deg_h <= 0.0
@@ -1073,6 +1075,8 @@ def plan_blocks(
         prev_plan_intact=prev_intact,
         is_boost_now=is_boost_now,
     )
+    # Replay winner solely to record per-slot telemetry; feasibility is already
+    # fixed above, so redundant sink-capacity checks are skipped here.
     final_eval = evaluator.evaluate(
         winner_eval.blocks,
         r_run_ov=(r_run if is_feasible else 0),

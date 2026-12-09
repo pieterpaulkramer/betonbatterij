@@ -70,6 +70,8 @@ def _update_streaks(
         if prev_above_60c_s < LEGIONELLA_HOLD_S <= next_above_60c_s:
             last_legionella_utc = now_utc
     else:
+        # [59.5, 60.0) °C hysteresis deadband: freeze the streak counter
+        # (neither increment nor reset) to absorb sensor jitter near 60 °C.
         next_above_60c_s = prev_above_60c_s
 
     prev_hot_streak_s = dhw_rt.dhw_hot_streak_s
@@ -248,6 +250,8 @@ def step_sonoff_guard(
             session_latched=False,
         )
 
+    # Preserve manual/external Sonoff runs (`not owned_by_bb`) rather than
+    # turning them off; only WP Tank/backup-heater safety overrides them above.
     if live_on and not owned_by_bb:
         return _build_result(
             base_rt,
@@ -261,6 +265,8 @@ def step_sonoff_guard(
     if legionella_requested:
         if reference_tank_temp_c >= cutoff_c or base_rt.legionella_session_latched:
             stop_command = False if owned_by_bb else None
+            # Hold planned WP DHW while `live_on` is still True so the Sonoff
+            # stop command propagates before the 3-way valve switches to Tank.
             return _build_result(
                 base_rt,
                 sonoff_command=stop_command,
@@ -281,6 +287,7 @@ def step_sonoff_guard(
         )
 
     if owned_by_bb:
+        # Hold planned WP DHW for a tick while the stop command propagates.
         return _build_result(
             base_rt,
             sonoff_command=False,

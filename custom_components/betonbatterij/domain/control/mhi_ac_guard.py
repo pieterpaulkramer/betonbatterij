@@ -384,6 +384,8 @@ class MhiAcGuard:
 
         if not differs_from_live:
             if self._reacquire_pending or self._last_sent_cmd is None:
+                # `sent_mono=None` silently adopts live AC state without
+                # starting a fake 15 s echo-grace window.
                 self._record_sent(desired_command, None)
             return MhiAcStepResult(
                 command=None,

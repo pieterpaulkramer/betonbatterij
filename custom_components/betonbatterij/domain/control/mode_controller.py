@@ -268,6 +268,8 @@ def evaluate_mode_step(
             living_room_temp_c is not None
             and living_room_temp_c < SUMMER_EMERGENCY_UNLOCK_WK_C
         ):
+            # Stamp `manual_summer_exit_utc` to enforce the 24 h cooldown
+            # against immediate auto-reentry while 72 h outdoor mean stays warm.
             next_mode_state = _build_summer_exit_state(
                 mode_state,
                 manual_exit_utc=now_ts_utc,
@@ -299,6 +301,8 @@ def evaluate_mode_step(
         )
 
     if updated_cold_streak_s >= SUMMER_EXIT_WK_DEFICIT_DURATION_S:
+        # Reuse `manual_summer_exit_utc` for the 24 h cooldown so a still-warm
+        # 72 h outdoor mean does not bounce straight back into ZOMER.
         next_mode_state = _build_summer_exit_state(
             mode_state,
             manual_exit_utc=now_ts_utc,

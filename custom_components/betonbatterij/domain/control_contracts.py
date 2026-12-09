@@ -510,6 +510,8 @@ class WkHorizonSchedule:
     """Projected 15-minute living-room setpoint and warm-anchor horizon."""
 
     t_set_c: tuple[float, ...]
+    # Anchors the warm-brake/ceiling to daytime comfort so overnight setback
+    # still permits cheap pre-charging.
     t_warm_anchor_c: tuple[float, ...]
     vacation_preheat_slots: tuple[bool, ...]
     t_comfort_day_c: float
@@ -576,6 +578,7 @@ class ObjectiveBreakdown:
     cold_ct: float
     warm_ct: float
     switch_ct: float
+    # Positive stored thermal value, subtracted from `total_ct`.
     terminal_value_ct: float
     lambda_term_ct_kwh_th: float
     emergency_violation_deg_h: float = 0.0
@@ -704,6 +707,7 @@ class ZoneIntent:
     zone_key: ZoneKey
     kind: ValveIntentKind
     valve_open: bool
+    # HA UI target vs. effective arbiter target (e.g. bonus or preheat lift).
     t_set_display_c: float | None
     t_set_internal_c: float | None
     reason: ReasonCode
@@ -825,6 +829,8 @@ class ActuatorStepPlan:
 
     fsm_state: ExecutionState
     desired: DesiredActuatorState
+    # `None` on any `*_cmd` field means no-op (skip service dispatch);
+    # `valve_cmds` is a sparse diff map of zones that must change state.
     wp_z1_mode_cmd: Literal["heat", "off"] | None = None
     wp_z1_target_cmd: int | None = None
     wp_operating_mode_cmd: DhwOperatingModeIntent | None = None
@@ -933,9 +939,10 @@ def estimate_office_ac_preheat_lead_time_min(
 ) -> int:
     """Estimates attic split-AC preheat lead time [min] on 15-min `exog_kt`.
 
-    Calls `twin.estimate_preheat_lead_time("kantoor", ..., q_fh_max_w=0.0)` when
-    available, falling back to `4.0 °C/h + 5 min` (rounded up via `math.ceil`)
-    clamped to `[10, 45] min`.
+    When `twin` and `exog_kt` are available, calls
+    `twin.estimate_preheat_lead_time("kantoor", ..., q_fh_max_w=0.0)`, adds a
+    5-minute margin, and clamps to `[10, 60] min`. Otherwise falls back to
+    `ceil(deficit / 4.0 °C/h + 5 min)` clamped to `[10, 45] min`.
     """
     if float(t_air_c) >= float(target_temp_c):
         return 0
