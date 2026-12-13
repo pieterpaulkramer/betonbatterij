@@ -3,14 +3,14 @@
 Drives the unmodified digital twin (`DigitalTwinEngine`), 15-minute planning
 pipeline (`planning_pipeline.run_planning_pipeline`), 1-minute intent patcher
 (`execution_helpers.patch_1m_intent`), and 1-minute execution pipeline
-(`execution_pipeline.step_domain_execution`, `HpExecutionFSM`, `MhiAcGuard`,
+(`execution_pipeline.step_domain_execution`, `HpExecutor`, `MhiAcGuard`,
 `sonoff_guard`) against a pure-Python physical house and heat-pump plant
 (`SimulatedHousePlant`).
 
 Verification invariants enforced by this harness:
 - Zero monkeypatches on any production module, class, or function.
 - Every simulated minute executes the 1-minute execution pipeline (plus any
-  requested `PUMP_STOP_DRAIN` follow-up tick), every 5 minutes updates the
+  requested pump-stop drain follow-up tick), every 5 minutes updates the
   digital twin via `DigitalTwinEngine.process_5m_window()`, and every 15 minutes
   runs the full `planning_pipeline.run_planning_pipeline()`.
 """
@@ -32,7 +32,7 @@ from custom_components.betonbatterij.domain import (
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import (
     execution_pipeline,
-    hp_execution_fsm,
+    hp_executor,
     mhi_ac_guard,
 )
 from custom_components.betonbatterij.domain.planner import (
@@ -1274,7 +1274,7 @@ class SimulatedHousePlant:
         snap_kt: contracts.ZoneSnapshot,
         floor_proxies: Mapping[str, float],
     ) -> cc.ExecutionTelemetry:
-        """Builds an immutable 1-minute `ExecutionTelemetry` for the FSM."""
+        """Builds an immutable 1-minute `ExecutionTelemetry` for the executor."""
         return cc.ExecutionTelemetry(
             ts_utc=ts_utc,
             heishamon_online=self.heishamon_online,
@@ -1465,7 +1465,7 @@ HookFn = Callable[
         int,
         float,
         SimulatedHousePlant,
-        hp_execution_fsm.HpExecutionFSM,
+        hp_executor.HpExecutor,
         mhi_ac_guard.MhiAcGuard,
         SimControl,
     ],
@@ -1605,21 +1605,27 @@ def _check_min_run_safety(
     step_plan: cc.ActuatorStepPlan,
     tel: cc.ExecutionTelemetry,
     mono_now: float,
-    prev_state: cc.ExecutionState,
+    prev_activity: cc.PrimaryActivity,
 ) -> None:
     """Checks non-PVC / non-external-Tank early CV stop against `min_run_s`."""
     if (
-        prev_state is not cc.ExecutionState.CV_RUNNING
-        and step_plan.fsm_state is cc.ExecutionState.CV_RUNNING
-        and prev_state is not cc.ExecutionState.DEFROST_HOLD
+        prev_activity is not cc.PrimaryActivity.CV_HEATING
+        and step_plan.primary_activity is cc.PrimaryActivity.CV_HEATING
+        and prev_activity is not cc.PrimaryActivity.DEFROST_HOLD
     ):
         metrics.cv_started_mono = (
-            mono_now - 120.0 if prev_state is cc.ExecutionState.START_KICK else mono_now
+            mono_now - 120.0
+            if prev_activity is cc.PrimaryActivity.CV_START_KICK
+            else mono_now
         )
         return
-    if prev_state is not cc.ExecutionState.CV_RUNNING or step_plan.fsm_state in (
-        cc.ExecutionState.CV_RUNNING,
-        cc.ExecutionState.DEFROST_HOLD,
+    if (
+        prev_activity is not cc.PrimaryActivity.CV_HEATING
+        or step_plan.primary_activity
+        in (
+            cc.PrimaryActivity.CV_HEATING,
+            cc.PrimaryActivity.DEFROST_HOLD,
+        )
     ):
         return
 
@@ -1654,10 +1660,10 @@ def _check_step_safety(
     step_plan: cc.ActuatorStepPlan,
     tel: cc.ExecutionTelemetry,
     mono_now: float,
-    prev_state: cc.ExecutionState,
+    prev_activity: cc.PrimaryActivity,
     t_surf_true: float,
 ) -> None:
-    """Verifies all physical and FSM safety invariants for one execution step."""
+    """Verifies all physical and executor safety invariants for one step."""
     metrics.max_eeprom_24h = max(metrics.max_eeprom_24h, step_plan.eeprom_writes_24h)
     if step_plan.wp_z1_target_cmd is not None:
         metrics.max_z1_target_cmd = max(
@@ -1675,7 +1681,7 @@ def _check_step_safety(
     in_defrost_veto = tel.wp_defrosting or (
         metrics.defrost_end_mono is not None
         and (mono_now - metrics.defrost_end_mono)
-        < hp_execution_fsm.DEFROST_RECOVERY_S - 1e-6
+        < hp_executor.DEFROST_RECOVERY_S - 1e-6
     )
     if in_defrost_veto and (
         step_plan.wp_z1_mode_cmd == "off"
@@ -1684,7 +1690,7 @@ def _check_step_safety(
         metrics.defrost_veto_violations += 1
 
     # 2. Min-run guard check (non-PVC / non-external-Tank early stop).
-    _check_min_run_safety(metrics, opts, step_plan, tel, mono_now, prev_state)
+    _check_min_run_safety(metrics, opts, step_plan, tel, mono_now, prev_activity)
 
     # 3. PVC surface and CV flow temperature limits.
     if t_surf_true > opts.max_surface_temp_c + 0.15:
@@ -1710,7 +1716,7 @@ def _check_step_safety(
 
 
 class _ClosedLoopRunner:
-    """Runs the unmodified twin, 15-min planner, and 1-min FSM in closed loop."""
+    """Runs the unmodified twin, 15-min planner, and 1-min executor in closed loop."""
 
     def __init__(
         self,
@@ -1755,7 +1761,7 @@ class _ClosedLoopRunner:
                 None, scenario, t_start, epex_outage=False
             ),
         )
-        self.fsm = hp_execution_fsm.HpExecutionFSM(opts)
+        self.executor = hp_executor.HpExecutor(opts)
         self.mhi_guard = mhi_ac_guard.MhiAcGuard()
         self.twin_snap = self.twin.capture_planning_snapshot()
         self._refresh_twin_views()
@@ -1766,7 +1772,7 @@ class _ClosedLoopRunner:
             snap_kt=self.snap_kt,
             floor_proxies=self.floor_proxies,
         )
-        self.fsm.restore_from_persistence(
+        self.executor.restore_from_persistence(
             runtime.execution, t_start, 0.0, live_telemetry=init_tel
         )
 
@@ -1823,8 +1829,8 @@ class _ClosedLoopRunner:
         )
 
         wp_run = bool(
-            self.fsm.state
-            in (cc.ExecutionState.START_KICK, cc.ExecutionState.CV_RUNNING)
+            self.executor.primary_activity
+            in (cc.PrimaryActivity.CV_START_KICK, cc.PrimaryActivity.CV_HEATING)
             or self.ctrl.runtime.execution.wp_currently_running
         )
         prev_plan = self.last_plan_out
@@ -1996,9 +2002,9 @@ class _ClosedLoopRunner:
             snap_kt=self.snap_kt,
             floor_proxies=self.floor_proxies,
         )
-        prev_state = self.fsm.state
+        prev_activity = self.executor.primary_activity
         exec_res = execution_pipeline.step_domain_execution(
-            self.fsm,
+            self.executor,
             self.mhi_guard,
             dhw_rt,
             eff_intent,
@@ -2007,7 +2013,6 @@ class _ClosedLoopRunner:
             now_utc,
             mono_s,
             buffer_offsets=self.plant.buffer_offsets,
-            flow_rates_l_min=self.plant.flow_rates,
             dhw_target_c=dhw_target_c,
             dt_s=dt_s,
         )
@@ -2029,7 +2034,7 @@ class _ClosedLoopRunner:
             exec_res.step_plan,
             tel,
             mono_s,
-            prev_state,
+            prev_activity,
             self.plant.true_surface_wk_c(),
         )
         return exec_res
@@ -2093,7 +2098,7 @@ class _ClosedLoopRunner:
         elif events["guest_target_56_seen"] and self.plant.wp_dhw_target_temp_c == 52:
             events["guest_target_restored_52_seen"] = True
 
-        # Handle exact 5 s `PUMP_STOP_DRAIN` follow-up tick when requested.
+        # Handle exact 5 s pump-stop drain follow-up tick when requested.
         follow_s = exec_res.step_plan.follow_up_delay_s
         mode_now = self.ctrl.runtime.mode.system_mode
         guests_now = self.ctrl.runtime.mode.guests_active
@@ -2271,7 +2276,12 @@ class _ClosedLoopRunner:
 
             if minute_hook is not None:
                 minute_hook(
-                    now_utc, mono_s, self.plant, self.fsm, self.mhi_guard, self.ctrl
+                    now_utc,
+                    mono_s,
+                    self.plant,
+                    self.executor,
+                    self.mhi_guard,
+                    self.ctrl,
                 )
 
             if minute_idx > 0 and (minute_idx % 5) == 0:
@@ -2308,7 +2318,7 @@ def run_closed_loop_simulation(
     initial_away_started_utc: int | None = None,
     initial_vacation_return_utc: int | None = None,
 ) -> SimulationSummary:
-    """Runs unmodified digital twin, planner, and execution FSM in closed loop."""
+    """Runs unmodified digital twin, planner, and executor in closed loop."""
     opts = (
         dataclasses.replace(options, optimization_goal=optimization_goal)
         if options is not None

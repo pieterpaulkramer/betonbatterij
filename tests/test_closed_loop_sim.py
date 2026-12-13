@@ -3,13 +3,13 @@
 Drives the genuine, unmodified digital twin (`DigitalTwinEngine`), 15-minute
 planning pipeline (`planning_pipeline.run_planning_pipeline`), 1-minute intent
 patcher (`execution_helpers.patch_1m_intent`), and 1-minute execution pipeline
-(`execution_pipeline.step_domain_execution`, `HpExecutionFSM`, `MhiAcGuard`,
+(`execution_pipeline.step_domain_execution`, `HpExecutor`, `MhiAcGuard`,
 `sonoff_guard`) against `SimulatedHousePlant`.
 
 Non-negotiable verification invariants:
 - Zero monkeypatches on any production module, class, or function.
-- Zero skipped `HpExecutionFSM.step()` ticks: every simulated minute runs the
-  real 1-minute execution pipeline (plus 5 s `PUMP_STOP_DRAIN` follow-up),
+- Zero skipped `HpExecutor.step()` ticks: every simulated minute runs the
+  real 1-minute execution pipeline (plus 5 s pump-stop drain follow-up),
   every 5 minutes updates `DigitalTwinEngine.process_5m_window()`, and every
   15 minutes runs the full `planning_pipeline.run_planning_pipeline()`.
 - Covers:
@@ -44,7 +44,7 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import (
-    hp_execution_fsm,
+    hp_executor,
     mhi_ac_guard,
     mode_controller,
     zone_arbiter,
@@ -251,7 +251,7 @@ def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
         now_utc: int,
         _mono_s: float,
         plant: SimulatedHousePlant,
-        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _executor: hp_executor.HpExecutor,
         _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
@@ -332,7 +332,7 @@ def test_sonoff_legionella_mutex_and_thermal_session_latch() -> None:
         now_utc: int,
         _mono_s: float,
         plant: SimulatedHousePlant,
-        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _executor: hp_executor.HpExecutor,
         _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
@@ -396,7 +396,7 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
         now_utc: int,
         mono_s: float,
         plant: SimulatedHousePlant,
-        fsm: hp_execution_fsm.HpExecutionFSM,
+        executor: hp_executor.HpExecutor,
         _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
@@ -436,7 +436,7 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
         if (
             cooking_start_utc is None
             and now_utc >= t0 + 2 * 3600
-            and fsm.state is cc.ExecutionState.CV_RUNNING
+            and executor.primary_activity is cc.PrimaryActivity.CV_HEATING
             and ctrl.runtime.execution.run_started_utc is not None
         ):
             elapsed_run_s = now_utc - ctrl.runtime.execution.run_started_utc
@@ -451,10 +451,10 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
                 if (
                     cooking_run_started_mono is not None
                     and (mono_s - cooking_run_started_mono) < 3540.0
-                    and fsm.state
+                    and executor.primary_activity
                     not in (
-                        cc.ExecutionState.CV_RUNNING,
-                        cc.ExecutionState.DEFROST_HOLD,
+                        cc.PrimaryActivity.CV_HEATING,
+                        cc.PrimaryActivity.DEFROST_HOLD,
                     )
                     and plant.true_surface_wk_c() < 26.9
                 ):
@@ -547,7 +547,7 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
         now_utc: int,
         _mono_s: float,
         plant: SimulatedHousePlant,
-        _fsm: hp_execution_fsm.HpExecutionFSM,
+        _executor: hp_executor.HpExecutor,
         _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
@@ -719,3 +719,194 @@ def test_explicit_clear_releases_live_mhi_ir_override() -> None:
     assert res3.override_until_utc is None
     assert res3.command is not None
     assert res3.command.target_temp_c == 20.0
+
+
+def test_closed_loop_buffer_harvesting_progression_and_safety() -> None:
+    """Post-CV harvesting progresses PREOPENING -> CV_FLOW -> BUFFER_HARVEST -> IDLE."""
+    base = build_scenario(
+        name="buffer_harvest_progression",
+        start_local_date=datetime.date(2025, 4, 7),
+        duration_hours=14,
+        point_fn=lambda ts, dt, _df: WeatherPricePoint(
+            ts_utc=ts,
+            t_out_c=11.0,
+            rh_out_pct=70.0,
+            v_wind_ms=2.0,
+            cloud_cover_frac=0.6,
+            p_pv_w=0.0,
+            epex_eur_kwh=0.35 if 10 <= dt.hour < 13 else 0.04,
+        ),
+        initial_last_legionella_offset_s=SECONDS_PER_DAY,
+        initial_last_dhw_offset_s=4 * 3600,
+        initial_t_air_wk_c=19.7,
+        initial_t_floor_wk_c=21.2,
+        initial_t_dhw_top_c=54.0,
+    )
+    t0 = base.t_start_utc + 10 * 3600  # Mon 10:00 CEST (occupied, high EPEX)
+    scenario = dataclasses.replace(base, t_start_utc=t0, duration_minutes=140)
+
+    transitions: list[cc.SecondaryActivity] = []
+    harvest_ticks = 0
+    cooldown_with_harvest_seen = False
+    pump_on_during_preopen = False
+    pump_on_during_harvest = False
+    min_buf_top_c = 99.0
+
+    def _harvest_hook(
+        now_utc: int,
+        _mono_s: float,
+        plant: SimulatedHousePlant,
+        executor: hp_executor.HpExecutor,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _ctrl: SimControl,
+    ) -> None:
+        nonlocal harvest_ticks, cooldown_with_harvest_seen
+        nonlocal pump_on_during_preopen, pump_on_during_harvest, min_buf_top_c
+        if now_utc == t0:
+            plant.t_buf_mean_c = 30.0
+            plant.t_buf_top_c = 30.5
+            plant.t_buf_bot_c = 29.5
+            return
+
+        act = executor.secondary_activity
+        if not transitions or transitions[-1] is not act:
+            transitions.append(act)
+        if act is cc.SecondaryActivity.PREOPENING and plant.pump_sec_on:
+            pump_on_during_preopen = True
+        if act is cc.SecondaryActivity.BUFFER_HARVEST:
+            harvest_ticks += 1
+            if executor.primary_activity is cc.PrimaryActivity.COOLDOWN:
+                cooldown_with_harvest_seen = True
+            if plant.pump_sec_on:
+                pump_on_during_harvest = True
+            min_buf_top_c = min(min_buf_top_c, plant.t_buf_top_c)
+
+    res = run_closed_loop_simulation(
+        scenario, mode=cc.SystemMode.SLIM, minute_hook=_harvest_hook
+    )
+
+    assert res.exec_ticks == scenario.duration_minutes
+    assert transitions == [
+        cc.SecondaryActivity.PREOPENING,
+        cc.SecondaryActivity.CV_FLOW,
+        cc.SecondaryActivity.BUFFER_HARVEST,
+        cc.SecondaryActivity.IDLE,
+    ]
+    assert harvest_ticks >= 10
+    assert cooldown_with_harvest_seen is True
+    assert pump_on_during_preopen is False
+    assert pump_on_during_harvest is True
+    assert min_buf_top_c < 26.0
+    assert res.pump_deadhead_violations == 0
+    assert res.pvc_overheat_violations == 0
+    assert res.defrost_veto_violations == 0
+    assert res.min_run_violations == 0
+    assert res.sonoff_mutex_violations == 0
+
+
+def test_closed_loop_cold_start_and_dhw_concurrent_buffer_harvest() -> None:
+    """Cold-start harvest runs from IDLE and runs concurrently with DHW safely."""
+    base = build_scenario(
+        name="cold_start_and_dhw_buffer_harvest",
+        start_local_date=datetime.date(2025, 4, 6),  # Sunday CEST
+        duration_hours=14,
+        point_fn=lambda ts, dt, _df: WeatherPricePoint(
+            ts_utc=ts,
+            t_out_c=13.0,
+            rh_out_pct=70.0,
+            v_wind_ms=2.0,
+            cloud_cover_frac=0.6,
+            p_pv_w=0.0,
+            epex_eur_kwh=0.02 if dt.hour == 12 else 0.35,
+        ),
+        initial_last_legionella_offset_s=SECONDS_PER_DAY,
+        initial_last_dhw_offset_s=16 * 3600,
+        initial_t_air_wk_c=20.8,
+        initial_t_floor_wk_c=21.8,
+        initial_t_dhw_top_c=45.0,
+    )
+    t0 = base.t_start_utc + 10 * 3600  # Sun 10:00 CEST
+    t_phase2 = t0 + 115 * 60  # Sun 11:55 CEST (5 min before cheap 12:00 DHW slot)
+    scenario = dataclasses.replace(base, t_start_utc=t0, duration_minutes=150)
+
+    phase1_transitions: list[cc.SecondaryActivity] = []
+    phase1_primary_non_idle = False
+    phase1_wk_valve_opened = False
+    phase1_harvest_ticks = 0
+    dhw_with_harvest_ticks = 0
+    dhw_with_harvest_pump_on = False
+
+    def _hook(
+        now_utc: int,
+        _mono_s: float,
+        plant: SimulatedHousePlant,
+        executor: hp_executor.HpExecutor,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _ctrl: SimControl,
+    ) -> None:
+        nonlocal phase1_primary_non_idle, phase1_wk_valve_opened
+        nonlocal phase1_harvest_ticks, dhw_with_harvest_ticks, dhw_with_harvest_pump_on
+        if now_utc == t0:
+            plant.upper_air_c[cc.ZoneKey.SLAAPKAMER] = 17.6
+            plant.upper_floor_c[cc.ZoneKey.SLAAPKAMER] = 18.2
+            plant.upper_air_c[cc.ZoneKey.BADKAMER] = 21.0
+            plant.upper_air_c[cc.ZoneKey.WERKKAMER_1E] = 20.5
+            plant.upper_air_c[cc.ZoneKey.KAMER_1E_MIDDEN] = 19.2
+            plant.upper_air_c[cc.ZoneKey.KAMER_1E_ZUID] = 19.2
+            plant.t_buf_mean_c = 20.0
+            plant.t_buf_top_c = 20.2
+            plant.t_buf_bot_c = 19.8
+            return
+        if now_utc == t0 + 120:
+            plant.t_buf_mean_c = 26.0
+            plant.t_buf_top_c = 26.5
+            plant.t_buf_bot_c = 25.5
+        elif now_utc == t_phase2:
+            plant.upper_air_c[cc.ZoneKey.SLAAPKAMER] = 17.5
+            plant.t_buf_mean_c = 28.0
+            plant.t_buf_top_c = 28.5
+            plant.t_buf_bot_c = 27.5
+
+        sec = executor.secondary_activity
+        pri = executor.primary_activity
+        if now_utc < t_phase2:
+            if not phase1_transitions or phase1_transitions[-1] is not sec:
+                phase1_transitions.append(sec)
+            if pri is not cc.PrimaryActivity.IDLE:
+                phase1_primary_non_idle = True
+            if plant.valve_cmd[cc.ZoneKey.WK] or plant.valve_pos[cc.ZoneKey.WK] > 0.0:
+                phase1_wk_valve_opened = True
+            if sec is cc.SecondaryActivity.BUFFER_HARVEST:
+                assert plant.valve_cmd[cc.ZoneKey.SLAAPKAMER] is True
+                assert plant.valve_cmd[cc.ZoneKey.WK] is False
+                phase1_harvest_ticks += 1
+        elif (
+            pri is cc.PrimaryActivity.DHW and sec is cc.SecondaryActivity.BUFFER_HARVEST
+        ):
+            assert plant.valve_cmd[cc.ZoneKey.SLAAPKAMER] is True
+            dhw_with_harvest_ticks += 1
+            if plant.pump_sec_on:
+                dhw_with_harvest_pump_on = True
+
+    res = run_closed_loop_simulation(
+        scenario, mode=cc.SystemMode.SLIM, minute_hook=_hook
+    )
+
+    assert res.exec_ticks == scenario.duration_minutes
+    assert phase1_transitions == [
+        cc.SecondaryActivity.IDLE,
+        cc.SecondaryActivity.PREOPENING,
+        cc.SecondaryActivity.BUFFER_HARVEST,
+        cc.SecondaryActivity.IDLE,
+    ]
+    assert phase1_primary_non_idle is False
+    assert phase1_wk_valve_opened is False
+    assert phase1_harvest_ticks >= 5
+    assert res.dhw_runs_started >= 1
+    assert dhw_with_harvest_ticks >= 10
+    assert dhw_with_harvest_pump_on is True
+    assert res.pump_deadhead_violations == 0
+    assert res.pvc_overheat_violations == 0
+    assert res.defrost_veto_violations == 0
+    assert res.min_run_violations == 0
+    assert res.sonoff_mutex_violations == 0

@@ -89,9 +89,9 @@ def _make_populated_runtime_state(t0: int) -> cc.RuntimePersistenceState:
             dhw_hot_streak_s=300,
         ),
         execution=cc.ExecutionPersistenceState(
-            fsm_state=cc.ExecutionState.CV_RUNNING,
             wp_currently_running=True,
             run_started_utc=t0 - 1800,
+            harvest_stopped_utc=t0 - 3600,
             last_z1_write_utc=t0 - 1800,
             last_z1_target_c=30,
             eeprom_write_timestamps_24h=(t0 - 14_400, t0 - 1800),
@@ -600,7 +600,8 @@ def test_runtime_persistence_roundtrip_nan_sanitization_and_failsafe() -> None:
     rt_default = cc.RuntimePersistenceState()
     assert rt_default.active_control is False
     assert rt_default.mode.system_mode is cc.SystemMode.SLIM
-    assert rt_default.execution.fsm_state is cc.ExecutionState.IDLE_OFF
+    assert rt_default.execution.wp_currently_running is False
+    assert rt_default.execution.harvest_stopped_utc is None
 
     rt_orig = _make_populated_runtime_state(1_764_288_000)
     raw_json = json.dumps(rt_orig.to_dict(), allow_nan=False)
@@ -700,7 +701,7 @@ def test_runtime_persistence_roundtrip_nan_sanitization_and_failsafe() -> None:
             },
             "dhw": {"dhw_hot_streak_s": -99},
             "execution": {
-                "fsm_state": "invalid_state",
+                "harvest_stopped_utc": "not_an_int",
                 "eeprom_write_timestamps_24h": ["bad", 1234, True],
             },
             "kpi": {
@@ -716,7 +717,8 @@ def test_runtime_persistence_roundtrip_nan_sanitization_and_failsafe() -> None:
     assert corrupt.overrides.zone_overrides == ()
     assert corrupt.overrides.mhi_last_sent_cmd is None
     assert corrupt.dhw.dhw_hot_streak_s == 0
-    assert corrupt.execution.fsm_state is cc.ExecutionState.IDLE_OFF
+    assert corrupt.execution.wp_currently_running is False
+    assert corrupt.execution.harvest_stopped_utc is None
     assert corrupt.execution.eeprom_write_timestamps_24h == (1234,)
     assert corrupt.kpi.today.starts_today == 0
     assert len(corrupt.kpi.history_7d) == 7
@@ -806,11 +808,11 @@ def test_state_codec_field_parity_roundtrip() -> None:
             dhw_hot_streak_s=360,
         ),
         execution=cc.ExecutionPersistenceState(
-            fsm_state=cc.ExecutionState.CV_RUNNING,
             wp_currently_running=True,
             run_started_utc=t0 - 1800,
             run_stopped_utc=t0 - 7200,
             harvest_started_utc=t0 - 5400,
+            harvest_stopped_utc=t0 - 4800,
             defrost_ended_utc=t0 - 3600,
             last_z1_write_utc=t0 - 900,
             last_z1_target_c=31,

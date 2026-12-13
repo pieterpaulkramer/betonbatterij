@@ -19,10 +19,11 @@ from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
     ControlIntent,
     EffectiveModeSnapshot,
-    ExecutionState,
     ExecutionTelemetry,
+    ManualOffOverride,
     OfficeAcIntent,
     OfficeMode,
+    PrimaryActivity,
     ReasonCode,
     RuntimePersistenceState,
     SystemMode,
@@ -225,7 +226,7 @@ def build_startup_hold_intent(
     mode: EffectiveModeSnapshot,
     live_telemetry: ExecutionTelemetry,
     *,
-    fsm_state: ExecutionState,
+    primary_activity: PrimaryActivity,
     runtime: RuntimePersistenceState,
     options: UserPlannerOptions,
 ) -> ControlIntent:
@@ -235,20 +236,20 @@ def build_startup_hold_intent(
     )
     dhw_active = (not mode.cooling_active) and (
         live_telemetry.dhw.threeway_valve == "Tank"
-        or fsm_state is ExecutionState.DHW_RUNNING
+        or primary_activity is PrimaryActivity.DHW
     )
     cv_active = (
         (not is_summer_or_cooling)
         and (not dhw_active)
         and (
-            fsm_state
+            primary_activity
             in (
-                ExecutionState.CV_RUNNING,
-                ExecutionState.START_KICK,
-                ExecutionState.VALVE_PREOPEN,
+                PrimaryActivity.CV_HEATING,
+                PrimaryActivity.CV_START_KICK,
+                PrimaryActivity.WAITING_VALVES,
             )
             or (
-                fsm_state is ExecutionState.DEFROST_HOLD
+                primary_activity is PrimaryActivity.DEFROST_HOLD
                 and runtime.execution.wp_currently_running
             )
         )
@@ -266,14 +267,31 @@ def build_startup_hold_intent(
         else None
     )
 
+    manual_off_zones = {
+        ov.zone_key
+        for ov in runtime.overrides.zone_overrides
+        if isinstance(ov, ManualOffOverride)
+    }
     zones: dict[ZoneKey, ZoneIntent] = {}
     for zone_key in CANONICAL_ZONE_KEYS:
+        is_manual_off = (not is_summer_or_cooling) and (zone_key in manual_off_zones)
         is_open_online = (
             cv_active
+            and (not is_manual_off)
             and live_telemetry.valve_open_by_zone.get(zone_key) is True
             and zone_key.manifold_node_id not in live_telemetry.offline_manifolds
         )
         is_wk = zone_key is ZoneKey.WK
+        if is_open_online:
+            zone_reason = (
+                ReasonCode.PRIMARY_DEMAND if is_wk else ReasonCode.UPPER_PIGGYBACK
+            )
+        elif is_summer_or_cooling:
+            zone_reason = mode.reason
+        elif is_manual_off:
+            zone_reason = ReasonCode.MANUAL_OFF
+        else:
+            zone_reason = ReasonCode.ON_TARGET
         zones[zone_key] = ZoneIntent(
             zone_key=zone_key,
             kind=(
@@ -284,11 +302,7 @@ def build_startup_hold_intent(
             valve_open=is_open_online,
             t_set_display_c=None,
             t_set_internal_c=None,
-            reason=(
-                (ReasonCode.PRIMARY_DEMAND if is_wk else ReasonCode.UPPER_PIGGYBACK)
-                if is_open_online
-                else (mode.reason if is_summer_or_cooling else ReasonCode.ON_TARGET)
-            ),
+            reason=zone_reason,
         )
 
     legionella_requested = (not mode.cooling_active) and bool(
@@ -337,13 +351,14 @@ def resolve_active_cv_state(
     runtime_snapshot: RuntimePersistenceState,
     live_telemetry: ExecutionTelemetry,
     options_snapshot: UserPlannerOptions,
-    fsm_state: ExecutionState,
+    primary_activity: PrimaryActivity,
     utc_now: int,
 ) -> ActiveCvState:
     """Determine live CV run state, supply target, and min-run/off slots."""
     if runtime_snapshot.active_control:
         wp_cv_running_now = bool(
-            fsm_state in (ExecutionState.START_KICK, ExecutionState.CV_RUNNING)
+            primary_activity
+            in (PrimaryActivity.CV_START_KICK, PrimaryActivity.CV_HEATING)
             or runtime_snapshot.execution.wp_currently_running
         )
         active_cv_t_sup = (

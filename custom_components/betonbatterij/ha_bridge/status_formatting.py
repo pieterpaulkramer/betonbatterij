@@ -27,16 +27,19 @@ from ..domain.control_contracts import (
     DayPlan,
     DhwPlan,
     EffectiveModeSnapshot,
-    ExecutionState,
     GlobalStop,
     LegionellaPlan,
     ManualOff,
+    ManualOffOverride,
+    PrimaryActivity,
     ReasonCode,
+    SecondaryActivity,
     SensorLockout,
     SystemMode,
     ValveIntentKind,
     ZoneDemand,
     ZoneIntent,
+    ZoneKey,
 )
 from .snapshot import CoordinatorSnapshot
 
@@ -95,14 +98,6 @@ _CONTEXT_REASONS = frozenset(
         ReasonCode.BOOST_ACTIVE,
         ReasonCode.MANUAL_OVERRIDE,
         ReasonCode.GUESTS_ACTIVE,
-    }
-)
-_FSM_NL: Mapping[ExecutionState, str] = MappingProxyType(
-    {
-        ExecutionState.DEFROST_HOLD: REASON_CODE_NL[ReasonCode.DEFROST_ACTIVE],
-        ExecutionState.SUMMER_EXERCISE: "Zomerstand — klepgymnastiek actief",
-        ExecutionState.BUFFER_HARVEST: REASON_CODE_NL[ReasonCode.BUFFER_HARVEST],
-        ExecutionState.MIN_OFF_COOLDOWN: REASON_CODE_NL[ReasonCode.MIN_OFF_COOLDOWN],
     }
 )
 _SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
@@ -194,11 +189,8 @@ def _format_idle_status_nl(
     mode: EffectiveModeSnapshot,
     day_plan: DayPlan | None,
     dhw_plan: DhwPlan | None,
-    fsm_state: ExecutionState,
     tz_name: str,
 ) -> str:
-    if fsm_state in _FSM_NL:
-        return _FSM_NL[fsm_state]
     if mode.effective_mode is SystemMode.AFWEZIG:
         return REASON_CODE_NL[ReasonCode.AWAY]
     if day_plan is not None and day_plan.best_block_start_utc is not None:
@@ -230,23 +222,33 @@ def format_hub_status_nl(
 ) -> str:
     """Format the Hub's primary Dutch status sentence (`<= 255` chars)."""
     prefix = "" if active_control else "[Sturing uit] "
-    fsm_state = (
-        step_plan.fsm_state if step_plan is not None else ExecutionState.IDLE_OFF
-    )
-    intent_fallback = control_intent if step_plan is None else None
+    if step_plan is not None:
+        primary = step_plan.primary_activity
+        secondary = step_plan.secondary_activity
+        is_harvesting = secondary is SecondaryActivity.BUFFER_HARVEST or (
+            secondary is SecondaryActivity.PREOPENING and bool(step_plan.harvest_zones)
+        )
+        intent_fallback = None
+    else:
+        primary = PrimaryActivity.IDLE
+        secondary = SecondaryActivity.IDLE
+        is_harvesting = False
+        intent_fallback = control_intent
     effective_mode = mode.effective_mode
 
-    if fsm_state is ExecutionState.SAFE_HOLD:
+    if primary is PrimaryActivity.SAFE_HOLD:
         if step_plan is not None and step_plan.heating_mode_mismatch:
             status_text = "Veilige pauze: warmtepomp niet in directe modus"
         else:
             status_text = "Veilige pauze: warmtepomp-uitlezing onderbroken"
-    elif mode.cooling_active or fsm_state is ExecutionState.COOLING_PASSTHROUGH:
+    elif mode.cooling_active or primary is PrimaryActivity.COOLING_PASSTHROUGH:
         status_text = "Koelstand actief — verwarming gepauzeerd"
-    elif fsm_state in (ExecutionState.DEFROST_HOLD, ExecutionState.SUMMER_EXERCISE):
-        status_text = _FSM_NL[fsm_state]
-    elif intent_fallback is not None and intent_fallback.summer_exercise_requested:
-        status_text = _FSM_NL[ExecutionState.SUMMER_EXERCISE]
+    elif primary is PrimaryActivity.DEFROST_HOLD:
+        status_text = REASON_CODE_NL[ReasonCode.DEFROST_ACTIVE]
+    elif secondary is SecondaryActivity.SUMMER_EXERCISE or (
+        intent_fallback is not None and intent_fallback.summer_exercise_requested
+    ):
+        status_text = "Zomerstand — klepgymnastiek actief"
     elif (
         (step_plan is not None and step_plan.desired.sonoff_heater_on)
         or (intent_fallback is not None and intent_fallback.legionella_heater_requested)
@@ -254,28 +256,32 @@ def format_hub_status_nl(
     ):
         status_text = REASON_CODE_NL[ReasonCode.LEGIONELLA_ACTIVE]
     elif (
-        fsm_state is ExecutionState.DHW_RUNNING
+        primary is PrimaryActivity.DHW
         or (intent_fallback is not None and intent_fallback.dhw_run_requested)
         or (dhw_plan is not None and dhw_plan.action == "hold_active_wp")
     ):
         if effective_mode is SystemMode.ZOMER:
             status_text = "Zomerstand — warmtapwater wordt opgewarmd"
+        elif is_harvesting:
+            status_text = "Warmtapwater wordt opgewarmd · restwarmte naar vloer"
         else:
             status_text = REASON_CODE_NL[ReasonCode.DHW_ACTIVE]
     elif effective_mode is SystemMode.ZOMER:
         status_text = "Zomerstand actief — verwarming uit"
-    elif fsm_state in (
-        ExecutionState.CV_RUNNING,
-        ExecutionState.START_KICK,
-        ExecutionState.VALVE_PREOPEN,
+    elif primary in (
+        PrimaryActivity.CV_HEATING,
+        PrimaryActivity.CV_START_KICK,
+        PrimaryActivity.WAITING_VALVES,
     ) or (intent_fallback is not None and intent_fallback.cv_run_requested):
         status_text = _format_active_heating_status_nl(
             mode, day_plan, step_plan, control_intent=intent_fallback
         )
+    elif is_harvesting:
+        status_text = REASON_CODE_NL[ReasonCode.BUFFER_HARVEST]
+    elif primary is PrimaryActivity.COOLDOWN:
+        status_text = REASON_CODE_NL[ReasonCode.MIN_OFF_COOLDOWN]
     else:
-        status_text = _format_idle_status_nl(
-            mode, day_plan, dhw_plan, fsm_state, tz_name
-        )
+        status_text = _format_idle_status_nl(mode, day_plan, dhw_plan, tz_name)
     return f"{prefix}{status_text}"[:MAX_HA_STATE_LEN]
 
 
@@ -356,6 +362,24 @@ def serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
     ]
 
 
+def is_zone_buffer_harvesting(
+    snapshot: CoordinatorSnapshot | None,
+    zone_key: ZoneKey,
+) -> bool:
+    """Return whether a zone is actively harvesting residual buffer heat."""
+    if snapshot is None or snapshot.step_plan is None:
+        return False
+    if snapshot.mode.effective_mode is SystemMode.ZOMER or snapshot.mode.cooling_active:
+        return False
+    step_plan = snapshot.step_plan
+    return (
+        step_plan.secondary_activity
+        in (SecondaryActivity.BUFFER_HARVEST, SecondaryActivity.PREOPENING)
+        and zone_key in step_plan.harvest_zones
+        and not isinstance(snapshot.zone_overrides.get(zone_key), ManualOffOverride)
+    )
+
+
 def format_status_value(snapshot: CoordinatorSnapshot) -> str:
     """Return the Hub status sensor native value (`<= 255` chars)."""
     return (snapshot.status_summary_nl or "Initialiseren...").strip()[:MAX_HA_STATE_LEN]
@@ -364,7 +388,13 @@ def format_status_value(snapshot: CoordinatorSnapshot) -> str:
 def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
     """Build Hub status sensor attributes purely from `CoordinatorSnapshot`."""
     sp = snapshot.step_plan
-    fsm_state = str(sp.fsm_state if sp is not None else ExecutionState.IDLE_OFF)
+    primary_activity = str(
+        sp.primary_activity if sp is not None else PrimaryActivity.IDLE
+    )
+    secondary_activity = str(
+        sp.secondary_activity if sp is not None else SecondaryActivity.IDLE
+    )
+    harvest_zones = sp.harvest_zones if sp is not None else ()
     eeprom_writes_24h = sp.eeprom_writes_24h if sp is not None else 0
 
     zone_intents = (
@@ -376,27 +406,42 @@ def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
     for zone_key in CANONICAL_ZONE_KEYS:
         zone_live = snapshot.zone_live_states.get(zone_key)
         zone_intent = zone_intents.get(zone_key)
+        is_harvest_zone = is_zone_buffer_harvesting(snapshot, zone_key)
         zone_summary[str(zone_key)] = {
             "t_air_c": round_finite(zone_live.t_air_c, 2) if zone_live else None,
             "t_set_c": (
                 round_finite(zone_intent.t_set_display_c, 1) if zone_intent else None
             ),
             "valve_open": (
-                zone_intent.valve_open
-                if zone_intent is not None
-                else (zone_live.valve_open if zone_live is not None else False)
+                True
+                if is_harvest_zone
+                else (
+                    zone_intent.valve_open
+                    if zone_intent is not None
+                    else (zone_live.valve_open if zone_live is not None else False)
+                )
             ),
             "valve_intent": (
                 str(zone_intent.kind) if zone_intent else str(ValveIntentKind.OFF)
             ),
-            "hvac_action": str(zone_intent.hvac_action) if zone_intent else "idle",
+            "hvac_action": (
+                "heating"
+                if is_harvest_zone
+                else (str(zone_intent.hvac_action) if zone_intent else "idle")
+            ),
             "sensor_stale": zone_live.sensor_stale if zone_live else False,
-            "reason_code": str(zone_intent.reason) if zone_intent else "",
+            "reason_code": (
+                str(ReasonCode.BUFFER_HARVEST)
+                if is_harvest_zone
+                else (str(zone_intent.reason) if zone_intent else "")
+            ),
         }
 
     return {
-        "fsm_details": {
-            "fsm_state": fsm_state,
+        "execution_details": {
+            "primary_activity": primary_activity,
+            "secondary_activity": secondary_activity,
+            "harvest_zones": [str(z) for z in harvest_zones],
             "system_mode": str(snapshot.mode.effective_mode),
             "active_control": snapshot.active_control,
             "eeprom_writes_24h": eeprom_writes_24h,
@@ -407,13 +452,11 @@ def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
                 sp.heating_mode_mismatch if sp is not None else False
             ),
             "cooling_passthrough": snapshot.mode.cooling_active,
-            "secondary_harvest_active": (
-                sp is not None and sp.fsm_state is ExecutionState.BUFFER_HARVEST
-            ),
             "ac_override_active": snapshot.mhi_override_active,
             "reasons": [str(r) for r in sp.reasons] if sp is not None else [],
         },
-        "fsm_state": fsm_state,
+        "primary_activity": primary_activity,
+        "secondary_activity": secondary_activity,
         "eeprom_writes_24h": eeprom_writes_24h,
         "zone_summary": zone_summary,
         "forecast_quality": _forecast_quality_str(snapshot),
@@ -740,6 +783,7 @@ __all__ = [
     "format_status_value",
     "format_sww_status_value",
     "format_zone_reason_nl",
+    "is_zone_buffer_harvesting",
     "reason_to_nl",
     "round_finite",
     "serialize_plan_slots",

@@ -1,6 +1,6 @@
 # BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling (Home Assistant)
 
-**BetonBatterij `v0.3.2`** is een zelflerende Digital Twin en
+**BetonBatterij `v0.3.3`** is een zelflerende Digital Twin en
 EPEX/kWh-verwarmingsregelaar voor multizone vloerverwarming en warmtapwater in
 Home Assistant (**minimum HA `2026.11.0`**). De volledige integratie draait op
 100% pure Python standaardbibliotheek (`"requirements": []`, geen `numpy` of
@@ -50,9 +50,12 @@ asynchrone Home Assistant-brug (`ha_bridge/`) en een volledige UI-laag:
 1. **1-minuten Uitvoeringslaag & Beveiliging (`domain/control/`,
    `ha_bridge/actuators.py`):** 9-zone klep-arbiter met 3-staps Sink-Gate tegen
    pendelen (plus `< 15 °C` vorst-bypass), 4-standen hybride kantoorregelaar,
-   12-standen warmtepomp-FSM, MHI airco-bewaker en Sonoff-veiligheidswacht. Alle
-   fysieke service-calls gaan door één `active_control`-poort (fail-safe `False`
-   bij eerste start of corrupte opslag) met 4 harde uitvoerbarrières.
+   3-laags doel- en toestandsgestuurde warmtepomp-executor (`HpExecutor` met
+   gescheiden `PrimaryActivity`/`SecondaryActivity`, universele hydraulische
+   sequencer en koudstart-/post-CV buffer-harvesting), MHI airco-bewaker en
+   Sonoff-veiligheidswacht. Alle fysieke service-calls gaan door één
+   `active_control`-poort (fail-safe `False` bij eerste start of corrupte
+   opslag) met 4 harde uitvoerbarrières.
 
 ### Home Assistant Entiteiten (8 Platforms · 11 Devices · 49 Entiteiten)
 
@@ -61,7 +64,7 @@ sub-device **BetonBatterij Warmtapwater** en 9 zone-sub-devices:
 
 | Platform        | Aantal | Belangrijkste entiteiten                                                                                                                                                                                           |
 | :-------------- | -----: | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `climate`       |      9 | Alle 9 verwarmingszones met eigen weekschema, tijdelijke override/boost/uit tot 23:00 en uitlegbare status.                                                                                                        |
+| `climate`       |      9 | Alle 9 verwarmingszones met eigen weekschema, tijdelijke override/boost/uit tot 23:00 en uitlegbare status (incl. `BUFFER_HARVEST`-weergave).                                                                      |
 | `sensor`        |     24 | 10 zone-telemetriesensoren (vloer, PVC, warmtelast, afgifte, 6u hindcast), 2 fit- en 1 COP-diagnosesensor, lading (`SoC%`), autonomie, status, dagplan, 3 KPI's, 3 SWW/legionella-sensoren en 5-minuten heartbeat. |
 | `binary_sensor` |      4 | `probleem`, `override_actief`, `sww_actief`, `legionella_actief`.                                                                                                                                                  |
 | `button`        |      5 | `herbereken_parameters`, `rollback_parameters`, `reset_parameters`, `exporteer_csv`, `terug_op_slim`.                                                                                                              |
@@ -105,7 +108,7 @@ ______________________________________________________________________
 
 | Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                        |
 | :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.2`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                             |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.3`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                             |
 | [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                  |
 | [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (17 modules): coordinator, `execution_helpers`, maintenance, 5-lock hiërarchie, 90d ringbuffer, backfill, forecast-fetcher en actuator-barrières. |
 | [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                  |

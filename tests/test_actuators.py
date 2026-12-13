@@ -41,7 +41,8 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
         ec_pump_on=False,
     )
     plan_dhw = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.DHW_RUNNING,
+        primary_activity=cc.PrimaryActivity.DHW,
+        secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(sonoff_heater_on=False),
         wp_operating_mode_cmd="heat_dhw",
         wp_force_dhw_cmd=True,
@@ -81,7 +82,8 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     # DHW safe (`Heat only`) dispatches BEFORE Sonoff ON
     hass.services.calls.clear()
     plan_leg = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.IDLE_OFF,
+        primary_activity=cc.PrimaryActivity.IDLE,
+        secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(sonoff_heater_on=True),
         wp_operating_mode_cmd="heat_only",
         sonoff_cmd=True,
@@ -123,7 +125,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     ad1 = actuators.ActuatorAdapter(hass1, e)
     failed1 = await ad1.async_apply(
         cc.ActuatorStepPlan(
-            fsm_state=cc.ExecutionState.DHW_RUNNING,
+            primary_activity=cc.PrimaryActivity.DHW,
+            secondary_activity=cc.SecondaryActivity.IDLE,
             desired=make_desired(),
             sonoff_cmd=False,
             wp_operating_mode_cmd="heat_dhw",
@@ -153,7 +156,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     wk_only_open = {zk: (zk is cc.ZoneKey.WK) for zk in cc.CANONICAL_ZONE_KEYS}
     failed2 = await ad2.async_apply(
         cc.ActuatorStepPlan(
-            fsm_state=cc.ExecutionState.IDLE_OFF,
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.DRAINING,
             desired=make_desired(ec_pump_on=False),
             ec_pump_cmd=False,
             valve_cmds={cc.ZoneKey.WK: False},
@@ -172,7 +176,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     hass2.services.calls.clear()
     failed2_stuck = await ad2.async_apply(
         cc.ActuatorStepPlan(
-            fsm_state=cc.ExecutionState.IDLE_OFF,
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.IDLE,
             desired=make_desired(ec_pump_on=False),
             ec_pump_cmd=None,
             valve_cmds={cc.ZoneKey.WK: False},
@@ -187,7 +192,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
 
     failed2_partial = await ad2.async_apply(
         cc.ActuatorStepPlan(
-            fsm_state=cc.ExecutionState.CV_RUNNING,
+            primary_activity=cc.PrimaryActivity.CV_HEATING,
+            secondary_activity=cc.SecondaryActivity.CV_FLOW,
             desired=make_desired(ec_pump_on=True),
             ec_pump_cmd=None,
             valve_cmds={cc.ZoneKey.BADKAMER: False},
@@ -225,7 +231,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     )
     ad3 = actuators.ActuatorAdapter(hass3, e)
     plan_cv = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.CV_RUNNING,
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        secondary_activity=cc.SecondaryActivity.CV_FLOW,
         desired=make_desired(ec_pump_on=True),
         valve_cmds={cc.ZoneKey.WK: True},
         ec_pump_cmd=True,
@@ -272,7 +279,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     ad4 = actuators.ActuatorAdapter(hass4, e)
     failed4 = await ad4.async_apply(
         cc.ActuatorStepPlan(
-            fsm_state=cc.ExecutionState.IDLE_OFF,
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.IDLE,
             desired=make_desired(sonoff_heater_on=True),
             wp_operating_mode_cmd="heat_only",
             sonoff_cmd=True,
@@ -303,7 +311,8 @@ async def test_actuator_adapter_operating_mode_heattank_aliases(
     )
     adapter = actuators.ActuatorAdapter(hass, e)
     plan = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.DHW_RUNNING,
+        primary_activity=cc.PrimaryActivity.DHW,
+        secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(),
         wp_operating_mode_cmd="heat_dhw",
     )
@@ -337,7 +346,8 @@ async def test_actuator_service_call_timeout_fails_cleanly(
 
     adapter = actuators.ActuatorAdapter(hass, e)
     plan = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.CV_RUNNING,
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        secondary_activity=cc.SecondaryActivity.CV_FLOW,
         desired=make_desired(ec_pump_on=True),
         valve_cmds={cc.ZoneKey.WK: True},
         ec_pump_cmd=True,
@@ -378,7 +388,8 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
 
     adapter = actuators.ActuatorAdapter(hass, entities=e)
     plan = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.CV_RUNNING,
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        secondary_activity=cc.SecondaryActivity.CV_FLOW,
         desired=make_desired(wp_z1_target_c=29, ec_pump_on=True),
         wp_z1_mode_cmd="heat",
         wp_z1_target_cmd=29,
@@ -455,7 +466,8 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
         for dom, srv, data, _ in hass.services.calls
     )
 
-    # 2. Failing `dhw_start` rolls back Force DHW pulse & EEPROM write, then retries
+    # 2. Failing `dhw_start` self-heals on live telemetry (and retries Force DHW
+    # pulse once the 300 s throttle elapses) without needing executor rollback.
     hass.states.set(e.ac_kantoor_climate, "off")
     coord.mhi_guard.clear_override()
     coord.last_control_intent = make_control_intent(
@@ -472,16 +484,13 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
         else None
     )
     await coord.async_run_execution_tick(now_utc=now_utc + 120, mono_now=2000.0)
-    assert coord.runtime_state.execution.eeprom_write_timestamps_24h == ()
-    assert coord.execution_fsm._dhw_pulse_sent is False
 
     hass.services.fail_predicate = None
     hass.services.calls.clear()
     step_retry = await coord.async_run_execution_tick(
-        now_utc=now_utc + 180, mono_now=2060.0
+        now_utc=now_utc + 420, mono_now=2300.0
     )
     assert step_retry is not None
     assert step_retry.wp_operating_mode_cmd == "heat_dhw"
     assert step_retry.wp_force_dhw_cmd is True
-    assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) == 1
     await coord.async_shutdown()

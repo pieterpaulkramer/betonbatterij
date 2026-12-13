@@ -14,6 +14,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import BetonBatterijConfigEntry
+from .domain.control_contracts import PrimaryActivity, SecondaryActivity
 from .domain.primitives import to_jsonable
 from .ha_bridge.snapshot import CoordinatorSnapshot
 
@@ -38,7 +39,8 @@ def _build_layer2a_section(
             "active_control": bool(active_control_fallback),
             "dhw_active": False,
             "legionella_active": False,
-            "fsm_state": None,
+            "primary_activity": None,
+            "secondary_activity": None,
             "eeprom_writes_24h": 0,
             "active_problem_codes": [],
             "active_override_zones": [],
@@ -71,10 +73,12 @@ def _build_layer2a_section(
         day_plan_summary = None
 
     if snapshot.step_plan is not None:
-        fsm_state = snapshot.step_plan.fsm_state
+        primary_activity = str(snapshot.step_plan.primary_activity)
+        secondary_activity = str(snapshot.step_plan.secondary_activity)
         eeprom_writes_24h = snapshot.step_plan.eeprom_writes_24h
     else:
-        fsm_state = None
+        primary_activity = str(PrimaryActivity.IDLE)
+        secondary_activity = str(SecondaryActivity.IDLE)
         eeprom_writes_24h = 0
 
     return {
@@ -85,7 +89,8 @@ def _build_layer2a_section(
         "active_control": snapshot.active_control,
         "dhw_active": snapshot.dhw_active,
         "legionella_active": snapshot.legionella_active,
-        "fsm_state": fsm_state,
+        "primary_activity": primary_activity,
+        "secondary_activity": secondary_activity,
         "eeprom_writes_24h": eeprom_writes_24h,
         "active_problem_codes": list(snapshot.active_problem_codes),
         "active_override_zones": list(snapshot.active_override_zones),

@@ -999,7 +999,8 @@ def make_populated_snapshot(
         office_ac_intent=office_intent,
     )
     step_plan = cc.ActuatorStepPlan(
-        fsm_state=cc.ExecutionState.CV_RUNNING,
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        secondary_activity=cc.SecondaryActivity.CV_FLOW,
         desired=make_desired(wp_z1_target_c=29, ec_pump_on=True),
         eeprom_writes_24h=6,
     )

@@ -21,7 +21,6 @@ from .control_contracts import (
     BoostOverride,
     DhwRuntimeState,
     ExecutionPersistenceState,
-    ExecutionState,
     FanModeLiteral,
     ForecastCacheSnapshot,
     KpiDayRecord,
@@ -583,13 +582,13 @@ def _decode_execution_state(raw: Any) -> ExecutionPersistenceState:
         else ()
     )
     return ExecutionPersistenceState(
-        fsm_state=_parse_enum(raw.get("fsm_state"), ExecutionState, d.fsm_state),
         wp_currently_running=_get_bool(
             raw, "wp_currently_running", default=d.wp_currently_running
         ),
         run_started_utc=_get_opt_int(raw, "run_started_utc"),
         run_stopped_utc=_get_opt_int(raw, "run_stopped_utc"),
         harvest_started_utc=_get_opt_int(raw, "harvest_started_utc"),
+        harvest_stopped_utc=_get_opt_int(raw, "harvest_stopped_utc"),
         defrost_ended_utc=_get_opt_int(raw, "defrost_ended_utc"),
         last_z1_write_utc=_get_opt_int(raw, "last_z1_write_utc"),
         last_z1_target_c=_get_opt_int(raw, "last_z1_target_c"),

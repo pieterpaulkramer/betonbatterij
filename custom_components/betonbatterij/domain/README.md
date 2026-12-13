@@ -2,7 +2,7 @@
 
 Pure-Python thermal physics, Kalman state estimation, 15-minute receding-horizon
 planning, and 1-minute hardware-safe control logic for **BetonBatterij
-`v0.3.2`**.
+`v0.3.3`**.
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 
@@ -26,7 +26,7 @@ Enforced by AST tests in
   - **`domain/twin/` (12 modules):** May import leafs, sibling `twin/` modules,
     and root `const.py`; never imports `planner/` or `control/`.
   - **`domain/control/` (8 modules):** May import leafs and sibling `control/`
-    modules; only `execution_pipeline.py` and `hp_execution_fsm.py` may import
+    modules; only `execution_pipeline.py` and `hp_executor.py` may import
     physical constants from `twin/priors.py` (never model priors `DAY1_*` /
     `PARAM_BOUNDS_*`); never imports `planner/`.
   - **`domain/planner/` (10 modules):** May import leafs, sibling `planner/`
@@ -54,8 +54,8 @@ flowchart TD
 
 User-facing functional specifications live in the local `features/` folder. The
 subpackage READMEs below skip those functional rules and focus on the
-**code-level architecture, math, state machines, and non-obvious invariants**
-needed when reading or modifying the implementation:
+**code-level architecture, math, control reconciliation, and non-obvious
+invariants** needed when reading or modifying the implementation:
 
 - [`domain/twin/README.md`](twin/README.md) — 3×3 ZOH/Kalman formulation,
   `PrecomputedZoneTape` fast path, epsilon-NTU hydraulics, Huber-LM MAP
@@ -64,7 +64,8 @@ needed when reading or modifying the implementation:
   `ZoneDemand` sum-types & `t_warm_anchor_c`, objective/guardrail math,
   First-Law rollout (`allow_abort`), 2-stage search, and coupled DHW+CV.
 - [`domain/control/README.md`](control/README.md) — 1-minute execution ordering,
-  `ActuatorStepPlan` `None`-semantics, 12-state `HpExecutionFSM` & rollback,
+  `ActuatorStepPlan` `None`-semantics, 3-layer `HpExecutor` (`PrimaryActivity` /
+  `SecondaryActivity`, buffer harvesting, and universal hydraulic sequencer),
   Sink-Gate internals, `MhiAcGuard` anti-relatch, and Phase-2 Sonoff mutex.
 
 Shared leaf modules at the root of `domain/` hold only stateless primitives,

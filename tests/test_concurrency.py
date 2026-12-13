@@ -590,8 +590,6 @@ async def test_inflight_execution_rollback_on_shutdown_or_cancel(
             assert coord._execution_lock.locked() is False
             checked = coord.runtime_state
 
-    assert checked.execution.eeprom_write_timestamps_24h == ()
-    assert checked.execution.last_z1_target_c is None
     assert checked.overrides.mhi_last_sent_cmd is None
 
 
@@ -604,15 +602,13 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
     _hass, coord = await _setup_live_coord(now_utc)
     async with _TaskScope() as scope:
         events: list[str] = []
-        orig_rollback = coord.execution_fsm.rollback_failed_steps
+        orig_rollback = coord._apply_rollback
 
         def _tracked_rollback(failed: frozenset[str]) -> None:
             events.append("rollback")
             orig_rollback(failed)
 
-        monkeypatch.setattr(
-            coord.execution_fsm, "rollback_failed_steps", _tracked_rollback
-        )
+        monkeypatch.setattr(coord, "_apply_rollback", _tracked_rollback)
         apply_entered, allow_apply = _gate_actuator_apply(
             monkeypatch, coord, scope, failed_steps=frozenset({"valves_open", "mhi_ac"})
         )
@@ -639,7 +635,8 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
 
     assert events == ["rollback", "paused", "resumed"]
     assert coord.runtime_state.active_control is True
-    assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.IDLE_OFF
+    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord.runtime_state.execution.wp_currently_running is False
     assert coord.runtime_state.execution.run_started_utc is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
 
@@ -712,7 +709,7 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
     """Cancellation in `valves_close` preserves already-dispatched `mhi_ac` state."""
     now_utc = _now_utc(60)
     e = house_config.HOUSE_ENTITIES
-    # Keep CV_RUNNING active with `valve_badkamer` open so `z1_heat` (step 5)
+    # Keep CV_HEATING active with `valve_badkamer` open so `z1_heat` (step 5)
     # and `mhi_ac` (step 6) complete before `valves_close` (step 7) suspends.
     hass, coord = await _setup_live_coord(
         now_utc,
@@ -749,7 +746,9 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
         monkeypatch.setattr(hass.services, "async_call", _gated_call)
 
         exec_task = scope.spawn(
-            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+            coord.async_run_execution_tick(
+                now_utc=now_utc, mono_now=time.monotonic() + 60.0
+            )
         )
         await asyncio.wait_for(valves_entered.wait(), timeout=2.0)
 

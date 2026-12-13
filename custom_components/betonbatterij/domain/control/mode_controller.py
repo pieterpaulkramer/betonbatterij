@@ -1,4 +1,4 @@
-"""Top-level mode state machine and 72-hour summer hysteresis.
+"""Top-level operating mode controller and 72-hour summer hysteresis.
 
 Single source of truth for `EffectiveModeSnapshot` resolution and automatic
 72-hour outdoor-temperature summer transitions. Zero `homeassistant.*`,

@@ -68,9 +68,9 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
             last_legionella_60c_utc=1_769_800_000,
         ),
         execution=cc.ExecutionPersistenceState(
-            fsm_state=cc.ExecutionState.CV_RUNNING,
             wp_currently_running=True,
             run_started_utc=1_769_999_000,
+            harvest_stopped_utc=1_769_998_000,
             last_z1_target_c=30,
             eeprom_write_timestamps_24h=(1_769_999_000,),
         ),
@@ -334,8 +334,10 @@ async def test_async_setup_entry_shuts_down_coordinator_on_platform_setup_error(
 
 
 @pytest.mark.anyio
-async def test_paused_1m_tick_updates_streaks_and_kpi_without_fsm_mutation() -> None:
-    """Paused 1m tick makes 0 calls, skips FSM/MHI, & updates passive streaks/KPI/HB."""
+async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation() -> (
+    None
+):
+    """Paused 1m tick makes 0 calls, skips executor/MHI, updates streaks/KPI/HB."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
     hass, _entry, coord = make_coordinator(
@@ -354,7 +356,7 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_fsm_mutation() -> 
 
     coord.last_control_intent = make_populated_snapshot(coord, now_utc).control_intent
     coord._pending_clear_ac_override = True
-    fsm_before = coord.execution_fsm.export_persistence(
+    executor_before = coord.hp_executor.export_persistence(
         utc_now=now_utc, mono_now=1000.0
     )
     exec_before = coord.runtime_state.execution
@@ -374,10 +376,11 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_fsm_mutation() -> 
         assert coord.last_heartbeat_utc == ts_i
 
     assert hass.services.calls == []
-    assert coord.execution_fsm.state is cc.ExecutionState.IDLE_OFF
+    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
     assert (
-        coord.execution_fsm.export_persistence(utc_now=now_utc, mono_now=1000.0)
-        == fsm_before
+        coord.hp_executor.export_persistence(utc_now=now_utc, mono_now=1000.0)
+        == executor_before
     )
     assert coord.runtime_state.execution == exec_before
     assert coord.runtime_state.overrides == ov_before
@@ -508,10 +511,10 @@ async def test_paused_15m_tick_derives_live_wp_run_and_guards_dhw_backup(
 
 
 @pytest.mark.anyio
-async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
+async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pause sanitizes transient FSM/MHI state; cutover & boot reconcile cleanly."""
+    """Pause sanitizes executor/MHI state; cutover & boot reconcile cleanly."""
     now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     e = house_config.HOUSE_ENTITIES
@@ -522,7 +525,7 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
 
-    # 1. Seed active CV_RUNNING (old run_started_utc > min_run_s), durable history,
+    # 1. Seed active CV heating (old run_started_utc > min_run_s), durable history,
     #    MHI last_sent_cmd, other override fields, last_step_plan, and drain timer.
     stopped_ts = now_utc - 7200
     defrost_ts = now_utc - 5000
@@ -537,11 +540,11 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     coord.runtime_state = replace(
         coord.runtime_state,
         execution=cc.ExecutionPersistenceState(
-            fsm_state=cc.ExecutionState.CV_RUNNING,
             wp_currently_running=True,
             run_started_utc=now_utc - 4200,
             run_stopped_utc=stopped_ts,
             harvest_started_utc=now_utc - 300,
+            harvest_stopped_utc=now_utc - 120,
             defrost_ended_utc=defrost_ts,
             last_z1_write_utc=z1_write_ts,
             last_z1_target_c=29,
@@ -568,7 +571,7 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     ver_before = coord._plan_input_version
 
     # 2. Pause (True -> False): cancels drain timer, bumps plan version, clears
-    #    transient FSM/MHI fields, preserves durable history & user overrides.
+    #    transient executor/MHI fields, preserves durable history & user overrides.
     await coord.async_set_active_control(enabled=False)
     assert drain_cancelled is True
     assert coord._named_unsubs.get("drain_followup") is None
@@ -578,10 +581,10 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     assert coord.last_step_plan is None
     assert coord._pending_clear_ac_override is False
     ex_paused = coord.runtime_state.execution
-    assert ex_paused.fsm_state is cc.ExecutionState.IDLE_OFF
     assert ex_paused.wp_currently_running is False
     assert ex_paused.run_started_utc is None
     assert ex_paused.harvest_started_utc is None
+    assert ex_paused.harvest_stopped_utc is None
     assert ex_paused.run_stopped_utc == stopped_ts
     assert ex_paused.defrost_ended_utc == defrost_ts
     assert ex_paused.last_z1_write_utc == z1_write_ts
@@ -612,19 +615,21 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
     assert coord._pending_clear_ac_override is False
-    assert coord.execution_fsm.state is cc.ExecutionState.IDLE_OFF
+    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
     assert coord.mhi_guard.last_sent_cmd is None
     assert coord.mhi_guard.override_until_utc is None
 
     coord.last_control_intent = make_populated_snapshot(coord, now_utc).control_intent
     step_live = await coord.async_run_execution_tick()
     assert step_live is not None
-    assert step_live.fsm_state is cc.ExecutionState.VALVE_PREOPEN
+    assert step_live.primary_activity is cc.PrimaryActivity.WAITING_VALVES
+    assert step_live.secondary_activity is cc.SecondaryActivity.PREOPENING
     assert cc.ReasonCode.MIN_OFF_COOLDOWN not in step_live.reasons
     assert cc.ReasonCode.OFFICE_OVERRIDE not in step_live.reasons
     assert coord.mhi_guard.override_until_utc is None
 
-    # 4. Cutover with live WP heating exports CV_RUNNING + fresh run_started_utc
+    # 4. Cutover with live WP heating reconciles CV_HEATING + fresh run_started_utc
     #    immediately so planning sees remaining_min_run_slots==4 and 1m honors min_run.
     await coord.async_set_active_control(enabled=False)
     cancel_debounce(coord)
@@ -647,7 +652,8 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     cancel_debounce(coord)
     t_resume_mono = time.monotonic()
     t_resume_utc = int(dt_util.utcnow().timestamp())
-    assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.CV_RUNNING
+    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
     assert coord.runtime_state.execution.wp_currently_running is True
     assert coord.runtime_state.execution.run_started_utc is not None
     assert coord.runtime_state.execution.run_started_utc >= t_resume_utc - 5
@@ -665,11 +671,12 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
         now_utc=t_resume_utc + 60, mono_now=t_resume_mono + 60.0
     )
     assert step_next is not None
-    assert step_next.fsm_state is cc.ExecutionState.CV_RUNNING
+    assert step_next.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert step_next.secondary_activity is cc.SecondaryActivity.CV_FLOW
     assert step_next.wp_z1_mode_cmd is None
     await coord.async_shutdown()
 
-    # 5. Boot setup with active_control=True and live heating WP reconciles CV_RUNNING.
+    # 5. Boot setup with active_control=True and live heating WP reconciles CV_HEATING.
     hass2, _e2, coord2 = make_coordinator(
         entry_id="boot_export_entry", now_utc=now_utc, seed_house=True
     )
@@ -684,7 +691,6 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
         cc.RuntimePersistenceState(
             active_control=True,
             execution=cc.ExecutionPersistenceState(
-                fsm_state=cc.ExecutionState.IDLE_OFF,
                 wp_currently_running=False,
                 run_started_utc=None,
             ),
@@ -692,7 +698,8 @@ async def test_pause_and_cutover_transitions_sanitize_fsm_mhi_and_honor_min_run(
     )
     coord2.runtime_store = store2
     await coord2.async_config_entry_first_refresh()
-    assert coord2.runtime_state.execution.fsm_state is cc.ExecutionState.CV_RUNNING
+    assert coord2.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert coord2.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
     assert coord2.runtime_state.execution.wp_currently_running is True
     assert coord2.runtime_state.execution.run_started_utc is not None
     await coord2.async_shutdown()

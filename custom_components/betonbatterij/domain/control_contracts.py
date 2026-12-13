@@ -156,21 +156,30 @@ class OfficeMode(StrEnum):
     FLOOR_PIGGYBACK = "floor_piggyback"
 
 
-class ExecutionState(StrEnum):
-    """Twelve states of the 1-minute heat-pump execution FSM."""
+class PrimaryActivity(StrEnum):
+    """Live activity of the primary heat-pump circuit."""
 
-    IDLE_OFF = "idle_off"
-    VALVE_PREOPEN = "valve_preopen"
-    START_KICK = "start_kick"
-    CV_RUNNING = "cv_running"
+    IDLE = "idle"
+    COOLDOWN = "cooldown"
+    WAITING_VALVES = "waiting_valves"
+    CV_START_KICK = "cv_start_kick"
+    CV_HEATING = "cv_heating"
+    DHW = "dhw"
     DEFROST_HOLD = "defrost_hold"
-    BUFFER_HARVEST = "buffer_harvest"
-    PUMP_STOP_DRAIN = "pump_stop_drain"
-    MIN_OFF_COOLDOWN = "min_off_cooldown"
-    DHW_RUNNING = "dhw_running"
-    SUMMER_EXERCISE = "summer_exercise"
     COOLING_PASSTHROUGH = "cooling_passthrough"
     SAFE_HOLD = "safe_hold"
+
+
+class SecondaryActivity(StrEnum):
+    """Live activity of the secondary EC-pump and floor-valve circuit."""
+
+    IDLE = "idle"
+    PREOPENING = "preopening"
+    CV_FLOW = "cv_flow"
+    BUFFER_HARVEST = "buffer_harvest"
+    DRAINING = "draining"
+    SUMMER_EXERCISE = "summer_exercise"
+    HOLD = "hold"
 
 
 class SetpointSource(StrEnum):
@@ -773,7 +782,7 @@ class ControlIntent:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionTelemetry:
-    """Live 1-minute hardware telemetry snapshot for the execution FSM."""
+    """Live 1-minute hardware telemetry snapshot for the execution layer."""
 
     ts_utc: int
     heishamon_online: bool
@@ -825,9 +834,10 @@ class DesiredActuatorState:
 
 @dataclass(frozen=True, slots=True)
 class ActuatorStepPlan:
-    """Idempotent output of a single 1-minute execution FSM tick."""
+    """Idempotent output of a single 1-minute execution tick."""
 
-    fsm_state: ExecutionState
+    primary_activity: PrimaryActivity
+    secondary_activity: SecondaryActivity
     desired: DesiredActuatorState
     # `None` on any `*_cmd` field means no-op (skip service dispatch);
     # `valve_cmds` is a sparse diff map of zones that must change state.
@@ -838,6 +848,7 @@ class ActuatorStepPlan:
     wp_dhw_target_cmd: int | None = None
     ec_pump_cmd: bool | None = None
     valve_cmds: Mapping[ZoneKey, bool] = field(default_factory=dict)
+    harvest_zones: tuple[ZoneKey, ...] = ()
     sonoff_cmd: bool | None = None
     mhi_ac_cmd: MhiAcCommand | None = None
     follow_up_delay_s: float | None = None
@@ -889,13 +900,13 @@ class DhwRuntimeState:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionPersistenceState:
-    """Persisted 1-minute FSM anchors and rolling 24-hour EEPROM write log."""
+    """Persisted 1-minute execution anchors and rolling 24-hour EEPROM write log."""
 
-    fsm_state: ExecutionState = ExecutionState.IDLE_OFF
     wp_currently_running: bool = False
     run_started_utc: int | None = None
     run_stopped_utc: int | None = None
     harvest_started_utc: int | None = None
+    harvest_stopped_utc: int | None = None
     defrost_ended_utc: int | None = None
     last_z1_write_utc: int | None = None
     last_z1_target_c: int | None = None

@@ -13,7 +13,7 @@ physical actuator services to the pure-Python `domain/` layer.
   executor-offloaded I/O, CSV/JSON/snapshot export, and single-point physical
   actuator dispatch.
 - **Does NOT own:** Thermal RC discretization, Kalman/LM math, Carnot COP
-  curves, block search, or hardware FSM logic — all domain math lives in
+  curves, block search, or heat-pump executor logic — all domain math lives in
   `domain/`.
 
 `ha_bridge/__init__.py` has zero eager barrel exports, and legacy
@@ -40,9 +40,11 @@ ______________________________________________________________________
   intent patching and runtime pruning (`execution_helpers.py`, reused by
   `tests/sim_harness.py`), optimistic planning versioning (re-runs planning if
   inputs or `param_epoch` changed mid-tick), frozen `CoordinatorSnapshot`
-  publishing to HA platforms, and 4-store `.storage` persistence
-  (`betonbatterij.state`, `betonbatterij.episode_bank`, 14 weekly ringbuffer
-  chunks, and `betonbatterij.runtime_state`).
+  publishing to HA platforms (exposing `primary_activity`, `secondary_activity`,
+  and `execution_details` with `harvest_zones` on the Hub status sensor, plus
+  `BUFFER_HARVEST` display on harvesting zone `climate` entities), and 4-store
+  `.storage` persistence (`betonbatterij.state`, `betonbatterij.episode_bank`,
+  14 weekly ringbuffer chunks, and `betonbatterij.runtime_state`).
 - **Actuation, maintenance & export (`actuators.py`, `maintenance.py`,
   `telemetry_export.py`):** Single-point `ActuatorAdapter`, off-loop
   calibration/backfill/hindcast jobs, atomic CSV/JSON export, and PII-redacted

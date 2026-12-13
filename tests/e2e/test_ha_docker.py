@@ -530,10 +530,10 @@ def test_control_switches_overrides_select_and_slider(
 
     def _status_matches(st: dict[str, Any], *, expected_active: bool) -> bool:
         state_txt = str(st.get("state", ""))
-        fsm_details = st.get("attributes", {}).get("fsm_details")
-        if not isinstance(fsm_details, dict):
+        exec_details = st.get("attributes", {}).get("execution_details")
+        if not isinstance(exec_details, dict):
             return False
-        if fsm_details.get("active_control") is not expected_active:
+        if exec_details.get("active_control") is not expected_active:
             return False
         if expected_active:
             return (
@@ -689,8 +689,8 @@ def test_diagnostics_payload_structure(
     assert ctrl_diag.get("active_control") is False
     assert "dry_run" not in ctrl_diag
     assert ctrl_diag.get("system_mode") in ("slim", "afwezig", "zomer")
-    assert "fsm_state" in ctrl_diag
-    assert ctrl_diag.get("fsm_state") is None
+    assert ctrl_diag.get("primary_activity") == "idle"
+    assert ctrl_diag.get("secondary_activity") == "idle"
     assert isinstance(ctrl_diag.get("kpi"), dict)
 
 

@@ -1,6 +1,6 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration (**`v0.3.2`**, minimum Home Assistant
+Home Assistant custom integration (**`v0.3.3`**, minimum Home Assistant
 **`2026.11.0`**) implementing the **BetonBatterij Digital Twin & EPEX
 Controller** for 9-zone hydronic underfloor heating, Panasonic T-CAP direct-mode
 control, 300 L DHW/legionella scheduling, and hybrid attic-office split-AC
@@ -67,10 +67,13 @@ flowchart TD
   `via_device_id`) exposing **49 entities** across `climate`, `sensor`,
   `binary_sensor`, `button`, `switch`, `datetime`, `select`, and `number`. UI
   data flows one way (`OptionsFlow` / entity mutators -> `coordinator.py` ->
-  frozen `CoordinatorSnapshot` -> 8 platforms + `status_formatting.py`); all
-  platforms set `PARALLEL_UPDATES = 0`, assign deterministic `entity_id` slugs,
-  and fail safe on startup (`actieve_sturing` is non-`RestoreEntity` and stays
-  `False` until the runtime store confirms).
+  frozen `CoordinatorSnapshot` -> 8 platforms + `status_formatting.py`). The Hub
+  status sensor exposes `HpExecutor`'s `primary_activity`, `secondary_activity`,
+  and `execution_details` (including `harvest_zones`), while zone `climate`
+  entities surface active `BUFFER_HARVEST` (`HVACAction.HEATING` +
+  `ReasonCode.BUFFER_HARVEST`). All platforms set `PARALLEL_UPDATES = 0`, assign
+  deterministic `entity_id` slugs, and fail safe on startup (`actieve_sturing`
+  is non-`RestoreEntity` and stays `False` until the runtime store confirms).
 - **Services & diagnostics (`services.py`, `diagnostics.py`):**
   `betonbatterij.get_telemetry_snapshot` (`SupportsResponse.ONLY`) and redacted
   config-entry diagnostics (`TO_REDACT` strips coordinates, unique/entity IDs,

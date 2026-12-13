@@ -1,9 +1,9 @@
 """Typed hardware guards, EEPROM budget, buffer-harvest guard, and helpers.
 
-Supports `hp_execution_fsm.py` with cohesive typed state machines/helpers for:
-- Rolling 24-hour Panasonic EEPROM write-cap tracking and per-tick rollback
-- 200 L buffer-harvesting valve filtering, dynamic `T_floor_ref`, and debounce
-- Typed per-tick rollback snapshots for Z1/DHW command dispatch failures
+Supports `hp_executor.py` with cohesive typed guards and helpers for:
+- Rolling 24-hour Panasonic EEPROM write-cap tracking
+- 200 L buffer-harvesting valve filtering, per-zone `T_floor_ref`, Schmitt
+  trigger, room hysteresis, per-zone 60 s debounce, and 25-minute cooldown
 - Conservative NTP restart anchor reconstruction and operating-mode parsing
 
 Pure Python (`"requirements": []`), zero `homeassistant.*`, `numpy`, `scipy`,
@@ -15,28 +15,42 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 from .. import contracts, primitives, zones
 from ..control_contracts import (
     ControlIntent,
     DhwOperatingModeIntent,
     ExecutionTelemetry,
+    ReasonCode,
     UserPlannerOptions,
+    ValveIntentKind,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 EEPROM_WINDOW_S: int = 86_400
 EEPROM_WARNING_RATIO: float = 0.80
-BUFFER_HARVEST_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
+BUFFER_HARVEST_START_MARGIN_C: float = 2.5
+BUFFER_HARVEST_STOP_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
+BUFFER_HARVEST_ROOM_HYST_C: float = 0.20
+BUFFER_HARVEST_COOLDOWN_S: float = 1500.0
 BUFFER_HARVEST_MAX_S: float = 1800.0
 BUFFER_HARVEST_LOW_DEBOUNCE_S: float = 60.0
 BUFFER_HARVEST_OVERHEAT_MARGIN_C: float = 1.5
 START_KICK_INLET_BOOST_C: float = 3.5
 MONO_EPS_S: float = 1e-9
 TEMP_EPS_C: float = 1e-9
+
+_BLOCKED_HARVEST_REASONS: frozenset[ReasonCode] = frozenset(
+    {
+        ReasonCode.MANUAL_OFF,
+        ReasonCode.SUMMER,
+        ReasonCode.WP_COOLING,
+        ReasonCode.SENSOR_STALE,
+        ReasonCode.MANIFOLD_OFFLINE,
+    }
+)
 
 _OPERATING_MODE_MAP: dict[str, DhwOperatingModeIntent] = {
     "heat": "heat_only",
@@ -91,43 +105,26 @@ def compute_start_kick_target_c(
     )
 
 
-def compute_buffer_floor_ref_c(
-    open_zones: Sequence[zones.ZoneKey],
+def resolve_zone_floor_ref_c(
+    zone_key: zones.ZoneKey,
     telemetry: ExecutionTelemetry,
-    flow_rates_l_min: Mapping[str, float] | None = None,
 ) -> float | None:
-    """Computes dynamic `T_floor_ref` hierarchy for 200 L buffer harvesting."""
-    for zone_key, floor_c in (
-        (zones.ZoneKey.WK, telemetry.t_floor_wk_c),
-        (zones.ZoneKey.KANTOOR, telemetry.t_floor_kt_c),
+    """Resolves per-zone slab/floor reference temperature for buffer harvesting."""
+    if zone_key is zones.ZoneKey.WK and primitives.is_finite_float(
+        telemetry.t_floor_wk_c
     ):
-        if zone_key in open_zones and primitives.is_finite_float(floor_c):
-            return float(floor_c)
-
-    flow_map = flow_rates_l_min or {}
-    weighted_proxies: list[tuple[float, float]] = []
-    for zone_key in open_zones:
-        proxy_c = telemetry.t_floor_proxies_c.get(str(zone_key))
-        if not primitives.is_finite_float(proxy_c):
-            continue
-        raw_flow = flow_map.get(str(zone_key), 1.0)
-        weight = (
-            float(raw_flow)
-            if primitives.is_finite_float(raw_flow) and float(raw_flow) > 0.0
-            else 1.0
-        )
-        weighted_proxies.append((weight, float(proxy_c)))
-
-    if weighted_proxies:
-        total_w = sum(w for w, _ in weighted_proxies)
-        return sum(w * t for w, t in weighted_proxies) / total_w
-
-    air_temps = [
-        float(air_c)
-        for z in open_zones
-        if primitives.is_finite_float(air_c := telemetry.t_air_by_zone.get(z))
-    ]
-    return (max(air_temps) + 1.0) if air_temps else None
+        return float(telemetry.t_floor_wk_c)
+    if zone_key is zones.ZoneKey.KANTOOR and primitives.is_finite_float(
+        telemetry.t_floor_kt_c
+    ):
+        return float(telemetry.t_floor_kt_c)
+    proxy_c = telemetry.t_floor_proxies_c.get(str(zone_key))
+    if primitives.is_finite_float(proxy_c):
+        return float(proxy_c)
+    air_c = telemetry.t_air_by_zone.get(zone_key)
+    if primitives.is_finite_float(air_c):
+        return float(air_c) + 1.0
+    return None
 
 
 def reconstruct_min_guard_mono(
@@ -150,34 +147,19 @@ def reconstruct_max_guard_mono(
     return mono_now - max(60.0, min(86_400.0, float(utc_now - event_utc) + 60.0))
 
 
-@dataclass(slots=True)
-class FsmRollbackSnapshot:
-    """Per-tick rollback snapshot for Z1 throttle and DHW pulse state."""
-
-    z1_write_mono: float | None = None
-    z1_target_c: int | None = None
-    step_down_mono: float | None = None
-    kick_stepdown: bool = False
-    z1_target_attempted: bool = False
-    pulse_sent_before: bool = False
-
-
 class EepromBudget:
-    """Rolling 24-hour Panasonic EEPROM write-cap tracker with per-tick rollback.
+    """Rolling 24-hour Panasonic EEPROM write-cap tracker.
 
     Every Z1 setpoint/mode and operating-mode write hits finite-endurance
     Panasonic mainboard EEPROM (~100k cycles). Routine writes are capped at
     `daily_cap` per rolling 24 h; stop/safety writes bypass the cap so shutdown
-    and frost actions never stall, and failed HA dispatches roll back their
-    consumed slots so transient bus errors do not burn budget.
+    and frost actions never stall.
     """
 
-    __slots__ = ("_tick_added", "_tick_utc", "_timestamps")
+    __slots__ = ("_timestamps",)
 
     def __init__(self) -> None:
         self._timestamps: deque[int] = deque()
-        self._tick_utc: int | None = None
-        self._tick_added: dict[str, int] = {}
 
     @property
     def writes_24h(self) -> int:
@@ -188,17 +170,9 @@ class EepromBudget:
         while self._timestamps and self._timestamps[0] <= cutoff_utc:
             self._timestamps.popleft()
 
-    def begin_tick(self, now_utc: int | None) -> None:
-        self._tick_utc = now_utc
-        self._tick_added = {}
-        if now_utc is not None:
-            self.prune(now_utc)
-
     def restore(self, timestamps: Sequence[int], utc_now: int) -> None:
         cutoff_utc = utc_now - EEPROM_WINDOW_S
         self._timestamps = deque(sorted(ts for ts in timestamps if ts > cutoff_utc))
-        self._tick_utc = None
-        self._tick_added = {}
 
     def export_timestamps(self, ref_utc: int | None) -> tuple[int, ...]:
         if ref_utc is not None:
@@ -210,33 +184,16 @@ class EepromBudget:
         now_utc: int,
         daily_cap: int,
         *,
-        bucket: str,
         label: str,
         is_stop_or_safety: bool = False,
     ) -> bool:
         """Consumes one EEPROM write slot unless blocked by `daily_cap`."""
+        self.prune(now_utc)
         if not is_stop_or_safety and len(self._timestamps) >= daily_cap:
             _LOGGER.warning("EEPROM 24h cap (%d) blocked write %s", daily_cap, label)
             return False
         self._timestamps.append(now_utc)
-        self._tick_added[bucket] = self._tick_added.get(bucket, 0) + 1
         return True
-
-    def rollback(self, failed_steps: frozenset[str]) -> None:
-        """Removes EEPROM write counts from the current tick for failed buckets."""
-        if self._tick_utc is None or not failed_steps:
-            return
-        remaining = sum(self._tick_added.pop(b, 0) for b in failed_steps)
-        if remaining <= 0:
-            return
-        kept: list[int] = []
-        for entry_ts in reversed(self._timestamps):
-            if remaining > 0 and entry_ts == self._tick_utc:
-                remaining -= 1
-            else:
-                kept.append(entry_ts)
-        kept.reverse()
-        self._timestamps = deque(kept)
 
     def is_cap_hit(self, daily_cap: int) -> bool:
         return len(self._timestamps) >= daily_cap
@@ -246,14 +203,27 @@ class EepromBudget:
 
 
 class BufferHarvestGuard:
-    """Tracks 200 L buffer-harvest timers, secondary harvest, and safety filters."""
+    """Manages 200 L buffer-harvest selection, per-zone ΔT, and anti-oscillation."""
 
-    __slots__ = ("_low_mono", "_secondary_active", "_started_mono")
+    __slots__ = (
+        "_active_zones",
+        "_low_mono_by_zone",
+        "_post_cv_zones",
+        "_started_mono",
+        "_stopped_mono",
+    )
 
     def __init__(self) -> None:
         self._started_mono: float | None = None
-        self._low_mono: float | None = None
-        self._secondary_active: bool = False
+        self._stopped_mono: float | None = None
+        self._active_zones: set[zones.ZoneKey] = set()
+        self._post_cv_zones: set[zones.ZoneKey] = set()
+        self._low_mono_by_zone: dict[zones.ZoneKey, float] = {}
+
+    @property
+    def active(self) -> bool:
+        """True while a buffer-harvesting session is active."""
+        return self._started_mono is not None
 
     @property
     def started_mono(self) -> float | None:
@@ -261,49 +231,47 @@ class BufferHarvestGuard:
         return self._started_mono
 
     @property
-    def secondary_active(self) -> bool:
-        """True while secondary buffer harvesting runs alongside DHW."""
-        return self._secondary_active
+    def stopped_mono(self) -> float | None:
+        """Monotonic timestamp when the last harvest ended (cooldown anchor)."""
+        return self._stopped_mono
 
-    def reset(self) -> None:
-        """Clears all buffer-harvest timer and secondary-harvest state."""
+    def clear_active(self) -> None:
+        """Clears active harvest state without setting cooldown (e.g. CV/cooling)."""
         self._started_mono = None
-        self._low_mono = None
-        self._secondary_active = False
+        self._active_zones.clear()
+        self._post_cv_zones.clear()
+        self._low_mono_by_zone.clear()
 
-    def start(
-        self,
-        mono_s: float,
-        *,
-        secondary: bool = False,
-        preserve_start: bool = False,
-    ) -> None:
-        """Starts (or promotes) buffer harvesting from `mono_s`."""
-        if not preserve_start or self._started_mono is None:
-            self._started_mono = mono_s
-        if not preserve_start:
-            self._low_mono = None
-        self._secondary_active = secondary
+    def clear_cooldown(self) -> None:
+        """Clears harvest anti-oscillation cooldown (called when CV runs)."""
+        self._stopped_mono = None
 
-    def stop(self, *, keep_primary: bool = False) -> None:
-        """Stops secondary harvesting (keeping primary timer) or full harvesting."""
-        if keep_primary:
-            self._secondary_active = False
-        else:
-            self.reset()
+    def stop(self, mono_s: float, *, start_cooldown: bool = True) -> None:
+        """Stops an active harvest session, optionally starting cooldown."""
+        if start_cooldown:
+            self._stopped_mono = mono_s
+        self.clear_active()
 
     def restore(
         self,
         harvest_started_utc: int | None,
+        harvest_stopped_utc: int | None,
         utc_now: int,
         mono_now: float,
+        *,
+        active_on_restore: bool = False,
+        open_zones: Sequence[zones.ZoneKey] = (),
     ) -> None:
-        """Restores harvest timer conservatively (`+60 s`) from persistence."""
-        self._started_mono = reconstruct_max_guard_mono(
-            harvest_started_utc, utc_now, mono_now
+        """Restores harvest timers conservatively (`+60 s` max / `-60 s` min)."""
+        self.clear_active()
+        self._stopped_mono = reconstruct_min_guard_mono(
+            harvest_stopped_utc, utc_now, mono_now
         )
-        self._low_mono = None
-        self._secondary_active = False
+        if harvest_started_utc is not None and active_on_restore:
+            self._started_mono = reconstruct_max_guard_mono(
+                harvest_started_utc, utc_now, mono_now
+            )
+            self._active_zones = set(open_zones)
 
     @staticmethod
     def filter_safe_valves(
@@ -314,10 +282,16 @@ class BufferHarvestGuard:
         *,
         check_pvc: bool = True,
     ) -> list[zones.ZoneKey]:
-        """Filters online zones safe to receive buffer heat (PVC & air overheat cap)."""
+        """Filters online zones safe to receive buffer heat (lockout, PVC, overheat)."""
         safe: list[zones.ZoneKey] = []
         for zone_key in candidates:
             if zone_key.manifold_node_id in telemetry.offline_manifolds:
+                continue
+            z_intent = intent.zone_intents.get(zone_key)
+            if z_intent is not None and (
+                z_intent.kind is ValveIntentKind.STALE_LOCKOUT
+                or z_intent.reason in _BLOCKED_HARVEST_REASONS
+            ):
                 continue
             if (
                 check_pvc
@@ -327,12 +301,12 @@ class BufferHarvestGuard:
             ):
                 continue
             profile = options.zone_profiles.get(zone_key)
-            z_intent = intent.zone_intents.get(zone_key)
             ref_temps = [
                 *([] if profile is None else [profile.comfort_temp_c]),
                 *(
-                    [z_intent.t_set_display_c]
-                    if z_intent is not None and z_intent.t_set_display_c is not None
+                    [float(z_intent.t_set_display_c)]
+                    if z_intent is not None
+                    and primitives.is_finite_float(z_intent.t_set_display_c)
                     else []
                 ),
             ]
@@ -346,55 +320,152 @@ class BufferHarvestGuard:
             safe.append(zone_key)
         return safe
 
-    def is_harvest_ok(
+    def _is_zone_demanding(
         self,
-        harvest_zones: Sequence[zones.ZoneKey],
+        zone_key: zones.ZoneKey,
         telemetry: ExecutionTelemetry,
         intent: ControlIntent,
-        buffer_offsets: contracts.BufferSensorOffsets,
-        flow_rates_l_min: Mapping[str, float] | None,
-        monotonic_s: float,
-        *,
-        preopen_ready: bool = True,
-        debounce: bool = False,
     ) -> bool:
-        """True when 200 L buffer heat exceeds `T_floor_ref + 1.5 °C` within limits.
-
-        Running only the 15 W EC pump after CV stop or alongside DHW drains
-        residual buffer energy into safe open slabs without re-firing the
-        compressor. The `+1.5 °C` margin prevents chilling the slab with lukewarm
-        water; `BUFFER_HARVEST_MAX_S` (30 min) and `60 s` low-temp debounce avoid
-        indefinite pumping or chatter on sensor noise.
-        """
-        if debounce and elapsed_at_least(
-            monotonic_s, self._started_mono, BUFFER_HARVEST_MAX_S
+        """True when room air is below the zone's internal target (+ active hyst)."""
+        z_intent = intent.zone_intents.get(zone_key)
+        air_c = telemetry.t_air_by_zone.get(zone_key)
+        if (
+            z_intent is None
+            or not primitives.is_finite_float(z_intent.t_set_internal_c)
+            or not primitives.is_finite_float(air_c)
         ):
             return False
-        if not preopen_ready:
+        hyst = BUFFER_HARVEST_ROOM_HYST_C if zone_key in self._active_zones else 0.0
+        return float(air_c) < (float(z_intent.t_set_internal_c) + hyst) - TEMP_EPS_C
+
+    @staticmethod
+    def _passes_delta_t(
+        zone_key: zones.ZoneKey,
+        telemetry: ExecutionTelemetry,
+        cal_buf_top_c: float,
+        *,
+        use_stop_margin: bool,
+    ) -> bool:
+        """True when calibrated buffer top exceeds the zone's Schmitt ΔT threshold."""
+        floor_ref_c = resolve_zone_floor_ref_c(zone_key, telemetry)
+        if floor_ref_c is None:
             return False
+        if use_stop_margin:
+            return cal_buf_top_c > (
+                floor_ref_c + BUFFER_HARVEST_STOP_MARGIN_C + TEMP_EPS_C
+            )
+        return cal_buf_top_c >= (
+            floor_ref_c + BUFFER_HARVEST_START_MARGIN_C - TEMP_EPS_C
+        )
+
+    def evaluate(
+        self,
+        telemetry: ExecutionTelemetry,
+        intent: ControlIntent,
+        options: UserPlannerOptions,
+        buffer_offsets: contracts.BufferSensorOffsets,
+        open_online_zones: Sequence[zones.ZoneKey],
+        monotonic_s: float,
+        *,
+        cv_just_stopped: bool = False,
+    ) -> list[zones.ZoneKey]:
+        """Evaluates which zones should harvest residual 200 L buffer heat.
+
+        Supports both cold-start harvesting (from idle, during `min_off`, or
+        during DHW — strictly into demanding safe zones with `+2.5 °C` start
+        margin and `25 min` cooldown) and post-CV continuation (draining into
+        already-open safe zones down to `+1.5 °C` with per-zone `60 s`
+        debounce and `30 min` max duration).
+        """
         if not (
             intent.buffer_harvesting_allowed
-            and harvest_zones
             and primitives.is_finite_float(telemetry.t_buf_top_raw_c)
             and primitives.is_finite_float(buffer_offsets.buf_top_offset_c)
         ):
-            return False
-        floor_ref_c = compute_buffer_floor_ref_c(
-            harvest_zones, telemetry, flow_rates_l_min
+            if self.active:
+                self.stop(monotonic_s, start_cooldown=True)
+            return []
+
+        if self.active and elapsed_at_least(
+            monotonic_s, self._started_mono, BUFFER_HARVEST_MAX_S
+        ):
+            self.stop(monotonic_s, start_cooldown=True)
+            return []
+
+        if (
+            not self.active
+            and not cv_just_stopped
+            and self._stopped_mono is not None
+            and not elapsed_at_least(
+                monotonic_s, self._stopped_mono, BUFFER_HARVEST_COOLDOWN_S
+            )
+        ):
+            return []
+
+        safe_all = self.filter_safe_valves(
+            zones.CANONICAL_ZONE_KEYS, telemetry, intent, options, check_pvc=True
         )
-        if floor_ref_c is None:
-            return False
+        safe_set = set(safe_all)
+        post_cv_pool = (
+            {z for z in open_online_zones if z in safe_set}
+            if cv_just_stopped
+            else {z for z in self._post_cv_zones if z in safe_set}
+        )
+        has_any_target = any(
+            primitives.is_finite_float(zi.t_set_internal_c)
+            for zi in intent.zone_intents.values()
+        )
+        # Preserve an already-active restored harvest during startup hold
+        # before the first 15-minute plan populates per-zone targets.
+        carry_pool = (
+            post_cv_pool | ({z for z in self._active_zones if z in safe_set})
+            if self.active and not has_any_target
+            else post_cv_pool
+        )
+
+        candidates = [
+            z
+            for z in safe_all
+            if z in carry_pool or self._is_zone_demanding(z, telemetry, intent)
+        ]
+        if not candidates:
+            if self.active:
+                self.stop(monotonic_s, start_cooldown=True)
+            return []
 
         cal_buf_top_c = float(telemetry.t_buf_top_raw_c) + float(
             buffer_offsets.buf_top_offset_c
         )
-        if cal_buf_top_c > (floor_ref_c + BUFFER_HARVEST_MARGIN_C + TEMP_EPS_C):
-            self._low_mono = None
-            return True
-        if not debounce:
-            return False
-        if self._low_mono is None:
-            self._low_mono = monotonic_s
-        return not elapsed_at_least(
-            monotonic_s, self._low_mono, BUFFER_HARVEST_LOW_DEBOUNCE_S
-        )
+        selected: list[zones.ZoneKey] = []
+        for zone_key in candidates:
+            use_stop_margin = (cv_just_stopped and zone_key in post_cv_pool) or (
+                zone_key in self._active_zones
+            )
+            if self._passes_delta_t(
+                zone_key, telemetry, cal_buf_top_c, use_stop_margin=use_stop_margin
+            ):
+                selected.append(zone_key)
+                self._low_mono_by_zone.pop(zone_key, None)
+            elif self.active and zone_key in self._active_zones:
+                low_start = self._low_mono_by_zone.setdefault(zone_key, monotonic_s)
+                if not elapsed_at_least(
+                    monotonic_s, low_start, BUFFER_HARVEST_LOW_DEBOUNCE_S
+                ):
+                    selected.append(zone_key)
+                else:
+                    self._low_mono_by_zone.pop(zone_key, None)
+
+        if selected:
+            selected_set = set(selected)
+            if self._started_mono is None:
+                self._started_mono = monotonic_s
+            self._post_cv_zones = selected_set & post_cv_pool
+            self._active_zones = selected_set
+            self._low_mono_by_zone = {
+                z: ts for z, ts in self._low_mono_by_zone.items() if z in selected_set
+            }
+            return selected
+
+        if self.active:
+            self.stop(monotonic_s, start_cooldown=True)
+        return []

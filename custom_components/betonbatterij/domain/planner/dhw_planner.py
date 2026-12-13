@@ -1,7 +1,7 @@
 """Pure-Python DHW (300 L OSO) and coupled CV planner.
 
 Plans daily heat-pump DHW runs (`DhwPlan` + `needs_dhw_force_pulse`; operating-
-mode writes are sequenced in `domain/control/hp_execution_fsm.py`) over a
+mode writes are sequenced in `domain/control/hp_executor.py`) over a
 rolling `12..28 h` window with COP-monotone marginal heat pricing, 1-pass
 (+ max 2 overlap re-evals) CV coupling, offline-safe guest `52 <-> 56 °C`
 save/restore, and 2-stage vacation return. Weekly resistive Sonoff legionella

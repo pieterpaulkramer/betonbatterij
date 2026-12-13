@@ -35,7 +35,7 @@ _PRIORS_CONSTANTS_ONLY_MODULES: frozenset[str] = frozenset(
         "planner.forecast_bridge",
         "planner.planning_pipeline",
         "control.execution_pipeline",
-        "control.hp_execution_fsm",
+        "control.hp_executor",
     }
 )
 _FORBIDDEN_MODEL_PRIOR_ATTRS: frozenset[str] = frozenset(
@@ -467,7 +467,7 @@ def test_heatpump_state_unreachable_and_active_control_failsafe() -> None:
 
     checked_files = (
         "domain/control_contracts.py",
-        "domain/control/hp_execution_fsm.py",
+        "domain/control/hp_executor.py",
         "domain/control/hp_guards.py",
         "domain/control/sonoff_guard.py",
         "domain/control/mhi_ac_guard.py",

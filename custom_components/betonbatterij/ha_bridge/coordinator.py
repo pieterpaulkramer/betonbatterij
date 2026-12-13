@@ -44,7 +44,7 @@ from ..domain import (
 )
 from ..domain.control import (
     execution_pipeline,
-    hp_execution_fsm,
+    hp_executor,
     mhi_ac_guard,
     mode_controller,
     sonoff_guard,
@@ -60,7 +60,6 @@ from ..domain.control_contracts import (
     DhwRuntimeState,
     EffectiveModeSnapshot,
     ExecutionPersistenceState,
-    ExecutionState,
     ExecutionTelemetry,
     FanModeLiteral,
     ForecastCacheSnapshot,
@@ -73,6 +72,7 @@ from ..domain.control_contracts import (
     ModeState,
     OptimizationGoal,
     OverrideState,
+    PrimaryActivity,
     RuntimePersistenceState,
     SetpointSource,
     SystemMode,
@@ -302,7 +302,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.watchdog_manager = watchdog.WatchdogManager(
             hass, self.entities, self.room_sensors
         )
-        self.execution_fsm = hp_execution_fsm.HpExecutionFSM(self.planner_options)
+        self.hp_executor = hp_executor.HpExecutor(self.planner_options)
         self.mhi_guard = mhi_ac_guard.MhiAcGuard(tz_name=self.tz_name)
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
@@ -412,7 +412,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         dhw_active = bool(
             (
                 runtime.active_control
-                and self.execution_fsm.state is ExecutionState.DHW_RUNNING
+                and self.hp_executor.primary_activity is PrimaryActivity.DHW
             )
             or (dhw_live is not None and dhw_live.threeway_valve == "Tank")
             or (
@@ -737,7 +737,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         _, boot_bundle = self._read_bundle(now_utc, t_mono)
         boot_telemetry = boot_bundle.telemetry
         self._prev_threeway_valve = boot_telemetry.dhw.threeway_valve
-        self.execution_fsm.restore_from_persistence(
+        self.hp_executor.restore_from_persistence(
             loaded_runtime.execution,
             now_utc,
             t_mono,
@@ -746,7 +746,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if loaded_runtime.active_control:
             self.runtime_state = replace(
                 self.runtime_state,
-                execution=self.execution_fsm.export_persistence(
+                execution=self.hp_executor.export_persistence(
                     utc_now=now_utc, mono_now=t_mono
                 ),
             )
@@ -997,33 +997,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             new_kpi, is_heating_mode=is_heating_mode
         )
 
-    def _apply_rollback(
-        self,
-        failed_steps: frozenset[str],
-        *,
-        utc_now: int,
-        mono_now: float,
-    ) -> None:
-        self.execution_fsm.rollback_failed_steps(failed_steps)
-        if "mhi_ac" in failed_steps:
-            self.mhi_guard.rollback_failed_command()
-        rolled_exec = self.execution_fsm.export_persistence(
-            utc_now=utc_now, mono_now=mono_now
+    def _apply_rollback(self, failed_steps: frozenset[str]) -> None:
+        if "mhi_ac" not in failed_steps:
+            return
+        self.mhi_guard.rollback_failed_command()
+        next_mhi_last_sent_cmd = (
+            self.mhi_guard.last_sent_cmd if self.runtime_state.active_control else None
         )
-        if not self.runtime_state.active_control:
-            rolled_exec = replace(
-                rolled_exec,
-                fsm_state=ExecutionState.IDLE_OFF,
-                wp_currently_running=False,
-                run_started_utc=None,
-                harvest_started_utc=None,
-            )
-            next_mhi_last_sent_cmd = None
-        else:
-            next_mhi_last_sent_cmd = self.mhi_guard.last_sent_cmd
         self.runtime_state = replace(
             self.runtime_state,
-            execution=rolled_exec,
             overrides=replace(
                 self.runtime_state.overrides,
                 mhi_override_until_utc=self.mhi_guard.override_until_utc,
@@ -1116,7 +1098,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 utc_now,
                 effective_mode,
                 bundle.telemetry,
-                fsm_state=self.execution_fsm.state,
+                primary_activity=self.hp_executor.primary_activity,
                 runtime=runtime,
                 options=self.planner_options,
             )
@@ -1142,7 +1124,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
         prev_saved_dhw = runtime.dhw.saved_dhw_target_c
         exec_res = execution_pipeline.step_domain_execution(
-            self.execution_fsm,
+            self.hp_executor,
             self.mhi_guard,
             replace(runtime.dhw, saved_dhw_target_c=guests_dhw.saved_dhw_target_c),
             effective_intent,
@@ -1151,7 +1133,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             utc_now,
             t_mono,
             buffer_offsets=self.engine.buffer_offsets,
-            flow_rates_l_min=self.flow_rates_l_min,
             dhw_target_c=guests_dhw.effective_target_c,
             dt_s=float(dt_exec_s),
             tank_just_completed=tank_just_completed,
@@ -1281,6 +1262,27 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.last_step_plan = step_plan
             self.last_kpi_snapshot = kpi_snapshot
             self.last_heartbeat_utc = utc_now
+
+            failed_steps: frozenset[str] = frozenset()
+            if active_control_now and step_plan is not None:
+                completed_steps: set[str] = set()
+                try:
+                    failed_steps = await self.actuator_adapter.async_apply(
+                        step_plan,
+                        live_telemetry=bundle.telemetry,
+                        active_control=True,
+                        completed_steps=completed_steps,
+                    )
+                except BaseException:
+                    unconfirmed_steps = actuators.ALL_STEP_BUCKETS - completed_steps
+                    if unconfirmed_steps:
+                        self._apply_rollback(unconfirmed_steps)
+                    raise
+            if active_control_now and failed_steps:
+                self._apply_rollback(failed_steps)
+            if self.is_shut_down():
+                return step_plan
+
             repair_signals = watchdog.RepairSignals(
                 monotonic_s=t_mono,
                 eeprom_writes_24h=(
@@ -1301,30 +1303,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     effective_mode.effective_mode is SystemMode.ZOMER
                 ),
             )
-
-            failed_steps: frozenset[str] = frozenset()
-            if active_control_now and step_plan is not None:
-                completed_steps: set[str] = set()
-                try:
-                    failed_steps = await self.actuator_adapter.async_apply(
-                        step_plan,
-                        live_telemetry=bundle.telemetry,
-                        active_control=True,
-                        completed_steps=completed_steps,
-                    )
-                except BaseException:
-                    unconfirmed_steps = actuators.ALL_STEP_BUCKETS - completed_steps
-                    if unconfirmed_steps:
-                        self._apply_rollback(
-                            unconfirmed_steps,
-                            utc_now=utc_now,
-                            mono_now=t_mono,
-                        )
-                    raise
-            if active_control_now and failed_steps:
-                self._apply_rollback(failed_steps, utc_now=utc_now, mono_now=t_mono)
-            if self.is_shut_down():
-                return step_plan
 
             self._schedule_post_tick_actions(
                 step_plan,
@@ -1469,7 +1447,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             runtime_snapshot,
             bundle.telemetry,
             options_snapshot,
-            self.execution_fsm.state,
+            self.hp_executor.primary_activity,
             utc_now,
         )
         refreshed_cache: ForecastCacheSnapshot | None = (
@@ -1851,7 +1829,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_ui_edit(_apply_comfort_value)
 
     async def async_set_active_control(self, *, enabled: bool) -> None:
-        """Toggle active hardware control; `False -> True` reconciles live FSM."""
+        """Toggle active hardware control; `False -> True` reconciles live executor."""
         new_active = bool(enabled)
         async with self._execution_lock:
             was_active = self.runtime_state.active_control
@@ -1861,10 +1839,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._pending_clear_ac_override = False
                 clean_execution = replace(
                     self.runtime_state.execution,
-                    fsm_state=ExecutionState.IDLE_OFF,
                     wp_currently_running=False,
                     run_started_utc=None,
                     harvest_started_utc=None,
+                    harvest_stopped_utc=None,
                 )
                 clean_overrides = replace(
                     self.runtime_state.overrides,
@@ -1883,7 +1861,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 utc_now = int(dt_util.utcnow().timestamp())
                 t_mono = time.monotonic()
                 _, live_bundle = self._read_bundle(utc_now, t_mono)
-                self.execution_fsm.restore_from_persistence(
+                self.hp_executor.restore_from_persistence(
                     self.runtime_state.execution,
                     utc_now,
                     t_mono,
@@ -1891,7 +1869,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
                 self.runtime_state = replace(
                     self.runtime_state,
-                    execution=self.execution_fsm.export_persistence(
+                    execution=self.hp_executor.export_persistence(
                         utc_now=utc_now, mono_now=t_mono
                     ),
                 )
@@ -2050,7 +2028,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         new_planner_options = state_codec.decode_planner_options(options_dict)
         self._apply_flows(new_flow_rates)
         self.planner_options = new_planner_options
-        self.execution_fsm.update_options(new_planner_options)
+        self.hp_executor.update_options(new_planner_options)
         self._mark_ui_changed()
         if not self.is_shut_down():
             await self._async_save_layer1_state_only()

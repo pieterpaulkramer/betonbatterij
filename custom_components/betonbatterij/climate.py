@@ -162,6 +162,12 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
             return None
         return snapshot.control_intent.office_ac_intent
 
+    def _is_buffer_harvesting(
+        self,
+        snapshot: CoordinatorSnapshot | None,
+    ) -> bool:
+        return status_formatting.is_zone_buffer_harvesting(snapshot, self._zone_key)
+
     def _ensure_heating_allowed(self) -> None:
         """Reject room heating commands while Summer or Cooling is active."""
         snapshot = self.snapshot
@@ -261,6 +267,8 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
             return HVACAction.OFF
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
+        if self._is_buffer_harvesting(snapshot):
+            return HVACAction.HEATING
         office_ac_intent = self._get_office_ac_intent(snapshot)
         if zone_intent is not None:
             action = HVACAction(zone_intent.hvac_action)
@@ -296,6 +304,11 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
             return _ZoneReasonDisplay(
                 code=zone_intent.reason,
                 text_nl=status_formatting.format_zone_reason_nl(zone_intent),
+            )
+        if self._is_buffer_harvesting(snapshot):
+            return _ZoneReasonDisplay(
+                code=ReasonCode.BUFFER_HARVEST,
+                text_nl=status_formatting.reason_to_nl(ReasonCode.BUFFER_HARVEST),
             )
         if (
             office_ac_intent is not None

@@ -43,12 +43,18 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain.twin import cop_model
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge import status_formatting
+from custom_components.betonbatterij.ha_bridge import (
+    execution_helpers,
+    status_formatting,
+)
 from custom_components.betonbatterij.ha_bridge.storage_ring import ColumnarRingBuffer
 from tests.conftest import (
     FakeHass,
+    make_control_intent,
     make_coordinator,
+    make_desired,
     make_populated_snapshot,
+    make_telemetry,
 )
 
 FROZEN_TWIN_UNIQUE_IDS: frozenset[str] = frozenset(
@@ -209,13 +215,19 @@ async def test_entity_inventory_frozen_ids_11_devices_and_snapshot_rendering() -
 
     status_ent = by_eid["sensor.betonbatterij_status"]
     assert set(status_ent.extra_state_attributes.keys()) == {
-        "fsm_details",
-        "fsm_state",
+        "execution_details",
+        "primary_activity",
+        "secondary_activity",
         "eeprom_writes_24h",
         "zone_summary",
         "forecast_quality",
     }
-    assert status_ent.extra_state_attributes["fsm_details"]["active_control"] is False
+    assert status_ent.extra_state_attributes["primary_activity"] == "cv_heating"
+    assert status_ent.extra_state_attributes["secondary_activity"] == "cv_flow"
+    assert (
+        status_ent.extra_state_attributes["execution_details"]["active_control"]
+        is False
+    )
     assert "switch.betonbatterij_actieve_sturing" in by_eid
 
     # Verify Recorder hygiene & 300 s heartbeat throttling
@@ -797,7 +809,7 @@ def test_status_formatting_live_epex_non_epex_and_sww_legionella_priority() -> N
 
 @pytest.mark.anyio
 async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None:
-    """Diagnostics redact schedules, serialize strict JSON, & keep 19-key parity."""
+    """Diagnostics redact schedules, serialize strict JSON, & keep 20-key parity."""
     assert {
         "latitude",
         "longitude",
@@ -829,9 +841,12 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     assert diag_pop["layer2a"]["active_control"] is False
     assert diag_pop["layer2a"]["forecast_quality"] == "full"
     assert diag_pop["layer2a"]["day_plan_summary"]["has_live_epex_prices"] is True
-    assert len(diag_pop["layer2a"]) == 19
+    assert diag_pop["layer2a"]["primary_activity"] == "cv_heating"
+    assert diag_pop["layer2a"]["secondary_activity"] == "cv_flow"
+    assert ("fsm_" + "state") not in diag_pop["layer2a"]
+    assert len(diag_pop["layer2a"]) == 20
 
-    # None-snapshot diagnostics must retain exact 19-key parity and fail-safe defaults.
+    # None-snapshot diagnostics must retain exact 20-key parity and fail-safe defaults.
     coord.data = None
     diag_none = await diagnostics.async_get_config_entry_diagnostics(
         hass,
@@ -842,7 +857,27 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     assert diag_none["layer2a"]["active_control"] is False
     assert diag_none["layer2a"]["forecast_quality"] is None
     assert diag_none["layer2a"]["cooling_active"] is False
+    assert diag_none["layer2a"]["primary_activity"] is None
+    assert diag_none["layer2a"]["secondary_activity"] is None
+    assert ("fsm_" + "state") not in diag_none["layer2a"]
     assert "dry_run" not in diag_none["layer2a"]
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_diagnostics_snapshot_without_step_plan_defaults_to_idle() -> None:
+    """Populated snapshot with `step_plan=None` reports idle activities."""
+    now_utc = 1_770_000_000
+    hass, entry, coord = make_coordinator(entry_id="diag_no_step_entry")
+    coord.async_set_updated_data(
+        replace(make_populated_snapshot(coord, now_utc), step_plan=None)
+    )
+
+    diag = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    json.dumps(diag, allow_nan=False)
+    assert diag["layer2a"]["primary_activity"] == "idle"
+    assert diag["layer2a"]["secondary_activity"] == "idle"
+    assert diag["layer2a"]["eeprom_writes_24h"] == 0
     await coord.async_shutdown()
 
 
@@ -1494,4 +1529,364 @@ def test_format_hub_status_nl_uses_control_intent_in_shadow_mode() -> None:
             control_intent=idle_intent,
         )
         == "Voorverwarmen op goedkope stroom (29 °C)"
+    )
+
+
+def test_status_sensor_and_hub_formatting_for_decoupled_harvest_and_cooldown() -> None:
+    """Verify decoupled primary/secondary activities, harvest attrs, and NL status."""
+    now_utc = 1_770_026_400
+    _hass, _entry, coord = make_coordinator(entry_id="harvest_status_entry")
+    pop = make_populated_snapshot(coord, now_utc)
+    idle_intent = make_control_intent(now_utc)
+    idle_live = {
+        zk: cc.ZoneLiveState(
+            zone_key=zk,
+            t_air_c=20.0,
+            sensor_stale=False,
+            manifold_offline=False,
+            valve_open=False,
+        )
+        for zk in cc.CANONICAL_ZONE_KEYS
+    }
+
+    dhw_harvest_plan = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.DHW,
+        secondary_activity=cc.SecondaryActivity.BUFFER_HARVEST,
+        desired=make_desired(ec_pump_on=True),
+        harvest_zones=(cc.ZoneKey.WK, cc.ZoneKey.BADKAMER),
+        reasons=(cc.ReasonCode.DHW_ACTIVE, cc.ReasonCode.BUFFER_HARVEST),
+    )
+    snap_dhw_harvest = replace(
+        pop,
+        active_control=True,
+        control_intent=idle_intent,
+        step_plan=dhw_harvest_plan,
+        zone_live_states=MappingProxyType(idle_live),
+    )
+    status_desc = next(d for d in sensor.L2_SENSOR_DESCRIPTIONS if d.key == "status")
+    coord.async_set_updated_data(snap_dhw_harvest)
+    status_ent = sensor.BetonBatterijL2Sensor(
+        coord, "harvest_status_entry", status_desc
+    )
+    status_ent._handle_coordinator_update()
+
+    assert {
+        "execution_details",
+        "primary_activity",
+        "secondary_activity",
+    } <= sensor.BetonBatterijL2Sensor._unrecorded_attributes
+    assert not any(
+        "fsm" in attr for attr in sensor.BetonBatterijL2Sensor._unrecorded_attributes
+    )
+
+    attrs = status_ent.extra_state_attributes
+    assert attrs is not None
+    assert attrs["primary_activity"] == "dhw"
+    assert attrs["secondary_activity"] == "buffer_harvest"
+    assert attrs["execution_details"]["primary_activity"] == "dhw"
+    assert attrs["execution_details"]["secondary_activity"] == "buffer_harvest"
+    assert attrs["execution_details"]["harvest_zones"] == ["wk", "badkamer"]
+    for z_name in ("wk", "badkamer"):
+        assert attrs["zone_summary"][z_name]["valve_open"] is True
+        assert attrs["zone_summary"][z_name]["hvac_action"] == "heating"
+        assert attrs["zone_summary"][z_name]["reason_code"] == "buffer_harvest"
+    assert attrs["zone_summary"]["slaapkamer"]["valve_open"] is False
+    assert attrs["zone_summary"]["slaapkamer"]["hvac_action"] == "idle"
+    assert attrs["zone_summary"]["slaapkamer"]["reason_code"] == "on_target"
+
+    # Concurrent DHW + buffer harvest (active or preopening harvest).
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, dhw_harvest_plan, active_control=True
+        )
+        == "Warmtapwater wordt opgewarmd · restwarmte naar vloer"
+    )
+    dhw_preopen_harvest = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.DHW,
+        secondary_activity=cc.SecondaryActivity.PREOPENING,
+        desired=make_desired(ec_pump_on=False),
+        harvest_zones=(cc.ZoneKey.WK,),
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode,
+            pop.day_plan,
+            None,
+            None,
+            dhw_preopen_harvest,
+            active_control=True,
+        )
+        == "Warmtapwater wordt opgewarmd · restwarmte naar vloer"
+    )
+
+    # Standalone buffer harvest (active and preopening).
+    for standalone_plan in (
+        cc.ActuatorStepPlan(
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.BUFFER_HARVEST,
+            desired=make_desired(ec_pump_on=True),
+            harvest_zones=(cc.ZoneKey.WK,),
+        ),
+        cc.ActuatorStepPlan(
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.PREOPENING,
+            desired=make_desired(ec_pump_on=False),
+            harvest_zones=(cc.ZoneKey.WK,),
+        ),
+        cc.ActuatorStepPlan(
+            primary_activity=cc.PrimaryActivity.COOLDOWN,
+            secondary_activity=cc.SecondaryActivity.BUFFER_HARVEST,
+            desired=make_desired(ec_pump_on=True),
+            harvest_zones=(cc.ZoneKey.WK,),
+        ),
+    ):
+        assert (
+            status_formatting.format_hub_status_nl(
+                pop.mode,
+                pop.day_plan,
+                None,
+                None,
+                standalone_plan,
+                active_control=True,
+            )
+            == "Benut restwarmte uit het buffervat"
+        )
+
+    # Cooldown without harvest.
+    cooldown_plan = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.COOLDOWN,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=make_desired(ec_pump_on=False),
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, cooldown_plan, active_control=True
+        )
+        == "Minimale rusttijd warmtepomp actief"
+    )
+
+
+def test_format_hub_status_nl_safety_veto_and_summer_dhw_branches() -> None:
+    """Verify safe-hold, cooling passthrough, defrost, and summer DHW status text."""
+    now_utc = 1_770_026_400
+    _hass, _entry, coord = make_coordinator(entry_id="fmt_branches_entry")
+    pop = make_populated_snapshot(coord, now_utc)
+    base_desired = make_desired(ec_pump_on=False)
+
+    safe_mismatch = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.SAFE_HOLD,
+        secondary_activity=cc.SecondaryActivity.HOLD,
+        desired=base_desired,
+        heating_mode_mismatch=True,
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, safe_mismatch, active_control=True
+        )
+        == "Veilige pauze: warmtepomp niet in directe modus"
+    )
+
+    safe_offline = replace(safe_mismatch, heating_mode_mismatch=False)
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, safe_offline, active_control=True
+        )
+        == "Veilige pauze: warmtepomp-uitlezing onderbroken"
+    )
+
+    cooling_plan = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.COOLING_PASSTHROUGH,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=base_desired,
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, cooling_plan, active_control=True
+        )
+        == "Koelstand actief — verwarming gepauzeerd"
+    )
+
+    defrost_plan = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.DEFROST_HOLD,
+        secondary_activity=cc.SecondaryActivity.HOLD,
+        desired=base_desired,
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            pop.mode, pop.day_plan, None, None, defrost_plan, active_control=True
+        )
+        == status_formatting.REASON_CODE_NL[cc.ReasonCode.DEFROST_ACTIVE]
+    )
+
+    summer_mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.ZOMER,
+        effective_mode=cc.SystemMode.ZOMER,
+        cooling_active=False,
+        manual_summer_lock=True,
+        reason=cc.ReasonCode.SUMMER,
+    )
+    summer_dhw_harvest = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.DHW,
+        secondary_activity=cc.SecondaryActivity.BUFFER_HARVEST,
+        desired=make_desired(ec_pump_on=True),
+        harvest_zones=(cc.ZoneKey.WK,),
+    )
+    summer_dhw_text = status_formatting.format_hub_status_nl(
+        summer_mode, pop.day_plan, None, None, summer_dhw_harvest, active_control=True
+    )
+    assert summer_dhw_text == "Zomerstand — warmtapwater wordt opgewarmd"
+    assert "restwarmte naar vloer" not in summer_dhw_text
+
+
+def test_build_startup_hold_intent_maps_primary_activities() -> None:
+    """`build_startup_hold_intent` maps primary activity & running state cleanly."""
+    now_utc = 1_770_026_400
+    mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.SLIM,
+        effective_mode=cc.SystemMode.SLIM,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=cc.ReasonCode.EPEX_CHARGING,
+    )
+    options = cc.UserPlannerOptions()
+    valves = {
+        **dict.fromkeys(cc.CANONICAL_ZONE_KEYS, False),
+        cc.ZoneKey.WK: True,
+        cc.ZoneKey.BADKAMER: True,
+        cc.ZoneKey.KANTOOR: True,
+    }
+    telemetry = make_telemetry(
+        now_utc,
+        wp_z1_target_temp_c=29,
+        valve_open_by_zone=valves,
+        offline_manifolds=frozenset({cc.ZoneKey.KANTOOR.manifold_node_id}),
+    )
+    idle_runtime = cc.RuntimePersistenceState()
+    running_runtime = replace(
+        idle_runtime,
+        execution=replace(idle_runtime.execution, wp_currently_running=True),
+    )
+
+    # CV_HEATING and DEFROST_HOLD while WP was running hold CV & open online valves.
+    for primary, runtime in (
+        (cc.PrimaryActivity.CV_HEATING, idle_runtime),
+        (cc.PrimaryActivity.DEFROST_HOLD, running_runtime),
+    ):
+        intent = execution_helpers.build_startup_hold_intent(
+            now_utc,
+            mode,
+            telemetry,
+            primary_activity=primary,
+            runtime=runtime,
+            options=options,
+        )
+        assert intent.cv_run_requested is True
+        assert intent.dhw_run_requested is False
+        assert intent.t_sup_target_c == 29
+        wk_zi = intent.zone_intents[cc.ZoneKey.WK]
+        assert wk_zi.valve_open is True
+        assert wk_zi.kind is cc.ValveIntentKind.PRIMARY_DEMAND
+        assert wk_zi.reason is cc.ReasonCode.PRIMARY_DEMAND
+        bad_zi = intent.zone_intents[cc.ZoneKey.BADKAMER]
+        assert bad_zi.valve_open is True
+        assert bad_zi.kind is cc.ValveIntentKind.PIGGYBACK
+        assert bad_zi.reason is cc.ReasonCode.UPPER_PIGGYBACK
+        assert intent.zone_intents[cc.ZoneKey.KANTOOR].valve_open is False
+        assert intent.zone_intents[cc.ZoneKey.KANTOOR].kind is cc.ValveIntentKind.OFF
+        assert intent.zone_intents[cc.ZoneKey.SLAAPKAMER].valve_open is False
+        assert intent.zone_intents[cc.ZoneKey.SLAAPKAMER].kind is cc.ValveIntentKind.OFF
+
+    # DEFROST_HOLD with wp_currently_running=False, DHW, and IDLE do not request CV.
+    for primary, expected_dhw in (
+        (cc.PrimaryActivity.DEFROST_HOLD, False),
+        (cc.PrimaryActivity.DHW, True),
+        (cc.PrimaryActivity.IDLE, False),
+    ):
+        intent = execution_helpers.build_startup_hold_intent(
+            now_utc,
+            mode,
+            telemetry,
+            primary_activity=primary,
+            runtime=idle_runtime,
+            options=options,
+        )
+        assert intent.cv_run_requested is False
+        assert intent.dhw_run_requested is expected_dhw
+        assert intent.t_sup_target_c is None
+        assert all(
+            not zi.valve_open
+            and zi.kind is cc.ValveIntentKind.OFF
+            and zi.reason is cc.ReasonCode.ON_TARGET
+            for zi in intent.zone_intents.values()
+        )
+
+
+def test_buffer_harvest_ui_display_and_manual_off_precedence() -> None:
+    """Climate & status summary show BUFFER_HARVEST unless ZOMER/cooling/ManualOff."""
+    now_utc = 1_770_026_400
+    _hass, _entry, coord = make_coordinator(entry_id="clim_harvest_entry")
+    pop = make_populated_snapshot(coord, now_utc)
+    idle_intent = make_control_intent(now_utc)
+    harvest_step = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.IDLE,
+        secondary_activity=cc.SecondaryActivity.BUFFER_HARVEST,
+        desired=make_desired(ec_pump_on=True),
+        harvest_zones=(cc.ZoneKey.SLAAPKAMER,),
+    )
+    base_snap = replace(
+        pop,
+        active_control=True,
+        control_intent=idle_intent,
+        step_plan=harvest_step,
+        zone_overrides=MappingProxyType({}),
+    )
+    coord.async_set_updated_data(base_snap)
+
+    sl_ent = climate.BetonBatterijClimateEntity(
+        coord, "clim_harvest_entry", cc.ZoneKey.SLAAPKAMER
+    )
+    wk_ent = climate.BetonBatterijClimateEntity(
+        coord, "clim_harvest_entry", cc.ZoneKey.WK
+    )
+
+    # Harvesting zone shows HEATING + BUFFER_HARVEST; non-harvesting stays IDLE.
+    assert sl_ent.hvac_action == HVACAction.HEATING
+    assert sl_ent.extra_state_attributes["reason_code"] == (
+        cc.ReasonCode.BUFFER_HARVEST.value
+    )
+    assert wk_ent.hvac_action == HVACAction.IDLE
+    attrs = status_formatting.build_status_attrs(base_snap)
+    assert attrs["zone_summary"]["slaapkamer"]["valve_open"] is True
+    assert attrs["zone_summary"]["slaapkamer"]["hvac_action"] == "heating"
+    assert (
+        attrs["zone_summary"]["slaapkamer"]["reason_code"]
+        == cc.ReasonCode.BUFFER_HARVEST.value
+    )
+
+    # ManualOffOverride and ZOMER/cooling suppress harvest display immediately.
+    manual_off = cc.ManualOffOverride(cc.ZoneKey.SLAAPKAMER, now_utc, now_utc + 3600)
+    manual_snap = replace(
+        base_snap,
+        zone_overrides=MappingProxyType({cc.ZoneKey.SLAAPKAMER: manual_off}),
+    )
+    coord.async_set_updated_data(manual_snap)
+    assert sl_ent.hvac_action == HVACAction.OFF
+    assert (
+        status_formatting.build_status_attrs(manual_snap)["zone_summary"]["slaapkamer"][
+            "hvac_action"
+        ]
+        == "idle"
+    )
+
+    summer_snap = replace(
+        base_snap,
+        mode=replace(base_snap.mode, effective_mode=cc.SystemMode.ZOMER),
+    )
+    coord.async_set_updated_data(summer_snap)
+    assert sl_ent.hvac_action == HVACAction.OFF
+    assert (
+        status_formatting.build_status_attrs(summer_snap)["zone_summary"]["slaapkamer"][
+            "valve_open"
+        ]
+        is False
     )
