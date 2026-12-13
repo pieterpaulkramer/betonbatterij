@@ -44,13 +44,19 @@ __all__ = [
 ]
 
 
-def capture_engine_snapshot(engine: DigitalTwinEngine) -> tuple[dict[str, Any], Any]:
+def capture_engine_snapshot(
+    engine: DigitalTwinEngine,
+    *,
+    include_episode_bank: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Capture `(engine_state_dict, episode_bank)` atomically from `engine`."""
-    engine_dict = dict(engine.to_state_dict())
-    episode_bank = engine_dict.pop("episode_bank", None)
+    engine_state = dict(engine.to_state_dict(include_episode_bank=include_episode_bank))
+    if not include_episode_bank:
+        return engine_state, None
+    episode_bank: dict[str, Any] | None = engine_state.pop("episode_bank", None)
     if episode_bank is None:
         episode_bank = engine.episode_bank.to_dict()
-    return engine_dict, episode_bank
+    return engine_state, episode_bank
 
 
 class BetonBatterijPersistence:
@@ -122,9 +128,8 @@ class RuntimeStateStore:
     Guarantees fail-safe recovery to
     `RuntimePersistenceState(active_control=False)` (paused) whenever the
     backing `.storage/betonbatterij.runtime_state` file is absent, unreadable,
-    or malformed. Regular updates can be coalesced with
-    `schedule_save(state, delay_s=30.0)` and flushed atomically on critical
-    events or shutdown via `async_save` / `async_flush`.
+    or malformed. The coordinator stages debounced state via `stage_dirty` and
+    persists under its save lock via `async_save` / `async_flush`.
     """
 
     def __init__(
@@ -207,7 +212,7 @@ class RuntimeStateStore:
     async def async_save(self, state: RuntimePersistenceState) -> None:
         """Immediately persist `state` atomically and cancel pending timers.
 
-        Clears `_dirty` before awaiting disk I/O so a concurrent `schedule_save`
+        Clears `_dirty` before awaiting disk I/O so a concurrent `stage_dirty`
         re-marks the store dirty, and restores `_dirty` on error or cancellation.
         """
         self._latest_state = state
@@ -218,28 +223,10 @@ class RuntimeStateStore:
             self._dirty = True
             raise
 
-    def _serialize_latest(self) -> dict[str, Any]:
-        """Data callback invoked by `Store.async_delay_save`."""
-        self._dirty = False
-        state = (
-            self._latest_state
-            if self._latest_state is not None
-            else RuntimePersistenceState(active_control=False)
-        )
-        return dict(to_jsonable(state.to_dict()))
-
-    def schedule_save(
-        self,
-        state: RuntimePersistenceState,
-        delay_s: float = 30.0,
-    ) -> None:
-        """Stage `state` for debounced persistence via `Store.async_delay_save`."""
+    def stage_dirty(self, state: RuntimePersistenceState) -> None:
+        """Stage `state` as dirty for caller-managed lock-serialized persistence."""
         self._latest_state = state
         self._dirty = True
-        self._store.async_delay_save(
-            self._serialize_latest,
-            max(0.0, float(delay_s)),
-        )
 
     async def async_flush(self) -> None:
         """Immediately persist any pending debounced state (e.g. on stop)."""

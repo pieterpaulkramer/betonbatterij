@@ -304,6 +304,10 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
         "os",
         "csv",
         "gzip",
+        "asyncio",
+        "threading",
+        "concurrent",
+        "multiprocessing",
     }
 
     init_files = [p for p in all_py if p.name == "__init__.py"]
@@ -722,6 +726,38 @@ def test_ast_typing_and_import_hygiene_guards() -> None:
                 violations.append(
                     f"config_flow.py:{node.lineno} catches ImportError stub"
                 )
+
+    assert violations == []
+
+
+def test_no_raw_asyncio_task_creation_in_production() -> None:
+    """Production code must spawn background tasks via HA's config entry API."""
+    forbidden_calls = {"create_task", "ensure_future"}
+    violations: list[str] = []
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module is not None:
+                if node.module == "asyncio" or node.module.startswith("asyncio."):
+                    for alias in node.names:
+                        if alias.name in forbidden_calls:
+                            violations.append(
+                                f"{rel}:{node.lineno} imports "
+                                f"{node.module}.{alias.name}"
+                            )
+                continue
+            if not isinstance(node, ast.Call):
+                continue
+            func_name: str | None = None
+            if isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            if func_name in forbidden_calls:
+                violations.append(f"{rel}:{node.lineno} calls {ast.unparse(node.func)}")
 
     assert violations == []
 

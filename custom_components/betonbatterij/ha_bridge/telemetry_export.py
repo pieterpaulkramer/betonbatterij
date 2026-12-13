@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import csv
 import datetime
 import gzip
@@ -18,6 +19,7 @@ import math
 import os
 import pathlib
 import sys
+import tempfile
 import zlib
 from array import array
 from collections.abc import Mapping, Sequence
@@ -125,9 +127,7 @@ def export_csv_and_report(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     csv_final = out_dir / "telemetry_5m.csv"
-    csv_tmp = out_dir / "telemetry_5m.csv.tmp"
     json_final = out_dir / "fit_report.json"
-    json_tmp = out_dir / "fit_report.json.tmp"
 
     flows = fit_report.get("flow_weights_l_min")
     flow_map = flows if isinstance(flows, Mapping) else const.DEFAULT_FLOW_RATES_L_MIN
@@ -185,92 +185,136 @@ def export_csv_and_report(
     t_hind_kt_seq = columns.get("t_hind6h_kt_c", ())
     p_wp_raw_seq = columns.get("p_wp_raw_el_w", ())
 
-    with open(csv_tmp, "w", encoding="utf-8", newline="") as f_csv:
-        writer = csv.writer(f_csv)
-        writer.writerow(CSV_EXPORT_COLUMNS)
-        for k in range(n):
-            ts_k = hist.ts_utc[k]
-            iso_k = datetime.datetime.fromtimestamp(ts_k, tz=datetime.UTC).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-            tf_wk = (
-                float(t_floor_wk_seq[k])
-                if k < len(t_floor_wk_seq)
-                else hist.t_air_wk_c[k]
-            )
-            tf_kt = (
-                float(t_floor_kt_seq[k])
-                if k < len(t_floor_kt_seq)
-                else hist.t_air_kt_c[k]
-            )
-            q_wk = (
-                float(q_fh_wk_seq[k]) if k < len(q_fh_wk_seq) else hist.q_fh_wk_hyd_w[k]
-            )
-            t_hind_wk = float(t_hind_wk_seq[k]) if k < len(t_hind_wk_seq) else math.nan
-            t_hind_kt = float(t_hind_kt_seq[k]) if k < len(t_hind_kt_seq) else math.nan
-            p_wp_raw = (
-                float(p_wp_raw_seq[k])
-                if k < len(p_wp_raw_seq) and primitives.is_finite_float(p_wp_raw_seq[k])
-                else 0.0
-            )
+    csv_tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_dir,
+            prefix=".telemetry_5m.",
+            suffix=".tmp",
+            delete=False,
+            newline="",
+        ) as f_csv:
+            csv_tmp_path = f_csv.name
+            writer = csv.writer(f_csv)
+            writer.writerow(CSV_EXPORT_COLUMNS)
+            for k in range(n):
+                ts_k = hist.ts_utc[k]
+                iso_k = datetime.datetime.fromtimestamp(ts_k, tz=datetime.UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                tf_wk = (
+                    float(t_floor_wk_seq[k])
+                    if k < len(t_floor_wk_seq)
+                    else hist.t_air_wk_c[k]
+                )
+                tf_kt = (
+                    float(t_floor_kt_seq[k])
+                    if k < len(t_floor_kt_seq)
+                    else hist.t_air_kt_c[k]
+                )
+                q_wk = (
+                    float(q_fh_wk_seq[k])
+                    if k < len(q_fh_wk_seq)
+                    else hist.q_fh_wk_hyd_w[k]
+                )
+                t_hind_wk = (
+                    float(t_hind_wk_seq[k]) if k < len(t_hind_wk_seq) else math.nan
+                )
+                t_hind_kt = (
+                    float(t_hind_kt_seq[k]) if k < len(t_hind_kt_seq) else math.nan
+                )
+                p_wp_raw = (
+                    float(p_wp_raw_seq[k])
+                    if k < len(p_wp_raw_seq)
+                    and primitives.is_finite_float(p_wp_raw_seq[k])
+                    else 0.0
+                )
 
-            t_surf_wk = zoh_kalman.estimate_zone_surface_temp(
-                "wk", hist.t_air_wk_c[k], tf_wk, params_wk
-            )
-            t_surf_kt = zoh_kalman.estimate_zone_surface_temp(
-                "kantoor", hist.t_air_kt_c[k], tf_kt, params_kt
-            )
+                t_surf_wk = zoh_kalman.estimate_zone_surface_temp(
+                    "wk", hist.t_air_wk_c[k], tf_wk, params_wk
+                )
+                t_surf_kt = zoh_kalman.estimate_zone_surface_temp(
+                    "kantoor", hist.t_air_kt_c[k], tf_kt, params_kt
+                )
 
-            writer.writerow(
-                [
-                    ts_k,
-                    iso_k,
-                    hist.flags[k],
-                    _fmt_csv_float(hist.t_out_c[k], 2),
-                    _fmt_csv_float(hist.v_wind_ms[k], 2),
-                    _fmt_csv_float(hist.i_sol_wk_wm2[k], 1),
-                    _fmt_csv_float(hist.i_sol_kt_wm2[k], 1),
-                    _fmt_csv_float(hist.tau_screen_wk[k], 3),
-                    _fmt_csv_float(hist.t_buf_top_c[k], 2),
-                    _fmt_csv_float(hist.t_buf_bot_cal_c[k], 2),
-                    _fmt_csv_float(hist.q_sec_tot_w[k], 1),
-                    _fmt_csv_float(hist.u_eff_wk[k], 3),
-                    _fmt_csv_float(hist.f_flow_wk[k], 3),
-                    _fmt_csv_float(hist.t_air_wk_c[k], 2),
-                    _fmt_csv_float(tf_wk, 3),
-                    _fmt_csv_float(hist.d_est_col_wk_w[k], 1),
-                    _fmt_csv_float(q_wk, 1),
-                    _fmt_csv_float(t_hind_wk, 2),
-                    _fmt_csv_float(hist.u_eff_kt[k], 3),
-                    _fmt_csv_float(hist.f_flow_kt[k], 3),
-                    _fmt_csv_float(hist.t_air_kt_c[k], 2),
-                    _fmt_csv_float(hist.t_down_kt_c[k], 2),
-                    _fmt_csv_float(hist.q_int_kt_w[k], 1),
-                    _fmt_csv_float(hist.p_el_ac_kt_w[k], 1),
-                    _fmt_csv_float(tf_kt, 3),
-                    _fmt_csv_float(hist.d_est_col_kt_w[k], 1),
-                    _fmt_csv_float(t_hind_kt, 2),
-                    _fmt_csv_float(t_surf_wk, 2),
-                    _fmt_csv_float(t_surf_kt, 2),
-                    _fmt_csv_float(p_wp_raw, 1),
-                    _fmt_csv_float(hist.f_comp_hz[k], 1),
-                ]
-            )
-        f_csv.flush()
-        os.fsync(f_csv.fileno())
-    os.replace(csv_tmp, csv_final)
+                writer.writerow(
+                    [
+                        ts_k,
+                        iso_k,
+                        hist.flags[k],
+                        _fmt_csv_float(hist.t_out_c[k], 2),
+                        _fmt_csv_float(hist.v_wind_ms[k], 2),
+                        _fmt_csv_float(hist.i_sol_wk_wm2[k], 1),
+                        _fmt_csv_float(hist.i_sol_kt_wm2[k], 1),
+                        _fmt_csv_float(hist.tau_screen_wk[k], 3),
+                        _fmt_csv_float(hist.t_buf_top_c[k], 2),
+                        _fmt_csv_float(hist.t_buf_bot_cal_c[k], 2),
+                        _fmt_csv_float(hist.q_sec_tot_w[k], 1),
+                        _fmt_csv_float(hist.u_eff_wk[k], 3),
+                        _fmt_csv_float(hist.f_flow_wk[k], 3),
+                        _fmt_csv_float(hist.t_air_wk_c[k], 2),
+                        _fmt_csv_float(tf_wk, 3),
+                        _fmt_csv_float(hist.d_est_col_wk_w[k], 1),
+                        _fmt_csv_float(q_wk, 1),
+                        _fmt_csv_float(t_hind_wk, 2),
+                        _fmt_csv_float(hist.u_eff_kt[k], 3),
+                        _fmt_csv_float(hist.f_flow_kt[k], 3),
+                        _fmt_csv_float(hist.t_air_kt_c[k], 2),
+                        _fmt_csv_float(hist.t_down_kt_c[k], 2),
+                        _fmt_csv_float(hist.q_int_kt_w[k], 1),
+                        _fmt_csv_float(hist.p_el_ac_kt_w[k], 1),
+                        _fmt_csv_float(tf_kt, 3),
+                        _fmt_csv_float(hist.d_est_col_kt_w[k], 1),
+                        _fmt_csv_float(t_hind_kt, 2),
+                        _fmt_csv_float(t_surf_wk, 2),
+                        _fmt_csv_float(t_surf_kt, 2),
+                        _fmt_csv_float(p_wp_raw, 1),
+                        _fmt_csv_float(hist.f_comp_hz[k], 1),
+                    ]
+                )
+            f_csv.flush()
+            os.fsync(f_csv.fileno())
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(csv_tmp_path, 0o644)
+        os.replace(csv_tmp_path, csv_final)
+    except BaseException:
+        if csv_tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(csv_tmp_path)
+        raise
 
-    with open(json_tmp, "w", encoding="utf-8") as f_json:
-        json.dump(
-            primitives.to_jsonable(dict(fit_report)),
-            f_json,
-            indent=2,
-            sort_keys=False,
-            allow_nan=False,
-        )
-        f_json.flush()
-        os.fsync(f_json.fileno())
-    os.replace(json_tmp, json_final)
+    json_tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_dir,
+            prefix=".fit_report.",
+            suffix=".tmp",
+            delete=False,
+        ) as f_json:
+            json_tmp_path = f_json.name
+            json.dump(
+                primitives.to_jsonable(dict(fit_report)),
+                f_json,
+                indent=2,
+                sort_keys=False,
+                allow_nan=False,
+            )
+            f_json.flush()
+            os.fsync(f_json.fileno())
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(json_tmp_path, 0o644)
+        os.replace(json_tmp_path, json_final)
+    except BaseException:
+        if json_tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(json_tmp_path)
+        raise
 
     return str(csv_final), str(json_final)
 

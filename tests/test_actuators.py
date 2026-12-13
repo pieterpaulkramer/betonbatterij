@@ -31,7 +31,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     seed_house_states(hass, now_utc)
     e = house_config.HOUSE_ENTITIES
     adapter = actuators.ActuatorAdapter(hass, e)
-    assert actuators.__all__ == ["ActuatorAdapter"]
+    assert actuators.__all__ == ["ALL_STEP_BUCKETS", "ActuatorAdapter"]
 
     tel = make_telemetry(
         ts_utc=now_utc,

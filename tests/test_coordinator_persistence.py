@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -122,8 +123,8 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     reloaded_nan = await store_wrap.async_load()
     assert reloaded_nan.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
 
-    # Debounced schedule_save -> is_dirty -> async_flush
-    store_wrap.schedule_save(rich, delay_s=60.0)
+    # Staged dirty state -> is_dirty -> async_flush
+    store_wrap.stage_dirty(rich)
     assert store_wrap.is_dirty is True
     await store_wrap.async_flush()
     assert store_wrap.is_dirty is False
@@ -215,14 +216,21 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
     plan_task = asyncio.create_task(
         coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=False)
     )
-    started = await asyncio.get_running_loop().run_in_executor(
-        None, plan_entered.wait, 5.0
-    )
-    assert started is True
+    try:
+        started = await asyncio.get_running_loop().run_in_executor(
+            None, plan_entered.wait, 5.0
+        )
+        assert started is True
 
-    await coord.async_set_comfort_value(65.0)
-    allow_plan_finish.set()
-    stale_result = await asyncio.wait_for(plan_task, timeout=5.0)
+        await coord.async_set_comfort_value(65.0)
+        allow_plan_finish.set()
+        stale_result = await asyncio.wait_for(plan_task, timeout=5.0)
+    finally:
+        allow_plan_finish.set()
+        if not plan_task.done():
+            plan_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await plan_task
 
     assert stale_result is None
     assert coord.last_day_plan is prev_plan
@@ -849,14 +857,15 @@ async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves(
     assert coord.runtime_state.active_control is False
 
     save_ticks: list[int] = []
-    orig_sched = coord.runtime_store.schedule_save
+    orig_sched_timer = coord._schedule_timer
     current_tick = 0
 
-    def _spy_sched(state: cc.RuntimePersistenceState, delay_s: float = 30.0) -> None:
-        save_ticks.append(current_tick)
-        orig_sched(state, delay_s=delay_s)
+    def _spy_sched_timer(name: str, delay_s: float, action: Any) -> None:
+        if name == "runtime_save":
+            save_ticks.append(current_tick)
+        orig_sched_timer(name, delay_s, action)
 
-    monkeypatch.setattr(coord.runtime_store, "schedule_save", _spy_sched)
+    monkeypatch.setattr(coord, "_schedule_timer", _spy_sched_timer)
 
     # 10 consecutive paused 1m ticks at steady warm boiler (52.0 °C):
     # threshold crosses on tick 5 (300 s); ticks 6..10 trigger 0 saves.
@@ -870,10 +879,16 @@ async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves(
             now_utc=ts_i, mono_now=1000.0 + i * 60.0
         )
         assert step is None
+        if i == 5:
+            unsub = coord._named_unsubs.pop("runtime_save", None)
+            if unsub is not None:
+                unsub()
+            await coord.async_persist_runtime_state()
 
     assert coord.runtime_state.dhw.dhw_hot_streak_s == 600
     assert coord.runtime_state.dhw.last_dhw_completed_utc == now_utc + 300
     assert save_ticks == [5]
+    assert coord.runtime_store.is_dirty is False
     await coord.async_shutdown()
 
 

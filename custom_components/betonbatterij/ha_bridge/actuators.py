@@ -48,6 +48,20 @@ _OP_MODE_MATCH: Mapping[DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
     "dhw_only": (("dhw", "dhwonly", "tank", "tankonly"), "DHW only"),
 }
 _ServiceCall = tuple[str, str, dict[str, Any]]
+_STEP_BUCKET_ORDER: tuple[str, ...] = (
+    "sonoff_off",
+    "z1_off",
+    "pump_off",
+    "valves_open",
+    "pump_on",
+    "dhw_start",
+    "dhw_safe",
+    "z1_heat",
+    "mhi_ac",
+    "valves_close",
+    "sonoff_on",
+)
+ALL_STEP_BUCKETS: frozenset[str] = frozenset(_STEP_BUCKET_ORDER)
 
 
 def _normalize_option(raw_text: str) -> str:
@@ -273,17 +287,7 @@ class ActuatorAdapter:
             plan, live_telemetry.offline_manifolds
         )
         steps: dict[str, list[_ServiceCall]] = {
-            "sonoff_off": [],
-            "z1_off": [],
-            "pump_off": [],
-            "valves_open": [],
-            "pump_on": [],
-            "dhw_start": [],
-            "dhw_safe": [],
-            "z1_heat": [],
-            "mhi_ac": [],
-            "valves_close": [],
-            "sonoff_on": [],
+            bucket: [] for bucket in _STEP_BUCKET_ORDER
         }
         if plan.sonoff_cmd is False:
             steps["sonoff_off"].append(
@@ -379,11 +383,14 @@ class ActuatorAdapter:
         steps: Mapping[str, list[_ServiceCall]],
         failed_steps: set[str],
         *,
+        completed_steps: set[str] | None = None,
         blocked_reason: str | None = None,
     ) -> bool:
         """Dispatch `steps[step_name]`, returning True if blocked or failed."""
         step_calls = steps[step_name]
         if not step_calls:
+            if completed_steps is not None:
+                completed_steps.add(step_name)
             return False
         if blocked_reason is not None:
             _LOGGER.warning("%s", blocked_reason)
@@ -392,6 +399,8 @@ class ActuatorAdapter:
         if not await self._dispatch_all(step_calls):
             failed_steps.add(step_name)
             return True
+        if completed_steps is not None:
+            completed_steps.add(step_name)
         return False
 
     async def async_apply(
@@ -400,6 +409,7 @@ class ActuatorAdapter:
         *,
         live_telemetry: ExecutionTelemetry,
         active_control: bool = False,
+        completed_steps: set[str] | None = None,
     ) -> frozenset[str]:
         """Apply `plan` via single-point `active_control` gate with 4 hard barriers.
 
@@ -424,10 +434,14 @@ class ActuatorAdapter:
         try:
             # Step 1: Safety shutdowns (Sonoff mutex -> z1 off -> EC pump off).
             sonoff_off_failed = await self._dispatch_step(
-                "sonoff_off", steps, failed_steps
+                "sonoff_off", steps, failed_steps, completed_steps=completed_steps
             )
-            await self._dispatch_step("z1_off", steps, failed_steps)
-            pump_off_failed = await self._dispatch_step("pump_off", steps, failed_steps)
+            await self._dispatch_step(
+                "z1_off", steps, failed_steps, completed_steps=completed_steps
+            )
+            pump_off_failed = await self._dispatch_step(
+                "pump_off", steps, failed_steps, completed_steps=completed_steps
+            )
 
             # Step 2: Open valves (fail closed when requested valves are all offline).
             want_open = any(
@@ -438,7 +452,7 @@ class ActuatorAdapter:
                 valve_open_failed = True
             else:
                 valve_open_failed = await self._dispatch_step(
-                    "valves_open", steps, failed_steps
+                    "valves_open", steps, failed_steps, completed_steps=completed_steps
                 )
 
             # Step 3: Start EC pump behind Barrier 3 (never dead-head closed valves).
@@ -451,6 +465,7 @@ class ActuatorAdapter:
                 "pump_on",
                 steps,
                 failed_steps,
+                completed_steps=completed_steps,
                 blocked_reason=(
                     "Barrier 3 aborted EC pump start: "
                     "valve turn_on failed and no valve is open"
@@ -464,6 +479,7 @@ class ActuatorAdapter:
                 "dhw_start",
                 steps,
                 failed_steps,
+                completed_steps=completed_steps,
                 blocked_reason=(
                     "Barrier 1 aborted WP DHW start: "
                     "Sonoff turn_off failed (2.8 kW + 3 kW mutex)"
@@ -471,9 +487,15 @@ class ActuatorAdapter:
                     else None
                 ),
             )
-            dhw_safe_failed = await self._dispatch_step("dhw_safe", steps, failed_steps)
-            await self._dispatch_step("z1_heat", steps, failed_steps)
-            await self._dispatch_step("mhi_ac", steps, failed_steps)
+            dhw_safe_failed = await self._dispatch_step(
+                "dhw_safe", steps, failed_steps, completed_steps=completed_steps
+            )
+            await self._dispatch_step(
+                "z1_heat", steps, failed_steps, completed_steps=completed_steps
+            )
+            await self._dispatch_step(
+                "mhi_ac", steps, failed_steps, completed_steps=completed_steps
+            )
 
             # Step 7: Close valves behind Barrier 2 (never dead-head running pump).
             remaining_open_valves = any(
@@ -503,6 +525,7 @@ class ActuatorAdapter:
                 "valves_close",
                 steps,
                 failed_steps,
+                completed_steps=completed_steps,
                 blocked_reason=close_blocked_reason,
             )
 
@@ -511,6 +534,7 @@ class ActuatorAdapter:
                 "sonoff_on",
                 steps,
                 failed_steps,
+                completed_steps=completed_steps,
                 blocked_reason=(
                     "Barrier 4 aborted Sonoff start: "
                     "WP DHW safe-mode switch failed (mutex)"
@@ -523,4 +547,4 @@ class ActuatorAdapter:
         return frozenset(failed_steps)
 
 
-__all__ = ["ActuatorAdapter"]
+__all__ = ["ALL_STEP_BUCKETS", "ActuatorAdapter"]

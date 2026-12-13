@@ -197,6 +197,40 @@ class CalibrationContext:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class ZoneReplayResult:
+    """Off-loop 48h Kalman and hindcast replay output for one thermal zone."""
+
+    estimator: zoh_kalman.ZoneKalmanEstimator
+    hindcast: evaluation.LiveHindcastTracker
+    last_q_fh_w: float
+    last_t_air_meas_c: float | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Replay48hResult:
+    """Pure 48h replay result ready for O(1) commit on the event loop."""
+
+    k_hx_by_group_w_k: Mapping[str, float]
+    hydraulics_model: hydraulics.HydraulicModel
+    zone_results: Mapping[contracts.ZoneId, ZoneReplayResult]
+    last_ts_utc: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "k_hx_by_group_w_k",
+            types.MappingProxyType(
+                {str(k): float(v) for k, v in self.k_hx_by_group_w_k.items()}
+            ),
+        )
+        object.__setattr__(
+            self,
+            "zone_results",
+            types.MappingProxyType(dict(self.zone_results)),
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class CalibrationPlan:
     """Pure lock-free calibration plan ready for `apply_calibration_plan`."""
 
@@ -219,6 +253,7 @@ class CalibrationPlan:
     eval_wk: contracts.ZoneEvaluationReport | None = None
     eval_kantoor: contracts.ZoneEvaluationReport | None = None
     history_entry: Mapping[str, Any] | None = None
+    replay_48h: Replay48hResult | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1044,6 +1079,11 @@ class DigitalTwinEngine(_ThermalTwinBase):
         """Monotonic counter incremented on every parameter mutation."""
         return self._param_epoch
 
+    def ensure_param_epoch_gt(self, previous_epoch: int) -> None:
+        """Ensure `param_epoch` strictly exceeds `previous_epoch` after swap."""
+        self._param_epoch = max(self._param_epoch, previous_epoch) + 1
+        self._refresh_cached_snapshots()
+
     @property
     def buffer_offsets(self) -> contracts.BufferSensorOffsets:
         """Active calibrated 1-Wire buffer tank sensor offsets [°C]."""
@@ -1415,54 +1455,63 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "t_hind6h_kt_c": (math.nan if t_hind_kt is None else float(t_hind_kt)),
         }
 
-    def replay_48h_from_columns(
-        self,
+    @staticmethod
+    def compute_48h_replay(
         columns: Mapping[str, Sequence[float | int]],
-    ) -> None:
-        """Runs 48h (`576`-step) Kalman + Hindcast replay after parameter updates."""
+        context: CalibrationContext,
+    ) -> Replay48hResult | None:
+        """Computes a pure 48h (`576`-step) Kalman + Hindcast replay off-loop."""
         ts_seq = columns.get("ts_utc", ())
         n_total = len(ts_seq)
         if n_total == 0:
-            return
+            return None
 
         start_idx = max(0, n_total - evaluation.SPINUP_48H_STEPS)
         sub_cols = preprocessing.slice_columns(columns, start_idx, n_total)
-
-        for zone in _ZONE_IDS:
-            self._k_hx_by_group_w_k[zone] = self._zones[zone].params.k_hx_w_k
-        self.hydraulics = hydraulics.HydraulicModel(
-            flow_rates_l_min=self._flow_rates_l_min,
-            k_hx_by_group_w_k=self._k_hx_by_group_w_k,
-            buffer_offsets=self._buffer_offsets,
+        flow_rates = dict(context.flow_rates_l_min)
+        k_hx_by_group = _sync_khx_for_zones(
+            context.k_hx_by_group_w_k,
+            context.params_wk,
+            context.params_kantoor,
         )
-
+        hyd_model = hydraulics.HydraulicModel(
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group_w_k=k_hx_by_group,
+            buffer_offsets=context.buffer_offsets,
+        )
+        geom = context.site_geometry
         hist = preprocessing.preprocess_history_columns(
             sub_cols,
-            flow_rates_l_min=self._flow_rates_l_min,
-            k_hx_by_group=self._k_hx_by_group_w_k,
-            eta_ac_ref=self._zones["kantoor"].params.eta_ac,
-            lat_deg=self.latitude_deg,
-            lon_deg=self.longitude_deg,
-            buffer_offsets=self._buffer_offsets,
-            pv_geometry=self.pv_geometry,
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group=k_hx_by_group,
+            eta_ac_ref=context.params_kantoor.eta_ac,
+            lat_deg=geom.latitude_deg,
+            lon_deg=geom.longitude_deg,
+            buffer_offsets=context.buffer_offsets,
+            pv_geometry=geom.pv_geometry,
         )
-        self.hydraulics.gamma_cal = float(hist.final_gamma_cal)
+        hyd_model.gamma_cal = float(hist.final_gamma_cal)
         for g_name, val in hist.final_t_floor_proxy_c.items():
-            if g_name in self.hydraulics.t_floor_proxy_c and primitives.is_finite_float(
-                val
-            ):
-                self.hydraulics.t_floor_proxy_c[g_name] = float(val)
+            if g_name in hyd_model.t_floor_proxy_c and primitives.is_finite_float(val):
+                hyd_model.t_floor_proxy_c[g_name] = float(val)
                 if g_name in hist.final_proxy_initialized:
-                    self.hydraulics.mark_proxy_initialized(g_name)
+                    hyd_model.mark_proxy_initialized(g_name)
 
+        params_by_zone: dict[contracts.ZoneId, contracts.ZoneParameters] = {
+            "wk": context.params_wk,
+            "kantoor": context.params_kantoor,
+        }
         tail_start = max(0, hist.n_rows - (evaluation.HORIZON_6H_STEPS + 1))
+        zone_results: dict[contracts.ZoneId, ZoneReplayResult] = {}
         for zone in _ZONE_IDS:
-            rt = self._zones[zone]
+            params = params_by_zone[zone]
             exog_list = preprocessing.build_zone_exog_list(hist, zone)
             states, q_fh_arr, q_ac_arr, est = evaluation.reconstruct_kalman_states(
-                hist, zone, rt.params, exog_list
+                hist, zone, params, exog_list
             )
-            rt.estimator = est
+            hindcast = evaluation.LiveHindcastTracker(
+                horizon_steps=evaluation.HORIZON_6H_STEPS
+            )
             steps = [
                 {
                     "posterior_state": states[k],
@@ -1473,16 +1522,87 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 }
                 for k in range(tail_start, hist.n_rows)
             ]
-            rt.hindcast.reseed_from_history(steps, rt.params)
-            rt.last_q_fh_w = q_fh_arr[-1] if q_fh_arr else 0.0
+            hindcast.reseed_from_history(steps, params)
             valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
             t_air_arr = hist.t_air_wk_c if zone == "wk" else hist.t_air_kt_c
-            rt.last_t_air_meas_c = (
-                t_air_arr[-1] if (hist.flags[-1] & valid_flag) else None
+            zone_results[zone] = ZoneReplayResult(
+                estimator=est,
+                hindcast=hindcast,
+                last_q_fh_w=q_fh_arr[-1] if q_fh_arr else 0.0,
+                last_t_air_meas_c=(
+                    t_air_arr[-1] if (hist.flags[-1] & valid_flag) else None
+                ),
             )
 
-        self._last_ts_utc = int(hist.ts_utc[-1])
+        return Replay48hResult(
+            k_hx_by_group_w_k=k_hx_by_group,
+            hydraulics_model=hyd_model,
+            zone_results=zone_results,
+            last_ts_utc=int(hist.ts_utc[-1]),
+        )
+
+    def apply_48h_replay(
+        self,
+        replay: Replay48hResult | None,
+        *,
+        catchup_columns: Mapping[str, Sequence[float | int]] | None = None,
+    ) -> None:
+        """Commits a precomputed 48h replay in O(1) and catches up newer rows."""
+        if replay is None:
+            return
+
+        self._k_hx_by_group_w_k = dict(replay.k_hx_by_group_w_k)
+        self.hydraulics = replay.hydraulics_model
+        for zone in _ZONE_IDS:
+            z_res = replay.zone_results.get(zone)
+            if z_res is None:
+                continue
+            rt = self._zones[zone]
+            rt.estimator = z_res.estimator
+            rt.hindcast = z_res.hindcast
+            rt.last_q_fh_w = z_res.last_q_fh_w
+            rt.last_t_air_meas_c = z_res.last_t_air_meas_c
+        self._last_ts_utc = int(replay.last_ts_utc)
+
+        if catchup_columns is not None:
+            ts_seq = catchup_columns.get("ts_utc", ())
+            n_rows = len(ts_seq)
+            if n_rows > 0 and int(ts_seq[-1]) > self._last_ts_utc:
+                start_idx = n_rows - 1
+                while start_idx > 0 and int(ts_seq[start_idx - 1]) > self._last_ts_utc:
+                    start_idx -= 1
+                for row_idx in range(start_idx, n_rows):
+                    row_ts = int(ts_seq[row_idx])
+                    if row_ts <= self._last_ts_utc:
+                        continue
+                    dt_step = (
+                        float(row_ts - self._last_ts_utc)
+                        if self._last_ts_utc > 0
+                        else float(const.DT_STEP_S)
+                    )
+                    row = {
+                        col_name: col_seq[row_idx]
+                        for col_name, col_seq in catchup_columns.items()
+                        if row_idx < len(col_seq)
+                    }
+                    self.process_5m_window(
+                        row,
+                        dt_s=dt_step,
+                        temp_changed_wk=False,
+                        temp_changed_kt=False,
+                    )
+
         self._refresh_cached_snapshots()
+
+    def replay_48h_from_columns(
+        self,
+        columns: Mapping[str, Sequence[float | int]],
+    ) -> None:
+        """Runs 48h (`576`-step) Kalman + Hindcast replay after parameter updates."""
+        if not columns.get("ts_utc"):
+            return
+        context = self.capture_calibration_context()
+        self.apply_48h_replay(self.compute_48h_replay(columns, context))
 
     # ========================================================================
     # Calibration, Snapshot Stack (8-deep), Rollback, Reset & Diagnostics
@@ -1721,6 +1841,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         zones_accepted = out_wk.accepted or out_kt.accepted
         cop_changed = new_cop != context.cop_params
+        accepted_any = zones_accepted or cop_changed
         next_buf_offsets = cand_buf_offsets if zones_accepted else buf_in
         next_params_wk = out_wk.params_applied if out_wk.accepted else context.params_wk
         next_params_kt = (
@@ -1759,9 +1880,27 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "buffer_offsets": next_buf_offsets.to_dict(),
         }
 
+        replay_48h: Replay48hResult | None = None
+        if accepted_any:
+            post_accept_context = CalibrationContext(
+                param_epoch=context.param_epoch,
+                params_wk=next_params_wk,
+                params_kantoor=next_params_kt,
+                flow_rates_l_min=flow_rates,
+                k_hx_by_group_w_k=next_khx,
+                buffer_offsets=next_buf_offsets,
+                cop_params=new_cop,
+                episode_bank=local_bank,
+                site_geometry=geom,
+            )
+            replay_48h = DigitalTwinEngine.compute_48h_replay(
+                columns, post_accept_context
+            )
+
+        local_bank.to_dict()
         return CalibrationPlan(
             param_epoch=context.param_epoch,
-            accepted_any=(zones_accepted or cop_changed),
+            accepted_any=accepted_any,
             accepted_wk=out_wk.accepted,
             accepted_kantoor=out_kt.accepted,
             cop_changed=cop_changed,
@@ -1776,6 +1915,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             eval_wk=eval_wk,
             eval_kantoor=eval_kt,
             history_entry=hist_entry,
+            replay_48h=replay_48h,
         )
 
     def _commit_accepted_plan(
@@ -1873,13 +2013,14 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         if accepted_any:
             self._commit_accepted_plan(plan, out_wk, out_kt)
-
-        if (
-            accepted_any
-            and recent_columns is not None
-            and len(recent_columns.get("ts_utc", ())) > 0
-        ):
-            self.replay_48h_from_columns(recent_columns)
+            if plan.replay_48h is not None:
+                self.apply_48h_replay(plan.replay_48h, catchup_columns=recent_columns)
+            elif (
+                recent_columns is not None and len(recent_columns.get("ts_utc", ())) > 0
+            ):
+                self.replay_48h_from_columns(recent_columns)
+            else:
+                self._refresh_cached_snapshots()
         else:
             self._refresh_cached_snapshots()
 
@@ -2238,7 +2379,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     # ========================================================================
     # Persistence (`betonbatterij.state`)
     # ========================================================================
-    def to_state_dict(self) -> dict[str, Any]:
+    def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
         """Serializes complete engine state for `betonbatterij.state` Store."""
         raw_state: dict[str, Any] = {
             "last_ts_utc": self._last_ts_utc,
@@ -2272,7 +2413,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
             raw_state[f"bound_warnings_{zone}"] = list(rt.bound_warnings)
 
         sanitized: dict[str, Any] = primitives.to_jsonable(raw_state)
-        sanitized["episode_bank"] = self.episode_bank.to_dict()
+        if include_episode_bank:
+            sanitized["episode_bank"] = self.episode_bank.to_dict()
         return sanitized
 
     def _load_telemetry(self, data: Mapping[str, Any]) -> None:

@@ -5,7 +5,8 @@ timers, UI mutators, presence sync, snapshot assembly, 1-minute execution,
 15-minute planning, and locks while delegating pure stateless helpers to
 `execution_helpers.py` and twin maintenance to `maintenance.py`. Lock hierarchy:
 `_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2); leaf locks
-`_runtime_save_lock` and `_layer1_save_lock` serialize disk persistence.
+`_runtime_save_lock`, `_layer1_save_lock`, and `_export_lock` serialize disk
+persistence and diagnostic file exports.
 """
 
 from __future__ import annotations
@@ -109,6 +110,7 @@ from .snapshot import CoordinatorSnapshot
 _LOGGER = logging.getLogger(__name__)
 _PRESENCE_SYNC_SUPPRESS_S: float = 3.0
 _PLAN_DEBOUNCE_DEFAULT_S: float = 2.0
+_SHUTDOWN_TASK_TIMEOUT_S: float = 10.0
 _SONOFF_FALLBACK_POWER_W: float = 2800.0
 _ACTIVE_COMFORT_SOURCES: frozenset[SetpointSource] = frozenset(
     {
@@ -201,7 +203,7 @@ def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Five-lock hierarchy (strict acquisition order, no global processing lock):
+    Six-lock hierarchy (strict acquisition order, no global processing lock):
     - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
       backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
       rollback, and Day-1 reset (``maintenance.py``).
@@ -220,6 +222,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     - Leaf ``_layer1_save_lock``: Captures twin/episode snapshots and
       serializes writes to ``betonbatterij.state``,
       ``betonbatterij.episode_bank``, and dirty weekly ringbuffer chunks.
+    - Leaf ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
     """
 
     config_entry: ConfigEntry
@@ -308,13 +311,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._execution_lock = asyncio.Lock()
         self._runtime_save_lock = asyncio.Lock()
         self._layer1_save_lock = asyncio.Lock()
+        self._export_lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._own_sync_context_ids: deque[str] = deque(maxlen=16)
         self._presence_sync_suppress_until_mono = 0.0
-        self._is_setup_done = False
-        self._is_shut_down = False
+        self._is_setup_done: bool = False
+        self._is_shut_down: bool = False
+        self._layer1_restored: bool = False
+        self._runtime_restored: bool = False
+        self._shutdown_lock: asyncio.Lock = asyncio.Lock()
+        self._shutdown_completed: bool = False
         self._last_persisted_rt_fp = _persisted_runtime_fingerprint(self.runtime_state)
 
         self._last_exec_mono: float | None = None
@@ -324,6 +332,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._last_plan: planning_pipeline.PlanningPipelineOutput | None = None
         self._plan_input_version: int = 0
         self._pending_bypass_hysteresis: bool = False
+        self._plan_tick_waiting_for_lock: bool = False
 
     # --- Package Interface (`maintenance.py`) ---
 
@@ -331,6 +340,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def calibration_lock(self) -> asyncio.Lock:
         """Outermost lock serializing backfill, calibration, and 14d evaluation."""
         return self._calibration_lock
+
+    @property
+    def export_lock(self) -> asyncio.Lock:
+        """Leaf lock serializing diagnostic CSV/JSON file exports."""
+        return self._export_lock
 
     def is_shut_down(self) -> bool:
         """Return True once shutdown has begun."""
@@ -352,6 +366,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.ringbuffer = ringbuffer
         self.persistence.ringbuffer = ringbuffer
         self.ring_store.ringbuffer = ringbuffer
+
+    def replace_engine(self, new_engine: twin_engine.DigitalTwinEngine) -> None:
+        """Atomically swap the active digital-twin engine instance."""
+        new_engine.ensure_param_epoch_gt(self.engine.param_epoch)
+        self.engine = new_engine
 
     # --- Snapshot Publishing & Internal Async Helpers ---
 
@@ -480,18 +499,29 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _notify_listeners(self) -> None:
         self.async_set_updated_data(self._build_snapshot())
 
+    def _spawn_debounced_runtime_save(self) -> None:
+        self._spawn_background_task(
+            self.async_persist_runtime_state(),
+            f"{const.DOMAIN}_runtime_state_save",
+        )
+
     def _schedule_rt_save_if_dirty(self) -> None:
         runtime_fingerprint = _persisted_runtime_fingerprint(self.runtime_state)
         if runtime_fingerprint != self._last_persisted_rt_fp:
-            self.runtime_store.schedule_save(self.runtime_state, delay_s=30.0)
-            self._last_persisted_rt_fp = runtime_fingerprint
+            self.runtime_store.stage_dirty(self.runtime_state)
+            if "runtime_save" not in self._named_unsubs:
+                self._schedule_timer(
+                    "runtime_save", 30.0, self._spawn_debounced_runtime_save
+                )
 
     def _spawn_background_task(self, coro: Any, name: str) -> asyncio.Task[Any] | None:
         if self.is_shut_down():
             coro.close()
             return None
         try:
-            task: asyncio.Task[Any] = asyncio.create_task(coro, name=name)
+            task: asyncio.Task[Any] = self.entry.async_create_background_task(
+                self.hass, coro, name=name
+            )
         except RuntimeError:
             coro.close()
             return None
@@ -502,7 +532,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if not done_task.cancelled():
                 task_exc = done_task.exception()
                 if task_exc is not None:
-                    _LOGGER.warning("Background task '%s' failed: %s", name, task_exc)
+                    _LOGGER.warning(
+                        "Background task '%s' failed: %s",
+                        name,
+                        task_exc,
+                        exc_info=task_exc,
+                    )
 
         task.add_done_callback(_on_done)
         return task
@@ -539,14 +574,20 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     ) -> None:
         if bypass_hysteresis:
             self._pending_bypass_hysteresis = True
+        if self._plan_tick_waiting_for_lock:
+            self._cancel_named_unsub("plan_debounce")
+            return
 
         def _run() -> None:
-            should_bypass = self._pending_bypass_hysteresis
-            self._pending_bypass_hysteresis = False
-            self._spawn_background_task(
-                self.async_run_plan_tick(bypass_hysteresis=should_bypass),
+            if self._plan_tick_waiting_for_lock:
+                return
+            self._plan_tick_waiting_for_lock = True
+            task = self._spawn_background_task(
+                self._async_run_debounced_plan_tick(),
                 f"{const.DOMAIN}_debounced_plan_tick",
             )
+            if task is None:
+                self._plan_tick_waiting_for_lock = False
 
         self._schedule_timer("plan_debounce", delay_s, _run)
 
@@ -624,6 +665,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.entities.pv_forecast_azimuth_deg,
         )
 
+    @staticmethod
+    def _restore_engine_state_sync(
+        staging_engine: twin_engine.DigitalTwinEngine,
+        engine_dict: Mapping[str, Any],
+    ) -> twin_engine.DigitalTwinEngine:
+        staging_engine.load_state_dict(engine_dict)
+        staging_engine.episode_bank.to_dict()
+        return staging_engine
+
     async def _async_restore_layer1_state(self) -> int:
         state_payload, episodes_payload, _ = await self.persistence.async_load_all()
         if isinstance(state_payload, Mapping):
@@ -644,17 +694,40 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         ):
             engine_dict["episode_bank"] = episodes_payload["episode_bank"]
         if engine_dict:
+            staging_engine = twin_engine.DigitalTwinEngine(
+                flow_rates_l_min=dict(self.flow_rates_l_min),
+                latitude_deg=self.engine.latitude_deg,
+                longitude_deg=self.engine.longitude_deg,
+                pv_peak_kwp=self.engine.pv_peak_kwp,
+                pv_tilt_deg=self.engine.pv_tilt_deg,
+                pv_azimuth_deg=self.engine.pv_azimuth_deg,
+            )
             try:
-                self.engine.load_state_dict(engine_dict)
+                restored_engine: twin_engine.DigitalTwinEngine = (
+                    await self.async_run_in_executor(
+                        self._restore_engine_state_sync,
+                        staging_engine,
+                        engine_dict,
+                    )
+                )
             except Exception as err:
                 _LOGGER.warning(
                     "Failed restoring engine state; continuing with priors: %s", err
                 )
+            else:
+                if self.is_shut_down():
+                    return saved_ts_utc
+                self.replace_engine(restored_engine)
+        if self.is_shut_down():
+            return saved_ts_utc
         self.engine.update_flow_rates(self.flow_rates_l_min)
+        self._layer1_restored = True
         return saved_ts_utc
 
     async def _async_restore_runtime_state(self, now_utc: int, t_mono: float) -> None:
         loaded_runtime = await self.runtime_store.async_load()
+        if self.is_shut_down():
+            return
         self.runtime_state = loaded_runtime
         self._last_persisted_rt_fp = _persisted_runtime_fingerprint(loaded_runtime)
         self.last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
@@ -681,14 +754,23 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             loaded_runtime.overrides.mhi_override_until_utc,
             loaded_runtime.overrides.mhi_last_sent_cmd,
         )
+        self._runtime_restored = True
 
     def _setup_ringbuffer_and_eval_tasks(self, now_utc: int, t_mono: float) -> None:
         aligned_now_utc = (now_utc // const.DT_STEP_S) * const.DT_STEP_S
         if self.ringbuffer.row_count == 0:
-            self._backfill_task = self.hass.async_create_background_task(
+            backfill_task = self._spawn_background_task(
                 maintenance.async_run_cold_start_maintenance(self),
                 f"{const.DOMAIN}_cold_start_backfill",
             )
+            self._backfill_task = backfill_task
+            if backfill_task is not None:
+
+                def _clear_backfill_task(done_task: asyncio.Task[Any]) -> None:
+                    if self._backfill_task is done_task:
+                        self._backfill_task = None
+
+                backfill_task.add_done_callback(_clear_backfill_task)
             return
 
         gap_s = aligned_now_utc - self.ringbuffer.latest_ts_utc
@@ -715,13 +797,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         ):
             self.fit_sensor_generation += 1
         else:
-            eval_task = self.hass.async_create_background_task(
+            self._spawn_background_task(
                 maintenance.async_refresh_14d_eval(self, flush=False),
                 f"{const.DOMAIN}_initial_eval_refresh",
             )
-            if isinstance(eval_task, asyncio.Task):
-                self._background_tasks.add(eval_task)
-                eval_task.add_done_callback(self._background_tasks.discard)
 
     @callback
     def _on_ha_started(self, _event: Event) -> None:
@@ -788,13 +867,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._schedule_debounced_plan_tick(bypass_hysteresis=True)
 
     async def _async_setup(self) -> None:
-        if self._is_setup_done:
+        if self._is_setup_done or self.is_shut_down():
             return
-        self._is_setup_done = True
 
         await self.async_run_in_executor(time_utils.get_zoneinfo, self.tz_name)
+        if self.is_shut_down():
+            return
         await self._async_load_local_config()
+        if self.is_shut_down():
+            return
         saved_ts_utc = await self._async_restore_layer1_state()
+        if self.is_shut_down():
+            return
 
         t_mono = time.monotonic()
         now_utc = int(dt_util.utcnow().timestamp())
@@ -806,8 +890,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.accumulator.start()
 
         await self._async_restore_runtime_state(now_utc, t_mono)
+        if self.is_shut_down():
+            return
         self._setup_ringbuffer_and_eval_tasks(now_utc, t_mono)
         self._register_listeners_and_timers()
+        self._is_setup_done = True
 
     # --- Timescale 1: 1-Minute Execution & 5 s Drain Follow-Up ---
 
@@ -1215,15 +1302,25 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 ),
             )
 
-            failed_steps: frozenset[str] = (
-                await self.actuator_adapter.async_apply(
-                    step_plan,
-                    live_telemetry=bundle.telemetry,
-                    active_control=True,
-                )
-                if active_control_now and step_plan is not None
-                else frozenset()
-            )
+            failed_steps: frozenset[str] = frozenset()
+            if active_control_now and step_plan is not None:
+                completed_steps: set[str] = set()
+                try:
+                    failed_steps = await self.actuator_adapter.async_apply(
+                        step_plan,
+                        live_telemetry=bundle.telemetry,
+                        active_control=True,
+                        completed_steps=completed_steps,
+                    )
+                except BaseException:
+                    unconfirmed_steps = actuators.ALL_STEP_BUCKETS - completed_steps
+                    if unconfirmed_steps:
+                        self._apply_rollback(
+                            unconfirmed_steps,
+                            utc_now=utc_now,
+                            mono_now=t_mono,
+                        )
+                    raise
             if active_control_now and failed_steps:
                 self._apply_rollback(failed_steps, utc_now=utc_now, mono_now=t_mono)
             if self.is_shut_down():
@@ -1314,6 +1411,20 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._notify_listeners()
         return plan_output.control_intent
 
+    async def _async_run_debounced_plan_tick(self) -> None:
+        try:
+            await self._planner_lock.acquire()
+        except BaseException:
+            self._plan_tick_waiting_for_lock = False
+            raise
+        self._plan_tick_waiting_for_lock = False
+        try:
+            should_bypass = self._pending_bypass_hysteresis
+            self._pending_bypass_hysteresis = False
+            await self._async_run_plan_tick_locked(bypass_hysteresis=should_bypass)
+        finally:
+            self._planner_lock.release()
+
     async def async_run_plan_tick(
         self,
         *,
@@ -1323,103 +1434,126 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     ) -> ControlIntent | None:
         """Run one 3-phase 15-minute receding-horizon planning cycle."""
         async with self._planner_lock:
-            if self.is_shut_down():
-                return None
-            utc_now = (
-                int(now_utc)
-                if now_utc is not None
-                else int(dt_util.utcnow().timestamp())
+            return await self._async_run_plan_tick_locked(
+                now_utc=now_utc,
+                bypass_hysteresis=bypass_hysteresis,
+                refresh_forecasts=refresh_forecasts,
             )
-            t_mono = time.monotonic()
-            version_snap = self._plan_input_version
-            twin_snap: contracts.ThermalTwinProtocol = (
-                self.engine.capture_planning_snapshot()
-            )
-            captured_epoch = twin_snap.param_epoch
-            runtime_snapshot = execution_helpers.prune_expired_runtime(
-                self.runtime_state, utc_now
-            )
-            self.runtime_state = runtime_snapshot
-            options_snapshot = self.planner_options
-            _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
 
-            cv_state = execution_helpers.resolve_active_cv_state(
-                runtime_snapshot,
-                bundle.telemetry,
-                options_snapshot,
-                self.execution_fsm.state,
-                utc_now,
-            )
-            refreshed_cache: ForecastCacheSnapshot | None = (
-                await self.forecast_fetcher.async_refresh_cache(
-                    runtime_snapshot.forecast_cache,
-                    now_utc=utc_now,
-                    schedule_entity_ids=_collect_schedule_entity_ids(options_snapshot),
-                    fetch_epex=(
-                        options_snapshot.optimization_goal is OptimizationGoal.EPEX
-                    ),
-                )
-                if refresh_forecasts
-                else runtime_snapshot.forecast_cache
-            )
-            prev_plan = self._last_plan
-            t_buf_raw = bundle.telemetry.t_buf_top_raw_c
-            pipeline_input = planning_pipeline.PlanningPipelineInput(
+    async def _async_run_plan_tick_locked(
+        self,
+        *,
+        now_utc: int | None = None,
+        bypass_hysteresis: bool = False,
+        refresh_forecasts: bool = True,
+    ) -> ControlIntent | None:
+        if self.is_shut_down():
+            return None
+        utc_now = (
+            int(now_utc) if now_utc is not None else int(dt_util.utcnow().timestamp())
+        )
+        t_mono = time.monotonic()
+        version_snap = self._plan_input_version
+        twin_snap: contracts.ThermalTwinProtocol = (
+            self.engine.capture_planning_snapshot()
+        )
+        captured_epoch = twin_snap.param_epoch
+        runtime_snapshot = execution_helpers.prune_expired_runtime(
+            self.runtime_state, utc_now
+        )
+        self.runtime_state = runtime_snapshot
+        options_snapshot = self.planner_options
+        _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
+
+        cv_state = execution_helpers.resolve_active_cv_state(
+            runtime_snapshot,
+            bundle.telemetry,
+            options_snapshot,
+            self.execution_fsm.state,
+            utc_now,
+        )
+        refreshed_cache: ForecastCacheSnapshot | None = (
+            await self.forecast_fetcher.async_refresh_cache(
+                runtime_snapshot.forecast_cache,
                 now_utc=utc_now,
-                twin=twin_snap,
-                runtime=replace(runtime_snapshot, forecast_cache=refreshed_cache),
-                options=options_snapshot,
-                ha_workday_today=self.forecast_fetcher.read_workday_today(),
-                live_zones=bundle.live_zones,
-                dhw_live=bundle.dhw_live,
-                t_out_live_c=bundle.t_out_live_c,
-                t_buf_top_cal_c=(
-                    t_buf_raw + self.engine.buffer_offsets.buf_top_offset_c
-                    if t_buf_raw is not None
-                    else None
+                schedule_entity_ids=_collect_schedule_entity_ids(options_snapshot),
+                fetch_epex=(
+                    options_snapshot.optimization_goal is OptimizationGoal.EPEX
                 ),
-                wp_cooling_active=bundle.telemetry.wp_cooling_active,
-                wp_cv_running_now=cv_state.wp_cv_running_now,
-                active_cv_t_sup_c=cv_state.active_cv_t_sup_c,
-                remaining_min_run_slots=cv_state.remaining_min_run_slots,
-                remaining_min_off_slots=cv_state.remaining_min_off_slots,
-                current_screen_small_pos=bundle.screen_small_pos,
-                current_screen_large_pos=bundle.screen_large_pos,
-                q_int_kt_now_w=bundle.q_int_kt_w,
-                ac_defrosting=bundle.telemetry.ac_defrosting,
-                was_solo_active=(
-                    dict(prev_plan.solo_active_zones) if prev_plan is not None else {}
-                ),
-                prev_office_intent=(
-                    prev_plan.office_intent if prev_plan is not None else None
-                ),
-                previous_plan=self.last_day_plan,
-                previous_dhw_plan=self.last_dhw_plan,
-                bypass_hysteresis=bool(bypass_hysteresis)
-                or (
-                    refresh_forecasts
-                    and self.forecast_fetcher.last_epex_newly_covered_tomorrow
-                ),
-                lat_deg=self.forecast_fetcher.lat_deg,
-                lon_deg=self.forecast_fetcher.lon_deg,
-                ac_available=bundle.telemetry.ac_hvac_mode is not None,
-                tz_name=self.tz_name,
             )
-            plan_output: planning_pipeline.PlanningPipelineOutput = (
-                await self.async_run_in_executor(
-                    planning_pipeline.run_planning_pipeline,
-                    pipeline_input,
+            if refresh_forecasts
+            else runtime_snapshot.forecast_cache
+        )
+        if self.is_shut_down():
+            return None
+        if self._plan_input_version != version_snap:
+            current_runtime = self.runtime_state
+            if refreshed_cache != current_runtime.forecast_cache:
+                self.runtime_state = replace(
+                    current_runtime, forecast_cache=refreshed_cache
                 )
+                self._schedule_rt_save_if_dirty()
+            self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
+            return None
+
+        prev_plan = self._last_plan
+        t_buf_raw = bundle.telemetry.t_buf_top_raw_c
+        pipeline_input = planning_pipeline.PlanningPipelineInput(
+            now_utc=utc_now,
+            twin=twin_snap,
+            runtime=replace(runtime_snapshot, forecast_cache=refreshed_cache),
+            options=options_snapshot,
+            ha_workday_today=self.forecast_fetcher.read_workday_today(),
+            live_zones=bundle.live_zones,
+            dhw_live=bundle.dhw_live,
+            t_out_live_c=bundle.t_out_live_c,
+            t_buf_top_cal_c=(
+                t_buf_raw + self.engine.buffer_offsets.buf_top_offset_c
+                if t_buf_raw is not None
+                else None
+            ),
+            wp_cooling_active=bundle.telemetry.wp_cooling_active,
+            wp_cv_running_now=cv_state.wp_cv_running_now,
+            active_cv_t_sup_c=cv_state.active_cv_t_sup_c,
+            remaining_min_run_slots=cv_state.remaining_min_run_slots,
+            remaining_min_off_slots=cv_state.remaining_min_off_slots,
+            current_screen_small_pos=bundle.screen_small_pos,
+            current_screen_large_pos=bundle.screen_large_pos,
+            q_int_kt_now_w=bundle.q_int_kt_w,
+            ac_defrosting=bundle.telemetry.ac_defrosting,
+            was_solo_active=(
+                dict(prev_plan.solo_active_zones) if prev_plan is not None else {}
+            ),
+            prev_office_intent=(
+                prev_plan.office_intent if prev_plan is not None else None
+            ),
+            previous_plan=self.last_day_plan,
+            previous_dhw_plan=self.last_dhw_plan,
+            bypass_hysteresis=bool(bypass_hysteresis)
+            or (
+                refresh_forecasts
+                and self.forecast_fetcher.last_epex_newly_covered_tomorrow
+            ),
+            lat_deg=self.forecast_fetcher.lat_deg,
+            lon_deg=self.forecast_fetcher.lon_deg,
+            ac_available=bundle.telemetry.ac_hvac_mode is not None,
+            tz_name=self.tz_name,
+        )
+        plan_output: planning_pipeline.PlanningPipelineOutput = (
+            await self.async_run_in_executor(
+                planning_pipeline.run_planning_pipeline,
+                pipeline_input,
             )
-            if self.is_shut_down():
-                return None
-            return self._commit_plan_output(
-                plan_output,
-                runtime_snapshot=runtime_snapshot,
-                refreshed_cache=refreshed_cache,
-                version_snap=version_snap,
-                captured_epoch=captured_epoch,
-            )
+        )
+        if self.is_shut_down():
+            return None
+        return self._commit_plan_output(
+            plan_output,
+            runtime_snapshot=runtime_snapshot,
+            refreshed_cache=refreshed_cache,
+            version_snap=version_snap,
+            captured_epoch=captured_epoch,
+        )
 
     # --- Timescale 2: 5-Minute Digital Twin Tick ---
 
@@ -1986,12 +2120,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Persist `runtime_state` under `_runtime_save_lock`, coalescing edits."""
         async with self._runtime_save_lock:
             while True:
+                self._cancel_named_unsub("runtime_save")
                 runtime_snapshot = self.runtime_state
                 runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
                 await self.runtime_store.async_save(runtime_snapshot)
+                self._last_persisted_rt_fp = runtime_fingerprint
                 # Coalesce concurrent edits via frozen-dataclass identity.
                 if self.runtime_state is runtime_snapshot:
-                    self._last_persisted_rt_fp = runtime_fingerprint
                     return
                 if self.is_shut_down():
                     return
@@ -2025,70 +2160,115 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._named_unsubs.pop("stop", None)
         await self.async_shutdown()
 
+    async def _async_drain_background_tasks(self) -> None:
+        exempt_task_names = frozenset(
+            {
+                f"{const.DOMAIN}_drain_followup_tick",
+                f"{const.DOMAIN}_runtime_state_save",
+            }
+        )
+        try:
+            tasks = list(
+                dict.fromkeys(
+                    candidate_task
+                    for candidate_task in (
+                        self._backfill_task,
+                        *tuple(self._background_tasks),
+                    )
+                    if candidate_task is not None and not candidate_task.done()
+                )
+            )
+            for task in tasks:
+                # Let active pump-drain follow-ups and debounced runtime saves
+                # finish cleanly within the shutdown timeout.
+                if task.get_name() not in exempt_task_names:
+                    task.cancel()
+            if tasks:
+                try:
+                    done, pending = await asyncio.wait(
+                        tasks, timeout=_SHUTDOWN_TASK_TIMEOUT_S
+                    )
+                except asyncio.CancelledError:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    raise
+                for task in done:
+                    if not task.cancelled():
+                        task_exc = task.exception()
+                        if isinstance(task_exc, Exception) and (
+                            task in self._background_tasks
+                            or task is self._backfill_task
+                        ):
+                            _LOGGER.warning(
+                                "Background task '%s' failed during shutdown: %s",
+                                task.get_name(),
+                                task_exc,
+                                exc_info=task_exc,
+                            )
+                if pending:
+                    _LOGGER.warning(
+                        "Timed out waiting %.1fs for %d background task(s) "
+                        "during shutdown",
+                        _SHUTDOWN_TASK_TIMEOUT_S,
+                        len(pending),
+                    )
+                    for task in pending:
+                        task.cancel()
+        finally:
+            self._backfill_task = None
+            self._background_tasks.clear()
+
     async def async_shutdown(self) -> None:
         """Cancel timers/tasks, drain in-flight execution, snapshot, then flush."""
-        if self.is_shut_down():
-            return
         self._is_shut_down = True
-        self.accumulator.stop()
-        while self._unsubs:
-            self._unsubs.pop()()
-        for unsub in list(self._named_unsubs.values()):
-            unsub()
-        self._named_unsubs.clear()
+        async with self._shutdown_lock:
+            if self._shutdown_completed:
+                return
+            self.accumulator.stop()
+            while self._unsubs:
+                self._unsubs.pop()()
+            for unsub in list(self._named_unsubs.values()):
+                unsub()
+            self._named_unsubs.clear()
+            await super().async_shutdown()
+            await self._async_drain_background_tasks()
 
-        drain_task_name = f"{const.DOMAIN}_drain_followup_tick"
-        tasks = [
-            candidate_task
-            for candidate_task in (self._backfill_task, *tuple(self._background_tasks))
-            if candidate_task is not None and not candidate_task.done()
-        ]
-        for task in tasks:
-            # Let an active 5 s pump-drain follow-up finish closing valves cleanly.
-            if task.get_name() != drain_task_name:
-                task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception as err:
-                _LOGGER.warning(
-                    "Background task '%s' failed during shutdown: %s",
-                    task.get_name(),
-                    err,
+            # Drain in-flight execution ticks (including rollback) before snapshotting.
+            async with self._execution_lock:
+                self._is_shut_down = True
+                runtime_snapshot = self.runtime_state
+                layer1_restored = self._layer1_restored
+                runtime_restored = self._runtime_restored
+
+            async def _safe(coro: Awaitable[Any], label: str) -> None:
+                try:
+                    await coro
+                except Exception as err:
+                    _LOGGER.warning("%s: %s", label, err)
+
+            if layer1_restored:
+                await _safe(
+                    self.async_flush_storage(),
+                    "Error flushing twin storage on shutdown",
                 )
-        self._background_tasks.clear()
-
-        # Drain any in-flight execution tick (including rollback) before snapshotting.
-        async with self._execution_lock:
-            self._is_shut_down = True
-            runtime_snapshot = self.runtime_state
-            setup_done = self._is_setup_done
-
-        async def _safe(coro: Awaitable[Any], label: str) -> None:
+            if runtime_restored:
+                async with self._runtime_save_lock:
+                    needs_runtime_save = (
+                        self.runtime_store.is_dirty
+                        or self.runtime_store.latest_state != runtime_snapshot
+                    )
+                    runtime_flush_coro: Awaitable[Any] = (
+                        self.runtime_store.async_save(runtime_snapshot)
+                        if needs_runtime_save
+                        else self.runtime_store.async_flush()
+                    )
+                    await _safe(
+                        runtime_flush_coro,
+                        "Error flushing runtime control store on shutdown",
+                    )
             try:
-                await coro
+                self.watchdog_manager.clear_stale_repairs()
             except Exception as err:
-                _LOGGER.warning("%s: %s", label, err)
-
-        await _safe(
-            self.async_flush_storage(), "Error flushing twin storage on shutdown"
-        )
-        async with self._runtime_save_lock:
-            needs_runtime_save = self.runtime_store.is_dirty or (
-                setup_done and self.runtime_store.latest_state != runtime_snapshot
-            )
-            runtime_flush_coro: Awaitable[Any] = (
-                self.runtime_store.async_save(runtime_snapshot)
-                if needs_runtime_save
-                else self.runtime_store.async_flush()
-            )
-            await _safe(
-                runtime_flush_coro,
-                "Error flushing runtime control store on shutdown",
-            )
-        try:
-            self.watchdog_manager.clear_stale_repairs()
-        except Exception as err:
-            _LOGGER.debug("Skipping repair cleanup on shutdown: %s", err)
+                _LOGGER.debug("Skipping repair cleanup on shutdown: %s", err)
+            self._shutdown_completed = True

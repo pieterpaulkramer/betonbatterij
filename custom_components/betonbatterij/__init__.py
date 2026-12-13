@@ -72,13 +72,12 @@ async def async_setup_entry(
     from .ha_bridge.coordinator import BetonBatterijCoordinator
 
     coordinator = BetonBatterijCoordinator(hass, entry)
-    await coordinator.async_config_entry_first_refresh()
-
-    entry.runtime_data = coordinator
     try:
+        await coordinator.async_config_entry_first_refresh()
+        entry.runtime_data = coordinator
         coordinator.hub_device_id = register_hub_device(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
+    except BaseException:
         await coordinator.async_shutdown()
         raise
 

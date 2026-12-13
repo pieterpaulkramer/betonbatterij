@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -413,8 +414,8 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
         def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
             return real_eng_for_snaps.get_zone_snapshot(zone)
 
-        def to_state_dict(self) -> dict[str, Any]:
-            return {"episode_bank": {}}
+        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
+            return {"episode_bank": {}} if include_episode_bank else {}
 
     _hass, _entry, coord = make_coordinator(use_thread_executor=True)
     fake_engine = _DelayedThreePhaseEngine()
@@ -432,20 +433,27 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
         coord.ringbuffer.append_row(make_ringbuffer_row(t0 + idx * DT_STEP_S, idx=idx))
 
     cal_task = asyncio.create_task(coord.async_trigger_manual_calibration())
-    started = await asyncio.get_running_loop().run_in_executor(
-        None, fake_engine.solver_started.wait, 5.0
-    )
-    assert started is True
-    assert coord._calibration_lock.locked() is True
-    assert cal_task.done() is False
+    try:
+        started = await asyncio.get_running_loop().run_in_executor(
+            None, fake_engine.solver_started.wait, 5.0
+        )
+        assert started is True
+        assert coord._calibration_lock.locked() is True
+        assert cal_task.done() is False
 
-    # Simulate a live 5-minute tick appending while calibration runs off-loop
-    ts_live_tick = t0 + 3 * DT_STEP_S
-    coord.ringbuffer.append_row(make_ringbuffer_row(ts_live_tick, idx=3))
-    assert cal_task.done() is False
+        # Simulate a live 5-minute tick appending while calibration runs off-loop
+        ts_live_tick = t0 + 3 * DT_STEP_S
+        coord.ringbuffer.append_row(make_ringbuffer_row(ts_live_tick, idx=3))
+        assert cal_task.done() is False
 
-    fake_engine.allow_solver_finish.set()
-    outcome = await asyncio.wait_for(cal_task, timeout=5.0)
+        fake_engine.allow_solver_finish.set()
+        outcome = await asyncio.wait_for(cal_task, timeout=5.0)
+    finally:
+        fake_engine.allow_solver_finish.set()
+        if not cal_task.done():
+            cal_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await cal_task
 
     assert outcome["accepted_wk"] is True
     assert outcome["accepted_kantoor"] is True
@@ -501,8 +509,8 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
             return base_eng.get_zone_snapshot(zone)
 
-        def to_state_dict(self) -> dict[str, Any]:
-            return {"episode_bank": {}}
+        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
+            return {"episode_bank": {}} if include_episode_bank else {}
 
     _hass, _entry, coord = make_coordinator(use_thread_executor=True)
     stub_eng = _PureEvalEngineStub()
@@ -585,8 +593,8 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def get_zone_snapshot(self, zone: str) -> Any:
             return SimpleNamespace(zone=zone)
 
-        def to_state_dict(self) -> dict[str, Any]:
-            return {"episode_bank": {}}
+        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
+            return {"episode_bank": {}} if include_episode_bank else {}
 
     replan_flags: list[bool] = []
     _hass, _entry, coord = make_coordinator(hass_logbook)
@@ -612,18 +620,37 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
 async def test_rollback_and_reset_offload_eval_to_executor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rollback and reset run 48h replay atomically & offload 14d eval to executor."""
+    """Rollback and reset offload 48h replay & 14d eval to executor, apply on-loop."""
+    loop_tid = threading.get_ident()
     hass_stub, _entry, coord = make_coordinator(gated_executor=True)
     coord.ringbuffer.append_row(make_ringbuffer_row(1_763_670_300))
     coord.ringbuffer.append_row(make_ringbuffer_row(1_763_670_600))
-    replay_calls: list[int] = []
-    orig_replay = coord.engine.replay_48h_from_columns
+    compute_replay_calls: list[tuple[int, int]] = []
+    apply_replay_threads: list[int] = []
+    orig_compute = DigitalTwinEngine.compute_48h_replay
+    orig_apply = coord.engine.apply_48h_replay
 
-    def _tracked_replay(columns: Mapping[str, Sequence[float | int]]) -> None:
-        replay_calls.append(len(columns.get("ts_utc", ())))
-        orig_replay(columns)
+    def _tracked_compute(
+        columns: Mapping[str, Sequence[float | int]],
+        context: Any,
+    ) -> Any:
+        compute_replay_calls.append(
+            (threading.get_ident(), len(columns.get("ts_utc", ())))
+        )
+        return orig_compute(columns, context)
 
-    monkeypatch.setattr(coord.engine, "replay_48h_from_columns", _tracked_replay)
+    def _tracked_apply(
+        replay: Any,
+        *,
+        catchup_columns: Mapping[str, Sequence[float | int]] | None = None,
+    ) -> None:
+        apply_replay_threads.append(threading.get_ident())
+        orig_apply(replay, catchup_columns=catchup_columns)
+
+    monkeypatch.setattr(
+        DigitalTwinEngine, "compute_48h_replay", staticmethod(_tracked_compute)
+    )
+    monkeypatch.setattr(coord.engine, "apply_48h_replay", _tracked_apply)
 
     flush_calls = 0
     orig_flush = coord.async_flush_storage
@@ -639,37 +666,57 @@ async def test_rollback_and_reset_offload_eval_to_executor(
     assert await coord.async_trigger_rollback() is False
     assert flush_calls == 0
     assert coord.fit_sensor_generation == 0
-    assert replay_calls == []
+    assert compute_replay_calls == []
+    assert apply_replay_threads == []
 
     coord.engine.snapshot_stack.append(
         coord.engine._capture_snapshot(reason="test_snap")
     )
 
-    # 1. Rollback runs 48h replay atomically and offloads 14d eval off-loop
-    rb_task = asyncio.create_task(coord.async_trigger_rollback())
-    started = await asyncio.get_running_loop().run_in_executor(
-        None, hass_stub.job_started.wait, 5.0
-    )
-    assert started is True
-    assert len(replay_calls) == 1
-    await asyncio.wait_for(coord.async_set_comfort_value(33.0), timeout=1.0)
-    hass_stub.allow_job_finish.set()
-    assert await asyncio.wait_for(rb_task, timeout=5.0) is True
-    assert len(replay_calls) == 1
+    rb_task: asyncio.Task[bool] | None = None
+    reset_task: asyncio.Task[None] | None = None
+    try:
+        # 1. Rollback offloads 48h replay & 14d eval off-loop and applies on-loop
+        rb_task = asyncio.create_task(coord.async_trigger_rollback())
+        started = await asyncio.get_running_loop().run_in_executor(
+            None, hass_stub.job_started.wait, 5.0
+        )
+        assert started is True
+        assert compute_replay_calls == []
+        assert apply_replay_threads == []
+        await asyncio.wait_for(coord.async_set_comfort_value(33.0), timeout=1.0)
+        hass_stub.allow_job_finish.set()
+        assert await asyncio.wait_for(rb_task, timeout=5.0) is True
+        assert len(compute_replay_calls) == 1
+        assert compute_replay_calls[0][0] != loop_tid
+        assert compute_replay_calls[0][1] == 2
+        assert apply_replay_threads == [loop_tid]
 
-    # 2. Reset runs 48h replay atomically and offloads 14d eval off-loop
-    hass_stub.job_started.clear()
-    hass_stub.allow_job_finish.clear()
-    reset_task = asyncio.create_task(coord.async_trigger_reset())
-    started2 = await asyncio.get_running_loop().run_in_executor(
-        None, hass_stub.job_started.wait, 5.0
-    )
-    assert started2 is True
-    assert len(replay_calls) == 2
-    await asyncio.wait_for(coord.async_set_comfort_value(35.0), timeout=1.0)
-    hass_stub.allow_job_finish.set()
-    await asyncio.wait_for(reset_task, timeout=5.0)
-    assert len(replay_calls) == 2
+        # 2. Reset offloads 48h replay & 14d eval off-loop and applies on-loop
+        hass_stub.job_started.clear()
+        hass_stub.allow_job_finish.clear()
+        reset_task = asyncio.create_task(coord.async_trigger_reset())
+        started2 = await asyncio.get_running_loop().run_in_executor(
+            None, hass_stub.job_started.wait, 5.0
+        )
+        assert started2 is True
+        assert len(compute_replay_calls) == 1
+        assert len(apply_replay_threads) == 1
+        await asyncio.wait_for(coord.async_set_comfort_value(35.0), timeout=1.0)
+        hass_stub.allow_job_finish.set()
+        await asyncio.wait_for(reset_task, timeout=5.0)
+        assert len(compute_replay_calls) == 2
+        assert compute_replay_calls[1][0] != loop_tid
+        assert compute_replay_calls[1][1] == 2
+        assert apply_replay_threads == [loop_tid, loop_tid]
+    finally:
+        hass_stub.allow_job_finish.set()
+        for pending in (rb_task, reset_task):
+            if pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending
 
 
 @pytest.mark.anyio

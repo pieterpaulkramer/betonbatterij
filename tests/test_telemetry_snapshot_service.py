@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import dataclasses
 import json
 import math
@@ -213,13 +214,20 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
     coord.ringbuffer.append_row(_make_row(1_795_000_200, idx=1))
 
     task = asyncio.create_task(_call_snapshot(hass))
-    assert await asyncio.get_running_loop().run_in_executor(
-        None, hass.job_started.wait, 5.0
-    )
-    # Concurrent mutation during executor encoding must not block or leak.
-    coord.ringbuffer.append_row(_make_row(1_795_000_500, idx=2))
-    hass.allow_job_finish.set()
-    resp = await asyncio.wait_for(task, timeout=5.0)
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(
+            None, hass.job_started.wait, 5.0
+        )
+        # Concurrent mutation during executor encoding must not block or leak.
+        coord.ringbuffer.append_row(_make_row(1_795_000_500, idx=2))
+        hass.allow_job_finish.set()
+        resp = await asyncio.wait_for(task, timeout=5.0)
+    finally:
+        hass.allow_job_finish.set()
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
     assert resp["ringbuffer"]["row_count"] == 1
 
     # PII redaction across engine_state and compressed episode_bank.

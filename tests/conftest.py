@@ -9,8 +9,16 @@ environments (e.g. Docker E2E) are never stubbed.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -18,9 +26,15 @@ from typing import Any
 
 import pytest
 
-from tests._ha_stubs import install_ha_stubs_if_missing
+from tests._ha_stubs import _assert_ha_callback_or_coro, install_ha_stubs_if_missing
 
 install_ha_stubs_if_missing()
+
+_BlockBusterCls: Any
+try:
+    from blockbuster import BlockBuster as _BlockBusterCls
+except ImportError:
+    _BlockBusterCls = None
 
 from homeassistant.config_entries import ConfigEntry  # noqa: E402
 from homeassistant.core import State  # noqa: E402
@@ -50,6 +64,107 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+class _AsyncioWarningCollector(logging.Handler):
+    """Collect WARNING+ records emitted on the stdlib `asyncio` logger."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.fixture(autouse=True)
+def _fail_on_asyncio_logger_warnings() -> Iterator[None]:
+    """Fail tests if the `asyncio` logger emits any WARNING or ERROR record."""
+    asyncio_logger = logging.getLogger("asyncio")
+    handler = _AsyncioWarningCollector()
+    asyncio_logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        asyncio_logger.removeHandler(handler)
+    if handler.records:
+        formatted = "\n".join(
+            f"[{rec.levelname}] {rec.getMessage()}" for rec in handler.records
+        )
+        pytest.fail(
+            f"Unexpected asyncio logger warnings/errors ({len(handler.records)}):\n"
+            f"{formatted}"
+        )
+
+
+@pytest.fixture(scope="session")
+def _blockbuster_instance() -> Any:
+    """Build a session-scoped `BlockBuster` limited to the integration package."""
+    if _BlockBusterCls is None:
+        return None
+    return _BlockBusterCls(scanned_modules=["custom_components.betonbatterij"])
+
+
+@pytest.fixture(autouse=True)
+def _blockbuster_guard(_blockbuster_instance: Any) -> Iterator[None]:
+    """Detect blocking I/O or sleep calls from integration code on the event loop."""
+    if _blockbuster_instance is None:
+        yield
+        return
+    _blockbuster_instance.activate()
+    try:
+        yield
+    finally:
+        _blockbuster_instance.deactivate()
+
+
+@pytest.fixture(autouse=True)
+def _tracked_coordinators(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
+    """Track all `BetonBatterijCoordinator` instances constructed during a test."""
+    created: list[Any] = []
+    orig_init = coord_mod.BetonBatterijCoordinator.__init__
+
+    def _tracking_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(coord_mod.BetonBatterijCoordinator, "__init__", _tracking_init)
+    try:
+        yield created
+    finally:
+        for coord in reversed(created):
+            for unsub in list(coord._named_unsubs.values()):
+                unsub()
+            coord._named_unsubs.clear()
+            for unsub in list(coord._unsubs):
+                unsub()
+            coord._unsubs.clear()
+
+
+@pytest.fixture
+async def _auto_shutdown_coordinators_async(
+    _tracked_coordinators: list[Any],
+) -> AsyncIterator[None]:
+    """Shut down any coordinator created in an async test before loop teardown."""
+    try:
+        yield
+    finally:
+        for coord in reversed(_tracked_coordinators):
+            if isinstance(coord.hass, FakeHass):
+                coord.hass.allow_job_finish.set()
+            if not coord.is_shut_down():
+                await coord.async_shutdown()
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Attach async coordinator teardown to every `@pytest.mark.anyio` test."""
+    for item in items:
+        if (
+            item.get_closest_marker("anyio") is not None
+            and isinstance(item, pytest.Function)
+            and "_auto_shutdown_coordinators_async" not in item.fixturenames
+        ):
+            item.fixturenames.append("_auto_shutdown_coordinators_async")
+
+
 def utc_ts(
     year: int,
     month: int,
@@ -74,6 +189,35 @@ class FakeStates:
 
     def __init__(self) -> None:
         self._states: dict[str, State] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread_id: int | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Record the active event loop and its owning thread when running."""
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        self._loop = loop
+        self._loop_thread_id = threading.get_ident()
+
+    def _assert_event_loop_thread(self) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if (
+            self._loop is not None
+            and self._loop.is_running()
+            and self._loop_thread_id is not None
+        ):
+            if threading.get_ident() != self._loop_thread_id:
+                raise RuntimeError("FakeStates accessed from non-event-loop thread")
+            return
+        if running_loop is not None:
+            self._loop = running_loop
+            self._loop_thread_id = threading.get_ident()
 
     def set(
         self,
@@ -85,6 +229,7 @@ class FakeStates:
         last_updated: datetime | None = None,
         last_reported: datetime | None = None,
     ) -> State:
+        self._assert_event_loop_thread()
         st = State(
             entity_id=entity_id,
             state=str(state),
@@ -97,12 +242,15 @@ class FakeStates:
         return st
 
     def set_raw(self, entity_id: str, state_obj: Any) -> None:
+        self._assert_event_loop_thread()
         self._states[entity_id] = state_obj
 
     def remove(self, entity_id: str) -> None:
+        self._assert_event_loop_thread()
         self._states.pop(entity_id, None)
 
     def get(self, entity_id: str) -> Any:
+        self._assert_event_loop_thread()
         return self._states.get(entity_id)
 
 
@@ -181,6 +329,8 @@ class FakeConfigEntries:
 
     def __init__(self) -> None:
         self._by_domain: dict[str, list[Any]] = {}
+        self.forwarded_platforms: list[tuple[Any, tuple[Any, ...]]] = []
+        self.unloaded_platforms: list[tuple[Any, tuple[Any, ...]]] = []
 
     def add(self, domain: str, entry: Any) -> None:
         self._by_domain.setdefault(domain, []).append(entry)
@@ -190,6 +340,13 @@ class FakeConfigEntries:
 
     def async_loaded_entries(self, domain: str) -> list[Any]:
         return list(self._by_domain.get(domain, ()))
+
+    async def async_forward_entry_setups(self, entry: Any, platforms: Any) -> None:
+        self.forwarded_platforms.append((entry, tuple(platforms)))
+
+    async def async_unload_platforms(self, entry: Any, platforms: Any) -> bool:
+        self.unloaded_platforms.append((entry, tuple(platforms)))
+        return True
 
 
 class FakeBus:
@@ -202,6 +359,7 @@ class FakeBus:
     def async_listen_once(
         self, event_type: str, listener: Callable[..., Any]
     ) -> Callable[[], None]:
+        _assert_ha_callback_or_coro(listener)
         self.listeners.append((event_type, listener))
 
         def _unsub() -> None:
@@ -217,11 +375,12 @@ class FakeHass:
         self,
         *,
         tmp_path: Path | None = None,
-        use_thread_executor: bool = False,
+        use_thread_executor: bool = True,
         gated_executor: bool = False,
         language: str = "nl",
     ) -> None:
         self.states = FakeStates()
+        self.states.bind_loop()
         self.services = FakeServices()
         self.config_entries = FakeConfigEntries()
         self.bus = FakeBus()
@@ -245,6 +404,8 @@ class FakeHass:
         )
 
     async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        self.states.bind_loop(loop)
         if self._gated_executor:
 
             def _wrapped() -> Any:
@@ -252,15 +413,24 @@ class FakeHass:
                 assert self.allow_job_finish.wait(timeout=5.0)
                 return func(*args)
 
-            return await asyncio.get_running_loop().run_in_executor(None, _wrapped)
+            return await loop.run_in_executor(None, _wrapped)
         if self._use_thread_executor:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, func, *args)
+            fut = loop.run_in_executor(None, func, *args)
+            resolved_synchronously = fut.done()
+            result = await fut
+            if resolved_synchronously:
+                # Under PYTHONASYNCIODEBUG=1, wrap_future's stack capture can let
+                # the worker finish and resolve `fut` synchronously inside
+                # _chain_future; yield once so consecutive executor jobs do not
+                # accumulate into a single event-loop handle step.
+                await asyncio.sleep(0)
+            return result
         return func(*args)
 
     def async_create_background_task(
         self, target: Coroutine[Any, Any, Any], name: str
     ) -> asyncio.Task[Any]:
+        self.states.bind_loop()
         task: asyncio.Task[Any] = asyncio.create_task(target, name=name)
         self.created_bg_tasks.append(task)
         return task
@@ -516,7 +686,7 @@ def make_coordinator(
     now_utc: int | None = None,
     seed_house: bool = False,
     wk_temp: str = "20.0",
-    use_thread_executor: bool = False,
+    use_thread_executor: bool = True,
     gated_executor: bool = False,
 ) -> tuple[FakeHass, ConfigEntry, coord_mod.BetonBatterijCoordinator]:
     """Create a `FakeHass`, `ConfigEntry`, and attached coordinator."""

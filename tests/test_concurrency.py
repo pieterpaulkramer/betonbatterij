@@ -1,35 +1,188 @@
-"""Deterministic concurrency & lock-hierarchy regression suite.
+"""Deterministic concurrency, lifecycle, and lock-hierarchy regression suite.
 
 Validates serialized atomic twin persistence (`_layer1_save_lock`), shutdown
 draining of in-flight Phase 2->3 execution rollback, `_execution_lock`
 serialization for `active_control` toggles, auto-calibrate updates, and MHI
-override clears, plus non-blocking multi-rate interleaving during blocked
-actuator I/O and planning.
+override clears, non-blocking multi-rate interleaving during blocked actuator
+I/O and planning, partial-startup storage safety, bounded shutdown, off-loop
+restore/caching, plan-tick coalescing, concurrent CSV exports, and full
+`async_setup_entry` / `async_unload_entry` lifecycle.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import csv
+import json
+import logging
+import os
 import threading
 import time
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, TypeVar
 
 import pytest
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from custom_components.betonbatterij import house_config
+import custom_components.betonbatterij as betonbatterij
+from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.planner import planning_pipeline
-from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
+from custom_components.betonbatterij.domain.twin import engine as twin_engine
+from custom_components.betonbatterij.domain.twin import episode_bank as episode_bank_mod
+from custom_components.betonbatterij.ha_bridge import (
+    coordinator as coord_mod,
+)
+from custom_components.betonbatterij.ha_bridge import (
+    maintenance,
+    persistence,
+    storage_ring,
+    telemetry_export,
+)
 from tests.conftest import (
+    FakeHass,
     cancel_debounce,
     make_control_intent,
     make_coordinator,
+    make_entry,
+    make_ringbuffer_row,
+    seed_house_states,
 )
 
 pytestmark = pytest.mark.concurrency
+
+_NOW_UTC = 1_770_026_400
+_T = TypeVar("_T")
+
+
+def _now_utc(step_s: int = 60) -> int:
+    """Return current UTC epoch truncated to `step_s`."""
+    return (int(dt_util.utcnow().timestamp()) // step_s) * step_s
+
+
+async def _yield_loop(turns: int = 2) -> None:
+    """Yield control to the event loop `turns` times so pending tasks advance."""
+    for _ in range(turns):
+        await asyncio.sleep(0)
+
+
+async def _wait_thread(ev: threading.Event, wait_s: float = 2.0) -> None:
+    """Await a `threading.Event` off-loop and assert it fired within `wait_s`."""
+    assert await asyncio.get_running_loop().run_in_executor(None, ev.wait, wait_s)
+
+
+class _TaskScope:
+    """Release gate events, join blocking thread workers, and cancel tracked tasks."""
+
+    def __init__(self) -> None:
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._events: list[asyncio.Event] = []
+        self._gates: list[tuple[threading.Event, threading.Event, threading.Event]] = []
+
+    def event(self) -> asyncio.Event:
+        ev = asyncio.Event()
+        self._events.append(ev)
+        return ev
+
+    def thread_gate(
+        self,
+    ) -> tuple[threading.Event, threading.Event, Callable[[], None]]:
+        """Return `(entered, release, block_fn)` with guaranteed join on scope exit."""
+        entered, release, done = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        self._gates.append((entered, release, done))
+
+        def _block() -> None:
+            entered.set()
+            try:
+                assert release.wait(timeout=5.0)
+            finally:
+                done.set()
+
+        return entered, release, _block
+
+    def spawn(self, coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+        task = asyncio.create_task(coro)
+        self._tasks.append(task)
+        return task
+
+    def track(self, *tasks: asyncio.Task[Any] | None) -> None:
+        self._tasks.extend(task for task in tasks if task is not None)
+
+    async def __aenter__(self) -> _TaskScope:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        for ev in self._events:
+            ev.set()
+        for entered, release, done in self._gates:
+            release.set()
+            if entered.is_set():
+                await asyncio.get_running_loop().run_in_executor(None, done.wait, 2.0)
+        pending = [task for task in self._tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in self._tasks:
+            if task.done() and not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+
+
+def _make_shared_hass(
+    monkeypatch: pytest.MonkeyPatch, entry_id: str
+) -> tuple[FakeHass, Any]:
+    """Create a seeded `FakeHass` and `ConfigEntry` backed by shared JSON storage."""
+    backing: dict[str, Any] = {}
+
+    async def _shared_load(self: Any) -> Any:
+        await asyncio.sleep(0)
+        raw = backing.get(self.key)
+        return json.loads(json.dumps(raw)) if raw is not None else None
+
+    async def _shared_save(self: Any, data: Any) -> None:
+        if hasattr(self, "_cancel_delayed_save"):
+            self._cancel_delayed_save()
+        await asyncio.sleep(0)
+        validated = json.loads(
+            json.dumps(data, cls=getattr(self, "_encoder", None), allow_nan=False)
+        )
+        self.saved_data = validated
+        backing[self.key] = validated
+
+    monkeypatch.setattr(Store, "async_load", _shared_load)
+    monkeypatch.setattr(Store, "async_save", _shared_save)
+    hass = FakeHass(use_thread_executor=True)
+    seed_house_states(hass, _NOW_UTC)
+    return hass, make_entry(entry_id)
+
+
+async def _save_engine_snapshot(
+    pers: persistence.BetonBatterijPersistence,
+    engine: twin_engine.DigitalTwinEngine,
+    *,
+    last_ts_utc: int,
+    auto_calibrate: bool = True,
+    episode_bank_override: dict[str, Any] | None = None,
+) -> None:
+    """Capture and persist a Layer 1 twin snapshot with optional corrupt bank."""
+    state, bank = persistence.capture_engine_snapshot(engine)
+    await pers.async_save_snapshot(
+        last_ts_utc=last_ts_utc,
+        auto_calibrate_enabled=auto_calibrate,
+        engine_state=state,
+        episode_bank=episode_bank_override if episode_bank_override else bank,
+    )
 
 
 def _make_cv_and_ac_intent(now_utc: int) -> cc.ControlIntent:
@@ -50,21 +203,185 @@ def _make_cv_and_ac_intent(now_utc: int) -> cc.ControlIntent:
     )
 
 
+def _set_comfort(coord: coord_mod.BetonBatterijCoordinator, value: float) -> None:
+    """Update `comfort_value_ct_per_c2h` on `coord.runtime_state`."""
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=value),
+    )
+
+
+async def _first_refresh_and_settle(
+    coord: coord_mod.BetonBatterijCoordinator, *, await_backfill: bool = True
+) -> None:
+    """Run first refresh, cancel debounce timer, and optionally await backfill."""
+    await coord.async_config_entry_first_refresh()
+    cancel_debounce(coord)
+    if await_backfill and coord._backfill_task is not None:
+        await asyncio.wait_for(coord._backfill_task, timeout=2.0)
+
+
 async def _setup_live_coord(
-    now_utc: int, *, use_thread_executor: bool = False
-) -> coord_mod.BetonBatterijCoordinator:
-    _hass, _entry, coord = make_coordinator(
-        entry_id="conc_entry",
+    now_utc: int,
+    *,
+    entry_id: str = "conc_entry",
+    active_control: bool = True,
+    cv_running: bool = False,
+    extra_open_valves: tuple[str, ...] = (),
+    await_backfill: bool = False,
+) -> tuple[FakeHass, coord_mod.BetonBatterijCoordinator]:
+    """Build and first-refresh a live coordinator with optional CV-running states."""
+    hass, _entry, coord = make_coordinator(
+        entry_id=entry_id,
         now_utc=now_utc,
         seed_house=True,
         wk_temp="19.0",
-        use_thread_executor=use_thread_executor,
+        use_thread_executor=True,
     )
+    if cv_running:
+        ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
+        e = house_config.HOUSE_ENTITIES
+        for entity_id in (e.valve_bg, *extra_open_valves, e.pump_secondary_switch):
+            hass.states.set(entity_id, "on", last_reported=ts_dt)
+        hass.states.set(
+            e.wp_z1_climate, "heat", {"temperature": 26.0}, last_reported=ts_dt
+        )
+        hass.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
+
     await coord.async_config_entry_first_refresh()
-    await coord.async_set_active_control(enabled=True)
+    if active_control:
+        await coord.async_set_active_control(enabled=True)
+        coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
     cancel_debounce(coord)
-    coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
-    return coord
+    if await_backfill and coord._backfill_task is not None:
+        await asyncio.wait_for(coord._backfill_task, timeout=2.0)
+    return hass, coord
+
+
+def _gate_actuator_apply(
+    monkeypatch: pytest.MonkeyPatch,
+    coord: coord_mod.BetonBatterijCoordinator,
+    scope: _TaskScope,
+    *,
+    failed_steps: frozenset[str] = frozenset(),
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Suspend `coord.actuator_adapter.async_apply` until released."""
+    entered, release = asyncio.Event(), scope.event()
+
+    async def _suspended(*_args: Any, **_kwargs: Any) -> frozenset[str]:
+        entered.set()
+        await release.wait()
+        return failed_steps
+
+    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended)
+    return entered, release
+
+
+def _gate_forecast_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+    coord: coord_mod.BetonBatterijCoordinator,
+    scope: _TaskScope,
+    *,
+    only_first: bool = False,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Suspend `coord.forecast_fetcher.async_refresh_cache` until released."""
+    entered, release, calls = asyncio.Event(), scope.event(), 0
+
+    async def _gated(
+        prev_cache: cc.ForecastCacheSnapshot | None, **_kwargs: Any
+    ) -> cc.ForecastCacheSnapshot | None:
+        nonlocal calls
+        calls += 1
+        if not only_first or calls == 1:
+            entered.set()
+            await release.wait()
+        return prev_cache
+
+    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated)
+    return entered, release
+
+
+def _spy_super_shutdown(
+    monkeypatch: pytest.MonkeyPatch, coord: coord_mod.BetonBatterijCoordinator
+) -> tuple[asyncio.Event, list[Any]]:
+    """Record `DataUpdateCoordinator.async_shutdown` calls and signal `coord`."""
+    entered, calls = asyncio.Event(), []
+    orig = DataUpdateCoordinator.async_shutdown
+
+    async def _wrapper(self: Any) -> None:
+        calls.append(self)
+        await orig(self)
+        if self is coord:
+            entered.set()
+
+    monkeypatch.setattr(DataUpdateCoordinator, "async_shutdown", _wrapper)
+    return entered, calls
+
+
+def _spy_flush(
+    monkeypatch: pytest.MonkeyPatch,
+    coord: coord_mod.BetonBatterijCoordinator,
+    *,
+    gate_scope: _TaskScope | None = None,
+    run_orig: bool = True,
+) -> tuple[list[int], asyncio.Event, asyncio.Event | None]:
+    """Track `coord.async_flush_storage` calls with optional suspension gate."""
+    calls, entered = [0], asyncio.Event()
+    release = gate_scope.event() if gate_scope is not None else None
+    orig_flush = coord.async_flush_storage
+
+    async def _wrapper() -> None:
+        calls[0] += 1
+        entered.set()
+        if release is not None:
+            await release.wait()
+        if run_orig:
+            await orig_flush()
+
+    monkeypatch.setattr(coord, "async_flush_storage", _wrapper)
+    return calls, entered, release
+
+
+async def _spawn_pending_drain(
+    coord: coord_mod.BetonBatterijCoordinator,
+    scope: _TaskScope,
+    *,
+    fail_exc: Exception | None = None,
+) -> tuple[asyncio.Task[Any], asyncio.Event, list[bool]]:
+    """Spawn a gated `drain_followup_tick` background task and wait until active."""
+    started, release, cancelled = asyncio.Event(), scope.event(), [False]
+
+    async def _drain() -> None:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled[0] = True
+            raise
+        if fail_exc is not None:
+            raise fail_exc
+
+    task = coord._spawn_background_task(_drain(), f"{const.DOMAIN}_drain_followup_tick")
+    assert task is not None
+    scope.track(task)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    return task, release, cancelled
+
+
+def _assert_single_warning_with_traceback(
+    caplog: pytest.LogCaptureFixture, substring: str
+) -> None:
+    """Assert exactly one WARNING record matching `substring` includes `exc_info`."""
+    matches = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and substring in rec.getMessage()
+    ]
+    assert len(matches) == 1
+    assert matches[0].exc_info is not None
+
+
+# --- Twin & Runtime Persistence Serialization ---
 
 
 @pytest.mark.anyio
@@ -72,124 +389,210 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent twin saves serialize & persist atomic snapshots."""
-    now_utc = 1_770_026_400
     _hass, _entry, coord = make_coordinator(entry_id="twin_save_entry")
-    ts1 = now_utc
-    ts2 = now_utc + 300
+    ts1, ts2 = _NOW_UTC, _NOW_UTC + 300
     coord.clock_guard.record_bridged_utc(ts1, 100.0)
     coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 4.5})
     coord.auto_calibrate_enabled = True
 
-    ring_entered = asyncio.Event()
-    allow_ring_finish = asyncio.Event()
-    in_flight = 0
-    max_in_flight = 0
-    saved_docs: list[dict[str, Any]] = []
+    async with _TaskScope() as scope:
+        ring_entered, allow_ring = asyncio.Event(), scope.event()
+        in_flight = max_in_flight = 0
+        saved_docs: list[dict[str, Any]] = []
 
-    async def _gated_ring_save() -> int:
-        nonlocal in_flight, max_in_flight
-        in_flight += 1
-        max_in_flight = max(max_in_flight, in_flight)
-        ring_entered.set()
-        await allow_ring_finish.wait()
-        in_flight -= 1
-        return 1
+        async def _gated_ring_save() -> int:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            ring_entered.set()
+            await allow_ring.wait()
+            in_flight -= 1
+            return 1
 
-    async def _recorded_state_save(doc: dict[str, Any]) -> None:
-        nonlocal in_flight, max_in_flight
-        in_flight += 1
-        max_in_flight = max(max_in_flight, in_flight)
-        await asyncio.sleep(0)
-        saved_docs.append(dict(doc))
-        in_flight -= 1
+        async def _recorded_state_save(doc: dict[str, Any]) -> None:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0)
+            saved_docs.append(dict(doc))
+            in_flight -= 1
 
-    monkeypatch.setattr(coord.ring_store, "async_save_dirty", _gated_ring_save)
-    monkeypatch.setattr(
-        coord.persistence.state_store, "async_save", _recorded_state_save
-    )
+        monkeypatch.setattr(coord.ring_store, "async_save_dirty", _gated_ring_save)
+        monkeypatch.setattr(
+            coord.persistence.state_store, "async_save", _recorded_state_save
+        )
 
-    flush_task = asyncio.create_task(coord.async_flush_storage())
-    await asyncio.wait_for(ring_entered.wait(), timeout=1.0)
+        flush_task = scope.spawn(coord.async_flush_storage())
+        await asyncio.wait_for(ring_entered.wait(), timeout=1.0)
 
-    coord.clock_guard.record_bridged_utc(ts2, 400.0)
-    coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
+        coord.clock_guard.record_bridged_utc(ts2, 400.0)
+        coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
+        save2_task = scope.spawn(
+            coord.async_set_auto_calibrate(enabled=False, persist=True)
+        )
+        await _yield_loop()
+        assert save2_task.done() is False
+        assert max_in_flight == 1
 
-    save2_task = asyncio.create_task(
-        coord.async_set_auto_calibrate(enabled=False, persist=True)
-    )
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert save2_task.done() is False
-    assert max_in_flight == 1
-
-    allow_ring_finish.set()
-    await asyncio.wait_for(asyncio.gather(flush_task, save2_task), timeout=1.0)
+        allow_ring.set()
+        await asyncio.wait_for(asyncio.gather(flush_task, save2_task), timeout=1.0)
 
     assert max_in_flight == 1
-    assert len(saved_docs) == 2
-    assert saved_docs[0]["last_ts_utc"] == ts1
-    assert saved_docs[0]["auto_calibrate_enabled"] is True
-    assert saved_docs[0]["engine"]["flow_rates_l_min"]["wk"] == pytest.approx(4.5)
-    assert saved_docs[1]["last_ts_utc"] == ts2
-    assert saved_docs[1]["auto_calibrate_enabled"] is False
-    assert saved_docs[1]["engine"]["flow_rates_l_min"]["wk"] == pytest.approx(6.5)
-    await coord.async_shutdown()
+    assert [(d["last_ts_utc"], d["auto_calibrate_enabled"]) for d in saved_docs] == [
+        (ts1, True),
+        (ts2, False),
+    ]
+    assert [d["engine"]["flow_rates_l_min"]["wk"] for d in saved_docs] == pytest.approx(
+        [4.5, 6.5]
+    )
 
 
 @pytest.mark.anyio
-async def test_shutdown_waits_for_inflight_execution_rollback(
+async def test_persist_runtime_state_retries_when_mutated_during_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shutdown waits for in-flight Phase 2->3 rollback before flushing."""
-    now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
-    ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
-    e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
-        entry_id="shut_exec_entry", now_utc=now_utc, seed_house=True, wk_temp="19.0"
+    """Concurrent runtime_state mutation during save must not be clobbered."""
+    _hass, _entry, coord = make_coordinator(entry_id="rt_race_entry")
+    async with _TaskScope() as scope:
+        first_entered, allow_first = asyncio.Event(), scope.event()
+        saved_values: list[float] = []
+
+        async def _gated_save(state: cc.RuntimePersistenceState) -> None:
+            saved_values.append(state.mode.comfort_value_ct_per_c2h)
+            if len(saved_values) == 1:
+                first_entered.set()
+                await allow_first.wait()
+
+        monkeypatch.setattr(coord.runtime_store, "async_save", _gated_save)
+        _set_comfort(coord, 30.0)
+        save_task = scope.spawn(coord.async_persist_runtime_state())
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        _set_comfort(coord, 55.0)
+        allow_first.set()
+        await asyncio.wait_for(save_task, timeout=2.0)
+
+    assert saved_values == [30.0, 55.0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trigger", ["shutdown", "timer_fire"])
+async def test_debounced_runtime_save_flushes_under_lock(
+    monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Dirty debounced saves cancel timer and flush under `_runtime_save_lock`."""
+    hass, coord = await _setup_live_coord(
+        _NOW_UTC,
+        entry_id=f"debounced_rt_{trigger}",
+        active_control=False,
+        await_backfill=True,
     )
-    hass.states.set(e.valve_bg, "on", last_reported=ts_dt)
-    hass.states.set(e.pump_secondary_switch, "on", last_reported=ts_dt)
-    hass.states.set(e.wp_z1_climate, "heat", {"temperature": 26.0}, last_reported=ts_dt)
-    hass.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
+    hass.created_bg_tasks.clear()
+    save_done, lock_held = asyncio.Event(), []
+    orig_store_save = coord.runtime_store.store.async_save
 
-    await coord.async_config_entry_first_refresh()
-    await coord.async_set_active_control(enabled=True)
-    cancel_debounce(coord)
-    coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
+    async def _spy_store_save(data: dict[str, Any]) -> None:
+        lock_held.append(coord._runtime_save_lock.locked())
+        await orig_store_save(data)
+        save_done.set()
 
-    apply_entered = asyncio.Event()
-    allow_apply_finish = asyncio.Event()
+    monkeypatch.setattr(coord.runtime_store.store, "async_save", _spy_store_save)
+    if trigger == "timer_fire":
+        orig_schedule = coord._schedule_timer
+        monkeypatch.setattr(
+            coord,
+            "_schedule_timer",
+            lambda name, delay_s, on_fire: orig_schedule(
+                name, 0.0 if name == "runtime_save" else delay_s, on_fire
+            ),
+        )
 
-    async def _suspended_apply(*_args: Any, **_kwargs: Any) -> frozenset[str]:
-        apply_entered.set()
-        await allow_apply_finish.wait()
-        return frozenset({"z1_heat", "mhi_ac"})
+    old_fp = coord._last_persisted_rt_fp
+    _set_comfort(coord, 53.0 if trigger == "timer_fire" else 48.0)
+    coord._schedule_rt_save_if_dirty()
+    assert coord.runtime_store.is_dirty is True
+    assert "runtime_save" in coord._named_unsubs
 
-    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended_apply)
+    async with _TaskScope() as scope:
+        if trigger == "shutdown":
+            _set_comfort(coord, 61.0)
+            await coord.async_shutdown()
+            expected = 61.0
+        else:
+            await asyncio.wait_for(save_done.wait(), timeout=1.0)
+            save_tasks = [
+                t
+                for t in hass.created_bg_tasks
+                if t.get_name() == f"{const.DOMAIN}_runtime_state_save"
+            ]
+            scope.track(*save_tasks)
+            assert len(save_tasks) == 1
+            await asyncio.wait_for(asyncio.gather(*save_tasks), timeout=1.0)
+            expected = 53.0
 
-    exec_task = asyncio.create_task(
-        coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+    assert lock_held == [True]
+    assert "runtime_save" not in coord._named_unsubs
+    assert coord.runtime_store.is_dirty is False
+    if trigger == "timer_fire":
+        assert coord._last_persisted_rt_fp != old_fp
+        assert coord._last_persisted_rt_fp == coord_mod._persisted_runtime_fingerprint(
+            coord.runtime_state
+        )
+    assert (
+        await coord.runtime_store.async_load()
+    ).mode.comfort_value_ct_per_c2h == pytest.approx(expected)
+
+
+# --- Execution Lock Serialization, Rollback & Cancellation ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["shutdown", "cancel"])
+async def test_inflight_execution_rollback_on_shutdown_or_cancel(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Shutdown drains rollback before flush; external cancel triggers full rollback."""
+    now_utc = _now_utc(60)
+    _hass, coord = await _setup_live_coord(
+        now_utc, entry_id=f"exec_rb_{mode}", cv_running=True
     )
-    await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
+    failed = frozenset({"z1_heat", "mhi_ac"}) if mode == "shutdown" else frozenset()
 
-    assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
-    assert coord.runtime_state.execution.last_z1_target_c == 29
-    assert coord.runtime_state.overrides.mhi_last_sent_cmd is not None
+    async with _TaskScope() as scope:
+        apply_entered, allow_apply = _gate_actuator_apply(
+            monkeypatch, coord, scope, failed_steps=failed
+        )
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
 
-    shutdown_task = asyncio.create_task(coord.async_shutdown())
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert coord._is_shut_down is True
-    assert shutdown_task.done() is False
+        assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
+        assert coord.runtime_state.execution.last_z1_target_c == 29
+        assert coord.runtime_state.overrides.mhi_last_sent_cmd is not None
 
-    allow_apply_finish.set()
-    await asyncio.wait_for(asyncio.gather(exec_task, shutdown_task), timeout=1.0)
+        if mode == "shutdown":
+            shutdown_task = scope.spawn(coord.async_shutdown())
+            await _yield_loop()
+            assert coord._is_shut_down is True
+            assert shutdown_task.done() is False
+            allow_apply.set()
+            await asyncio.wait_for(
+                asyncio.gather(exec_task, shutdown_task), timeout=1.0
+            )
+            checked = coord.runtime_store.latest_state
+            assert checked is not None
+        else:
+            exec_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(exec_task, timeout=1.0)
+            assert coord.mhi_guard.last_sent_cmd is None
+            assert coord._execution_lock.locked() is False
+            checked = coord.runtime_state
 
-    persisted = coord.runtime_store.latest_state
-    assert persisted is not None
-    assert persisted.execution.eeprom_write_timestamps_24h == ()
-    assert persisted.execution.last_z1_target_c is None
-    assert persisted.overrides.mhi_last_sent_cmd is None
+    assert checked.execution.eeprom_write_timestamps_24h == ()
+    assert checked.execution.last_z1_target_c is None
+    assert checked.overrides.mhi_last_sent_cmd is None
 
 
 @pytest.mark.anyio
@@ -197,56 +600,48 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent active_control False->True toggles serialize on execution lock."""
-    now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
-    coord = await _setup_live_coord(now_utc)
+    now_utc = _now_utc(60)
+    _hass, coord = await _setup_live_coord(now_utc)
+    async with _TaskScope() as scope:
+        events: list[str] = []
+        orig_rollback = coord.execution_fsm.rollback_failed_steps
 
-    apply_entered = asyncio.Event()
-    allow_apply_finish = asyncio.Event()
-    events: list[str] = []
+        def _tracked_rollback(failed: frozenset[str]) -> None:
+            events.append("rollback")
+            orig_rollback(failed)
 
-    orig_rollback = coord.execution_fsm.rollback_failed_steps
+        monkeypatch.setattr(
+            coord.execution_fsm, "rollback_failed_steps", _tracked_rollback
+        )
+        apply_entered, allow_apply = _gate_actuator_apply(
+            monkeypatch, coord, scope, failed_steps=frozenset({"valves_open", "mhi_ac"})
+        )
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
 
-    def _tracked_rollback(failed: frozenset[str]) -> None:
-        events.append("rollback")
-        orig_rollback(failed)
+        async def _toggle(*, enabled: bool, label: str) -> None:
+            await coord.async_set_active_control(enabled=enabled)
+            events.append(label)
 
-    monkeypatch.setattr(coord.execution_fsm, "rollback_failed_steps", _tracked_rollback)
+        pause_task = scope.spawn(_toggle(enabled=False, label="paused"))
+        await asyncio.sleep(0)
+        resume_task = scope.spawn(_toggle(enabled=True, label="resumed"))
+        await _yield_loop()
+        assert pause_task.done() is False
+        assert resume_task.done() is False
 
-    async def _suspended_apply(*_args: Any, **_kwargs: Any) -> frozenset[str]:
-        apply_entered.set()
-        await allow_apply_finish.wait()
-        return frozenset({"valves_open", "mhi_ac"})
-
-    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended_apply)
-
-    exec_task = asyncio.create_task(
-        coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    )
-    await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
-
-    async def _toggle(*, enabled: bool, label: str) -> None:
-        await coord.async_set_active_control(enabled=enabled)
-        events.append(label)
-
-    pause_task = asyncio.create_task(_toggle(enabled=False, label="paused"))
-    await asyncio.sleep(0)
-    resume_task = asyncio.create_task(_toggle(enabled=True, label="resumed"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert pause_task.done() is False
-    assert resume_task.done() is False
-
-    allow_apply_finish.set()
-    await asyncio.wait_for(
-        asyncio.gather(exec_task, pause_task, resume_task), timeout=1.0
-    )
+        allow_apply.set()
+        await asyncio.wait_for(
+            asyncio.gather(exec_task, pause_task, resume_task), timeout=1.0
+        )
 
     assert events == ["rollback", "paused", "resumed"]
     assert coord.runtime_state.active_control is True
     assert coord.runtime_state.execution.fsm_state is cc.ExecutionState.IDLE_OFF
     assert coord.runtime_state.execution.run_started_utc is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
-    await coord.async_shutdown()
 
 
 @pytest.mark.anyio
@@ -254,8 +649,8 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`async_clear_all_overrides` waits for failing Phase 2 MHI rollback."""
-    now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
-    coord = await _setup_live_coord(now_utc)
+    now_utc = _now_utc(60)
+    _hass, coord = await _setup_live_coord(now_utc)
     prev_cmd = cc.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
     coord.mhi_guard.restore_override(None, prev_cmd)
     coord.runtime_state = replace(
@@ -269,140 +664,26 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
         ),
     )
 
-    apply_entered = asyncio.Event()
-    allow_apply_finish = asyncio.Event()
+    async with _TaskScope() as scope:
+        apply_entered, allow_apply = _gate_actuator_apply(
+            monkeypatch, coord, scope, failed_steps=frozenset({"mhi_ac"})
+        )
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
 
-    async def _suspended_apply(*_args: Any, **_kwargs: Any) -> frozenset[str]:
-        apply_entered.set()
-        await allow_apply_finish.wait()
-        return frozenset({"mhi_ac"})
+        clear_task = scope.spawn(coord.async_clear_all_overrides())
+        await _yield_loop()
+        assert clear_task.done() is False
 
-    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended_apply)
-
-    exec_task = asyncio.create_task(
-        coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    )
-    await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
-
-    clear_task = asyncio.create_task(coord.async_clear_all_overrides())
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert clear_task.done() is False
-
-    allow_apply_finish.set()
-    await asyncio.wait_for(asyncio.gather(exec_task, clear_task), timeout=1.0)
+        allow_apply.set()
+        await asyncio.wait_for(asyncio.gather(exec_task, clear_task), timeout=1.0)
 
     assert coord.mhi_guard.last_sent_cmd is None
     assert coord.mhi_guard.override_until_utc is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
     assert coord.runtime_state.overrides.zone_overrides == ()
-    await coord.async_shutdown()
-
-
-@pytest.mark.anyio
-async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """5m twin tick & UI edits run promptly while 1m I/O & 15m planning block."""
-    now_utc = (int(dt_util.utcnow().timestamp()) // 300) * 300
-    coord = await _setup_live_coord(now_utc, use_thread_executor=True)
-    assert coord.watchdog_manager.last_check is not None
-
-    exec_entered = asyncio.Event()
-    exec_release = asyncio.Event()
-    plan_entered = threading.Event()
-    plan_release = threading.Event()
-
-    async def _suspended_apply(*_args: Any, **_kwargs: Any) -> frozenset[str]:
-        exec_entered.set()
-        await exec_release.wait()
-        return frozenset()
-
-    orig_pipeline = planning_pipeline.run_planning_pipeline
-
-    def _suspended_pipeline(*args: Any, **kwargs: Any) -> Any:
-        plan_entered.set()
-        assert plan_release.wait(timeout=5.0)
-        return orig_pipeline(*args, **kwargs)
-
-    watchdog_calls_during_plan = 0
-    orig_check_1m = coord.watchdog_manager.check_1m
-
-    def _counted_check_1m(*args: Any, **kwargs: Any) -> Any:
-        nonlocal watchdog_calls_during_plan
-        watchdog_calls_during_plan += 1
-        return orig_check_1m(*args, **kwargs)
-
-    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended_apply)
-    monkeypatch.setattr(planning_pipeline, "run_planning_pipeline", _suspended_pipeline)
-
-    exec_task = asyncio.create_task(
-        coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    )
-    await asyncio.wait_for(exec_entered.wait(), timeout=1.0)
-
-    monkeypatch.setattr(coord.watchdog_manager, "check_1m", _counted_check_1m)
-    plan_task = asyncio.create_task(
-        coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
-    )
-    started = await asyncio.get_running_loop().run_in_executor(
-        None, plan_entered.wait, 2.0
-    )
-    assert started is True
-    assert watchdog_calls_during_plan == 0
-
-    assert coord._execution_lock.locked() is True
-    assert coord._planner_lock.locked() is True
-
-    t0 = time.monotonic()
-    await asyncio.wait_for(
-        coord._async_on_5m_tick(datetime.fromtimestamp(now_utc + 300, tz=UTC)),
-        timeout=1.0,
-    )
-    await asyncio.wait_for(coord.async_set_comfort_value(42.0), timeout=1.0)
-    assert (time.monotonic() - t0) < 1.0
-    assert coord.ringbuffer.row_count >= 1
-    assert coord.runtime_state.mode.comfort_value_ct_per_c2h == pytest.approx(42.0)
-
-    exec_release.set()
-    plan_release.set()
-    await asyncio.wait_for(asyncio.gather(exec_task, plan_task), timeout=2.0)
-    await coord.async_shutdown()
-
-
-@pytest.mark.anyio
-async def test_persist_runtime_state_retries_when_mutated_during_save(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Concurrent runtime_state mutation during save must not be clobbered."""
-    _hass, _entry, coord = make_coordinator(entry_id="rt_race_entry")
-    first_save_entered = asyncio.Event()
-    allow_first_save = asyncio.Event()
-    saved_values: list[float] = []
-
-    async def _gated_save(state: cc.RuntimePersistenceState) -> None:
-        saved_values.append(state.mode.comfort_value_ct_per_c2h)
-        if len(saved_values) == 1:
-            first_save_entered.set()
-            await allow_first_save.wait()
-
-    monkeypatch.setattr(coord.runtime_store, "async_save", _gated_save)
-    coord.runtime_state = replace(
-        coord.runtime_state,
-        mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=30.0),
-    )
-    save_task = asyncio.create_task(coord.async_persist_runtime_state())
-    await asyncio.wait_for(first_save_entered.wait(), timeout=2.0)
-
-    coord.runtime_state = replace(
-        coord.runtime_state,
-        mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=55.0),
-    )
-    allow_first_save.set()
-    await asyncio.wait_for(save_task, timeout=2.0)
-
-    assert saved_values == [30.0, 55.0]
-    await coord.async_shutdown()
 
 
 @pytest.mark.anyio
@@ -414,11 +695,1023 @@ async def test_coordinator_auto_calibrate_and_shutdown_acquire_execution_lock() 
     )
     assert coord.auto_calibrate_enabled is False
 
-    async with coord._execution_lock:
-        t_shut = asyncio.create_task(coord.async_shutdown())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        shut_bypassed_lock = t_shut.done()
-    await asyncio.wait_for(t_shut, timeout=2.0)
-    assert shut_bypassed_lock is False
+    async with _TaskScope() as scope:
+        async with coord._execution_lock:
+            t_shut = scope.spawn(coord.async_shutdown())
+            await _yield_loop()
+            assert t_shut.done() is False
+        await asyncio.wait_for(t_shut, timeout=2.0)
+
     assert coord._is_shut_down is True
+
+
+@pytest.mark.anyio
+async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation in `valves_close` preserves already-dispatched `mhi_ac` state."""
+    now_utc = _now_utc(60)
+    e = house_config.HOUSE_ENTITIES
+    # Keep CV_RUNNING active with `valve_badkamer` open so `z1_heat` (step 5)
+    # and `mhi_ac` (step 6) complete before `valves_close` (step 7) suspends.
+    hass, coord = await _setup_live_coord(
+        now_utc,
+        entry_id="partial_cancel_mhi_entry",
+        cv_running=True,
+        extra_open_valves=(e.valve_badkamer,),
+        await_backfill=True,
+    )
+    async with _TaskScope() as scope:
+        valves_entered, valves_release = asyncio.Event(), scope.event()
+        rollback_buckets: list[frozenset[str]] = []
+        orig_rollback, orig_call = coord._apply_rollback, hass.services.async_call
+
+        def _spy_rollback(failed: frozenset[str], **kwargs: Any) -> None:
+            rollback_buckets.append(failed)
+            orig_rollback(failed, **kwargs)
+
+        async def _gated_call(
+            domain: str,
+            service: str,
+            service_data: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            if (
+                domain == "switch"
+                and service == "turn_off"
+                and e.valve_badkamer in str((service_data or {}).get("entity_id", ""))
+            ):
+                valves_entered.set()
+                await valves_release.wait()
+            return await orig_call(domain, service, service_data, **kwargs)
+
+        monkeypatch.setattr(coord, "_apply_rollback", _spy_rollback)
+        monkeypatch.setattr(hass.services, "async_call", _gated_call)
+
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(valves_entered.wait(), timeout=2.0)
+
+        sent_cmd = coord.mhi_guard.last_sent_cmd
+        assert sent_cmd is not None
+        assert sent_cmd.hvac_mode == "heat"
+        assert coord.mhi_guard._sent_mono is not None
+
+        exec_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(exec_task, timeout=1.0)
+
+    assert len(rollback_buckets) == 1
+    assert {"valves_close", "sonoff_on"} <= rollback_buckets[0]
+    assert rollback_buckets[0].isdisjoint({"mhi_ac", "z1_heat"})
+    assert coord.mhi_guard.last_sent_cmd == sent_cmd
+    assert coord.mhi_guard._sent_mono is not None
+    assert coord.runtime_state.overrides.mhi_last_sent_cmd == sent_cmd
+    assert coord.runtime_state.execution.last_z1_target_c == 29
+    assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
+
+
+# --- Multi-Rate Interleaving, Plan Coalescing & Planner/Calibration Cancellation ---
+
+
+@pytest.mark.anyio
+async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5m twin tick & UI edits run promptly while 1m I/O & 15m planning block."""
+    now_utc = _now_utc(300)
+    _hass, coord = await _setup_live_coord(now_utc)
+    assert coord.watchdog_manager.last_check is not None
+
+    async with _TaskScope() as scope:
+        exec_entered, exec_release = _gate_actuator_apply(monkeypatch, coord, scope)
+        plan_entered, plan_release, block_plan = scope.thread_gate()
+        orig_pipeline = planning_pipeline.run_planning_pipeline
+        orig_check_1m = coord.watchdog_manager.check_1m
+        watchdog_calls = 0
+
+        def _suspended_pipeline(*args: Any, **kwargs: Any) -> Any:
+            block_plan()
+            return orig_pipeline(*args, **kwargs)
+
+        def _counted_check_1m(*args: Any, **kwargs: Any) -> Any:
+            nonlocal watchdog_calls
+            watchdog_calls += 1
+            return orig_check_1m(*args, **kwargs)
+
+        monkeypatch.setattr(
+            planning_pipeline, "run_planning_pipeline", _suspended_pipeline
+        )
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(exec_entered.wait(), timeout=1.0)
+
+        monkeypatch.setattr(coord.watchdog_manager, "check_1m", _counted_check_1m)
+        plan_task = scope.spawn(
+            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+        )
+        await _wait_thread(plan_entered)
+        assert watchdog_calls == 0
+        assert coord._execution_lock.locked() is True
+        assert coord._planner_lock.locked() is True
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(
+            coord._async_on_5m_tick(datetime.fromtimestamp(now_utc + 300, tz=UTC)),
+            timeout=1.0,
+        )
+        await asyncio.wait_for(coord.async_set_comfort_value(42.0), timeout=1.0)
+        assert (time.monotonic() - t0) < 1.0
+        assert coord.ringbuffer.row_count >= 1
+        assert coord.runtime_state.mode.comfort_value_ct_per_c2h == pytest.approx(42.0)
+
+        exec_release.set()
+        plan_release.set()
+        await asyncio.wait_for(asyncio.gather(exec_task, plan_task), timeout=2.0)
+
+
+@pytest.mark.anyio
+async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Debounced triggers coalesce to one waiter, preserve flags, and skip timers."""
+    now_utc = _now_utc(300)
+    hass, coord = await _setup_live_coord(
+        now_utc,
+        entry_id="debounced_waiter_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    hass.created_bg_tasks.clear()
+
+    async with _TaskScope() as scope:
+        gates = [(asyncio.Event(), scope.event()), (asyncio.Event(), scope.event())]
+        fetch_idx = 0
+        bypass_flags: list[bool] = []
+        exit_states: list[tuple[bool, bool]] = []
+        plan_cbs: list[Any] = []
+        orig_locked = coord._async_run_plan_tick_locked
+        orig_debounced = coord._async_run_debounced_plan_tick
+        orig_schedule = coord._schedule_timer
+
+        async def _gated_fetch(
+            prev: cc.ForecastCacheSnapshot | None, **_kw: Any
+        ) -> cc.ForecastCacheSnapshot | None:
+            nonlocal fetch_idx
+            entered, allow = gates[min(fetch_idx, 1)]
+            fetch_idx += 1
+            entered.set()
+            await allow.wait()
+            return prev
+
+        async def _spy_locked(**kwargs: Any) -> cc.ControlIntent | None:
+            bypass_flags.append(bool(kwargs.get("bypass_hysteresis", False)))
+            return await orig_locked(**kwargs)
+
+        async def _spy_debounced() -> None:
+            await orig_debounced()
+            exit_states.append(
+                (coord._plan_tick_waiting_for_lock, coord._pending_bypass_hysteresis)
+            )
+
+        def _spy_schedule(name: str, delay_s: float, on_fire: Any) -> None:
+            if name == "plan_debounce":
+                plan_cbs.append(on_fire)
+            orig_schedule(name, delay_s, on_fire)
+
+        monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_fetch)
+        monkeypatch.setattr(coord, "_async_run_plan_tick_locked", _spy_locked)
+        monkeypatch.setattr(coord, "_async_run_debounced_plan_tick", _spy_debounced)
+        monkeypatch.setattr(coord, "_schedule_timer", _spy_schedule)
+
+        coord._pending_bypass_hysteresis = False
+        coord._schedule_debounced_plan_tick(delay_s=0.0, bypass_hysteresis=False)
+        await asyncio.wait_for(gates[0][0].wait(), timeout=1.0)
+        assert coord._planner_lock.locked() is True
+        assert coord._plan_tick_waiting_for_lock is False
+
+        # Same-turn duplicate callback firing AND repeated triggers spawn one waiter.
+        coord._schedule_debounced_plan_tick(delay_s=10.0, bypass_hysteresis=False)
+        cancel_debounce(coord)
+        plan_cbs[-1]()
+        plan_cbs[-1]()
+        for _ in range(3):
+            coord._schedule_debounced_plan_tick(delay_s=0.0, bypass_hysteresis=False)
+        await asyncio.sleep(0)
+
+        debounced_name = f"{const.DOMAIN}_debounced_plan_tick"
+        spawned = [t for t in hass.created_bg_tasks if t.get_name() == debounced_name]
+        scope.track(*spawned)
+        assert len(spawned) == 2
+        assert coord._plan_tick_waiting_for_lock is True
+
+        # UI edit & stale first-tick exit while waiter is queued skip extra timers.
+        cb_count = len(plan_cbs)
+        await coord.async_set_comfort_value(38.0)
+        assert len(plan_cbs) == cb_count
+        assert "plan_debounce" not in coord._named_unsubs
+
+        coord._plan_input_version += 1
+        gates[0][1].set()
+        await asyncio.wait_for(gates[1][0].wait(), timeout=2.0)
+        assert len(plan_cbs) == cb_count
+        assert "plan_debounce" not in coord._named_unsubs
+        assert exit_states == [(True, True)]
+        assert coord._plan_tick_waiting_for_lock is False
+        assert bypass_flags == [False, True]
+
+        gates[1][1].set()
+        await asyncio.wait_for(asyncio.gather(*spawned), timeout=5.0)
+
+    assert coord._plan_tick_waiting_for_lock is False
+    assert coord._planner_lock.locked() is False
+    assert coord.last_control_intent is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("interruption", ["stale_version", "shutdown", "cancel"])
+async def test_plan_tick_interrupted_during_forecast_fetch(
+    monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    """Stale version, shutdown, or cancel during forecast fetch skips pipeline."""
+    now_utc = _now_utc(300)
+    _hass, coord = await _setup_live_coord(now_utc)
+    initial_intent = coord.last_control_intent
+    assert initial_intent is not None
+
+    async with _TaskScope() as scope:
+        pipeline_calls = 0
+        orig_pipeline = planning_pipeline.run_planning_pipeline
+
+        def _counted_pipeline(*args: Any, **kwargs: Any) -> Any:
+            nonlocal pipeline_calls
+            pipeline_calls += 1
+            return orig_pipeline(*args, **kwargs)
+
+        monkeypatch.setattr(
+            planning_pipeline, "run_planning_pipeline", _counted_pipeline
+        )
+        fetch_entered, allow_fetch = _gate_forecast_fetch(
+            monkeypatch, coord, scope, only_first=(interruption == "cancel")
+        )
+        plan_task = scope.spawn(
+            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
+        )
+        await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
+        assert coord._planner_lock.locked() is True
+
+        if interruption == "cancel":
+            plan_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(plan_task, timeout=1.0)
+            assert coord._planner_lock.locked() is False
+            assert coord.last_control_intent is initial_intent
+            assert pipeline_calls == 0
+
+            next_intent = await asyncio.wait_for(
+                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True),
+                timeout=5.0,
+            )
+            assert next_intent is not None
+            assert coord.last_control_intent is next_intent
+            assert coord._planner_lock.locked() is False
+            return
+
+        shutdown_task: asyncio.Task[Any] | None = None
+        if interruption == "stale_version":
+            coord._plan_input_version += 1
+        else:
+            shutdown_task = scope.spawn(coord.async_shutdown())
+            await asyncio.sleep(0)
+            assert coord.is_shut_down() is True
+
+        allow_fetch.set()
+        if shutdown_task is not None:
+            plan_res, _ = await asyncio.wait_for(
+                asyncio.gather(plan_task, shutdown_task), timeout=2.0
+            )
+        else:
+            plan_res = await asyncio.wait_for(plan_task, timeout=2.0)
+
+    assert plan_res is None
+    assert pipeline_calls == 0
+    if interruption == "stale_version":
+        assert "plan_debounce" in coord._named_unsubs
+
+
+@pytest.mark.anyio
+async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling `async_trigger_manual_calibration()` releases `calibration_lock`."""
+    now_utc = _now_utc(300)
+    _hass, coord = await _setup_live_coord(now_utc, await_backfill=True)
+    epoch_before = coord.engine.param_epoch
+
+    async with _TaskScope() as scope:
+        worker_entered, _worker_release, block_worker = scope.thread_gate()
+
+        def _gated_plan(
+            _cols: Any, ctx: twin_engine.CalibrationContext, *_a: Any, **_kw: Any
+        ) -> twin_engine.CalibrationPlan:
+            block_worker()
+            return twin_engine.CalibrationPlan(
+                param_epoch=ctx.param_epoch,
+                accepted_any=False,
+                accepted_wk=False,
+                accepted_kantoor=False,
+                empty=True,
+                reason="Test stub.",
+            )
+
+        monkeypatch.setattr(coord.engine, "compute_calibration_plan", _gated_plan)
+        cal_task = scope.spawn(coord.async_trigger_manual_calibration())
+        await _wait_thread(worker_entered)
+        assert coord.calibration_lock.locked() is True
+
+        cal_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(cal_task, timeout=1.0)
+
+        assert coord.calibration_lock.locked() is False
+        assert coord.engine.param_epoch == epoch_before
+        async with coord.calibration_lock:
+            assert coord.calibration_lock.locked() is True
+        assert coord.calibration_lock.locked() is False
+
+
+# --- Startup, Partial Failure & Entry Lifecycle ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("failure_point", "injected_exc", "expected_type"),
+    [
+        ("local_config", RuntimeError("local config boom"), RuntimeError),
+        ("local_config", asyncio.CancelledError(), asyncio.CancelledError),
+        ("runtime_load", RuntimeError("runtime store load failed"), RuntimeError),
+    ],
+)
+async def test_partial_startup_failure_preserves_persisted_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    failure_point: str,
+    injected_exc: BaseException,
+    expected_type: type[BaseException],
+) -> None:
+    """Partial startup failure or cancellation never overwrites unrestored stores."""
+    hass, entry = _make_shared_hass(monkeypatch, f"partial_startup_{failure_point}")
+
+    seed_engine = twin_engine.DigitalTwinEngine()
+    seed_engine.update_flow_rates({**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 5.5})
+    await _save_engine_snapshot(
+        persistence.BetonBatterijPersistence(hass, storage_ring.ColumnarRingBuffer()),
+        seed_engine,
+        last_ts_utc=_NOW_UTC - 600,
+        auto_calibrate=False,
+    )
+    await persistence.RuntimeStateStore(hass).async_save(
+        cc.RuntimePersistenceState(
+            active_control=True,
+            mode=cc.ModeState(comfort_value_ct_per_c2h=47.0),
+        )
+    )
+
+    orig_rt_load = persistence.RuntimeStateStore.async_load
+
+    async def _fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise injected_exc
+
+    if failure_point == "local_config":
+        monkeypatch.setattr(
+            coord_mod.BetonBatterijCoordinator, "_async_load_local_config", _fail
+        )
+    else:
+        monkeypatch.setattr(persistence.RuntimeStateStore, "async_load", _fail)
+
+    with pytest.raises(expected_type):
+        await betonbatterij.async_setup_entry(hass, entry)
+
+    created: list[coord_mod.BetonBatterijCoordinator] = request.getfixturevalue(
+        "_tracked_coordinators"
+    )
+
+    assert len(created) == 1
+    assert created[0].is_shut_down() is True
+    assert created[0]._layer1_restored is (failure_point == "runtime_load")
+    assert created[0]._runtime_restored is False
+
+    if failure_point == "local_config":
+        reloaded_l1 = await persistence.BetonBatterijPersistence(
+            hass, storage_ring.ColumnarRingBuffer()
+        ).state_store.async_load()
+        assert reloaded_l1 is not None
+        assert reloaded_l1["last_ts_utc"] == _NOW_UTC - 600
+        assert reloaded_l1["auto_calibrate_enabled"] is False
+        assert reloaded_l1["engine"]["flow_rates_l_min"]["wk"] == pytest.approx(5.5)
+
+    reloaded_rt = await orig_rt_load(persistence.RuntimeStateStore(hass))
+    assert reloaded_rt.active_control is True
+    assert reloaded_rt.mode.comfort_value_ct_per_c2h == pytest.approx(47.0)
+
+
+@pytest.mark.anyio
+async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engine restore runs off-loop; `include_episode_bank=False` skips bank dump."""
+    _hass, _entry, coord = make_coordinator(
+        entry_id="offloop_restore_entry",
+        now_utc=_NOW_UTC,
+        seed_house=True,
+        use_thread_executor=True,
+    )
+    seed_engine = twin_engine.DigitalTwinEngine()
+    seed_engine.episode_bank._buckets["wk"]["night"].append(
+        episode_bank_mod.StoredEpisode(
+            zone="wk",
+            regime="night",
+            start_ts_utc=_NOW_UTC - 7200,
+            end_ts_utc=_NOW_UTC - 3600,
+            spinup_steps=2,
+            window_steps=2,
+            quality_score=1.5,
+            columns={
+                "ts_utc": [_NOW_UTC - 7800 + 300 * i for i in range(4)],
+                "flags": [const.FLAG_VALID_WK] * 4,
+                "t_air_wk_c": [20.0, 19.9, 19.8, 19.7],
+            },
+        )
+    )
+    await _save_engine_snapshot(
+        coord.persistence, seed_engine, last_ts_utc=_NOW_UTC - 300
+    )
+
+    loop_tid, load_tids = threading.get_ident(), []
+    orig_load = twin_engine.DigitalTwinEngine.load_state_dict
+
+    def _spy_load(self_eng: twin_engine.DigitalTwinEngine, data: Any) -> None:
+        load_tids.append(threading.get_ident())
+        orig_load(self_eng, data)
+
+    monkeypatch.setattr(twin_engine.DigitalTwinEngine, "load_state_dict", _spy_load)
+    await _first_refresh_and_settle(coord)
+
+    assert load_tids
+    assert all(tid != loop_tid for tid in load_tids)
+    assert len(coord.engine.episode_bank.get_episodes("wk", "night")) == 1
+    assert coord.engine.episode_bank._cached_dict is not None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            coord.engine.episode_bank,
+            "to_dict",
+            lambda: pytest.fail("episode_bank.to_dict should not be called"),
+        )
+        assert "episode_bank" not in coord.engine.to_state_dict(
+            include_episode_bank=False
+        )
+        snapshot = await maintenance.async_build_telemetry_snapshot(
+            coord, include_episode_bank=False
+        )
+        assert snapshot["episode_bank"] is None
+        assert snapshot["filters"]["include_episode_bank"] is False
+
+
+@pytest.mark.anyio
+async def test_corrupt_episode_bank_on_startup_leaves_clean_priors_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Corrupt `episode_bank` during startup restore leaves `coord.engine` on priors."""
+    _hass, _entry, coord = make_coordinator(
+        entry_id="corrupt_bank_startup_entry", now_utc=_NOW_UTC, seed_house=True
+    )
+    baseline_wk = coord.engine.get_zone_snapshot("wk").params
+    baseline_last_ts = coord.engine._last_ts_utc
+    orig_engine = coord.engine
+
+    modified = twin_engine.DigitalTwinEngine(
+        flow_rates_l_min=dict(coord.flow_rates_l_min)
+    )
+    modified._last_ts_utc = _NOW_UTC - 300
+    modified._zones["wk"].params = replace(
+        baseline_wk, c_floor_wh_k=baseline_wk.c_floor_wh_k * 1.4
+    )
+    await _save_engine_snapshot(
+        coord.persistence,
+        modified,
+        last_ts_utc=_NOW_UTC - 300,
+        episode_bank_override={"schema_version": 1, "buckets": {}, "corrupt": True},
+    )
+
+    orig_from_dict = episode_bank_mod.SeasonalEpisodeBank.from_dict
+
+    def _maybe_boom(
+        _cls: type[episode_bank_mod.SeasonalEpisodeBank], data: Any
+    ) -> episode_bank_mod.SeasonalEpisodeBank:
+        if isinstance(data, dict) and data.get("corrupt"):
+            raise ValueError("corrupt episode bank payload")
+        return orig_from_dict(data)
+
+    monkeypatch.setattr(
+        episode_bank_mod.SeasonalEpisodeBank, "from_dict", classmethod(_maybe_boom)
+    )
+    await _first_refresh_and_settle(coord)
+
+    assert coord.engine is orig_engine
+    assert coord.engine._last_ts_utc == baseline_last_ts
+    expected_c_floor = pytest.approx(baseline_wk.c_floor_wh_k)
+    assert coord.engine.get_zone_snapshot("wk").params.c_floor_wh_k == expected_c_floor
+    assert coord.engine._zones["wk"].params.c_floor_wh_k == expected_c_floor
+
+
+@pytest.mark.anyio
+async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_timers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent `async_shutdown()` during `_async_setup()` aborts setup cleanly."""
+    _hass, _entry, coord = make_coordinator(
+        entry_id="setup_shutdown_race_entry", now_utc=_NOW_UTC, seed_house=True
+    )
+    async with _TaskScope() as scope:
+        load_entered, allow_load = asyncio.Event(), scope.event()
+        orig_load_all = coord.persistence.async_load_all
+
+        async def _gated_load_all() -> tuple[Any, Any, int]:
+            load_entered.set()
+            await allow_load.wait()
+            return await orig_load_all()
+
+        monkeypatch.setattr(coord.persistence, "async_load_all", _gated_load_all)
+        setup_task = scope.spawn(coord.async_config_entry_first_refresh())
+        await asyncio.wait_for(load_entered.wait(), timeout=1.0)
+
+        await coord.async_shutdown()
+        assert coord._shutdown_completed is True
+
+        allow_load.set()
+        await asyncio.wait_for(setup_task, timeout=2.0)
+
+    assert not coord._is_setup_done
+    assert not coord._layer1_restored
+    assert not coord._runtime_restored
+    assert coord._unsubs == []
+    assert coord._named_unsubs == {}
+    assert coord._background_tasks == set()
+    assert coord._backfill_task is None
+
+
+@pytest.mark.anyio
+async def test_setup_and_unload_entry_full_lifecycle_persists_active_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full `async_setup_entry` -> toggle `active_control` -> `async_unload_entry`."""
+    hass, entry = _make_shared_hass(monkeypatch, "full_lifecycle_entry")
+
+    assert await betonbatterij.async_setup_entry(hass, entry) is True
+    assert isinstance(entry.runtime_data, coord_mod.BetonBatterijCoordinator)
+    coord = entry.runtime_data
+    assert hass.config_entries.forwarded_platforms == [(entry, betonbatterij.PLATFORMS)]
+
+    await coord.async_set_active_control(enabled=True)
+    assert coord.runtime_state.active_control is True
+
+    assert await betonbatterij.async_unload_entry(hass, entry) is True
+    assert hass.config_entries.unloaded_platforms == [(entry, betonbatterij.PLATFORMS)]
+    assert coord.is_shut_down() is True
+    assert (await persistence.RuntimeStateStore(hass).async_load()).active_control
+
+
+# --- Shutdown Semantics, Draining & External Cancellation ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("caller_mode", ["single", "concurrent"])
+async def test_shutdown_external_cancellation_behavior(
+    monkeypatch: pytest.MonkeyPatch, caller_mode: str
+) -> None:
+    """Cancelled `async_shutdown()` skips flush alone, or lets a 2nd caller flush."""
+    _hass, coord = await _setup_live_coord(_NOW_UTC, await_backfill=True)
+    _set_comfort(coord, 41.0)
+
+    async with _TaskScope() as scope:
+        flush_calls, _, _ = _spy_flush(
+            monkeypatch, coord, run_orig=(caller_mode == "concurrent")
+        )
+        super_entered, _ = _spy_super_shutdown(monkeypatch, coord)
+        drain_task, _drain_release, _ = await _spawn_pending_drain(coord, scope)
+
+        if caller_mode == "single":
+            backfill_task = coord._spawn_background_task(
+                scope.event().wait(), f"{const.DOMAIN}_cold_start_backfill"
+            )
+            assert backfill_task is not None
+            scope.track(backfill_task)
+            coord._backfill_task = backfill_task
+
+        shutdown1 = scope.spawn(coord.async_shutdown())
+        await asyncio.wait_for(super_entered.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        assert shutdown1.done() is False
+
+        if caller_mode == "single":
+            assert drain_task.done() is False
+            assert drain_task.cancelling() == 0
+            shutdown1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(shutdown1, timeout=1.0)
+
+            assert flush_calls[0] == 0
+            assert coord._shutdown_completed is False
+            assert coord._background_tasks == set()
+            assert coord._backfill_task is None
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(drain_task, timeout=1.0)
+            assert drain_task.cancelled() is True
+        else:
+            shutdown2 = scope.spawn(coord.async_shutdown())
+            await asyncio.sleep(0)
+            assert shutdown2.done() is False
+
+            shutdown1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(shutdown1, timeout=1.0)
+
+            await asyncio.wait_for(shutdown2, timeout=2.0)
+            assert flush_calls[0] == 1
+            assert coord._shutdown_completed is True
+            assert (
+                await coord.runtime_store.async_load()
+            ).mode.comfort_value_ct_per_c2h == pytest.approx(41.0)
+
+
+@pytest.mark.anyio
+async def test_concurrent_shutdown_calls_wait_until_flush_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent `async_shutdown()` callers both wait for storage flush to finish."""
+    _hass, coord = await _setup_live_coord(_NOW_UTC)
+
+    async with _TaskScope() as scope:
+        flush_calls, flush_entered, allow_flush = _spy_flush(
+            monkeypatch, coord, gate_scope=scope
+        )
+        assert allow_flush is not None
+        shut1 = scope.spawn(coord.async_shutdown())
+        await asyncio.wait_for(flush_entered.wait(), timeout=1.0)
+        shut2 = scope.spawn(coord.async_shutdown())
+        await _yield_loop()
+        assert shut1.done() is False
+        assert shut2.done() is False
+
+        allow_flush.set()
+        await asyncio.wait_for(asyncio.gather(shut1, shut2), timeout=1.0)
+
+    assert flush_calls[0] == 1
+    assert coord.is_shut_down() is True
+
+
+@pytest.mark.anyio
+async def test_shutdown_bounds_wait_on_hung_executor_task(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shutdown times out cleanly and logs a warning on a hung executor worker."""
+    _hass, coord = await _setup_live_coord(_NOW_UTC)
+    monkeypatch.setattr(coord_mod, "_SHUTDOWN_TASK_TIMEOUT_S", 0.05)
+
+    async with _TaskScope() as scope:
+        worker_entered, _worker_release, block_worker = scope.thread_gate()
+
+        async def _uncancellable_wrapper() -> None:
+            fut = asyncio.ensure_future(coord.async_run_in_executor(block_worker))
+            while not fut.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(fut)
+
+        hung = coord._spawn_background_task(
+            _uncancellable_wrapper(), f"{const.DOMAIN}_hung_worker"
+        )
+        assert hung is not None
+        scope.track(hung)
+        await _wait_thread(worker_entered)
+
+        with caplog.at_level(logging.WARNING, logger=coord_mod.__name__):
+            await asyncio.wait_for(coord.async_shutdown(), timeout=2.0)
+
+        assert coord.is_shut_down() is True
+        assert "Timed out waiting" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_shutdown_preserves_drain_followup_and_flushes_on_drain_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shutdown lets `drain_followup_tick` run, logs failures, and still flushes."""
+    _hass, coord = await _setup_live_coord(_NOW_UTC)
+
+    async with _TaskScope() as scope:
+        flush_calls, _, _ = _spy_flush(monkeypatch, coord)
+        _drain, allow_fail, drain_cancelled = await _spawn_pending_drain(
+            coord, scope, fail_exc=RuntimeError("valve error")
+        )
+
+        with caplog.at_level(logging.WARNING, logger=coord_mod.__name__):
+            shut_task = scope.spawn(coord.async_shutdown())
+            await _yield_loop()
+            assert shut_task.done() is False
+            assert drain_cancelled[0] is False
+            allow_fail.set()
+            await asyncio.wait_for(shut_task, timeout=2.0)
+
+    assert drain_cancelled[0] is False
+    assert flush_calls[0] == 1
+    assert coord.is_shut_down() is True
+    _assert_single_warning_with_traceback(caplog, "valve error")
+
+
+@pytest.mark.anyio
+async def test_shutdown_drains_inflight_runtime_state_save_and_calls_super(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`async_shutdown()` invokes `super().async_shutdown()` and drains active saves."""
+    _hass, coord = await _setup_live_coord(_NOW_UTC)
+
+    async with _TaskScope() as scope:
+        save_entered, allow_save = asyncio.Event(), scope.event()
+        save_cancelled, first_call = False, True
+        orig_store_save = coord.runtime_store.store.async_save
+
+        async def _gated_store_save(data: dict[str, Any]) -> None:
+            nonlocal first_call, save_cancelled
+            if first_call:
+                first_call = False
+                save_entered.set()
+                try:
+                    await allow_save.wait()
+                except asyncio.CancelledError:
+                    save_cancelled = True
+                    raise
+            await orig_store_save(data)
+
+        monkeypatch.setattr(coord.runtime_store.store, "async_save", _gated_store_save)
+        super_entered, super_calls = _spy_super_shutdown(monkeypatch, coord)
+
+        _set_comfort(coord, 49.0)
+        coord._spawn_debounced_runtime_save()
+        save_task = next(
+            t
+            for t in coord._background_tasks
+            if t.get_name() == f"{const.DOMAIN}_runtime_state_save"
+        )
+        scope.track(save_task)
+        await asyncio.wait_for(save_entered.wait(), timeout=1.0)
+
+        shutdown_task = scope.spawn(coord.async_shutdown())
+        await asyncio.wait_for(super_entered.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        assert shutdown_task.done() is False
+        assert save_task.done() is False
+        assert save_task.cancelled() is False
+        assert save_cancelled is False
+
+        allow_save.set()
+        await asyncio.wait_for(asyncio.gather(save_task, shutdown_task), timeout=2.0)
+
+    assert super_calls == [coord]
+    assert save_cancelled is False
+    assert save_task.cancelled() is False
+    assert coord.is_shut_down() is True
+    assert (
+        await coord.runtime_store.async_load()
+    ).mode.comfort_value_ct_per_c2h == pytest.approx(49.0)
+
+
+# --- Concurrent CSV Export, Epoch Monotonicity, Replay Parity & Background Tasks ---
+
+
+def _tmp_files(directory: Path) -> list[Path]:
+    """Return any `.tmp` leftover files inside `directory`."""
+    return [p for p in directory.iterdir() if p.suffix == ".tmp" or ".tmp" in p.name]
+
+
+def _verify_export_artifacts(
+    csv_path: Path, json_path: Path, export_dir: Path, *, expected_rows: int
+) -> None:
+    """Validate exported CSV/JSON contents and ensure no `.tmp` files remain."""
+    assert csv_path.is_file()
+    assert json_path.is_file()
+    with csv_path.open("r", encoding="utf-8", newline="") as csv_file:
+        reader = csv.DictReader(csv_file)
+        assert tuple(reader.fieldnames or ()) == telemetry_export.CSV_EXPORT_COLUMNS
+        assert len(list(reader)) == expected_rows
+    report = json.loads(json_path.read_text(encoding="utf-8"))
+    assert {"wk", "kantoor"} <= set(report.get("zones", ()))
+    assert _tmp_files(export_dir) == []
+
+
+@pytest.mark.anyio
+async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent CSV exports serialize under `export_lock` and clean `.tmp` files."""
+    now_utc = _now_utc(300)
+    _hass, coord = await _setup_live_coord(now_utc)
+    for idx in range(3):
+        coord.ringbuffer.append_row(
+            make_ringbuffer_row(now_utc - (3 - idx) * 300, idx=idx)
+        )
+
+    async with _TaskScope() as scope:
+        first_entered, allow_first, block_first = scope.thread_gate()
+        state_lock = threading.Lock()
+        in_flight = max_in_flight = call_count = 0
+        orig_export_sync = maintenance._export_from_snapshot_sync
+
+        def _gated_export_sync(*args: Any, **kwargs: Any) -> tuple[str, str]:
+            nonlocal in_flight, max_in_flight, call_count
+            with state_lock:
+                call_count += 1
+                my_call = call_count
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if my_call == 1:
+                    block_first()
+                return orig_export_sync(*args, **kwargs)
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+        monkeypatch.setattr(
+            maintenance, "_export_from_snapshot_sync", _gated_export_sync
+        )
+        exp1 = scope.spawn(
+            maintenance.async_run_csv_export(coord, export_dir=str(tmp_path))
+        )
+        await _wait_thread(first_entered)
+
+        exp2 = scope.spawn(
+            maintenance.async_run_csv_export(coord, export_dir=str(tmp_path))
+        )
+        await _yield_loop()
+        assert coord.export_lock.locked() is True
+        assert exp2.done() is False
+        assert max_in_flight == 1
+
+        allow_first.set()
+        res1, res2 = await asyncio.wait_for(asyncio.gather(exp1, exp2), timeout=5.0)
+
+    assert max_in_flight == 1
+    assert res1 == res2
+    _verify_export_artifacts(Path(res1[0]), Path(res1[1]), tmp_path, expected_rows=3)
+
+    # Failed os.replace unlinks temporary `.tmp` file cleanly.
+    monkeypatch.setattr(maintenance, "_export_from_snapshot_sync", orig_export_sync)
+
+    def _boom_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    fail_dir = tmp_path / "fail_export"
+    with pytest.raises(OSError, match="simulated replace failure"):
+        await maintenance.async_run_csv_export(coord, export_dir=str(fail_dir))
+    assert _tmp_files(fail_dir) == []
+
+
+@pytest.mark.anyio
+async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None:
+    """`replace_engine()` advances `param_epoch` strictly above the outgoing engine."""
+    _hass, _entry, coord = make_coordinator(entry_id="replace_epoch_entry")
+    for step in range(5):
+        coord.engine.update_flow_rates(
+            {**coord.flow_rates_l_min, "wk": 4.5 + 0.1 * step}
+        )
+    old_epoch = coord.engine.param_epoch
+    assert old_epoch >= 5
+
+    fresh = twin_engine.DigitalTwinEngine()
+    assert fresh.param_epoch == 0
+    coord.replace_engine(fresh)
+    assert coord.engine is fresh
+    assert coord.engine.param_epoch > old_epoch
+    assert (
+        coord.engine.capture_planning_snapshot().param_epoch == coord.engine.param_epoch
+    )
+
+    prev_epoch = coord.engine.param_epoch
+    lower = twin_engine.DigitalTwinEngine()
+    lower.update_flow_rates({**coord.flow_rates_l_min, "wk": 5.2})
+    lower.update_flow_rates({**coord.flow_rates_l_min, "wk": 5.3})
+    assert lower.param_epoch == 2
+    coord.replace_engine(lower)
+    assert coord.engine is lower
+    assert coord.engine.param_epoch > prev_epoch
+
+
+def _make_synthetic_columns(
+    n_rows: int, *, start_ts_utc: int = 1_768_003_200
+) -> dict[str, list[float | int]]:
+    """Build a short multi-step synthetic columnar dataset for replay parity tests."""
+    cols: dict[str, list[float | int]] = {col: [] for col in const.RINGBUFFER_ALL_COLS}
+    room_temps = {
+        "t_air_slaapkamer_c": 18.0,
+        "t_air_badkamer_c": 18.5,
+        "t_air_werkkamer_1e_c": 18.2,
+        "t_air_kamer_1e_midden_c": 18.0,
+        "t_air_kamer_1e_zuid_c": 18.0,
+        "t_air_badkamer_boven_c": 18.0,
+        "t_air_logeerkamer_c": 17.5,
+    }
+    heating = {
+        "u_pump_sec": 1.0,
+        "u_eff_bg": 1.0,
+        "u_eff_kantoor": 1.0,
+        "f_comp_hz": 20.0,
+        "v_prim_l_min": 14.0,
+        "p_prim_th_w": 3200.0,
+        "t_buf_top_start_c": 32.0,
+        "t_buf_top_end_c": 32.0,
+        "t_buf_bot_start_c": 29.0,
+        "t_buf_bot_end_c": 29.0,
+    }
+    for idx in range(n_rows):
+        row = make_ringbuffer_row(start_ts_utc + idx * const.DT_STEP_S, idx=idx)
+        # Include a flat ZHA quantization plateau on the final catch-up row.
+        temp_idx = idx - 1 if idx == n_rows - 1 else idx
+        t_out = 4.5 + 0.05 * idx
+        row.update(
+            room_temps,
+            t_air_wk_c=19.6 + 0.015 * temp_idx,
+            t_air_kantoor_c=18.8 + 0.01 * temp_idx,
+            t_out_dak_c=t_out,
+            t_out_hm_c=t_out,
+            p_prim_th_w=0.0,
+        )
+        if 4 <= idx < n_rows - 4:
+            row["flags"] = int(row["flags"]) | const.FLAG_PUMP_SEC_ON
+            row.update(heating)
+        for col in const.RINGBUFFER_ALL_COLS:
+            cols[col].append(row[col])
+    return cols
+
+
+def test_replay_48h_catchup_parity_and_calibration_episode_bank_prewarm() -> None:
+    """Split 48h replay + catch-up matches full replay; calibration pre-warms bank."""
+    n_rows = 20
+    full_cols = _make_synthetic_columns(n_rows)
+    prefix_cols = {col: seq[: n_rows - 2] for col, seq in full_cols.items()}
+
+    engine_ref, engine_split = (
+        twin_engine.DigitalTwinEngine(),
+        twin_engine.DigitalTwinEngine(),
+    )
+    engine_ref.replay_48h_from_columns(full_cols)
+    replay = twin_engine.DigitalTwinEngine.compute_48h_replay(
+        prefix_cols, engine_split.capture_calibration_context()
+    )
+    assert replay is not None
+    engine_split.apply_48h_replay(replay, catchup_columns=full_cols)
+
+    def _state_vec(snap: Any) -> tuple[float, float, float, float]:
+        s = snap.state
+        return (s.t_air_c, s.t_floor_c, s.d_est_w, snap.t_surface_est_c)
+
+    assert engine_split._last_ts_utc == engine_ref._last_ts_utc
+    for zone in ("wk", "kantoor"):
+        ref = engine_ref.get_zone_snapshot(zone)
+        split = engine_split.get_zone_snapshot(zone)
+        assert split.ts_utc == ref.ts_utc
+        assert _state_vec(split) == pytest.approx(_state_vec(ref), abs=1e-6)
+
+    plan = twin_engine.DigitalTwinEngine.compute_calibration_plan(
+        full_cols, engine_split.capture_calibration_context(), mode="manual"
+    )
+    assert plan.empty is False
+    assert plan.episode_bank is not None
+    assert plan.episode_bank._cached_dict is not None
+
+
+@pytest.mark.anyio
+async def test_failed_background_task_logs_warning_once_with_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Failed `_spawn_background_task` logs exactly one warning with `exc_info`."""
+    _hass, _entry, coord = make_coordinator(entry_id="bg_task_err_entry")
+
+    async def _boom() -> None:
+        raise RuntimeError("boom_bg_task")
+
+    async with _TaskScope() as scope:
+        with caplog.at_level(logging.WARNING, logger=coord_mod.__name__):
+            task = coord._spawn_background_task(
+                _boom(), f"{const.DOMAIN}_failing_test_task"
+            )
+            assert task is not None
+            scope.track(task)
+            with pytest.raises(RuntimeError, match="boom_bg_task"):
+                await asyncio.wait_for(task, timeout=1.0)
+            await asyncio.sleep(0)
+
+    _assert_single_warning_with_traceback(caplog, "boom_bg_task")

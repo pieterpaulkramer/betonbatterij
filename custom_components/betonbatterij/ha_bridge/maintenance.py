@@ -23,7 +23,7 @@ from ..domain.contracts import (
     PvGeometry,
     ZoneEvaluationReport,
 )
-from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine
+from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine, Replay48hResult
 from ..domain.twin.evaluation import SPINUP_48H_STEPS
 from .backfill import async_run_cold_start_backfill
 from .persistence import capture_engine_snapshot
@@ -179,7 +179,15 @@ async def async_run_cold_start_maintenance(
             pv_tilt_deg=coordinator.engine.pv_tilt_deg,
             pv_azimuth_deg=coordinator.engine.pv_azimuth_deg,
         )
-        staging_engine.load_state_dict(coordinator.engine.to_state_dict())
+        initial_state = coordinator.engine.to_state_dict()
+
+        def _init_staging_engine() -> None:
+            staging_engine.load_state_dict(initial_state)
+            staging_engine.episode_bank.to_dict()
+
+        await coordinator.async_run_in_executor(_init_staging_engine)
+        if coordinator.is_shut_down():
+            return 0
 
         backfilled_rows = await async_run_cold_start_backfill(
             hass=coordinator.hass,
@@ -216,9 +224,9 @@ async def async_run_cold_start_maintenance(
                         )
                     staging_ring.append_row(live_row)
 
+        staging_engine.update_flow_rates(coordinator.flow_rates_l_min)
         coordinator.replace_ringbuffer(staging_ring)
-        coordinator.engine.load_state_dict(staging_engine.to_state_dict())
-        coordinator.engine.update_flow_rates(coordinator.flow_rates_l_min)
+        coordinator.replace_engine(staging_engine)
         coordinator.clock_guard.record_bridged_utc(
             staging_ring.latest_ts_utc, time.monotonic()
         )
@@ -384,37 +392,47 @@ async def _async_param_mutation(
         if operation == "reset":
             coordinator.engine.reset_parameters(columns=None)
 
-        if coordinator.ringbuffer.row_count > 0:
-            recent_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
-            if recent_columns.get("ts_utc"):
-                coordinator.engine.replay_48h_from_columns(recent_columns)
-            ring_snap: ColumnarRingBuffer | None = coordinator.ringbuffer.snapshot()
-        else:
-            ring_snap = None
+        ring_snap: ColumnarRingBuffer | None = (
+            coordinator.ringbuffer.snapshot()
+            if coordinator.ringbuffer.row_count > 0
+            else None
+        )
         calibration_context = coordinator.engine.capture_calibration_context()
         param_epoch = coordinator.engine.param_epoch
 
+        replay_48h: Replay48hResult | None = None
         report_wk: ZoneEvaluationReport | None = None
         report_kt: ZoneEvaluationReport | None = None
         if ring_snap is not None:
 
-            def _extract_and_eval() -> (
+            def _extract_and_eval() -> tuple[
+                Replay48hResult | None,
                 Mapping[str, ZoneEvaluationReport | None]
-                | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
-            ):
+                | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None],
+            ]:
                 columns = ring_snap.get_columns(RINGBUFFER_ROWS)
                 if not columns.get("ts_utc"):
-                    return (None, None)
-                return coordinator.engine.compute_14d_evaluation_reports(
+                    return None, (None, None)
+                computed_replay = DigitalTwinEngine.compute_48h_replay(
                     columns, calibration_context
                 )
+                eval_reports = coordinator.engine.compute_14d_evaluation_reports(
+                    columns, calibration_context
+                )
+                return computed_replay, eval_reports
 
-            report_wk, report_kt = _unpack_eval_reports(
-                await coordinator.async_run_in_executor(_extract_and_eval)
+            replay_48h, raw_eval_reports = await coordinator.async_run_in_executor(
+                _extract_and_eval
             )
+            report_wk, report_kt = _unpack_eval_reports(raw_eval_reports)
 
         if coordinator.is_shut_down():
             return False
+        if replay_48h is not None and coordinator.engine.param_epoch == param_epoch:
+            catchup_columns = coordinator.ringbuffer.get_columns(SPINUP_48H_STEPS)
+            coordinator.engine.apply_48h_replay(
+                replay_48h, catchup_columns=catchup_columns
+            )
         if report_wk is not None and report_kt is not None:
             coordinator.engine.apply_14d_evaluation_reports(
                 report_wk,
@@ -452,32 +470,35 @@ async def async_run_csv_export(
     export_dir: str = EXPORT_DIR_DEFAULT,
 ) -> tuple[str, str]:
     """Snapshot engine & ringbuffer on-loop and export CSV/JSON in executor."""
-    ring_snap = coordinator.ringbuffer.snapshot()
-    flow_rates_l_min = dict(coordinator.flow_rates_l_min)
-    lat_deg = coordinator.engine.latitude_deg
-    lon_deg = coordinator.engine.longitude_deg
-    pv_geometry = coordinator.engine.pv_geometry
-    engine_state_snapshot: dict[str, Any] = {
-        key: value
-        for key, value in coordinator.engine.to_state_dict().items()
-        if key != "episode_bank"
-    }
-
-    def _extract_and_export() -> tuple[str, str]:
-        columns = ring_snap.get_columns(RINGBUFFER_ROWS)
-        return _export_from_snapshot_sync(
-            export_dir,
-            columns,
-            engine_state_snapshot,
-            flow_rates_l_min,
-            lat_deg,
-            lon_deg,
-            pv_geometry,
+    async with coordinator.export_lock:
+        ring_snap = coordinator.ringbuffer.snapshot()
+        flow_rates_l_min = dict(coordinator.flow_rates_l_min)
+        lat_deg = coordinator.engine.latitude_deg
+        lon_deg = coordinator.engine.longitude_deg
+        pv_geometry = coordinator.engine.pv_geometry
+        engine_state_snapshot = coordinator.engine.to_state_dict(
+            include_episode_bank=False
         )
 
-    csv_path, json_path = await coordinator.async_run_in_executor(_extract_and_export)
-    _LOGGER.info("Exported BetonBatterij diagnostics to %s and %s", csv_path, json_path)
-    return csv_path, json_path
+        def _extract_and_export() -> tuple[str, str]:
+            columns = ring_snap.get_columns(RINGBUFFER_ROWS)
+            return _export_from_snapshot_sync(
+                export_dir,
+                columns,
+                engine_state_snapshot,
+                flow_rates_l_min,
+                lat_deg,
+                lon_deg,
+                pv_geometry,
+            )
+
+        csv_path, json_path = await coordinator.async_run_in_executor(
+            _extract_and_export
+        )
+        _LOGGER.info(
+            "Exported BetonBatterij diagnostics to %s and %s", csv_path, json_path
+        )
+        return csv_path, json_path
 
 
 async def async_build_telemetry_snapshot(
@@ -501,11 +522,10 @@ async def async_build_telemetry_snapshot(
     total_ringbuffer_rows = coordinator.ringbuffer.row_count
     ring_snap = coordinator.ringbuffer.snapshot()
     flow_rates_l_min = dict(coordinator.flow_rates_l_min)
-    engine_state, episode_bank = capture_engine_snapshot(coordinator.engine)
+    engine_state, episode_bank = capture_engine_snapshot(
+        coordinator.engine, include_episode_bank=include_episode_bank
+    )
     captured_at_utc = int(dt_util.utcnow().timestamp())
-
-    if not include_episode_bank:
-        episode_bank = None
 
     def _extract_and_encode() -> dict[str, Any]:
         columns = ring_snap.get_columns(fetch_rows)

@@ -538,6 +538,8 @@ class SeasonalEpisodeBank:
                 reg: [dataclasses.replace(ep) for ep in ep_list]
                 for reg, ep_list in self._buckets[zone].items()
             }
+        if self._cached_dict is not None:
+            copy_bank._cached_dict = self._cached_dict
         return copy_bank
 
     @staticmethod

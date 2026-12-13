@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import importlib.util
 import inspect
 import json
@@ -201,7 +202,21 @@ class HomeAssistant:
 
 
 def _callback[F: Callable[..., Any]](func: F) -> F:
+    if inspect.iscoroutinefunction(func):
+        raise TypeError(
+            f"@callback cannot decorate coroutine function {func.__qualname__!r}"
+        )
+    setattr(func, "_hass_callback", True)  # noqa: B010
     return func
+
+
+def _assert_ha_callback_or_coro(cb: Any) -> None:
+    target = cb.func if isinstance(cb, functools.partial) else cb
+    if inspect.iscoroutinefunction(target) or getattr(target, "_hass_callback", False):
+        return
+    raise TypeError(
+        f"Expected coroutine function or @callback-decorated callable, got {cb!r}"
+    )
 
 
 @dataclass(kw_only=True)
@@ -212,9 +227,38 @@ class ConfigEntry:
     data: dict[str, Any] = field(default_factory=dict)
     options: dict[str, Any] = field(default_factory=dict)
     runtime_data: Any = None
+    _on_unload: list[Callable[[], Any]] = field(
+        default_factory=list, init=False, repr=False
+    )
+    update_listeners: list[Any] = field(default_factory=list, init=False, repr=False)
 
     def __class_getitem__(cls, _item: Any) -> type[ConfigEntry]:
         return cls
+
+    def async_create_background_task(
+        self,
+        hass: Any,
+        target: Any,
+        name: str,
+        eager_start: bool = True,  # noqa: ARG002, FBT001, FBT002
+    ) -> asyncio.Task[Any]:
+        if hass is not None and hasattr(hass, "async_create_background_task"):
+            task: asyncio.Task[Any] = hass.async_create_background_task(target, name)
+            return task
+        return asyncio.create_task(target, name=name)
+
+    def async_on_unload(self, func: Callable[[], Any]) -> Callable[[], Any]:
+        self._on_unload.append(func)
+        return func
+
+    def add_update_listener(self, listener: Any) -> Callable[[], None]:
+        self.update_listeners.append(listener)
+
+        def _unsub() -> None:
+            with contextlib.suppress(ValueError):
+                self.update_listeners.remove(listener)
+
+        return _unsub
 
 
 class _FlowBase:
@@ -325,20 +369,64 @@ def _as_utc(dt_val: datetime) -> datetime:
     )
 
 
-def _noop_unsub(*_args: Any, **_kwargs: Any) -> Callable[[], None]:
+def _on_bg_task_done(done_task: asyncio.Future[Any]) -> None:
+    _BACKGROUND_TASKS.discard(done_task)
+    if not done_task.cancelled() and (exc := done_task.exception()) is not None:
+        done_task.get_loop().call_exception_handler(
+            {
+                "message": "Background stub task failed",
+                "exception": exc,
+                "future": done_task,
+            }
+        )
+
+
+def _async_track_stub(
+    hass: Any,  # noqa: ARG001
+    action: Callable[..., Any],
+) -> Callable[[], None]:
+    _assert_ha_callback_or_coro(action)
     return lambda: None
 
 
-def _async_call_later(
-    _hass: Any, delay: float | timedelta, action: Callable[[datetime], Any]
+def _async_track_state_change_event(
+    hass: Any,
+    entity_ids: Any,  # noqa: ARG001
+    action: Callable[..., Any],
 ) -> Callable[[], None]:
+    return _async_track_stub(hass, action)
+
+
+def _async_track_time_change(
+    hass: Any,
+    action: Callable[..., Any],
+    *_args: Any,
+    **_kwargs: Any,
+) -> Callable[[], None]:
+    return _async_track_stub(hass, action)
+
+
+def _async_track_utc_time_change(
+    hass: Any,
+    action: Callable[..., Any],
+    *_args: Any,
+    **_kwargs: Any,
+) -> Callable[[], None]:
+    return _async_track_stub(hass, action)
+
+
+def _async_call_later(
+    hass: Any,  # noqa: ARG001
+    delay: float | timedelta,
+    action: Callable[[datetime], Any],
+) -> Callable[[], None]:
+    _assert_ha_callback_or_coro(action)
     delay_s = (
         delay.total_seconds()
         if isinstance(delay, timedelta)
         else max(0.0, float(delay))
     )
     cancelled = False
-    handle: asyncio.TimerHandle | None = None
 
     def _fire() -> None:
         if cancelled:
@@ -353,21 +441,21 @@ def _async_call_later(
                 result.close()
                 return
             _BACKGROUND_TASKS.add(task)
-            task.add_done_callback(_BACKGROUND_TASKS.discard)
+            task.add_done_callback(_on_bg_task_done)
         elif inspect.isawaitable(result):
-            with contextlib.suppress(RuntimeError):
+            try:
                 fut = asyncio.ensure_future(result)
-                _BACKGROUND_TASKS.add(fut)
-                fut.add_done_callback(_BACKGROUND_TASKS.discard)
+            except RuntimeError:
+                return
+            _BACKGROUND_TASKS.add(fut)
+            fut.add_done_callback(_on_bg_task_done)
 
-    with contextlib.suppress(RuntimeError):
-        handle = asyncio.get_running_loop().call_later(delay_s, _fire)
+    handle = asyncio.get_running_loop().call_later(delay_s, _fire)
 
     def _cancel() -> None:
         nonlocal cancelled
         cancelled = True
-        if handle is not None:
-            handle.cancel()
+        handle.cancel()
 
     return _cancel
 
@@ -417,10 +505,12 @@ class Store:
             self._store_validated(fn())
 
     async def async_load(self) -> Any:
+        await asyncio.sleep(0)
         return self.saved_data
 
     async def async_save(self, data: Any) -> None:
         self._cancel_delayed_save()
+        await asyncio.sleep(0)
         self._store_validated(data)
 
     def async_delay_save(
@@ -431,10 +521,9 @@ class Store:
         if (delay_s := max(0.0, float(delay))) <= 0.0:
             self._execute_delayed_save()
             return
-        with contextlib.suppress(RuntimeError):
-            self._delay_handle = asyncio.get_running_loop().call_later(
-                delay_s, self._execute_delayed_save
-            )
+        self._delay_handle = asyncio.get_running_loop().call_later(
+            delay_s, self._execute_delayed_save
+        )
 
 
 class DataUpdateCoordinator:
@@ -476,6 +565,10 @@ class DataUpdateCoordinator:
 
     async def async_refresh(self) -> None:
         self.data = await self._async_update_data()
+
+    async def async_shutdown(self) -> None:
+        """Cancel base refresh timers, mirroring Home Assistant Core."""
+        return None
 
 
 class CoordinatorEntity:
@@ -670,7 +763,7 @@ def _async_redact_data(data: Any, to_redact: Iterable[Any]) -> Any:
 
 class _OfflineRecorder:
     async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
-        return func(*args)
+        return await asyncio.get_running_loop().run_in_executor(None, func, *args)
 
 
 def _recorder_get_instance(_hass: Any) -> _OfflineRecorder:
@@ -881,9 +974,9 @@ def _install_homeassistant_stubs() -> None:
     _export(
         "homeassistant.helpers.event",
         async_call_later=_async_call_later,
-        async_track_state_change_event=_noop_unsub,
-        async_track_time_change=_noop_unsub,
-        async_track_utc_time_change=_noop_unsub,
+        async_track_state_change_event=_async_track_state_change_event,
+        async_track_time_change=_async_track_time_change,
+        async_track_utc_time_change=_async_track_utc_time_change,
     )
     _export("homeassistant.helpers.storage", Store)
     _export(

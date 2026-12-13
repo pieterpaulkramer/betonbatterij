@@ -13,6 +13,8 @@ dev = [
     "mypy==2.4.1",
     "mdformat==1.0.0",
     "mdformat-gfm==1.0.0",
+    "flake8-async==26.8.1",
+    "blockbuster==1.5.29",
 ]
 
 [tool.pytest.ini_options]
@@ -25,6 +27,7 @@ markers = [
     "hassfest: Official Home Assistant Hassfest validation in Docker (fails on errors and warnings)",
 ]
 addopts = "-m 'not e2e and not e2e_full and not hassfest'"
+filterwarnings = ["error::RuntimeWarning"]
 
 [tool.ruff]
 target-version = "py312"
@@ -45,6 +48,8 @@ select = [
     "G",
     "FBT",
     "S101",
+    "S110",
+    "S112",
     "C901",
     "SIM",
     "PIE",
@@ -75,6 +80,7 @@ warn_redundant_casts = true
 disallow_untyped_defs = true
 warn_return_any = true
 warn_unreachable = true
+enable_error_code = ["unused-awaitable", "ignore-without-code", "truthy-bool"]
 
 [[tool.mypy.overrides]]
 module = ["tests.*"]

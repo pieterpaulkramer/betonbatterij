@@ -37,11 +37,15 @@ jobs:
         run: python -m ruff format --check custom_components tests local_ha_test/scripts
       - name: Lint (Ruff)
         run: python -m ruff check custom_components tests local_ha_test/scripts
+      - name: Async lint (flake8-async)
+        run: python tests/check_flake8_async.py
       - name: Type check (Mypy)
         run: python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
       - name: Markdown format check (mdformat)
         run: python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/ha_bridge/README.md
       - name: Run offline unit tests
+        env:
+          PYTHONASYNCIODEBUG: "1"
         run: python -m pytest -v
 
   hassfest:

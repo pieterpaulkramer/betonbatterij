@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import math
 from collections.abc import Mapping
 from typing import Any
@@ -638,11 +639,18 @@ async def test_ring_store_preserves_dirty_slot_written_during_async_save() -> No
     ring_store._stores = [_SuspendedStore() for _ in range(rb.num_chunks)]
 
     save_task = asyncio.create_task(ring_store.async_save_dirty())
-    await asyncio.wait_for(save_entered.wait(), timeout=2.0)
+    try:
+        await asyncio.wait_for(save_entered.wait(), timeout=2.0)
 
-    slot2 = rb.append_row(make_ringbuffer_row(1_763_670_600))
-    assert slot2 == slot
+        slot2 = rb.append_row(make_ringbuffer_row(1_763_670_600))
+        assert slot2 == slot
 
-    allow_save_finish.set()
-    await asyncio.wait_for(save_task, timeout=2.0)
-    assert slot in rb.dirty_slots
+        allow_save_finish.set()
+        await asyncio.wait_for(save_task, timeout=2.0)
+        assert slot in rb.dirty_slots
+    finally:
+        allow_save_finish.set()
+        if not save_task.done():
+            save_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await save_task
