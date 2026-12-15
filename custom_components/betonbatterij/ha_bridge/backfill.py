@@ -1,8 +1,8 @@
 """Cold-start historical backfill from Home Assistant Recorder & LTS.
 
-Populates an empty `ColumnarRingBuffer` on first installation without blocking
-Home Assistant startup by replaying up to 90 days of Long-Term Statistics and
-10 days of raw state changes onto a strict 300 s UTC grid.
+Populates an empty SQLite `TelemetryDatabase` on first installation without
+blocking Home Assistant startup by replaying up to 90 days of Long-Term
+Statistics and 10 days of raw state changes onto a strict 300 s UTC grid.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from ..const import (
     FLAG_VALID_KT,
     FLAG_VALID_WK,
     RINGBUFFER_DAYS,
-    RINGBUFFER_ROWS,
 )
 from ..domain.twin.priors import WATER_POWER_FACTOR_W_PER_LMIN_K
 from ..house_config import (
@@ -43,13 +42,11 @@ from .accumulator_core import (
     convert_power_to_w,
 )
 from .row_utils import apply_engine_outputs_to_row, make_empty_raw_row
-from .storage_ring import ColumnarRingBuffer
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from ..domain.twin.engine import DigitalTwinEngine
-    from .storage_ring import HARingBufferStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,9 +111,8 @@ class _LtsSeriesLookup:
         return v0
 
 
-def replay_backfill_into_engine(
+def reconstruct_backfill_rows(
     engine: DigitalTwinEngine,
-    ringbuffer: ColumnarRingBuffer,
     lts_series: Mapping[str, list[tuple[int, float]]],
     lts_units: Mapping[str, str | None],
     raw_events: Sequence[HistoricalStateEvent],
@@ -125,29 +121,13 @@ def replay_backfill_into_engine(
     end_ts: int,
     entities: HouseEntityConfig = HOUSE_ENTITIES,
     room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
-) -> int:
-    """Replay LTS and raw historical state events onto a 300 s UTC grid.
-
-    Args:
-        engine: Target `DigitalTwinEngine` instance to step forward.
-        ringbuffer: Target `ColumnarRingBuffer` to populate.
-        lts_series: Mapping of entity ID to `(ts_utc, mean_value)` points.
-        lts_units: Mapping of entity ID to `unit_of_measurement`.
-        raw_events: Raw recorder state events over `[raw_start_ts, end_ts]`.
-        lts_start_ts: Earliest 300 s UTC timestamp for Long-Term Statistics.
-        raw_start_ts: Boundary UTC timestamp where raw state replay begins.
-        end_ts: Final 300 s UTC timestamp to reconstruct.
-        entities: Configured Home Assistant entity mapping.
-        room_sensors: Per-room ZHA sensor mapping including swap history.
-
-    Returns:
-        Total number of 5-minute rows appended to `ringbuffer`.
-    """
+) -> list[dict[str, float | int]]:
+    """Replay LTS and raw historical state events into 300 s rows without DB I/O."""
     lookups: dict[str, _LtsSeriesLookup] = {
         eid: _LtsSeriesLookup(list(pts)) for eid, pts in lts_series.items() if pts
     }
 
-    rows_added = 0
+    reconstructed_rows: list[dict[str, float | int]] = []
 
     earliest_candidates = [
         lkp.earliest_ts() for lkp in lookups.values() if not lkp.empty()
@@ -206,8 +186,7 @@ def replay_backfill_into_engine(
                 dt_s=float(DT_STEP_S),
             )
             apply_engine_outputs_to_row(row, outputs, engine=engine)
-            ringbuffer.append_row(row)
-            rows_added += 1
+            reconstructed_rows.append(row)
 
     if raw_events and raw_start_ts < end_ts:
         sorted_events = sorted(raw_events, key=lambda ev: ev.ts_utc)
@@ -262,7 +241,7 @@ def replay_backfill_into_engine(
             row = closed.raw_row
             if (
                 not int(row["flags"]) & (FLAG_VALID_WK | FLAG_VALID_KT)
-                and rows_added == 0
+                and not reconstructed_rows
             ):
                 continue
 
@@ -277,14 +256,9 @@ def replay_backfill_into_engine(
                 dt_s=float(DT_STEP_S),
             )
             apply_engine_outputs_to_row(row, outputs, engine=engine)
-            ringbuffer.append_row(row)
-            rows_added += 1
+            reconstructed_rows.append(row)
 
-    if ringbuffer.row_count > 0:
-        cols = ringbuffer.get_columns(RINGBUFFER_ROWS)
-        engine.refresh_14d_evaluation(cols)
-
-    return rows_added
+    return reconstructed_rows
 
 
 def _infer_lts_ac_mode(
@@ -570,25 +544,31 @@ def _fetch_recorder_raw_events(
     return raw_events
 
 
-async def async_run_cold_start_backfill(
+@dataclass(frozen=True, slots=True)
+class RecorderBackfillData:
+    """Fetched Recorder LTS + raw history payload ready for off-loop replay."""
+
+    lts_points: dict[str, list[tuple[int, float]]]
+    lts_units: dict[str, str | None]
+    raw_events: list[HistoricalStateEvent]
+    lts_start_ts: int
+    raw_start_ts: int
+    end_ts: int
+
+
+async def async_fetch_recorder_backfill_data(
     hass: HomeAssistant,
-    engine: DigitalTwinEngine,
-    ringbuffer: ColumnarRingBuffer,
-    ring_store: HARingBufferStore | None,
     now_utc: float,
     entities: HouseEntityConfig = HOUSE_ENTITIES,
     room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
-) -> int:
-    """Query HA Recorder and LTS on executor threads to backfill `ringbuffer`."""
-    if ringbuffer.row_count > 0:
-        return 0
-
+) -> RecorderBackfillData | None:
+    """Fetch 90d LTS and 10d raw history from HA Recorder off the event loop."""
     if "recorder" not in hass.config.components:
         _LOGGER.warning(
             "Home Assistant 'recorder' integration is not active; "
             "skipping BetonBatterij cold-start backfill."
         )
-        return 0
+        return None
 
     try:
         from homeassistant.components.recorder import (
@@ -605,7 +585,7 @@ async def async_run_cold_start_backfill(
             "Recorder imports unavailable; skipping cold-start backfill: %s",
             err,
         )
-        return 0
+        return None
 
     end_ts = (int(now_utc) // DT_STEP_S) * DT_STEP_S
     raw_start_ts = end_ts - RAW_HISTORY_DAYS * 86400
@@ -647,41 +627,20 @@ async def async_run_cold_start_backfill(
             "BetonBatterij cold-start recorder query failed gracefully: %s",
             err,
         )
-        return 0
+        return None
 
     if not lts_points and not raw_events:
         _LOGGER.warning(
             "Recorder returned no historical data for BetonBatterij entities; "
             "starting fresh with Day-1 priors."
         )
-        return 0
+        return None
 
-    try:
-        rows_added: int = await hass.async_add_executor_job(
-            replay_backfill_into_engine,
-            engine,
-            ringbuffer,
-            lts_points,
-            lts_units,
-            raw_events,
-            lts_start_ts,
-            raw_start_ts,
-            end_ts,
-            entities,
-            room_sensors,
-        )
-        if rows_added > 0:
-            if ring_store is not None:
-                await ring_store.async_save_dirty()
-            _LOGGER.info(
-                "BetonBatterij cold-start backfill completed: %d 5-minute rows "
-                "reconstructed.",
-                rows_added,
-            )
-        return rows_added
-    except Exception as err:
-        _LOGGER.warning(
-            "BetonBatterij cold-start backfill replay failed gracefully: %s",
-            err,
-        )
-        return 0
+    return RecorderBackfillData(
+        lts_points=lts_points,
+        lts_units=lts_units,
+        raw_events=raw_events,
+        lts_start_ts=lts_start_ts,
+        raw_start_ts=raw_start_ts,
+        end_ts=end_ts,
+    )

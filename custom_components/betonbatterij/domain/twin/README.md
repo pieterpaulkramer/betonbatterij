@@ -10,7 +10,7 @@ calibration pipeline** not described there.*
 
 ```mermaid
 flowchart LR
-    raw["60-col RingBuffer rows"] --> prep["preprocessing.py<br/>ETL, HistoryCache, Q_fh SSOT"]
+    raw["60-col telemetry rows"] --> prep["preprocessing.py<br/>ETL, HistoryCache, Q_fh SSOT"]
     prep --> sol["solar_weather.py<br/>NOAA POA, IAM, interfloor"]
     prep --> hyd["hydraulics.py<br/>epsilon-NTU, buffer offsets, gamma_cal"]
     sol --> kf["zoh_kalman.py<br/>online 3x3 ZOH + Tobit/Joseph KF"]
@@ -90,7 +90,7 @@ cannot allocate objects or re-run hydraulics per residual evaluation:
   first-floor downward slab loss (`q_leak_1e_to_wk_w`) into `wk`'s known
   internal gains.
 - **Single-application `BufferSensorOffsets`:** Stationary `0 Hz` sniffing
-  windows calibrate `buf_top_offset_c` and `buf_bot_offset_c`. Ringbuffer rows
+  windows calibrate `buf_top_offset_c` and `buf_bot_offset_c`. Telemetry rows
   always store **raw** buffer temperatures; offsets are applied strictly
   **once** inside `hydraulics.py` / `preprocessing.py` (whereas `t_bg_ret_c` is
   pre-offset at ingestion in `ha_bridge/accumulator_core.py`).

@@ -304,6 +304,7 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
         "os",
         "csv",
         "gzip",
+        "sqlite3",
         "asyncio",
         "threading",
         "concurrent",

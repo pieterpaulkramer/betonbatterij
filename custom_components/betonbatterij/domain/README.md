@@ -2,7 +2,7 @@
 
 Pure-Python thermal physics, Kalman state estimation, 15-minute receding-horizon
 planning, and 1-minute hardware-safe control logic for **BetonBatterij
-`v0.3.3`**.
+`v0.3.4`**.
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 
@@ -15,9 +15,9 @@ Enforced by AST tests in
 
 - **Zero forbidden imports:** No `homeassistant`, `ha_bridge`, `house_config`,
   `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`, `subprocess`,
-  `pathlib`, `os`, `csv`, or `gzip` anywhere in `domain/` (including function
-  bodies and `TYPE_CHECKING` blocks). All disk export and snapshot wire I/O
-  lives in `ha_bridge/telemetry_export.py`.
+  `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` anywhere in `domain/` (including
+  function bodies and `TYPE_CHECKING` blocks). All disk export and snapshot wire
+  I/O lives in `ha_bridge/telemetry_export.py`.
 - **Strict subpackage direction & zero cycles:**
   - **Leafs (`domain/`):** Allowed only intra-leaf dependencies (`primitives`,
     `time_utils`, `zones` -> none; `contracts` -> `primitives`;
@@ -84,14 +84,14 @@ decoders (`state_codec.py`).
   on `ZoneParameters`, and `coordinator.py` relies on frozen
   `RuntimePersistenceState` identity for save coalescing.
 
-| Term / Shorthand              | Meaning in Codebase                                                                                                                                         |
-| :---------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wk` / `bg` / `gang`          | *Woonkamer* (living room), *begane grond* (ground floor manifold), hallway sharing the `bg` relay valve.                                                    |
-| `1e` / `2e`                   | First floor (`verdeler_1e`) and second/attic floor (`verdeler_2e`) manifolds.                                                                               |
-| `kt`                          | Shorthand for `kantoor` (hybrid attic office with floor heating + split-AC).                                                                                |
-| `WP` / `CV` / `DHW` (`SWW`)   | *Warmtepomp* (Panasonic T-CAP 9 kW), *centrale verwarming* (space heating), Domestic Hot Water (300 L tank).                                                |
-| `Z1`                          | Panasonic HeishaMon Zone 1 water-temperature target (`direct` mode `24..34 °C`).                                                                            |
-| `p_kaal`                      | Bare EPEX spot price (`€/kWh`, excluding taxes/levies); `KWH` goal replaces it with flat `0.10 €/kWh`.                                                      |
-| `LTS`                         | Home Assistant Long-Term Statistics (hourly/5-min history used for 10..90 day backfill).                                                                    |
-| `MHI` / `Sonoff`              | Attic split-AC (Mitsubishi Heavy Industries via ESPHome) and 2.8 kW tank immersion relay.                                                                   |
-| `Layer 1` / `Layer 2A` (`L2`) | Internal architecture shorthand: Layer 1 = thermal twin & 90-day ringbuffer; Layer 2A / L2 = pure-Python planner, 1-min execution, and HA control entities. |
+| Term / Shorthand              | Meaning in Codebase                                                                                                                                                                            |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wk` / `bg` / `gang`          | *Woonkamer* (living room), *begane grond* (ground floor manifold), hallway sharing the `bg` relay valve.                                                                                       |
+| `1e` / `2e`                   | First floor (`verdeler_1e`) and second/attic floor (`verdeler_2e`) manifolds.                                                                                                                  |
+| `kt`                          | Shorthand for `kantoor` (hybrid attic office with floor heating + split-AC).                                                                                                                   |
+| `WP` / `CV` / `DHW` (`SWW`)   | *Warmtepomp* (Panasonic T-CAP 9 kW), *centrale verwarming* (space heating), Domestic Hot Water (300 L tank).                                                                                   |
+| `Z1`                          | Panasonic HeishaMon Zone 1 water-temperature target (`direct` mode `24..34 °C`).                                                                                                               |
+| `p_kaal`                      | Bare EPEX spot price (`€/kWh`, excluding taxes/levies); `KWH` goal replaces it with flat `0.10 €/kWh`.                                                                                         |
+| `LTS`                         | Home Assistant Long-Term Statistics (hourly/5-min history used for 10..90 day backfill).                                                                                                       |
+| `MHI` / `Sonoff`              | Attic split-AC (Mitsubishi Heavy Industries via ESPHome) and 2.8 kW tank immersion relay.                                                                                                      |
+| `Layer 1` / `Layer 2A` (`L2`) | Internal architecture shorthand: Layer 1 = thermal twin & 90-day SQLite telemetry (`/config/betonbatterij.db`); Layer 2A / L2 = pure-Python planner, 1-min execution, and HA control entities. |

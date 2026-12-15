@@ -1,9 +1,10 @@
 """Diagnostics support for BetonBatterij (Integration Quality Scale Gold).
 
 Exports a single-pass JSON-sanitized (`primitives.to_jsonable`), redacted
-snapshot of coordinator configuration, clock-guard health, columnar ringbuffer
-status, active thermal zone states, COP parameters, 14-day hindcast metrics,
-and PII-free runtime diagnostics read directly from typed `CoordinatorSnapshot`.
+snapshot of coordinator configuration, clock-guard health, SQLite telemetry
+storage status, active thermal zone states, COP parameters, 14-day hindcast
+metrics, and PII-free runtime diagnostics read directly from typed
+`CoordinatorSnapshot`.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from . import BetonBatterijConfigEntry
+from . import BetonBatterijConfigEntry, const
 from .domain.control_contracts import PrimaryActivity, SecondaryActivity
 from .domain.primitives import to_jsonable
 from .ha_bridge.snapshot import CoordinatorSnapshot
@@ -111,8 +112,8 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return redacted, single-pass JSON-sanitized diagnostics."""
     coordinator = entry.runtime_data
+    stats = coordinator.telemetry_store.stats
     engine = coordinator.engine
-    ringbuffer = coordinator.ringbuffer
     if isinstance(coordinator.data, CoordinatorSnapshot):
         snapshot: CoordinatorSnapshot | None = coordinator.data
     else:
@@ -138,12 +139,12 @@ async def async_get_config_entry_diagnostics(
             "rejected_ticks": coordinator.clock_guard.rejected_ticks,
         },
         "ringbuffer": {
-            "row_count": ringbuffer.row_count,
-            "capacity": ringbuffer.capacity,
-            "oldest_ts_utc": ringbuffer.oldest_ts_utc,
-            "latest_ts_utc": ringbuffer.latest_ts_utc,
-            "dirty_slots": sorted(ringbuffer.dirty_slots),
-            "corrupt_chunks_recovered": ringbuffer.corrupt_chunks_recovered,
+            "storage_backend": "sqlite",
+            "db_filename": const.TELEMETRY_DB_FILENAME,
+            "row_count": stats.row_count,
+            "retention_days": const.RINGBUFFER_DAYS,
+            "oldest_ts_utc": stats.oldest_ts_utc,
+            "latest_ts_utc": stats.latest_ts_utc,
         },
         "zones": {
             "wk": wk_zone_snapshot,

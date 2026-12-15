@@ -1,6 +1,6 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration (**`v0.3.3`**, minimum Home Assistant
+Home Assistant custom integration (**`v0.3.4`**, minimum Home Assistant
 **`2026.11.0`**) implementing the **BetonBatterij Digital Twin & EPEX
 Controller** for 9-zone hydronic underfloor heating, Panasonic T-CAP direct-mode
 control, 300 L DHW/legionella scheduling, and hybrid attic-office split-AC
@@ -18,7 +18,7 @@ BetonBatterij is structured as a strict acyclic DAG across four layers:
 ```mermaid
 flowchart TD
     ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py)"]
-    bridge["ha_bridge/ (17 modules: coordinator, execution_helpers, maintenance, accumulator, storage, actuators)"]
+    bridge["ha_bridge/ (17 modules: coordinator, execution_helpers, maintenance, accumulator, telemetry_db, actuators)"]
     domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
@@ -37,9 +37,9 @@ flowchart TD
 
 - **Pure `domain/`:** Zero `homeassistant.*`, `ha_bridge`, `house_config`,
   `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`, `subprocess`,
-  `pathlib`, `os`, `csv`, or `gzip` imports anywhere in `domain/`, zero barrel
-  imports in any `domain/**/__init__.py`, and a strictly acyclic DAG. See
-  [`domain/README.md`](domain/README.md).
+  `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` imports anywhere in `domain/`,
+  zero barrel imports in any `domain/**/__init__.py`, and a strictly acyclic
+  DAG. See [`domain/README.md`](domain/README.md).
 - **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
   zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
   definitions, and local JSON override loading; all physical building constants
@@ -60,8 +60,10 @@ flowchart TD
 - **Setup, config & schema (`__init__.py`, `const.py`, `house_config.py`,
   `config_flow.py`):** Single-instance config entry + 4-menu `OptionsFlow`
   (non-destructive merge writing canonical `zone_profiles` and
-  `optimization_goal`), pure leaf constants/ringbuffer schema (`const.py`), and
-  neutral placeholder entity bindings (`house_config.py`).
+  `optimization_goal`), pure leaf constants and 60-column SQLite telemetry
+  schema (`const.py`, including `RINGBUFFER_DAYS`/`RINGBUFFER_ROWS` and
+  `TELEMETRY_DB_*`), and neutral placeholder entity bindings
+  (`house_config.py`).
 - **Devices & HA platforms (`device_info.py`, `entity.py`, plus 8 platforms):**
   11 HA devices (1 Hub, 1 DHW sub-device, 9 Zone sub-devices linked via
   `via_device_id`) exposing **49 entities** across `climate`, `sensor`,
@@ -75,9 +77,10 @@ flowchart TD
   deterministic `entity_id` slugs, and fail safe on startup (`actieve_sturing`
   is non-`RestoreEntity` and stays `False` until the runtime store confirms).
 - **Services & diagnostics (`services.py`, `diagnostics.py`):**
-  `betonbatterij.get_telemetry_snapshot` (`SupportsResponse.ONLY`) and redacted
-  config-entry diagnostics (`TO_REDACT` strips coordinates, unique/entity IDs,
-  and schedule IDs).
+  `betonbatterij.get_telemetry_snapshot` (`SupportsResponse.ONLY`, encoding a
+  gzip+base64 columnar binary snapshot from `/config/betonbatterij.db`) and
+  redacted config-entry diagnostics (`TO_REDACT` strips coordinates,
+  unique/entity IDs, and schedule IDs).
 
 ## 3. Local Entity Override Contract (`betonbatterij_local.json`)
 

@@ -387,7 +387,7 @@ class BetonBatterijZoneFitSensor(BetonBatterijEntity, SensorEntity):
         attributes["ringbuffer_rows"] = (
             coordinator_snapshot.ringbuffer_rows
             if coordinator_snapshot is not None
-            else self.coordinator.ringbuffer.row_count
+            else self.coordinator.telemetry_store.row_count
         )
 
         self._attr_extra_state_attributes = primitives.to_jsonable(attributes)

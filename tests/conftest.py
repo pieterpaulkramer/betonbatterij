@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 import threading
 from collections.abc import (
     AsyncIterator,
@@ -103,17 +104,37 @@ def _blockbuster_instance() -> Any:
     return _BlockBusterCls(scanned_modules=["custom_components.betonbatterij"])
 
 
+_LOGGER = logging.getLogger(__name__)
+_PENDING_FAKE_HASS_TEMP_DIRS: list[tempfile.TemporaryDirectory[str]] = []
+
+
+def _cleanup_fake_hass_temp_dirs() -> None:
+    """Clean up all auto-created `FakeHass` temp directories off-loop."""
+    while _PENDING_FAKE_HASS_TEMP_DIRS:
+        temp_dir = _PENDING_FAKE_HASS_TEMP_DIRS.pop()
+        try:
+            temp_dir.cleanup()
+        except OSError as err:
+            _LOGGER.warning(
+                "Failed cleaning up FakeHass temp dir %s: %s", temp_dir.name, err
+            )
+
+
 @pytest.fixture(autouse=True)
 def _blockbuster_guard(_blockbuster_instance: Any) -> Iterator[None]:
     """Detect blocking I/O or sleep calls from integration code on the event loop."""
     if _blockbuster_instance is None:
-        yield
+        try:
+            yield
+        finally:
+            _cleanup_fake_hass_temp_dirs()
         return
     _blockbuster_instance.activate()
     try:
         yield
     finally:
         _blockbuster_instance.deactivate()
+        _cleanup_fake_hass_temp_dirs()
 
 
 @pytest.fixture(autouse=True)
@@ -390,17 +411,20 @@ class FakeHass:
         self.job_started = threading.Event()
         self.allow_job_finish = threading.Event()
         self.created_bg_tasks: list[asyncio.Task[Any]] = []
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        if tmp_path is not None:
+            config_root = tmp_path
+        else:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="bb_fake_hass_")
+            _PENDING_FAKE_HASS_TEMP_DIRS.append(self._temp_dir)
+            config_root = Path(self._temp_dir.name)
         self.config = SimpleNamespace(
             latitude=51.4,
             longitude=5.5,
             time_zone="Europe/Amsterdam",
             language=language,
             components=set(),
-            path=(
-                (lambda name: str(tmp_path / name))
-                if tmp_path is not None
-                else (lambda name: str(Path("__nonexistent__") / name))
-            ),
+            path=lambda name, _root=config_root: str(_root / name),
         )
 
     async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:

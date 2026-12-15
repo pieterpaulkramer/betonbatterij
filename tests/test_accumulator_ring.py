@@ -1,13 +1,12 @@
-"""Unit tests for WindowAccumulatorCore, cooling parity, ClockJumpGuard & RingBuffer."""
+"""Unit tests for WindowAccumulatorCore, cooling parity, ClockJumpGuard & SQLite DB."""
 
 from __future__ import annotations
 
-import asyncio
-import base64
 import contextlib
+import logging
 import math
-from collections.abc import Mapping
-from typing import Any
+import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -21,14 +20,17 @@ from custom_components.betonbatterij.const import (
     FLAG_VALID_WK,
     FLAG_Z1_OFF_HARVEST,
     RINGBUFFER_ALL_COLS,
-    RINGBUFFER_CHUNK_ROWS,
-    RINGBUFFER_NUM_CHUNKS,
+    RINGBUFFER_FLOAT_COLS,
     RINGBUFFER_ROWS,
+    TELEMETRY_DB_FILENAME,
+    TELEMETRY_DB_TABLE,
+    TELEMETRY_RETENTION_DAYS,
 )
 from custom_components.betonbatterij.domain.planner.forecast_bridge import (
     convert_wind_speed_to_ms,
 )
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
+from custom_components.betonbatterij.ha_bridge import telemetry_db as telemetry_db_mod
 from custom_components.betonbatterij.ha_bridge.accumulator_core import (
     HydraulicPowerAccumulator,
     StepSignalAccumulator,
@@ -40,9 +42,10 @@ from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
 from custom_components.betonbatterij.ha_bridge.ha_state_reader import (
     is_wp_floor_cooling_active,
 )
-from custom_components.betonbatterij.ha_bridge.storage_ring import (
-    ColumnarRingBuffer,
-    HARingBufferStore,
+from custom_components.betonbatterij.ha_bridge.telemetry_db import (
+    HATelemetryStore,
+    TelemetryDatabase,
+    TelemetryStats,
 )
 from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
@@ -495,162 +498,500 @@ def test_clock_jump_guard_ntp_immunity() -> None:
     assert ok4 is False
 
 
-def test_ringbuffer_14_week_rotation_and_90d_chronological_slice() -> None:
-    """14-week ringbuffer rotates cleanly and slices chronological 90-day windows."""
-    rb = ColumnarRingBuffer()
-    assert rb.capacity == RINGBUFFER_CHUNK_ROWS * RINGBUFFER_NUM_CHUNKS == 28_224
-    assert rb.row_count == 0
-    assert rb.latest_ts_utc == 0
+def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> None:
+    """SQLite DB enforces 60-col schema, NULL<->NaN coercion, & chronological slices."""
+    empty_db = TelemetryDatabase(tmp_path / "empty_init.db")
+    assert empty_db.db_path == tmp_path / "empty_init.db"
+    init_stats, init_latest = empty_db.initialize()
+    assert init_stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
+    assert init_latest is None
+    assert empty_db.get_columns(max_rows=0) == {col: [] for col in RINGBUFFER_ALL_COLS}
+    assert empty_db.prune_old_rows() == 0
+
+    # Invalid and out-of-range uint32 ts_utc values are ignored without wrap-around.
+    for bad_ts in (
+        0,
+        -300,
+        None,
+        float("nan"),
+        float("inf"),
+        True,
+        0xFFFFFFFF + 1,
+        1_760_000_000_000,
+    ):
+        bad_row = make_ringbuffer_row(1_760_000_100, idx=0)
+        bad_row["ts_utc"] = bad_ts  # type: ignore[assignment]
+        assert empty_db.append_row(bad_row) == TelemetryStats()
+    assert (
+        empty_db.append_rows(
+            [{**make_ringbuffer_row(1_760_000_100, idx=0), "ts_utc": 1_760_000_000_000}]
+        )
+        == 0
+    )
+    assert empty_db.row_count == 0
+    assert empty_db.latest_ts_utc == 0
+
+    # File-backed DB verifies WAL journal mode, empty prune, & raw SQL NULL storage.
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    db = TelemetryDatabase(db_path)
+    assert db.db_path == db_path
+    db.initialize()
+    assert db.prune_old_rows() == 0
+    with contextlib.closing(sqlite3.connect(str(db_path))) as mode_conn:
+        journal_mode = mode_conn.execute("PRAGMA journal_mode").fetchone()
+    assert journal_mode is not None
+    assert str(journal_mode[0]).lower() == "wal"
 
     base_ts = 1_760_000_100
-    total_rows = 15 * RINGBUFFER_CHUNK_ROWS
-    for i in range(total_rows):
+    special_row = make_ringbuffer_row(base_ts, idx=0)
+    special_row["t_air_wk_c"] = float("nan")
+    special_row["t_air_kantoor_c"] = float("inf")
+    special_row["t_out_dak_c"] = float("-inf")
+    special_row["p_prim_th_w"] = None  # type: ignore[assignment]
+    special_row["q_fh_wk_w"] = True
+    special_row["t_floor_wk_c"] = False
+    special_row["t_wp_out_c"] = 31.25
+    db.append_row(special_row)
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as raw_conn:
+        cols_meta = raw_conn.execute(
+            f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
+        ).fetchall()
+        assert [str(c[1]) for c in cols_meta] == list(RINGBUFFER_ALL_COLS)
+        assert len(cols_meta) == 60
+        raw_vals = raw_conn.execute(
+            f"SELECT t_air_wk_c, t_air_kantoor_c, t_out_dak_c, p_prim_th_w, "
+            f"q_fh_wk_w, t_floor_wk_c, t_wp_out_c FROM {TELEMETRY_DB_TABLE} "
+            "WHERE ts_utc = ?",
+            (base_ts,),
+        ).fetchone()
+        assert raw_vals == (None, None, None, None, None, None, 31.25)
+
+    for i in range(1, 10):
         row = make_ringbuffer_row(base_ts + i * DT_STEP_S, idx=i)
-        if i == total_rows - 1:
-            row["t_floor_wk_c"] = 21.25
-            row["q_fh_wk_w"] = 1850.0
-        slot = rb.append_row(row)
-        assert 0 <= slot < RINGBUFFER_NUM_CHUNKS
+        row["t_floor_wk_c"] = 20.0 + i
+        db.append_row(row)
 
-    assert rb.row_count == rb.capacity
-    expected_latest_ts = base_ts + (total_rows - 1) * DT_STEP_S
-    assert rb.latest_ts_utc == expected_latest_ts
+    assert db.row_count == 10
+    assert db.oldest_ts_utc == base_ts
+    assert db.latest_ts_utc == base_ts + 9 * DT_STEP_S
 
-    cols_90d = rb.get_columns(max_rows=RINGBUFFER_ROWS)
-    ts_col = cols_90d["ts_utc"]
-    assert len(ts_col) == RINGBUFFER_ROWS == 25_920
-    assert ts_col[-1] == expected_latest_ts
-    assert ts_col[0] == expected_latest_ts - (RINGBUFFER_ROWS - 1) * DT_STEP_S
-    assert {ts_col[k + 1] - ts_col[k] for k in range(len(ts_col) - 1)} == {DT_STEP_S}
+    all_cols = db.get_columns(max_rows=RINGBUFFER_ROWS)
+    assert set(all_cols.keys()) == set(RINGBUFFER_ALL_COLS)
+    assert len(all_cols["ts_utc"]) == 10
+    assert all_cols["ts_utc"] == [base_ts + i * DT_STEP_S for i in range(10)]
+    for null_col in (
+        "t_air_wk_c",
+        "t_air_kantoor_c",
+        "t_out_dak_c",
+        "p_prim_th_w",
+        "q_fh_wk_w",
+        "t_floor_wk_c",
+    ):
+        assert math.isnan(float(all_cols[null_col][0]))
+    assert math.isclose(float(all_cols["t_wp_out_c"][0]), 31.25, abs_tol=1e-9)
 
-    assert math.isclose(float(cols_90d["t_floor_wk_c"][-1]), 21.25, rel_tol=1e-6)
-    assert math.isclose(float(cols_90d["q_fh_wk_w"][-1]), 1850.0, rel_tol=1e-6)
-    assert math.isnan(float(cols_90d["t_bg_sup_c"][-1]))
+    # Chronological slicing with max_rows, min_ts_utc, max_ts_utc, & max_rows=1.
+    tail1 = db.get_columns(max_rows=1)
+    assert tail1["ts_utc"] == [base_ts + 9 * DT_STEP_S]
+    assert tail1["t_floor_wk_c"] == pytest.approx([29.0])
+    assert math.isnan(float(tail1["t_bg_sup_c"][0]))
+
+    bounded = db.get_columns(
+        max_rows=3,
+        min_ts_utc=base_ts + 2 * DT_STEP_S,
+        max_ts_utc=base_ts + 6 * DT_STEP_S,
+    )
+    assert bounded["ts_utc"] == [
+        base_ts + 4 * DT_STEP_S,
+        base_ts + 5 * DT_STEP_S,
+        base_ts + 6 * DT_STEP_S,
+    ]
 
 
-def test_ringbuffer_zlib_crc32_roundtrip_and_1byte_corruption_recovery() -> None:
-    """Chunk encode/decode roundtrips cleanly and recovers from 1-byte corruption."""
-    rb_src = ColumnarRingBuffer(chunk_rows=64, num_chunks=14)
+def test_telemetry_db_bulk_append_upserts_cleanly(tmp_path: Path) -> None:
+    """`append_rows` bulk-upserts rows atomically and ignores invalid `ts_utc`."""
+    db = TelemetryDatabase(tmp_path / "bulk.db")
     base_ts = 1_762_000_200
-    for i in range(14 * 64 + 20):
-        rb_src.append_row(make_ringbuffer_row(base_ts + i * DT_STEP_S, idx=i))
 
-    encoded_chunks = [rb_src.encode_chunk(slot) for slot in range(rb_src.num_chunks)]
+    live_rows = [
+        {**make_ringbuffer_row(base_ts + i * DT_STEP_S, idx=i), "t_air_wk_c": 21.5}
+        for i in range(3)
+    ]
+    assert db.append_rows(live_rows) == 3
+    assert db.row_count == 3
 
-    rb_restored = ColumnarRingBuffer(chunk_rows=64, num_chunks=14)
-    for slot, payload in enumerate(encoded_chunks):
-        assert rb_restored.decode_chunk(slot, payload) is True
-
-    assert rb_restored.corrupt_chunks_recovered == 0
-    assert rb_restored.row_count == rb_src.row_count
-    assert rb_restored.latest_ts_utc == rb_src.latest_ts_utc
-    assert rb_restored.get_columns(500)["ts_utc"] == rb_src.get_columns(500)["ts_utc"]
-
-    rb_corrupt = ColumnarRingBuffer(chunk_rows=64, num_chunks=14)
-    for slot, payload in enumerate(encoded_chunks):
-        if slot == 5:
-            raw_comp = bytearray(base64.b64decode(payload["data_b64"]))
-            raw_comp[len(raw_comp) // 2] ^= 0xFF
-            bad_payload = dict(payload)
-            bad_payload["data_b64"] = base64.b64encode(bytes(raw_comp)).decode("ascii")
-            assert rb_corrupt.decode_chunk(slot, bad_payload) is False
-        else:
-            assert rb_corrupt.decode_chunk(slot, payload) is True
-
-    assert rb_corrupt.corrupt_chunks_recovered == 1
-    assert rb_corrupt.row_count == (13 * 64)
-    cols_after = rb_corrupt.get_columns(1000)["ts_utc"]
-    assert len(cols_after) == 13 * 64
-    assert all(cols_after[k] < cols_after[k + 1] for k in range(len(cols_after) - 1))
+    batch = [
+        {**make_ringbuffer_row(base_ts - DT_STEP_S, idx=0), "t_air_wk_c": 18.0},
+        {**make_ringbuffer_row(base_ts, idx=1), "t_air_wk_c": 22.75},
+        {**make_ringbuffer_row(base_ts + 3 * DT_STEP_S, idx=2), "t_air_wk_c": 18.5},
+        {**make_ringbuffer_row(0, idx=3), "t_air_wk_c": 18.0},
+    ]
+    assert db.append_rows(batch) == 3
+    assert db.row_count == 5
+    cols = db.get_columns()
+    assert cols["ts_utc"] == [
+        base_ts - DT_STEP_S,
+        base_ts,
+        base_ts + DT_STEP_S,
+        base_ts + 2 * DT_STEP_S,
+        base_ts + 3 * DT_STEP_S,
+    ]
+    assert math.isclose(float(cols["t_air_wk_c"][0]), 18.0, abs_tol=1e-9)
+    assert math.isclose(float(cols["t_air_wk_c"][1]), 22.75, abs_tol=1e-9)
 
 
-def test_ringbuffer_get_columns_max_rows_1_reads_last_written_directly() -> None:
-    """`get_columns` handles `max_rows=1` in O(1) and small tails with wraparound."""
-    rb = ColumnarRingBuffer(chunk_rows=4, num_chunks=2)
-    for i in range(10):
-        rb.append_row(
-            {"ts_utc": 1_765_000_000 + i * 300, "flags": i, "t_air_wk_c": 20.0 + i}
+def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
+    """Pruning enforces 90-day retention and reload picks up external SQLite edits."""
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    db = TelemetryDatabase(db_path)
+    db.initialize()
+    assert db.prune_old_rows(TELEMETRY_RETENTION_DAYS) == 0
+    latest_ts = 1_770_000_000
+    cutoff_90d = latest_ts - TELEMETRY_RETENTION_DAYS * 86_400
+
+    rows = [
+        make_ringbuffer_row(cutoff_90d - 1200, idx=0),
+        make_ringbuffer_row(cutoff_90d - 300, idx=1),
+        make_ringbuffer_row(cutoff_90d, idx=2),
+        make_ringbuffer_row(latest_ts - 300, idx=3),
+        make_ringbuffer_row(latest_ts, idx=4),
+    ]
+    db.append_rows(rows)
+    assert db.row_count == 5
+
+    # 90-day retention pruning removes strictly older rows and keeps cutoff_90d+.
+    assert db.prune_old_rows(TELEMETRY_RETENTION_DAYS) == 2
+    assert db.row_count == 3
+    assert db.oldest_ts_utc == cutoff_90d
+    assert db.latest_ts_utc == latest_ts
+
+    with pytest.raises(ValueError, match="retention_days must be positive"):
+        db.prune_old_rows(0)
+
+    # External SQLite Web UPDATE + DELETE is visible after reload / initialize().
+    with contextlib.closing(sqlite3.connect(str(db_path))) as ext_conn, ext_conn:
+        ext_conn.execute(
+            f"UPDATE {TELEMETRY_DB_TABLE} SET t_air_wk_c = 23.45 WHERE ts_utc = ?",
+            (latest_ts,),
         )
-    latest = rb.get_columns(max_rows=1)
-    assert latest["ts_utc"] == [1_765_002_700]
-    assert latest["flags"] == [9]
-    assert latest["t_air_wk_c"] == pytest.approx([29.0])
+        ext_conn.execute(
+            f"DELETE FROM {TELEMETRY_DB_TABLE} WHERE ts_utc = ?",
+            (cutoff_90d,),
+        )
 
-    tail3 = rb.get_columns(max_rows=3)
-    assert tail3["ts_utc"] == [1_765_002_100, 1_765_002_400, 1_765_002_700]
-    assert tail3["flags"] == [7, 8, 9]
+    db_reloaded = TelemetryDatabase(db_path)
+    reloaded_stats, latest_row = db_reloaded.initialize()
+    assert reloaded_stats == TelemetryStats(
+        row_count=2,
+        oldest_ts_utc=latest_ts - 300,
+        latest_ts_utc=latest_ts,
+    )
+    assert latest_row is not None
+    assert math.isclose(float(latest_row["t_air_wk_c"]), 23.45, abs_tol=1e-9)
 
 
-@pytest.mark.anyio
-async def test_ringbuffer_store_keeps_slot_dirty_on_error_or_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
+def test_telemetry_db_additive_schema_evolution(tmp_path: Path) -> None:
+    """`initialize()` evolves older tables via `ALTER TABLE ADD COLUMN`."""
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    omitted_cols = RINGBUFFER_FLOAT_COLS[-3:]
+    legacy_float_cols = RINGBUFFER_FLOAT_COLS[:-3]
+    legacy_ts = 1_765_000_300
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn, conn:
+        conn.execute(
+            f"CREATE TABLE {TELEMETRY_DB_TABLE} ("
+            "ts_utc INTEGER PRIMARY KEY, "
+            "flags INTEGER NOT NULL DEFAULT 0, "
+            + ", ".join(f"{col} REAL" for col in legacy_float_cols)
+            + ")"
+        )
+        conn.execute(
+            f"INSERT INTO {TELEMETRY_DB_TABLE} (ts_utc, flags, t_air_wk_c) "
+            "VALUES (?, ?, ?)",
+            (legacy_ts, FLAG_VALID_WK, 19.75),
+        )
+
+    db = TelemetryDatabase(db_path)
+    stats, latest = db.initialize()
+    assert stats == TelemetryStats(
+        row_count=1, oldest_ts_utc=legacy_ts, latest_ts_utc=legacy_ts
+    )
+    assert latest is not None
+    assert math.isclose(float(latest["t_air_wk_c"]), 19.75, abs_tol=1e-9)
+    for added_col in omitted_cols:
+        assert math.isnan(float(latest[added_col]))
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        col_names = {
+            str(info[1])
+            for info in conn.execute(
+                f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
+            ).fetchall()
+        }
+    assert col_names == set(RINGBUFFER_ALL_COLS)
+
+
+def test_telemetry_db_corrupt_file_quarantine_and_recovery(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """HARingBufferStore removes a slot from dirty_slots only after save succeeds."""
-    rb = ColumnarRingBuffer(chunk_rows=4, num_chunks=2)
-    slot = rb.append_row(make_ringbuffer_row(1_763_670_000, idx=0))
-    assert slot in rb.dirty_slots
+    """Corrupt SQLite file is quarantined to `*.corrupt.*` and recreated cleanly."""
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    garbage = b"not-a-valid-sqlite-database-header-1234567890" * 4
+    db_path.write_bytes(garbage)
 
-    ring_store = HARingBufferStore(FakeHass(), rb)
+    db = TelemetryDatabase(db_path)
+    with caplog.at_level(logging.WARNING):
+        stats, latest = db.initialize()
 
-    async def _fail_os(_payload: dict[str, Any]) -> None:
-        raise OSError("disk full")
+    assert stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
+    assert latest is None
+    assert "Corrupt BetonBatterij telemetry database" in caplog.text
 
-    async def _fail_cancel(_payload: dict[str, Any]) -> None:
-        raise asyncio.CancelledError
+    quarantined = list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == garbage
 
-    saved_payloads: list[dict[str, Any]] = []
-
-    async def _ok_save(payload: dict[str, Any]) -> None:
-        saved_payloads.append(payload)
-
-    monkeypatch.setattr(ring_store._stores[slot], "async_save", _fail_os)
-    with pytest.raises(OSError, match="disk full"):
-        await ring_store.async_save_dirty()
-    assert slot in rb.dirty_slots
-
-    monkeypatch.setattr(ring_store._stores[slot], "async_save", _fail_cancel)
-    with pytest.raises(asyncio.CancelledError):
-        await ring_store.async_save_dirty()
-    assert slot in rb.dirty_slots
-
-    monkeypatch.setattr(ring_store._stores[slot], "async_save", _ok_save)
-    saved_count = await ring_store.async_save_dirty()
-    assert saved_count == 1
-    assert len(saved_payloads) == 1
-    assert slot not in rb.dirty_slots
+    # Fresh database works cleanly after recovery.
+    ts_new = 1_768_000_300
+    db.append_row(make_ringbuffer_row(ts_new, idx=1))
+    assert db.row_count == 1
+    assert db.get_columns()["ts_utc"] == [ts_new]
 
 
 @pytest.mark.anyio
-async def test_ring_store_preserves_dirty_slot_written_during_async_save() -> None:
-    """Concurrent write to slot `s` during `async_save` keeps `s` marked dirty."""
-    rb = ColumnarRingBuffer(chunk_rows=16, num_chunks=2)
-    slot = rb.append_row(make_ringbuffer_row(1_763_670_300))
-    assert slot in rb.dirty_slots
+async def test_ha_telemetry_store_async_lifecycle_off_loop(tmp_path: Path) -> None:
+    """`HATelemetryStore` runs all SQLite I/O off the event loop (BlockBuster-safe)."""
+    hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    store = HATelemetryStore(hass, db_path)
 
-    save_entered = asyncio.Event()
-    allow_save_finish = asyncio.Event()
+    assert store.db_path == db_path
+    stats0, latest0 = await store.async_initialize()
+    assert stats0 == TelemetryStats()
+    assert latest0 is None
 
-    class _SuspendedStore:
-        async def async_save(self, _payload: Mapping[str, Any]) -> None:
-            save_entered.set()
-            await allow_save_finish.wait()
+    latest_ts = 1_770_000_000
+    stale_ts = latest_ts - (TELEMETRY_RETENTION_DAYS + 2) * 86_400
 
-    ring_store = HARingBufferStore(FakeHass(), rb)
-    ring_store._stores = [_SuspendedStore() for _ in range(rb.num_chunks)]
+    await store.async_append_row(make_ringbuffer_row(latest_ts, idx=0))
+    assert store.row_count == 1
+    assert store.latest_ts_utc == latest_ts
 
-    save_task = asyncio.create_task(ring_store.async_save_dirty())
+    inserted = await hass.async_add_executor_job(
+        store.database.append_rows,
+        [
+            make_ringbuffer_row(stale_ts, idx=1),
+            make_ringbuffer_row(latest_ts - DT_STEP_S, idx=2),
+            make_ringbuffer_row(latest_ts, idx=3),
+        ],
+    )
+    assert inserted == 3
+    assert store.row_count == 3
+    assert store.oldest_ts_utc == stale_ts
+
+    cols = await store.async_get_columns(
+        max_rows=10, min_ts_utc=latest_ts - DT_STEP_S, max_ts_utc=latest_ts
+    )
+    assert cols["ts_utc"] == [latest_ts - DT_STEP_S, latest_ts]
+
+    pruned = await store.async_prune_old_rows(TELEMETRY_RETENTION_DAYS)
+    assert pruned == 1
+    assert store.row_count == 2
+    assert store.oldest_ts_utc == latest_ts - DT_STEP_S
+
+
+def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`SQLITE_BUSY` / `SQLITE_READONLY` raise OperationalError without quarantine."""
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    seed_ts = 1_769_000_300
+    db = TelemetryDatabase(db_path)
+    db.initialize()
+    db.append_row(make_ringbuffer_row(seed_ts, idx=1))
+
+    # 1. Real EXCLUSIVE lock on another connection -> SQLITE_BUSY, no quarantine.
+    monkeypatch.setattr(telemetry_db_mod, "_BUSY_TIMEOUT_MS", 10)
+    monkeypatch.setattr(telemetry_db_mod, "_SQLITE_CONNECT_TIMEOUT_S", 0.01)
+    lock_conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
-        await asyncio.wait_for(save_entered.wait(), timeout=2.0)
-
-        slot2 = rb.append_row(make_ringbuffer_row(1_763_670_600))
-        assert slot2 == slot
-
-        allow_save_finish.set()
-        await asyncio.wait_for(save_task, timeout=2.0)
-        assert slot in rb.dirty_slots
+        # Rollback journal mode ensures BEGIN EXCLUSIVE blocks WAL upgrade & reads.
+        lock_conn.execute("PRAGMA journal_mode = DELETE")
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        db_locked = TelemetryDatabase(db_path)
+        with pytest.raises(sqlite3.OperationalError):
+            db_locked.initialize()
     finally:
-        allow_save_finish.set()
-        if not save_task.done():
-            save_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await save_task
+        with contextlib.suppress(sqlite3.Error):
+            lock_conn.execute("ROLLBACK")
+        lock_conn.close()
+
+    assert list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}*.corrupt.*")) == []
+
+    # 2. SQLITE_READONLY -> OperationalError propagates, no quarantine.
+    class _ReadOnlyError(sqlite3.OperationalError):
+        sqlite_errorcode = sqlite3.SQLITE_READONLY
+
+    db_ro = TelemetryDatabase(db_path)
+
+    def _raise_readonly() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+        raise _ReadOnlyError("attempt to write a readonly database")
+
+    monkeypatch.setattr(db_ro, "_init_schema_locked", _raise_readonly)
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        db_ro.initialize()
+
+    assert list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}*.corrupt.*")) == []
+
+    # Original data remains completely intact once lock is gone.
+    db_verify = TelemetryDatabase(db_path)
+    stats, latest = db_verify.initialize()
+    assert stats.row_count == 1
+    assert latest is not None
+    assert latest["ts_utc"] == seed_ts
+
+
+def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quarantine moves `-wal`/`-shm`/`-journal`/`.db` and aborts on sidecar OSError."""
+    # Part 1: Corrupt DB + all three SQLite sidecars are moved to `*.corrupt.*`.
+    ok_dir = tmp_path / "quarantine_ok"
+    ok_dir.mkdir()
+    db_path = ok_dir / TELEMETRY_DB_FILENAME
+    payloads = {
+        db_path: b"corrupt-main-db-bytes" * 4,
+        db_path.with_name(f"{db_path.name}-wal"): b"corrupt-wal-bytes",
+        db_path.with_name(f"{db_path.name}-shm"): b"corrupt-shm-bytes",
+        db_path.with_name(f"{db_path.name}-journal"): b"corrupt-journal-bytes",
+    }
+    for path, content in payloads.items():
+        path.write_bytes(content)
+
+    db = TelemetryDatabase(db_path)
+    orig_init_schema = db._init_schema_locked
+    init_calls = 0
+
+    def _corrupt_once() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+        nonlocal init_calls
+        init_calls += 1
+        if init_calls == 1:
+            raise telemetry_db_mod._DatabaseCorruptError(
+                "simulated quick_check failure"
+            )
+        return orig_init_schema()
+
+    monkeypatch.setattr(db, "_init_schema_locked", _corrupt_once)
+    stats, latest = db.initialize()
+    assert stats == TelemetryStats()
+    assert latest is None
+    assert init_calls == 2
+
+    for path, expected_bytes in payloads.items():
+        moved = list(ok_dir.glob(f"{path.name}.corrupt.*"))
+        assert len(moved) == 1, f"Expected quarantined file for {path.name}"
+        assert moved[0].read_bytes() == expected_bytes
+    assert not db_path.with_name(f"{db_path.name}-journal").exists()
+
+    # Part 2: OSError while moving `-wal` propagates and never creates a fresh `.db`.
+    fail_dir = tmp_path / "quarantine_fail"
+    fail_dir.mkdir()
+    db_path2 = fail_dir / TELEMETRY_DB_FILENAME
+    wal_path2 = db_path2.with_name(f"{db_path2.name}-wal")
+    corrupt_bytes = b"corrupt-main-db-locked-wal" * 4
+    db_path2.write_bytes(corrupt_bytes)
+    wal_path2.write_bytes(b"locked-wal-bytes")
+
+    orig_replace = Path.replace
+
+    def _fail_wal_replace(self: Path, target: Path) -> Path:
+        if self.name.endswith("-wal"):
+            raise OSError("simulated locked sidecar")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _fail_wal_replace)
+    db2 = TelemetryDatabase(db_path2)
+    fail_init_calls = 0
+
+    def _always_corrupt() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+        nonlocal fail_init_calls
+        fail_init_calls += 1
+        raise telemetry_db_mod._DatabaseCorruptError("simulated quick_check failure")
+
+    monkeypatch.setattr(db2, "_init_schema_locked", _always_corrupt)
+    with pytest.raises(OSError, match="simulated locked sidecar"):
+        db2.initialize()
+    assert fail_init_calls == 1
+
+    # Original corrupt `.db` and `-wal` stay untouched (no fresh DB next to orphan WAL).
+    assert db_path2.read_bytes() == corrupt_bytes
+    assert wal_path2.read_bytes() == b"locked-wal-bytes"
+    assert list(fail_dir.glob("*.corrupt.*")) == []
+
+
+def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
+    tmp_path: Path,
+) -> None:
+    """Empty strings from SQLite Web decode cleanly; schema evolution ignores case."""
+    # Part 1: SQLite Web clearing cells to `""` must not raise ValueError.
+    db_path = tmp_path / "empty_cells.db"
+    ts_val = 1_769_500_300
+    db = TelemetryDatabase(db_path)
+    db.initialize()
+    db.append_row(make_ringbuffer_row(ts_val, idx=0))
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as raw_conn, raw_conn:
+        raw_conn.execute(
+            f"UPDATE {TELEMETRY_DB_TABLE} SET t_air_wk_c = '', flags = '' "
+            "WHERE ts_utc = ?",
+            (ts_val,),
+        )
+
+    db_reopen = TelemetryDatabase(db_path)
+    stats, init_latest = db_reopen.initialize()
+    assert stats.row_count == 1
+    assert init_latest is not None
+    assert init_latest["flags"] == 0
+    assert math.isnan(float(init_latest["t_air_wk_c"]))
+
+    cols = db_reopen.get_columns()
+    assert cols["flags"] == [0]
+    assert math.isnan(float(cols["t_air_wk_c"][0]))
+
+    # Part 2: Mixed-case column `T_AIR_WK_C` + missing `t_hind6h_kt_c` evolves cleanly.
+    mixed_path = tmp_path / "mixed_case.db"
+    missing_col = "t_hind6h_kt_c"
+    col_defs: list[str] = [
+        "ts_utc INTEGER PRIMARY KEY",
+        "flags INTEGER NOT NULL DEFAULT 0",
+    ]
+    for col in RINGBUFFER_FLOAT_COLS:
+        if col == missing_col:
+            continue
+        col_name = "T_AIR_WK_C" if col == "t_air_wk_c" else col
+        col_defs.append(f"{col_name} REAL")
+
+    with contextlib.closing(sqlite3.connect(str(mixed_path))) as raw_conn, raw_conn:
+        raw_conn.execute(f"CREATE TABLE {TELEMETRY_DB_TABLE} ({', '.join(col_defs)})")
+        raw_conn.execute(
+            f"INSERT INTO {TELEMETRY_DB_TABLE} (ts_utc, flags, T_AIR_WK_C) "
+            "VALUES (?, ?, ?)",
+            (ts_val, FLAG_VALID_WK, 20.75),
+        )
+
+    db_mixed = TelemetryDatabase(mixed_path)
+    stats_m, latest_m = db_mixed.initialize()
+    assert stats_m.row_count == 1
+    assert latest_m is not None
+    assert math.isclose(float(latest_m["t_air_wk_c"]), 20.75, abs_tol=1e-9)
+    assert math.isnan(float(latest_m[missing_col]))
+
+    with contextlib.closing(sqlite3.connect(str(mixed_path))) as raw_conn:
+        lower_cols = {
+            str(info[1]).lower()
+            for info in raw_conn.execute(
+                f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
+            ).fetchall()
+        }
+    assert lower_cols == {c.lower() for c in RINGBUFFER_ALL_COLS}

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -102,7 +103,6 @@ from . import (
     persistence,
     row_utils,
     status_formatting,
-    storage_ring,
     watchdog,
 )
 from .snapshot import CoordinatorSnapshot
@@ -203,7 +203,7 @@ def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Six-lock hierarchy (strict acquisition order, no global processing lock):
+    Seven-lock hierarchy (strict acquisition order, no global processing lock):
     - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
       backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
       rollback, and Day-1 reset (``maintenance.py``).
@@ -216,12 +216,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
       failed-step rollback; non-conflicting UI edits skip it, and
       ``reconcile_repairs()`` / ``async_persist_runtime_state()`` run outside
       it so disk I/O never blocks execution.
+    - Leaf ``_window_apply_lock``: Serializes 5-minute window application and
+      SQLite row persistence against cold-start backfill finalization
+      (``_calibration_lock`` > ``_window_apply_lock``).
     - Leaf ``_runtime_save_lock``: Serializes coalesced atomic writes to
       ``betonbatterij.runtime_state`` (always acquired outside
       ``_execution_lock``).
     - Leaf ``_layer1_save_lock``: Captures twin/episode snapshots and
-      serializes writes to ``betonbatterij.state``,
-      ``betonbatterij.episode_bank``, and dirty weekly ringbuffer chunks.
+      serializes writes to ``betonbatterij.state`` and
+      ``betonbatterij.episode_bank``.
     - Leaf ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
     """
 
@@ -269,10 +272,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             longitude_deg=raw_lon if raw_lon not in (None, 0.0) else None,
         )
 
-        self.ringbuffer = storage_ring.ColumnarRingBuffer()
         self.clock_guard = clock.ClockJumpGuard()
-        self.persistence = persistence.BetonBatterijPersistence(hass, self.ringbuffer)
-        self.ring_store = self.persistence.ring_store
+        self.persistence = persistence.BetonBatterijPersistence(hass)
+        self.telemetry_store = self.persistence.telemetry_store
         self.entities = house_config.HOUSE_ENTITIES
         self.room_sensors = dict(house_config.ROOM_SENSORS)
         self.accumulator = accumulator.HAWindowAccumulator(
@@ -309,6 +311,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._calibration_lock = asyncio.Lock()
         self._planner_lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
+        self._window_apply_lock = asyncio.Lock()
         self._runtime_save_lock = asyncio.Lock()
         self._layer1_save_lock = asyncio.Lock()
         self._export_lock = asyncio.Lock()
@@ -342,6 +345,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         return self._calibration_lock
 
     @property
+    def window_apply_lock(self) -> asyncio.Lock:
+        """Leaf lock serializing 5m window commits against backfill finalization."""
+        return self._window_apply_lock
+
+    @property
     def export_lock(self) -> asyncio.Lock:
         """Leaf lock serializing diagnostic CSV/JSON file exports."""
         return self._export_lock
@@ -360,12 +368,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if replan and self._is_setup_done:
             self._schedule_debounced_plan_tick(bypass_hysteresis=True)
         self._notify_listeners()
-
-    def replace_ringbuffer(self, ringbuffer: storage_ring.ColumnarRingBuffer) -> None:
-        """Atomically swap the active ringbuffer across coordinator and stores."""
-        self.ringbuffer = ringbuffer
-        self.persistence.ringbuffer = ringbuffer
-        self.ring_store.ringbuffer = ringbuffer
 
     def replace_engine(self, new_engine: twin_engine.DigitalTwinEngine) -> None:
         """Atomically swap the active digital-twin engine instance."""
@@ -457,7 +459,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             forecast_quality=forecast_quality,
             fit_sensor_generation=self.fit_sensor_generation,
             auto_calibrate_enabled=self.auto_calibrate_enabled,
-            ringbuffer_rows=self.ringbuffer.row_count,
+            ringbuffer_rows=self.telemetry_store.row_count,
             active_control=runtime.active_control,
             comfort_value_ct_per_c2h=runtime.mode.comfort_value_ct_per_c2h,
             guests_active=runtime.mode.guests_active,
@@ -675,7 +677,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         return staging_engine
 
     async def _async_restore_layer1_state(self) -> int:
-        state_payload, episodes_payload, _ = await self.persistence.async_load_all()
+        (
+            state_payload,
+            episodes_payload,
+            _telemetry_stats,
+            latest_row,
+        ) = await self.persistence.async_load_all()
+        if self.is_shut_down():
+            return 0
+        if latest_row is not None:
+            self.last_raw_row = latest_row
         if isinstance(state_payload, Mapping):
             saved_ts_utc = int(state_payload.get("last_ts_utc", 0) or 0)
             engine_dict: dict[str, Any] = dict(state_payload.get("engine") or {})
@@ -756,9 +767,11 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         self._runtime_restored = True
 
-    def _setup_ringbuffer_and_eval_tasks(self, now_utc: int, t_mono: float) -> None:
+    async def _async_setup_telemetry_and_eval_tasks(
+        self, now_utc: int, t_mono: float
+    ) -> None:
         aligned_now_utc = (now_utc // const.DT_STEP_S) * const.DT_STEP_S
-        if self.ringbuffer.row_count == 0:
+        if self.telemetry_store.row_count == 0:
             backfill_task = self._spawn_background_task(
                 maintenance.async_run_cold_start_maintenance(self),
                 f"{const.DOMAIN}_cold_start_backfill",
@@ -773,7 +786,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 backfill_task.add_done_callback(_clear_backfill_task)
             return
 
-        gap_s = aligned_now_utc - self.ringbuffer.latest_ts_utc
+        gap_s = aligned_now_utc - self.telemetry_store.latest_ts_utc
         if (
             aligned_now_utc >= self.clock_guard.min_valid_utc
             and const.DT_STEP_S <= gap_s <= const.MAX_RESTART_BRIDGE_GAP_S
@@ -781,16 +794,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             bridged_window = self.accumulator.close_window(
                 ts_utc=aligned_now_utc, t_mono=t_mono, window_dt=float(gap_s)
             )
-            self._apply_closed_window(bridged_window, float(gap_s), bridged=True)
+            await self._async_apply_closed_window(
+                bridged_window, float(gap_s), bridged=True
+            )
+            if self.is_shut_down():
+                return
             self.clock_guard.record_bridged_utc(aligned_now_utc, t_mono)
-        elif not self.last_raw_row:
-            tail_columns = self.ringbuffer.get_columns(max_rows=1)
-            if tail_columns.get("ts_utc"):
-                self.last_raw_row = {
-                    col_name: col_values[-1]
-                    for col_name, col_values in tail_columns.items()
-                    if col_values
-                }
         if (
             self.engine.get_zone_eval_report("wk") is not None
             and self.engine.get_zone_eval_report("kantoor") is not None
@@ -884,7 +893,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         now_utc = int(dt_util.utcnow().timestamp())
         self._last_now_utc = now_utc
         self.clock_guard = clock.ClockJumpGuard(
-            saved_wall_utc=max(saved_ts_utc, self.ringbuffer.latest_ts_utc),
+            saved_wall_utc=max(saved_ts_utc, self.telemetry_store.latest_ts_utc),
             t_mono_start=t_mono,
         )
         self.accumulator.start()
@@ -892,7 +901,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_restore_runtime_state(now_utc, t_mono)
         if self.is_shut_down():
             return
-        self._setup_ringbuffer_and_eval_tasks(now_utc, t_mono)
+        await self._async_setup_telemetry_and_eval_tasks(now_utc, t_mono)
+        if self.is_shut_down():
+            return
         self._register_listeners_and_timers()
         self._is_setup_done = True
 
@@ -1535,44 +1546,54 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     # --- Timescale 2: 5-Minute Digital Twin Tick ---
 
-    def _apply_closed_window(
+    async def _async_apply_closed_window(
         self,
         closed: accumulator_core.WindowCloseResult,
         step_dt_s: float,
         *,
         bridged: bool = False,
     ) -> dict[str, float | int] | None:
-        raw_row = closed.raw_row
-        if bridged:
-            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
-        floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
-        effective_mode = self._resolve_effective_mode(
-            wp_cooling_active=floor_cooling_flag
-        )
-        if effective_mode.effective_mode is SystemMode.ZOMER:
-            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
-        try:
-            outputs = self.engine.process_5m_window(
-                raw_row,
-                temp_changed_wk=closed.temp_changed_wk,
-                hum_changed_wk=closed.hum_changed_wk,
-                stale_wk=closed.stale_wk,
-                temp_changed_kt=closed.temp_changed_kt,
-                hum_changed_kt=closed.hum_changed_kt,
-                stale_kt=closed.stale_kt,
-                dt_s=step_dt_s,
-            )
-        except Exception as err:
-            if bridged:
-                _LOGGER.warning(
-                    "Failed bridging restart gap (%.0f s): %s", step_dt_s, err
-                )
+        async with self._window_apply_lock:
+            if self.is_shut_down():
                 return None
-            raise
-        row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
-        self.ringbuffer.append_row(raw_row)
-        self.last_raw_row = raw_row
-        return raw_row
+            raw_row = closed.raw_row
+            if bridged:
+                raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
+            floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
+            effective_mode = self._resolve_effective_mode(
+                wp_cooling_active=floor_cooling_flag
+            )
+            if effective_mode.effective_mode is SystemMode.ZOMER:
+                raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
+            try:
+                outputs = self.engine.process_5m_window(
+                    raw_row,
+                    temp_changed_wk=closed.temp_changed_wk,
+                    hum_changed_wk=closed.hum_changed_wk,
+                    stale_wk=closed.stale_wk,
+                    temp_changed_kt=closed.temp_changed_kt,
+                    hum_changed_kt=closed.hum_changed_kt,
+                    stale_kt=closed.stale_kt,
+                    dt_s=step_dt_s,
+                )
+            except Exception as err:
+                if bridged:
+                    _LOGGER.warning(
+                        "Failed bridging restart gap (%.0f s): %s", step_dt_s, err
+                    )
+                    return None
+                raise
+            row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
+            self.last_raw_row = raw_row
+            try:
+                await self.telemetry_store.async_append_row(raw_row)
+            except sqlite3.Error as err:
+                _LOGGER.warning(
+                    "Failed persisting 5m telemetry row (ts=%d) to SQLite: %s",
+                    int(raw_row.get("ts_utc", 0) or 0),
+                    err,
+                )
+            return raw_row
 
     async def _async_on_5m_tick(self, now: datetime) -> None:
         if self.is_shut_down():
@@ -1591,7 +1612,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             )
             return
         closed_window = self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-        prev_ts_utc = self.ringbuffer.latest_ts_utc
+        prev_ts_utc = max(
+            self.telemetry_store.latest_ts_utc,
+            int(self.last_raw_row.get("ts_utc", 0) or 0),
+        )
         if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
             elapsed_utc_s = ts_utc - prev_ts_utc
             step_dt_s = (
@@ -1604,7 +1628,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         else:
             step_dt_s = dt_mono
 
-        raw_row = self._apply_closed_window(closed_window, step_dt_s)
+        raw_row = await self._async_apply_closed_window(closed_window, step_dt_s)
+        if self.is_shut_down():
+            return
         if raw_row is not None:
             t_dak_c = primitives.parse_finite_float(raw_row.get("t_out_dak_c"))
             t_weather_c = primitives.parse_finite_float(raw_row.get("t_out_weather_c"))
@@ -2031,11 +2057,22 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.hp_executor.update_options(new_planner_options)
         self._mark_ui_changed()
         if not self.is_shut_down():
-            await self._async_save_layer1_state_only()
+            await self.async_flush_storage()
 
     # --- Twin Maintenance Delegation (`maintenance.py`) & Storage / Shutdown ---
 
     async def _async_on_6h_maintenance(self, _now: datetime) -> None:
+        if self.is_shut_down():
+            return
+        try:
+            await self.telemetry_store.async_prune_old_rows()
+        except sqlite3.Error as err:
+            _LOGGER.warning(
+                "Failed pruning old SQLite telemetry rows during 6h maintenance: %s",
+                err,
+            )
+        if self.is_shut_down():
+            return
         await maintenance.async_refresh_14d_eval(self, flush=True)
 
     async def _async_on_weekly_calibration_slot(self, now: datetime) -> None:
@@ -2059,7 +2096,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.has_persisted_auto_cal_pref = True
         self._notify_listeners()
         if persist and not self.is_shut_down():
-            await self._async_save_layer1_state_only()
+            await self.async_flush_storage()
 
     async def async_trigger_manual_calibration(self) -> dict[str, Any]:
         """Run manual MAP calibration in executor and refresh fit sensors."""
@@ -2109,30 +2146,22 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 if self.is_shut_down():
                     return
 
-    async def _async_save_layer1(self, *, flush_ring: bool) -> None:
+    async def async_flush_storage(self) -> None:
+        """Persist engine state & episode bank atomically under `_layer1_save_lock`."""
         async with self._layer1_save_lock:
             last_ts_utc = max(
-                self.clock_guard.last_accepted_utc, self.ringbuffer.latest_ts_utc
+                self.clock_guard.last_accepted_utc, self.telemetry_store.latest_ts_utc
             )
             auto_cal = self.auto_calibrate_enabled
             engine_state, episode_bank = persistence.capture_engine_snapshot(
                 self.engine
             )
-            if flush_ring:
-                await self.ring_store.async_save_dirty()
             await self.persistence.async_save_snapshot(
                 last_ts_utc=last_ts_utc,
                 auto_calibrate_enabled=auto_cal,
                 engine_state=engine_state,
                 episode_bank=episode_bank,
             )
-
-    async def _async_save_layer1_state_only(self) -> None:
-        await self._async_save_layer1(flush_ring=False)
-
-    async def async_flush_storage(self) -> None:
-        """Persist dirty weekly ringbuffer chunks, engine state, and episodes."""
-        await self._async_save_layer1(flush_ring=True)
 
     async def _async_on_ha_stop(self, _event: Event) -> None:
         self._named_unsubs.pop("stop", None)
@@ -2218,6 +2247,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 runtime_snapshot = self.runtime_state
                 layer1_restored = self._layer1_restored
                 runtime_restored = self._runtime_restored
+
+            # Drain any in-flight 5-minute window write before flushing/closing DB.
+            async with self._window_apply_lock:
+                pass
 
             async def _safe(coro: Awaitable[Any], label: str) -> None:
                 try:

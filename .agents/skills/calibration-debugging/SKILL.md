@@ -55,7 +55,8 @@ parallel with other HA MCP proxy calls):
 ```
 
 - Pass `"days": <1..90>` only when you intentionally want a shorter tail; omit
-  `days` to export the full RingBuffer for exact calibration reproduction.
+  `days` to export the full 90-day telemetry history for exact calibration
+  reproduction.
 - Full snapshots are several megabytes, so the host typically saves the raw
   JSON tool output to `.system_generated/steps/<step_id>/output.txt`. Reuse
   that cached file path across all subsequent offline runs instead of

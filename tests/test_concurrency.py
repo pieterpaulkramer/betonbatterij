@@ -42,7 +42,6 @@ from custom_components.betonbatterij.ha_bridge import (
 from custom_components.betonbatterij.ha_bridge import (
     maintenance,
     persistence,
-    storage_ring,
     telemetry_export,
 )
 from tests.conftest import (
@@ -396,34 +395,28 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
     coord.auto_calibrate_enabled = True
 
     async with _TaskScope() as scope:
-        ring_entered, allow_ring = asyncio.Event(), scope.event()
+        first_entered, allow_first = asyncio.Event(), scope.event()
         in_flight = max_in_flight = 0
         saved_docs: list[dict[str, Any]] = []
 
-        async def _gated_ring_save() -> int:
+        async def _gated_state_save(doc: dict[str, Any]) -> None:
             nonlocal in_flight, max_in_flight
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
-            ring_entered.set()
-            await allow_ring.wait()
-            in_flight -= 1
-            return 1
-
-        async def _recorded_state_save(doc: dict[str, Any]) -> None:
-            nonlocal in_flight, max_in_flight
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-            await asyncio.sleep(0)
+            if not saved_docs:
+                first_entered.set()
+                await allow_first.wait()
+            else:
+                await asyncio.sleep(0)
             saved_docs.append(dict(doc))
             in_flight -= 1
 
-        monkeypatch.setattr(coord.ring_store, "async_save_dirty", _gated_ring_save)
         monkeypatch.setattr(
-            coord.persistence.state_store, "async_save", _recorded_state_save
+            coord.persistence.state_store, "async_save", _gated_state_save
         )
 
         flush_task = scope.spawn(coord.async_flush_storage())
-        await asyncio.wait_for(ring_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(first_entered.wait(), timeout=1.0)
 
         coord.clock_guard.record_bridged_utc(ts2, 400.0)
         coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 6.5})
@@ -434,7 +427,7 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
         assert save2_task.done() is False
         assert max_in_flight == 1
 
-        allow_ring.set()
+        allow_first.set()
         await asyncio.wait_for(asyncio.gather(flush_task, save2_task), timeout=1.0)
 
     assert max_in_flight == 1
@@ -823,7 +816,7 @@ async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
         )
         await asyncio.wait_for(coord.async_set_comfort_value(42.0), timeout=1.0)
         assert (time.monotonic() - t0) < 1.0
-        assert coord.ringbuffer.row_count >= 1
+        assert coord.telemetry_store.row_count >= 1
         assert coord.runtime_state.mode.comfort_value_ct_per_c2h == pytest.approx(42.0)
 
         exec_release.set()
@@ -1066,7 +1059,7 @@ async def test_partial_startup_failure_preserves_persisted_stores(
     seed_engine = twin_engine.DigitalTwinEngine()
     seed_engine.update_flow_rates({**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 5.5})
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass, storage_ring.ColumnarRingBuffer()),
+        persistence.BetonBatterijPersistence(hass),
         seed_engine,
         last_ts_utc=_NOW_UTC - 600,
         auto_calibrate=False,
@@ -1104,7 +1097,7 @@ async def test_partial_startup_failure_preserves_persisted_stores(
 
     if failure_point == "local_config":
         reloaded_l1 = await persistence.BetonBatterijPersistence(
-            hass, storage_ring.ColumnarRingBuffer()
+            hass
         ).state_store.async_load()
         assert reloaded_l1 is not None
         assert reloaded_l1["last_ts_utc"] == _NOW_UTC - 600
@@ -1238,7 +1231,7 @@ async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_time
         load_entered, allow_load = asyncio.Event(), scope.event()
         orig_load_all = coord.persistence.async_load_all
 
-        async def _gated_load_all() -> tuple[Any, Any, int]:
+        async def _gated_load_all() -> tuple[Any, Any, Any, Any]:
             load_entered.set()
             await allow_load.wait()
             return await orig_load_all()
@@ -1517,10 +1510,10 @@ async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
     """Concurrent CSV exports serialize under `export_lock` and clean `.tmp` files."""
     now_utc = _now_utc(300)
     _hass, coord = await _setup_live_coord(now_utc)
-    for idx in range(3):
-        coord.ringbuffer.append_row(
-            make_ringbuffer_row(now_utc - (3 - idx) * 300, idx=idx)
-        )
+    await coord.hass.async_add_executor_job(
+        coord.telemetry_store.database.append_rows,
+        [make_ringbuffer_row(now_utc - (3 - idx) * 300, idx=idx) for idx in range(3)],
+    )
 
     async with _TaskScope() as scope:
         first_entered, allow_first, block_first = scope.thread_gate()

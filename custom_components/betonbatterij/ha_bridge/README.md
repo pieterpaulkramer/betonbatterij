@@ -3,15 +3,17 @@
 ## 1. Purpose & Layer Boundary
 
 `ha_bridge/` connects Home Assistant event streams, Recorder/Long-Term
-Statistics (LTS) history, forecast services, `.storage` persistence, and
-physical actuator services to the pure-Python `domain/` layer.
+Statistics (LTS) history, forecast services, `.storage` + SQLite
+(`/config/betonbatterij.db`) persistence, and physical actuator services to the
+pure-Python `domain/` layer.
 
 - **Owns:** Multi-rate coordinator scheduling (`1 min` execution, `5 min` twin
-  tick, `15 min` planning, `6 h` evaluation, weekly calibration), sub-5-minute
-  signal aggregation, wall-clock jump guarding, 4-store persistence, cold-start
-  Recorder/LTS backfill, forecast service fetching, staleness/Repairs watchdog,
-  executor-offloaded I/O, CSV/JSON/snapshot export, and single-point physical
-  actuator dispatch.
+  tick, `15 min` planning, `6 h` evaluation & SQLite retention pruning, weekly
+  calibration), sub-5-minute signal aggregation, wall-clock jump guarding,
+  4-store persistence (3 `.storage` JSON stores + `/config/betonbatterij.db`),
+  cold-start Recorder/LTS backfill, forecast service fetching, staleness/Repairs
+  watchdog, executor-offloaded I/O, CSV/JSON/snapshot export, and single-point
+  physical actuator dispatch.
 - **Does NOT own:** Thermal RC discretization, Kalman/LM math, Carnot COP
   curves, block search, or heat-pump executor logic — all domain math lives in
   `domain/`.
@@ -24,11 +26,16 @@ ______________________________________________________________________
 
 ## 2. Subsystems Overview
 
-- **Ingestion, backfill & ringbuffer (`accumulator.py`, `accumulator_core.py`,
-  `backfill.py`, `storage_ring.py`, `row_utils.py`):** Sub-5-minute integration
-  and 10-day raw Recorder + 90-day LTS backfill both share the pure-Python
-  `WindowAccumulatorCore`, writing 60-column rows into a `~6.46 MiB`
-  `ColumnarRingBuffer` backed by 14 rotating weekly `Store` chunks.
+- **Ingestion, backfill & SQLite telemetry (`accumulator.py`,
+  `accumulator_core.py`, `backfill.py`, `telemetry_db.py`, `row_utils.py`):**
+  Sub-5-minute integration and 10-day raw Recorder + 90-day LTS backfill both
+  share the pure-Python `WindowAccumulatorCore`, writing 60-column rows directly
+  to a dedicated stdlib `sqlite3` database at `/config/betonbatterij.db` (table
+  `telemetry`, `ts_utc INTEGER PRIMARY KEY`, `NaN` ↔ SQL `NULL`, zero extra
+  dependencies — `"requirements": []`) via `TelemetryDatabase`,
+  `HATelemetryStore`, and `TelemetryStats`. SQLite on disk is the single source
+  of truth (no duplicate in-memory row buffer; only lightweight `TelemetryStats`
+  are cached on the event loop).
 - **Live state, forecasts & watchdog (`ha_state_reader.py`,
   `forecast_fetcher.py`, `watchdog.py`, `clock.py`):** Single-pass O(1) live
   telemetry reads, concurrent rate-limited service fetching (`energyzero`,
@@ -43,48 +50,70 @@ ______________________________________________________________________
   publishing to HA platforms (exposing `primary_activity`, `secondary_activity`,
   and `execution_details` with `harvest_zones` on the Hub status sensor, plus
   `BUFFER_HARVEST` display on harvesting zone `climate` entities), and 4-store
-  `.storage` persistence (`betonbatterij.state`, `betonbatterij.episode_bank`,
-  14 weekly ringbuffer chunks, and `betonbatterij.runtime_state`).
+  persistence (`.storage` JSON stores `betonbatterij.state`,
+  `betonbatterij.episode_bank`, `betonbatterij.runtime_state`, plus the
+  dedicated SQLite database `/config/betonbatterij.db` via `HATelemetryStore`).
 - **Actuation, maintenance & export (`actuators.py`, `maintenance.py`,
   `telemetry_export.py`):** Single-point `ActuatorAdapter`, off-loop
   calibration/backfill/hindcast jobs, atomic CSV/JSON export, and PII-redacted
-  telemetry snapshot encoding.
+  `get_telemetry_snapshot` encoding (gzip+base64 columnar binary wire format
+  read on demand from SQLite).
 
 ______________________________________________________________________
 
 ## 3. Concurrency & Executor Discipline
 
-- **5-lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
+- **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
   `coordinator.py` (`_calibration_lock` R1 -> `{_planner_lock, _execution_lock}`
-  R2 -> leaf save locks `_runtime_save_lock` / `_layer1_save_lock`).
-- **Executor-offloaded CPU & RingBuffer I/O (`storage_ring.py`,
-  `persistence.py`, `maintenance.py`, `coordinator.py`):**
+  R2 -> leaf locks `_window_apply_lock`, `_runtime_save_lock`,
+  `_layer1_save_lock`, `_export_lock`).
+- **Executor-offloaded CPU & SQLite I/O (`telemetry_db.py`, `persistence.py`,
+  `maintenance.py`, `coordinator.py`):**
   - `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`,
-    and all 14 weekly chunk stores concurrently via `asyncio.gather()`, then
-    decodes chunks and recomputes cursors off the event loop.
-  - `HARingBufferStore.async_save_dirty()` copies raw chunk bytes and clears
-    `dirty_slots` synchronously before offloading `zlib`/`base64` compression to
-    the executor (restoring `dirty_slots` on error or `CancelledError`).
+    and `HATelemetryStore.async_initialize()` concurrently via
+    `asyncio.gather()`, validating/evolving the SQLite schema and reading
+    startup `TelemetryStats` + latest row off the event loop.
+  - File-backed `TelemetryDatabase` opens short-lived `sqlite3` connections per
+    executor operation (`WAL`, `synchronous=NORMAL`, `busy_timeout=5000`,
+    `temp_store=MEMORY`). Writes serialize under an internal `threading.Lock`,
+    while file-backed WAL reads execute without holding the write lock so
+    external SQLite Web edits, `VACUUM`, and Home Assistant backups work cleanly
+    without stale handles or lock contention.
+  - Each 5-minute tick persists directly via
+    `HATelemetryStore.async_append_row()` (`INSERT OR REPLACE`), while backfill
+    reconstructs rows in staging and writes in one transaction via
+    `TelemetryDatabase.append_rows()`. Event-loop code reads cached
+    `TelemetryStats` (`row_count`, `oldest_ts_utc`, `latest_ts_utc`) in O(1)
+    with zero disk I/O.
   - Heavy domain work (`get_columns(RINGBUFFER_ROWS)`, 48 h replay,
     `compute_calibration_plan()`, 14-day hindcast, export/snapshot encoding, and
-    `run_planning_pipeline()`) runs off the event loop.
-    `get_columns(max_rows=1)` walks backward from `(_write_idx - 1) % capacity`
-    in O(1) when timestamps are monotonic (falling back to a full sort only
-    after non-monotonic inserts).
+    `run_planning_pipeline()`) runs off the event loop. `get_columns()` queries
+    `ORDER BY ts_utc DESC LIMIT ?` via the `ts_utc` primary key and returns
+    chronological columns (`oldest -> newest`) with SQL `NULL` (or empty text)
+    decoded to `math.nan`.
 - **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True`, cancels
   registered timers and background startup tasks (allowing any in-flight `5 s`
-  pump-drain follow-up to finish), drains `_execution_lock` before snapshotting
-  runtime state, and then flushes dirty storage.
+  pump-drain follow-up to finish), drains `_execution_lock` and
+  `_window_apply_lock` before snapshotting runtime state, and flushes dirty
+  `.storage` JSON stores.
 
 ______________________________________________________________________
 
 ## 4. Key Operational Invariants
 
-- **Physical capacity vs. logical lookback (`storage_ring.py`):** 14 rotating
-  weekly chunks (`14 × 2,016 = 28,224` rows = 98 days) guarantee that the active
-  write week never overwrites the oldest rows of the 90-day (`25,920`-row)
-  logical query window. Corrupt chunks are zero-recovered per slot without
-  blocking startup.
+- **SQLite retention, schema evolution & corruption recovery
+  (`telemetry_db.py`):** Table `telemetry` in `/config/betonbatterij.db` stores
+  60 columns (`ts_utc INTEGER PRIMARY KEY`, `flags INTEGER`, 58 `REAL` columns
+  mapping `NaN` ↔ SQL `NULL`) with direct per-5m-tick persistence. Explicit
+  90-day retention pruning (`DELETE FROM telemetry WHERE ts_utc < ?`, governed
+  by `TELEMETRY_RETENTION_DAYS` / `RINGBUFFER_DAYS = 90`,
+  `RINGBUFFER_ROWS = 25,920`) runs during 6-hour maintenance via
+  `HATelemetryStore.async_prune_old_rows()`. Startup runs `PRAGMA quick_check`,
+  performs case-insensitive additive schema evolution
+  (`ALTER TABLE telemetry ADD COLUMN`) for any missing columns, and quarantines
+  a corrupt `.db` (along with `-wal`/`-shm`/`-journal` sidecars) to
+  `.corrupt.<ts>` only on genuine SQLite corruption (`SQLITE_CORRUPT`,
+  `SQLITE_NOTADB`, or failed `quick_check`) before recreating a fresh database.
 - **Single-point actuator gate & 4 physical barriers (`actuators.py`):**
   `ActuatorAdapter.async_apply(..., active_control=False)` performs strictly 0
   HA service calls. Under `active_control=True`, `wp_z1_target_cmd` is hard
@@ -101,9 +130,9 @@ ______________________________________________________________________
   `backfill.py`):** Both live aggregation (`HAWindowAccumulator`) and 10-day raw
   Recorder backfill run through `WindowAccumulatorCore` in
   `accumulator_core.py`. Buffer top/bottom boundary columns
-  (`t_buf_top_start/end_c`, `t_buf_bot_start/end_c`) remain raw in the
-  ringbuffer so dynamic `BufferSensorOffsets` apply cleanly once downstream in
-  `domain/twin/`; `t_bg_ret_c` pre-applies `bg_manifold_return_offset_c` on
-  ingestion; `p_prim_th_w` records `hyd.p_prim_raw_w` under `FLAG_DHW_TANK` so
-  DHW COP fitting retains thermal output while `domain/twin/hydraulics.py`
-  zeroes CV buffer injection.
+  (`t_buf_top_start/end_c`, `t_buf_bot_start/end_c`) remain raw in the SQLite
+  `telemetry` table so dynamic `BufferSensorOffsets` apply cleanly once
+  downstream in `domain/twin/`; `t_bg_ret_c` pre-applies
+  `bg_manifold_return_offset_c` on ingestion; `p_prim_th_w` records
+  `hyd.p_prim_raw_w` under `FLAG_DHW_TANK` so DHW COP fitting retains thermal
+  output while `domain/twin/hydraulics.py` zeroes CV buffer injection.

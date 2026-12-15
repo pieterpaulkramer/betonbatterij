@@ -1,10 +1,10 @@
 """Shared constants for the BetonBatterij integration.
 
 Owns shared domain identifiers, storage keys, manifold rotameter option keys,
-status bitmask flags, the canonical 60-column RingBuffer schema (2 uint32 +
-58 float32), shared physical/runtime bounds (`FLOW_RATE_*`,
-`MAX_RESTART_BRIDGE_GAP_S`), and platform, zone, runtime store,
-HA Repairs, and OptionsFlow constants.
+status bitmask flags, the canonical 60-column telemetry schema (2 uint32 +
+58 float columns stored in `/config/betonbatterij.db`), shared physical/runtime
+bounds (`FLOW_RATE_*`, `MAX_RESTART_BRIDGE_GAP_S`), and platform, zone, runtime
+store, HA Repairs, and OptionsFlow constants.
 
 Contains zero `homeassistant.*` imports so both `domain/` and offline tests can
 import it directly without Home Assistant installed.
@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.3.3"
+VERSION: str = "0.3.4"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",
@@ -33,13 +33,14 @@ FLOW_RATE_MIN_L_MIN: float = 0.1
 FLOW_RATE_MAX_L_MIN: float = 25.0
 RINGBUFFER_DAYS: int = 90
 RINGBUFFER_ROWS: int = RINGBUFFER_DAYS * STEPS_PER_DAY  # 25,920 rows
-RINGBUFFER_CHUNK_ROWS: int = 7 * STEPS_PER_DAY  # 2,016 rows per weekly chunk
-RINGBUFFER_NUM_CHUNKS: int = 14  # 14 rotating week slots (90d + active week)
+
+TELEMETRY_DB_FILENAME: str = "betonbatterij.db"
+TELEMETRY_DB_TABLE: str = "telemetry"
+TELEMETRY_RETENTION_DAYS: int = RINGBUFFER_DAYS
 
 STORAGE_VERSION: int = 1
 STORAGE_KEY_STATE: str = "betonbatterij.state"
 STORAGE_KEY_EPISODE_BANK: str = "betonbatterij.episode_bank"
-STORAGE_KEY_RING_PREFIX: str = "betonbatterij.ringbuffer_w"
 EXPORT_DIR_DEFAULT: str = "/share/betonbatterij_export"
 
 ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (

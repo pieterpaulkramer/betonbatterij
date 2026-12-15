@@ -47,7 +47,6 @@ from custom_components.betonbatterij.ha_bridge import (
     execution_helpers,
     status_formatting,
 )
-from custom_components.betonbatterij.ha_bridge.storage_ring import ColumnarRingBuffer
 from tests.conftest import (
     FakeHass,
     make_control_intent,
@@ -838,6 +837,25 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     )
     serialized = json.dumps(diag_pop, allow_nan=False)
     assert "schedule.private_work_hours" not in serialized
+    rb_diag = diag_pop["ringbuffer"]
+    assert set(rb_diag.keys()) == {
+        "storage_backend",
+        "db_filename",
+        "row_count",
+        "retention_days",
+        "oldest_ts_utc",
+        "latest_ts_utc",
+    }
+    assert rb_diag["storage_backend"] == "sqlite"
+    assert rb_diag["db_filename"] == const.TELEMETRY_DB_FILENAME
+    assert rb_diag["retention_days"] == const.RINGBUFFER_DAYS
+    assert rb_diag["row_count"] == 0
+    assert rb_diag["oldest_ts_utc"] == 0
+    assert rb_diag["latest_ts_utc"] == 0
+    db_path = coord.telemetry_store.db_path
+    assert db_path is not None
+    assert str(db_path) not in serialized
+    assert db_path.parent.name not in serialized
     assert diag_pop["layer2a"]["active_control"] is False
     assert diag_pop["layer2a"]["forecast_quality"] == "full"
     assert diag_pop["layer2a"]["day_plan_summary"]["has_live_epex_prices"] is True
@@ -1309,7 +1327,7 @@ def test_zone_fit_sensor_exposes_diagnostics_and_bound_warnings() -> None:
     stub_coord = SimpleNamespace(
         fit_sensor_generation=1,
         engine=eng,
-        ringbuffer=ColumnarRingBuffer(),
+        telemetry_store=SimpleNamespace(row_count=0),
         hub_device_id=None,
         hass=None,
         data=None,
@@ -1379,7 +1397,7 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
     stub_coord = SimpleNamespace(
         fit_sensor_generation=1,
         engine=_NanFitEngine(),
-        ringbuffer=ColumnarRingBuffer(),
+        telemetry_store=SimpleNamespace(row_count=0),
         last_raw_row={},
         hub_device_id=None,
         hass=None,

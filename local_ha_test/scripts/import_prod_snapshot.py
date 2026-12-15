@@ -58,9 +58,9 @@ def import_snapshot(
         source_db: Path to a copied `home-assistant_v2.db` file.
         copy_local_json: Also copy workspace `betonbatterij_local.json` into
             `local_ha_test/config/` if present so entity IDs match the DB.
-        fresh_backfill: Delete existing `.storage/betonbatterij.*` files so
-            BetonBatterij performs a full cold-start Recorder/LTS backfill on
-            next startup.
+        fresh_backfill: Delete existing `.storage/betonbatterij.*` and
+            `betonbatterij.db*` files so BetonBatterij performs a full
+            cold-start Recorder/LTS backfill on next startup.
         config_dir: Override target HA `/config` directory.
     """
     if not source_db.is_file():
@@ -107,8 +107,20 @@ def import_snapshot(
                 if path.is_file():
                     path.unlink()
                     removed += 1
+        db_patterns = (
+            "betonbatterij.db",
+            "betonbatterij.db-wal",
+            "betonbatterij.db-shm",
+            "betonbatterij.db-journal",
+            "betonbatterij.db*.corrupt.*",
+        )
+        for pattern in db_patterns:
+            for path in target_dir.glob(pattern):
+                if path.is_file():
+                    path.unlink()
+                    removed += 1
         _LOGGER.info(
-            "Cleared %d BetonBatterij .storage files for cold-start backfill.",
+            "Cleared %d BetonBatterij state/SQLite files for cold-start backfill.",
             removed,
         )
 
@@ -133,7 +145,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fresh-backfill",
         action="store_true",
-        help="Delete .storage/betonbatterij.* to force cold-start backfill.",
+        help=(
+            "Delete .storage/betonbatterij.* and betonbatterij.db* to force "
+            "cold-start backfill."
+        ),
     )
     return parser.parse_args()
 

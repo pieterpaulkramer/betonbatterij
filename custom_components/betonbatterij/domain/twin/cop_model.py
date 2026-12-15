@@ -1150,7 +1150,7 @@ def fit_cop_parameters(
     """Calibrates `CopParameters` via Huber IRLS/LM with Fisher gating.
 
     Args:
-        columns: Columnar telemetry mapping from `ColumnarRingBuffer`.
+        columns: Columnar telemetry mapping from the SQLite telemetry store.
         current_params: Currently active `CopParameters`.
         lat_deg: Observer latitude in degrees North.
         lon_deg: Observer longitude in degrees East.

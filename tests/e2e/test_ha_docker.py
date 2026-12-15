@@ -683,6 +683,8 @@ def test_diagnostics_payload_structure(
         assert key in data, f"Missing '{key}' in diagnostics payload"
     assert "wk" in data["zones"]
     assert "kantoor" in data["zones"]
+    assert data["ringbuffer"].get("storage_backend") == "sqlite"
+    assert data["ringbuffer"].get("db_filename") == const.TELEMETRY_DB_FILENAME
 
     ctrl_diag = data["layer2a"]
     assert isinstance(ctrl_diag, dict)
@@ -898,8 +900,10 @@ def test_config_entry_reload_and_storage_persistence(
     storage_dir = ha_env.config_dir / ".storage"
     state_file = storage_dir / const.STORAGE_KEY_STATE
     runtime_file = storage_dir / const.RUNTIME_STORE_KEY
+    db_file = ha_env.config_dir / const.TELEMETRY_DB_FILENAME
     assert state_file.is_file(), f"Missing persisted state file {state_file}"
     assert runtime_file.is_file(), f"Missing persisted runtime store {runtime_file}"
+    assert db_file.is_file(), f"Missing persisted SQLite telemetry DB {db_file}"
 
     persisted_rt = json.loads(runtime_file.read_text(encoding="utf-8"))
     assert (persisted_rt.get("data") or {}).get("active_control") is False
@@ -1121,9 +1125,8 @@ def test_full_local_json_real_5m_tick_csv_and_restart_persistence(
 
     if not ha_env.skip_restart:
         conftest.restart_ha_container(ha_env.compose_file, ha_env.compose_service)
-        storage_dir = ha_env.config_dir / ".storage"
-        ring_chunks = list(storage_dir.glob(f"{const.STORAGE_KEY_RING_PREFIX}*"))
-        assert ring_chunks, f"Missing persisted ringbuffer chunk in {storage_dir}"
+        db_file = ha_env.config_dir / const.TELEMETRY_DB_FILENAME
+        assert db_file.is_file(), f"Missing persisted SQLite telemetry DB at {db_file}"
 
         ha_client_session.wait_until_ready(timeout_s=120.0)
         conftest.wait_for_reauthenticated(ha_client_session, timeout_s=30.0)
@@ -1136,6 +1139,7 @@ def test_full_local_json_real_5m_tick_csv_and_restart_persistence(
             .get("data", {})
             .get("ringbuffer", {})
         )
+        assert rb_after.get("storage_backend") == "sqlite"
         assert int(rb_after.get("row_count") or 0) >= post_rows
         assert int(rb_after.get("latest_ts_utc") or 0) >= post_ts
 

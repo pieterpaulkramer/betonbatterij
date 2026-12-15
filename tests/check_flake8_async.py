@@ -22,6 +22,16 @@ _ASYNC200_BLOCKING_CALLS: tuple[str, ...] = (
     "export_csv_and_report->hass.async_add_executor_job",
     "*.export_engine_diagnostics->hass.async_add_executor_job",
     "export_engine_diagnostics->hass.async_add_executor_job",
+    "sqlite3.connect->hass.async_add_executor_job",
+    "*.database.initialize->hass.async_add_executor_job",
+    "*.database.append_row->hass.async_add_executor_job",
+    "*.database.append_rows->hass.async_add_executor_job",
+    "*.database.get_columns->hass.async_add_executor_job",
+    "*.database.prune_old_rows->hass.async_add_executor_job",
+    "*.append_row->hass.async_add_executor_job",
+    "*.append_rows->hass.async_add_executor_job",
+    "*.get_columns->hass.async_add_executor_job",
+    "*.prune_old_rows->hass.async_add_executor_job",
 )
 
 

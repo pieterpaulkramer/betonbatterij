@@ -3,7 +3,8 @@
 Encapsulates:
 - Twin 3-store lifecycle behind `BetonBatterijPersistence`: state store
   (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
-  and 14-chunk rotating ringbuffer store (`betonbatterij.ringbuffer_w00..13`).
+  and the dedicated SQLite telemetry database (`/config/betonbatterij.db` via
+  `HATelemetryStore`).
 - Atomic runtime control store behind `RuntimeStateStore`
   (`betonbatterij.runtime_state`), failing safe to
   `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -26,11 +28,12 @@ from ..const import (
     STORAGE_KEY_EPISODE_BANK,
     STORAGE_KEY_STATE,
     STORAGE_VERSION,
+    TELEMETRY_DB_FILENAME,
 )
 from ..domain import state_codec
 from ..domain.control_contracts import RuntimePersistenceState
 from ..domain.primitives import to_jsonable
-from .storage_ring import ColumnarRingBuffer, HARingBufferStore
+from .telemetry_db import HATelemetryStore, TelemetryStats
 
 if TYPE_CHECKING:
     from ..domain.twin.engine import DigitalTwinEngine
@@ -63,16 +66,16 @@ class BetonBatterijPersistence:
     """Manage loading and atomic saving across the 3 BetonBatterij HA stores.
 
     Attributes:
-        ringbuffer: In-memory 90-day columnar ring buffer.
-        ring_store: Weekly chunk `HARingBufferStore`.
+        telemetry_store: Executor-offloaded SQLite telemetry store
+            (`/config/betonbatterij.db`).
         state_store: Engine parameters, Kalman states, and preferences store.
         episode_store: Dedicated store for the episode bank payload.
     """
 
-    def __init__(self, hass: HomeAssistant, ringbuffer: ColumnarRingBuffer) -> None:
-        """Initialize the ringbuffer, state, and episode-bank stores."""
-        self.ringbuffer = ringbuffer
-        self.ring_store: HARingBufferStore = HARingBufferStore(hass, ringbuffer)
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Initialize the SQLite telemetry, state, and episode-bank stores."""
+        db_path = Path(hass.config.path(TELEMETRY_DB_FILENAME))
+        self.telemetry_store: HATelemetryStore = HATelemetryStore(hass, db_path)
         self.state_store: Store[dict[str, Any]] = Store(
             hass,
             STORAGE_VERSION,
@@ -90,18 +93,23 @@ class BetonBatterijPersistence:
 
     async def async_load_all(
         self,
-    ) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None, int]:
-        """Load state, episode bank, and all 14 weekly ringbuffer chunks.
+    ) -> tuple[
+        Mapping[str, Any] | None,
+        Mapping[str, Any] | None,
+        TelemetryStats,
+        dict[str, float | int] | None,
+    ]:
+        """Load state, episode bank, and initialize the SQLite telemetry store.
 
         Returns:
-            Tuple `(state_payload, episode_payload, ringbuffer_row_count)`.
+            Tuple `(state_payload, episode_payload, telemetry_stats, latest_row)`.
         """
-        state_payload, episode_payload, row_count = await asyncio.gather(
+        state_payload, episode_payload, (stats, latest_row) = await asyncio.gather(
             self.state_store.async_load(),
             self.episode_store.async_load(),
-            self.ring_store.async_load_all(),
+            self.telemetry_store.async_initialize(),
         )
-        return state_payload, episode_payload, row_count
+        return state_payload, episode_payload, stats, latest_row
 
     async def async_save_snapshot(
         self,

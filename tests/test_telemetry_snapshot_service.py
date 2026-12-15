@@ -9,6 +9,7 @@ import dataclasses
 import json
 import math
 import struct
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from custom_components.betonbatterij.domain.twin import (
     priors,
 )
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
-from custom_components.betonbatterij.ha_bridge import telemetry_export
+from custom_components.betonbatterij.ha_bridge import maintenance, telemetry_export
 from tests.conftest import FakeHass, make_entry
 
 
@@ -121,10 +122,13 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     n_lts = 2 * const.STEPS_PER_DAY
     n_raw = const.STEPS_PER_DAY
     total = n_lts + n_raw
-    for i in range(total):
-        coord.ringbuffer.append_row(
+    await hass.async_add_executor_job(
+        coord.telemetry_store.database.append_rows,
+        [
             _make_row(base_ts + i * const.DT_STEP_S, is_lts=(i < n_lts), idx=i)
-        )
+            for i in range(total)
+        ],
+    )
     flows = {**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 6.25, "kantoor": 2.75}
     coord.flow_rates_l_min = dict(flows)
     coord.engine.update_flow_rates(flows)
@@ -133,7 +137,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
             priors.DAY1_PRIORS_WK, c_floor_wh_k=7123.5, h_loss_w_k=52.25
         )
     )
-    ep_cols = coord.ringbuffer.get_columns(20)
+    ep_cols = await coord.telemetry_store.async_get_columns(20)
     coord.engine.episode_bank._buckets["wk"]["night"].append(
         episode_bank.StoredEpisode(
             zone="wk",
@@ -157,7 +161,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     assert dec["ringbuffer_meta"]["row_count"] == total
     assert dec["ringbuffer_meta"]["lts_row_count"] == n_lts
     assert dec["ringbuffer_meta"]["raw_row_count"] == n_raw
-    expected = coord.ringbuffer.get_columns(const.RINGBUFFER_ROWS)
+    expected = await coord.telemetry_store.async_get_columns(const.RINGBUFFER_ROWS)
     for col in const.RINGBUFFER_INT_COLS:
         assert dec["columns"][col] == expected[col]
     for col in const.RINGBUFFER_FLOAT_COLS:
@@ -194,8 +198,10 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
     # Wall-clock gap: 10 rows 5 days later -> `days=1` returns only those 10 rows.
     gap_base = base_ts + total * const.DT_STEP_S + 5 * 86_400
-    for g in range(10):
-        coord.ringbuffer.append_row(_make_row(gap_base + g * const.DT_STEP_S, idx=g))
+    await hass.async_add_executor_job(
+        coord.telemetry_store.database.append_rows,
+        [_make_row(gap_base + g * const.DT_STEP_S, idx=g) for g in range(10)],
+    )
     dec_gap = telemetry_export.decode_telemetry_snapshot(
         await _call_snapshot(hass, {"days": 1, "include_episode_bank": False})
     )
@@ -204,31 +210,47 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
 
 @pytest.mark.anyio
-async def test_lock_released_during_executor_pii_redaction_and_corruption_guards() -> (
-    None
-):
+async def test_lock_released_during_executor_pii_redaction_and_corruption_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verifies lock release in executor, PII redaction, and CRC32 guards."""
-    hass = FakeHass(gated_executor=True)
+    hass = FakeHass(use_thread_executor=True)
     await async_setup(hass, {})
     coord = _attach_coordinator(hass)
-    coord.ringbuffer.append_row(_make_row(1_795_000_200, idx=1))
+    await coord.telemetry_store.async_append_row(_make_row(1_795_000_200, idx=1))
+
+    # Gate inside `maintenance.encode_telemetry_snapshot` so single-hop
+    # `_extract_and_encode` finishes reading row 1 from SQLite and pauses
+    # during encoding while row 2 is appended concurrently.
+    entered = threading.Event()
+    release = threading.Event()
+    orig_encode = maintenance.encode_telemetry_snapshot
+
+    def _gated_encode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(maintenance, "encode_telemetry_snapshot", _gated_encode)
 
     task = asyncio.create_task(_call_snapshot(hass))
     try:
-        assert await asyncio.get_running_loop().run_in_executor(
-            None, hass.job_started.wait, 5.0
+        assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 5.0)
+        # Concurrent write during executor encoding must not block or leak.
+        await asyncio.wait_for(
+            coord.telemetry_store.async_append_row(_make_row(1_795_000_500, idx=2)),
+            timeout=5.0,
         )
-        # Concurrent mutation during executor encoding must not block or leak.
-        coord.ringbuffer.append_row(_make_row(1_795_000_500, idx=2))
-        hass.allow_job_finish.set()
+        release.set()
         resp = await asyncio.wait_for(task, timeout=5.0)
     finally:
-        hass.allow_job_finish.set()
+        release.set()
         if not task.done():
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
     assert resp["ringbuffer"]["row_count"] == 1
+    assert coord.telemetry_store.row_count == 2
 
     # PII redaction across engine_state and compressed episode_bank.
     secrets = ("51.987654", "sensor.private_temp", "schedule.private_work", "uid_99")
