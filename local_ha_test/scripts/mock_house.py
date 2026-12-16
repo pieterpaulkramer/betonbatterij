@@ -104,7 +104,7 @@ def _build_baseline_states(
         ),
         e.wp_dhw_temp_ntc: (48.0, _temp_attrs("WP SWW Boiler NTC")),
         e.wp_water_heater: (
-            "eco",
+            "off",
             {
                 "friendly_name": "WP SWW Boiler",
                 "temperature": 52.0,
@@ -292,7 +292,7 @@ def _apply_scenario_overrides(
             "heat",
             {"friendly_name": "WP Z1 Verwarming", "temperature": 28.0},
         )
-        states[e.wp_operating_mode] = ("Heat+Tank", states[e.wp_operating_mode][1])
+        states[e.wp_operating_mode] = ("Heat", states[e.wp_operating_mode][1])
         states[e.wp_threeway_valve] = ("Room", states[e.wp_threeway_valve][1])
         states[e.wp_pump_flow] = (15.0, states[e.wp_pump_flow][1])
         states[e.wp_outlet_temp] = (28.5, states[e.wp_outlet_temp][1])
@@ -323,6 +323,7 @@ def _apply_scenario_overrides(
             {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
         )
         states[e.wp_operating_mode] = ("Heat+Tank", states[e.wp_operating_mode][1])
+        states[e.wp_water_heater] = ("eco", states[e.wp_water_heater][1])
         states[e.wp_threeway_valve] = ("Tank", states[e.wp_threeway_valve][1])
         states[e.wp_force_dhw_switch] = ("on", states[e.wp_force_dhw_switch][1])
         states[e.wp_pump_flow] = (16.5, states[e.wp_pump_flow][1])

@@ -117,15 +117,22 @@ ______________________________________________________________________
 - **Single-point actuator gate & 4 physical barriers (`actuators.py`):**
   `ActuatorAdapter.async_apply(..., active_control=False)` performs strictly 0
   HA service calls. Under `active_control=True`, `wp_z1_target_cmd` is hard
-  clamped to `[24, 34] °C` and four sequential barriers protect the hardware:
+  clamped to `[24, 34] °C`, ordered heat-pump buckets (`dhw_start`, `dhw_safe`,
+  `z1_heat`) dispatch fail-fast on the first failed call, and four sequential
+  barriers protect the hardware:
   1. **Barrier 1 (`sonoff_off` -> `dhw_start`):** Aborts WP DHW start if turning
      off the 2.8 kW Sonoff failed (Phase-2 breaker mutex).
   1. **Barrier 2 (`pump_off` -> `valves_close`):** Aborts valve closures if the
      EC pump failed to stop or still runs with no remaining open flow path.
   1. **Barrier 3 (`valves_open` -> `pump_on`):** Aborts EC pump start if opening
      valves failed and no online valve is already open.
-  1. **Barrier 4 (`dhw_safe` -> `sonoff_on`):** Aborts energizing the Sonoff
-     element if switching the WP away from DHW (`heat_only`) failed.
+  1. **Barrier 4 (`dhw_safe` -> `z1_heat`, `sonoff_on`):** `dhw_safe` contains
+     `water_heater.turn_off` and `select_option("Heat only")` (dispatched
+     fail-fast) and blocks both `z1_heat` (preventing unintended `Heat+DHW`) and
+     `sonoff_on` (Phase-2 mutex) if either call fails. `dhw_target`
+     (`water_heater.set_temperature`) runs in its own non-blocking bucket right
+     after `dhw_safe` so a failed target write never blocks `z1_heat` or
+     `sonoff_on`.
 - **Topology & raw column parity (`accumulator_core.py`, `accumulator.py`,
   `backfill.py`):** Both live aggregation (`HAWindowAccumulator`) and 10-day raw
   Recorder backfill run through `WindowAccumulatorCore` in

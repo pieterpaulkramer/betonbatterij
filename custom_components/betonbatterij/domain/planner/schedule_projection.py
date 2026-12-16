@@ -48,9 +48,11 @@ from . import forecast_bridge, nl_calendar
 EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 UNMODELED_LEAD_MIN_M: int = 30
 UNMODELED_LEAD_MAX_M: int = 360
+UNMODELED_BUNDLE_MAX_M: int = 540
 DEFAULT_UNMODELED_HEAT_RATE_C_PER_H: float = 0.45
 BUNDLE_FLEX_WINDOW_MIN: int = 120
 PREHEAT_URGENT_MARGIN_C: float = 0.15
+OFFICE_BUNDLE_MAX_M: int = 24 * 60
 
 VACATION_PREHEAT_T_SUP_C: float = 32.0
 VACATION_WK_MAX_SURFACE_TEMP_C: float = 27.0
@@ -124,13 +126,12 @@ def _is_schedule_active(
     )
 
 
-def compute_unmodeled_preheat_lead_slots(
+def _estimate_unmodeled_raw_preheat_min(
     t_air_c: float | None,
     t_target_c: float,
     heat_rate_c_per_h: float = DEFAULT_UNMODELED_HEAT_RATE_C_PER_H,
     dead_time_min: int = 30,
-) -> int:
-    """Computes 15-min preheat lead slots in `[2, 24]` for unmodeled zones."""
+) -> float:
     parsed_rate = primitives.parse_finite_float(heat_rate_c_per_h)
     if parsed_rate is not None and parsed_rate > 0.0:
         effective_rate_c_per_h = parsed_rate
@@ -141,13 +142,24 @@ def compute_unmodeled_preheat_lead_slots(
     air_temp_c = primitives.parse_finite_float(t_air_c)
     target_temp_c = primitives.parse_finite_float(t_target_c)
     if air_temp_c is None or target_temp_c is None:
-        raw_lead_min = float(dead_time_clamped_min)
-    else:
-        temp_delta_c = max(0.0, target_temp_c - air_temp_c)
-        raw_lead_min = (temp_delta_c / effective_rate_c_per_h) * 60.0 + float(
-            dead_time_clamped_min
-        )
+        return float(dead_time_clamped_min)
+    temp_delta_c = max(0.0, target_temp_c - air_temp_c)
+    return (temp_delta_c / effective_rate_c_per_h) * 60.0 + float(dead_time_clamped_min)
 
+
+def compute_unmodeled_preheat_lead_slots(
+    t_air_c: float | None,
+    t_target_c: float,
+    heat_rate_c_per_h: float = DEFAULT_UNMODELED_HEAT_RATE_C_PER_H,
+    dead_time_min: int = 30,
+) -> int:
+    """Computes 15-min preheat lead slots in `[2, 24]` for unmodeled zones."""
+    raw_lead_min = _estimate_unmodeled_raw_preheat_min(
+        t_air_c,
+        t_target_c,
+        heat_rate_c_per_h=heat_rate_c_per_h,
+        dead_time_min=dead_time_min,
+    )
     clamped_lead_min = max(
         float(UNMODELED_LEAD_MIN_M),
         min(float(UNMODELED_LEAD_MAX_M), raw_lead_min),
@@ -333,7 +345,7 @@ def compute_vacation_lead_times_min(
             current_air_temp_c = away_target_c
 
         if zone_key is zones.ZoneKey.KANTOOR:
-            if not return_schedule_active:
+            if not return_schedule_active or ctx.twin is None or not ctx.exog_kt:
                 lead_times_by_zone[zone_key] = 0
             else:
                 lead_times_by_zone[zone_key] = estimate_office_ac_preheat_lead_time_min(
@@ -343,7 +355,6 @@ def compute_vacation_lead_times_min(
                     exog_kt=ctx.exog_kt,
                     p_el_ac_w=VACATION_KT_AC_POWER_W,
                     max_surface_temp_c=VACATION_WK_MAX_SURFACE_TEMP_C,
-                    dt_s=float(forecast_bridge.DT_PLAN_S),
                 )
             continue
 
@@ -477,10 +488,23 @@ def _resolve_inactive_schedule_demand(
     )
     in_bundle_window = False
     is_preheat_urgent = False
-    if zone_key.archetype not in (
-        zones.ZoneArchetype.BETONBATTERIJ,
-        zones.ZoneArchetype.HYBRIDE_KANTOOR,
-    ):
+    if zone_key.archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR:
+        if (
+            primitives.is_finite_float(current_air_temp_c)
+            and float(current_air_temp_c) < day_comfort_c + PREHEAT_URGENT_MARGIN_C
+        ):
+            next_active_start_utc = find_next_active_block_start_utc(
+                zone_profile,
+                eval_ts_utc,
+                schedules_by_entity=ctx.schedules_by_entity,
+                ref_today=today_local_date,
+                ha_workday_today=ctx.ha_workday_today,
+                tz_name=ctx.tz_name,
+            )
+            if next_active_start_utc is not None:
+                seconds_until_active = next_active_start_utc - eval_ts_utc
+                in_bundle_window = 0 < seconds_until_active <= OFFICE_BUNDLE_MAX_M * 60
+    elif zone_key.archetype is not zones.ZoneArchetype.BETONBATTERIJ:
         next_active_start_utc = find_next_active_block_start_utc(
             zone_profile,
             eval_ts_utc,
@@ -490,14 +514,26 @@ def _resolve_inactive_schedule_demand(
             tz_name=ctx.tz_name,
         )
         if next_active_start_utc is not None:
+            raw_lead_min = _estimate_unmodeled_raw_preheat_min(
+                current_air_temp_c,
+                day_comfort_c,
+                zone_profile.preheat_rate_c_per_h,
+                zone_profile.preheat_dead_time_min,
+            )
             lead_time_min = 15 * compute_unmodeled_preheat_lead_slots(
                 current_air_temp_c,
                 day_comfort_c,
                 zone_profile.preheat_rate_c_per_h,
                 zone_profile.preheat_dead_time_min,
             )
+            bundle_lead_min = _ceil_to_15min(
+                max(float(UNMODELED_LEAD_MIN_M), raw_lead_min)
+            )
+            bundle_window_s = (
+                min(UNMODELED_BUNDLE_MAX_M, bundle_lead_min + BUNDLE_FLEX_WINDOW_MIN)
+                * 60
+            )
             seconds_until_active = next_active_start_utc - eval_ts_utc
-            bundle_window_s = (lead_time_min + BUNDLE_FLEX_WINDOW_MIN) * 60
             if 0 < seconds_until_active <= bundle_window_s and (
                 current_air_temp_c is None
                 or current_air_temp_c < day_comfort_c + PREHEAT_URGENT_MARGIN_C

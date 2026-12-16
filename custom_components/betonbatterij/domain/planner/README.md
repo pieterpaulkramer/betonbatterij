@@ -56,10 +56,24 @@ permitted by AST rules to import `domain/control/`.)*
   the slab on cheap overnight EPEX hours up to the daytime comfort level without
   paying warm-overshoot penalties. `t_set_c` drives the under-temperature floor,
   while `t_warm_anchor_c` anchors the warm-brake and ceiling checks.
-- **Lead times:** Unmodeled floor zones use a static slope-based lead-time
-  estimate; `wk` vacation return and `kantoor` AC preheat query the immutable
-  `ThermalTwinProtocol` snapshot when available, falling back to conservative
-  clamped rates.
+- **Lead times:**
+  - *Unmodeled floor zones:* Static slope-based lead-time estimate;
+    `preheat_urgent` remains capped at `6 h` (`UNMODELED_LEAD_MAX_M = 360` min),
+    while the uncapped raw lead plus `BUNDLE_FLEX_WINDOW_MIN` (`120` min) opens
+    `preheat_bundled_window` up to `9 h` (`UNMODELED_BUNDLE_MAX_M = 540` min) so
+    slower rooms can piggyback on earlier overnight EPEX blocks.
+  - *`HYBRIDE_KANTOOR` floor piggybacking:* Opens `preheat_bundled_window`
+    whenever the office is below daytime comfort within `24 h`
+    (`OFFICE_BUNDLE_MAX_M = 1440` min) of the next active workday block so the
+    price optimizer picks the cheapest overnight EPEX slots; `preheat_urgent` is
+    always `False`, so the office floor never forces a solo heat-pump run or
+    early AC preheat.
+  - *`kantoor` AC preheat:* Twin-only
+    (`estimate_office_ac_preheat_lead_time_min` at `dt_s=300` s, `600 W`
+    electrical input, `+10` min margin, 15-min alignment clamped to `[15, 60]`
+    min; no static fallback when the twin or `exog_kt` is missing).
+  - *`wk` vacation return:* Queries `ThermalTwinProtocol` when available,
+    falling back to a conservative clamped slope rate.
 
 ## 4. Objective Math & Baseline-Relaxed Guardrails (`planner_objective.py`)
 

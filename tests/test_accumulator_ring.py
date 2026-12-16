@@ -37,6 +37,7 @@ from custom_components.betonbatterij.ha_bridge.accumulator_core import (
     WaxValveTracker,
     WindowAccumulatorCore,
     convert_power_to_w,
+    is_wp_summer_mode,
 )
 from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
 from custom_components.betonbatterij.ha_bridge.ha_state_reader import (
@@ -375,11 +376,20 @@ def test_accumulator_preserves_raw_pv_and_defers_domain_curtailment() -> None:
 
 
 def test_accumulator_valve_overrides_auto_heat_cool_and_glitch_immunity() -> None:
-    """Verifies zone_valves_overrides, Auto(Heat+Cool) parity, & 1s glitch guard."""
+    """Verifies zone_valves_overrides, Auto(Heat+Cool)/summer parity, & glitch guard."""
     assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "heat", "off") is False
     assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "cool", "off") is True
     assert is_wp_floor_cooling_active("Auto(Heat+Cool)", "heat", "cool") is True
     assert is_wp_floor_cooling_active("Cool", "heat", "off") is True
+
+    # Only cool-only modes set FLAG_SUMMER; winter/dormant DHW modes never do.
+    assert is_wp_summer_mode("Cool") is True
+    assert is_wp_summer_mode("Cool only") is True
+    assert is_wp_summer_mode("Cool+DHW") is True
+    assert is_wp_summer_mode("Auto(Heat+Cool)") is False
+    assert is_wp_summer_mode("Heat+DHW") is False
+    assert is_wp_summer_mode("DHW only") is False
+    assert is_wp_summer_mode("DHW") is False
 
     custom_valve = "switch.custom_slaapkamer_override_valve"
     custom_entities = HouseEntityConfig(
@@ -403,22 +413,45 @@ def test_accumulator_valve_overrides_auto_heat_cool_and_glitch_immunity() -> Non
     assert (flags_glitch & FLAG_Z1_OFF_HARVEST) == 0
     assert (flags_glitch & FLAG_SUMMER) == 0
 
-    # Sustained majority-window harvest + summer flags DO set in next 5m window.
+    # Sustained harvest + "DHW only" sets FLAG_Z1_OFF_HARVEST but NOT FLAG_SUMMER.
     core.ingest_state(custom_entities.pump_secondary_switch, "on", None, 300.0)
     core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 300.0)
     core.ingest_state(custom_entities.wp_z1_climate, "off", None, 300.0)
     core.ingest_state(custom_entities.wp_operating_mode, "DHW only", None, 350.0)
-    row_sustained = core.close_window(ts_utc=1_765_000_600, t_mono=600.0).raw_row
-    flags_sustained = int(row_sustained["flags"])
-    assert (flags_sustained & FLAG_Z1_OFF_HARVEST) != 0
-    assert (flags_sustained & FLAG_SUMMER) != 0
+    row_dhw_only = core.close_window(ts_utc=1_765_000_600, t_mono=600.0).raw_row
+    flags_dhw_only = int(row_dhw_only["flags"])
+    assert (flags_dhw_only & FLAG_Z1_OFF_HARVEST) != 0
+    assert (flags_dhw_only & FLAG_SUMMER) == 0
 
-    # Full window Auto(Heat+Cool) + cooling climate "cool" sets FLAG_FLOOR_COOL.
-    core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 600.0)
-    core.ingest_state(custom_entities.wp_z1_climate, "heat", None, 600.0)
-    core.ingest_state(custom_entities.wp_z1_cooling_climate, "cool", None, 600.0)
-    row_cool = core.close_window(ts_utc=1_765_000_900, t_mono=900.0).raw_row
-    assert (int(row_cool["flags"]) & FLAG_FLOOR_COOL) != 0
+    # Sustained "DHW" mode must also NEVER set FLAG_SUMMER.
+    core.ingest_state(custom_entities.wp_operating_mode, "DHW", None, 600.0)
+    row_dhw = core.close_window(ts_utc=1_765_000_900, t_mono=900.0).raw_row
+    assert (int(row_dhw["flags"]) & FLAG_SUMMER) == 0
+
+    # Sustained majority-window cool-only ("Cool only" / "Cool") DOES set FLAG_SUMMER.
+    core.ingest_state(custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 900.0)
+    core.ingest_state(custom_entities.wp_operating_mode, "Cool only", None, 950.0)
+    row_cool_only = core.close_window(ts_utc=1_765_001_200, t_mono=1200.0).raw_row
+    flags_cool_only = int(row_cool_only["flags"])
+    assert (flags_cool_only & FLAG_Z1_OFF_HARVEST) != 0
+    assert (flags_cool_only & FLAG_SUMMER) != 0
+    assert (flags_cool_only & FLAG_FLOOR_COOL) != 0
+
+    core.ingest_state(custom_entities.wp_operating_mode, "Cool", None, 1200.0)
+    row_cool_mode = core.close_window(ts_utc=1_765_001_500, t_mono=1500.0).raw_row
+    assert (int(row_cool_mode["flags"]) & FLAG_SUMMER) != 0
+
+    # Full window Auto(Heat+Cool) + cooling climate "cool" sets FLAG_FLOOR_COOL
+    # without setting FLAG_SUMMER.
+    core.ingest_state(
+        custom_entities.wp_operating_mode, "Auto(Heat+Cool)", None, 1500.0
+    )
+    core.ingest_state(custom_entities.wp_z1_climate, "heat", None, 1500.0)
+    core.ingest_state(custom_entities.wp_z1_cooling_climate, "cool", None, 1500.0)
+    row_cool = core.close_window(ts_utc=1_765_001_800, t_mono=1800.0).raw_row
+    flags_cool = int(row_cool["flags"])
+    assert (flags_cool & FLAG_FLOOR_COOL) != 0
+    assert (flags_cool & FLAG_SUMMER) == 0
 
 
 def test_accumulator_to_engine_pir_fallback_and_sink_mapping() -> None:

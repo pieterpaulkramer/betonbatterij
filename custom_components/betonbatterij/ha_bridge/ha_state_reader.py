@@ -327,6 +327,12 @@ def read_live_bundle(
 
     # Strictly None when offline/unavailable — never fabricates a default target.
     dhw_target_c = read_attr_float(hass, entities.wp_water_heater, "temperature")
+    wp_water_heater_state = read_str_state(hass, entities.wp_water_heater)
+    wp_dhw_on: bool | None = (
+        None
+        if wp_water_heater_state is None
+        else wp_water_heater_state.strip().lower() != "off"
+    )
     wp_internal_heater_on = read_bool_state(hass, entities.wp_internal_heater) is True
     t_dhw_top_c = read_float_state(hass, entities.dhw_top_temp)
     t_dhw_bot_c = read_float_state(hass, entities.dhw_bot_temp)
@@ -396,6 +402,7 @@ def read_live_bundle(
         sonoff_heater_on=sonoff_on,
         wp_internal_heater_on=wp_internal_heater_on,
         sonoff_power_w=sonoff_power_w,
+        wp_dhw_on=wp_dhw_on,
     )
     wp_heating_mode = (
         wp_heating_mode_raw.lower() if wp_heating_mode_raw is not None else None

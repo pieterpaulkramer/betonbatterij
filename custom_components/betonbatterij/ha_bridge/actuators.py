@@ -56,6 +56,7 @@ _STEP_BUCKET_ORDER: tuple[str, ...] = (
     "pump_on",
     "dhw_start",
     "dhw_safe",
+    "dhw_target",
     "z1_heat",
     "mhi_ac",
     "valves_close",
@@ -223,6 +224,14 @@ class ActuatorAdapter:
         plan: ActuatorStepPlan,
     ) -> None:
         entities = self.entities
+        if plan.wp_dhw_mode_cmd == "on":
+            steps["dhw_start"].append(
+                ("water_heater", "turn_on", {"entity_id": entities.wp_water_heater})
+            )
+        elif plan.wp_dhw_mode_cmd == "off":
+            steps["dhw_safe"].append(
+                ("water_heater", "turn_off", {"entity_id": entities.wp_water_heater})
+            )
         if plan.wp_operating_mode_cmd is not None:
             match_targets, default_option = _OP_MODE_MATCH[plan.wp_operating_mode_cmd]
             resolved_option = self._resolve_option(
@@ -244,7 +253,7 @@ class ActuatorAdapter:
                 ("switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch})
             )
         if plan.wp_dhw_target_cmd is not None:
-            steps["dhw_safe"].append(
+            steps["dhw_target"].append(
                 (
                     "water_heater",
                     "set_temperature",
@@ -370,11 +379,15 @@ class ActuatorAdapter:
     async def _dispatch_all(
         self,
         step_calls: Sequence[_ServiceCall],
+        *,
+        fail_fast: bool = False,
     ) -> bool:
         all_succeeded = True
         for domain, service, payload in step_calls:
             call_succeeded = await self._async_call(domain, service, payload)
             all_succeeded = call_succeeded and all_succeeded
+            if not call_succeeded and fail_fast:
+                return False
         return all_succeeded
 
     async def _dispatch_step(
@@ -385,6 +398,7 @@ class ActuatorAdapter:
         *,
         completed_steps: set[str] | None = None,
         blocked_reason: str | None = None,
+        fail_fast: bool = False,
     ) -> bool:
         """Dispatch `steps[step_name]`, returning True if blocked or failed."""
         step_calls = steps[step_name]
@@ -396,7 +410,7 @@ class ActuatorAdapter:
             _LOGGER.warning("%s", blocked_reason)
             failed_steps.add(step_name)
             return True
-        if not await self._dispatch_all(step_calls):
+        if not await self._dispatch_all(step_calls, fail_fast=fail_fast):
             failed_steps.add(step_name)
             return True
         if completed_steps is not None:
@@ -413,7 +427,9 @@ class ActuatorAdapter:
     ) -> frozenset[str]:
         """Apply `plan` via single-point `active_control` gate with 4 hard barriers.
 
-        Steps execute sequentially with four physical failure barriers:
+        Steps execute sequentially (with fail-fast within the ordered heat-pump
+        buckets `dhw_start`, `dhw_safe`, and `z1_heat`) and four physical
+        failure barriers:
         - Barrier 1 (`sonoff_off` -> `dhw_start`): blocks WP DHW start if the
           2.8 kW Sonoff failed to turn off (Phase-2 breaker mutex with 3 kW WP
           backup heater).
@@ -422,8 +438,13 @@ class ActuatorAdapter:
           (prevents deadheading the secondary pump).
         - Barrier 3 (`valves_open` -> `pump_on`): blocks starting the EC pump if
           opening valves failed and no online valve is already open (deadhead).
-        - Barrier 4 (`dhw_safe` -> `sonoff_on`): blocks energizing the Sonoff
-          element if switching WP out of DHW (`heat_only`) failed (Phase-2 mutex).
+        - Barrier 4 (`dhw_safe` -> `z1_heat`, `sonoff_on`): blocks starting Z1
+          space heating (prevents unintended `Heat+DHW`) and energizing the
+          Sonoff element (Phase-2 mutex) if disabling WP DHW or normalizing
+          operating mode (`water_heater.turn_off` / `heat_only`) failed.
+          `dhw_target` (`water_heater.set_temperature`) runs in its own
+          non-blocking bucket right after `dhw_safe` so a failed target write
+          never blocks `z1_heat` or `sonoff_on`.
         """
         if not active_control:
             return frozenset()  # Single-point gate: strictly 0 HA service calls!
@@ -474,7 +495,8 @@ class ActuatorAdapter:
                 ),
             )
 
-            # Steps 4-6: Heat sources (WP DHW behind Barrier 1, DHW safe, z1 heat, AC).
+            # Steps 4-6: Heat sources (WP DHW behind Barrier 1, DHW safe,
+            # non-blocking DHW target, z1 heat behind Barrier 4, AC).
             await self._dispatch_step(
                 "dhw_start",
                 steps,
@@ -486,12 +508,30 @@ class ActuatorAdapter:
                     if sonoff_off_failed
                     else None
                 ),
+                fail_fast=True,
             )
             dhw_safe_failed = await self._dispatch_step(
-                "dhw_safe", steps, failed_steps, completed_steps=completed_steps
+                "dhw_safe",
+                steps,
+                failed_steps,
+                completed_steps=completed_steps,
+                fail_fast=True,
             )
             await self._dispatch_step(
-                "z1_heat", steps, failed_steps, completed_steps=completed_steps
+                "dhw_target", steps, failed_steps, completed_steps=completed_steps
+            )
+            await self._dispatch_step(
+                "z1_heat",
+                steps,
+                failed_steps,
+                completed_steps=completed_steps,
+                blocked_reason=(
+                    "Barrier 4 aborted Z1 heat start: "
+                    "WP DHW safe-mode switch failed (prevents Heat+DHW)"
+                    if dhw_safe_failed
+                    else None
+                ),
+                fail_fast=True,
             )
             await self._dispatch_step(
                 "mhi_ac", steps, failed_steps, completed_steps=completed_steps

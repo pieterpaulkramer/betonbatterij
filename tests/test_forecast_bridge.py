@@ -1364,7 +1364,7 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
 
     leads = schedule_projection.compute_vacation_lead_times_min(ctx_vac)
     assert leads[zones.ZoneKey.WK] == 480  # ceil15(450 + 30)
-    assert leads[zones.ZoneKey.KANTOOR] == 25  # 20 + 5
+    assert leads[zones.ZoneKey.KANTOOR] == 30  # ceil15(20 + 10)
     assert leads[zones.ZoneKey.LOGEERKAMER] == 0
     assert leads[zones.ZoneKey.WERKKAMER_1E] == 360
 
@@ -1374,9 +1374,19 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     assert wk_call["max_surface_temp_c"] == pytest.approx(27.0)
     assert wk_call["dt_s"] == pytest.approx(900.0)
     assert kt_call["q_fh_max_w"] == pytest.approx(0.0)
-    assert kt_call["p_el_ac_w"] == pytest.approx(900.0)
+    assert kt_call["p_el_ac_w"] == pytest.approx(600.0)
     assert kt_call["max_surface_temp_c"] == pytest.approx(27.0)
-    assert kt_call["dt_s"] == pytest.approx(900.0)
+    assert kt_call["dt_s"] == pytest.approx(300.0)
+    assert kt_call["exog_len"] == 12
+
+    # Missing twin or empty exog_kt guards return 0 for kantoor without raising.
+    for guard_ctx in (replace(ctx_vac, exog_kt=()), replace(ctx_vac, twin=None)):
+        assert (
+            schedule_projection.compute_vacation_lead_times_min(guard_ctx)[
+                zones.ZoneKey.KANTOOR
+            ]
+            == 0
+        )
 
     # Inside preheat window (08:00 local = slot 8): promoted to t_comfort_day_c = 19.5!
     d_in = schedule_projection.resolve_zone_demand(
@@ -1452,3 +1462,83 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     # at/above upper hysteresis bound (19.15 °C) -> NOT urgent.
     assert _demand_wk1(8, 30, 18.9).preheat_urgent is True
     assert _demand_wk1(8, 30, 19.2).preheat_urgent is False
+
+
+def test_kantoor_floor_piggyback_uses_24h_window_never_urgent() -> None:
+    """`HYBRIDE_KANTOOR` opens floor piggyback within 24 h of workday, never urgent."""
+    zone = zones.ZoneKey.KANTOOR
+    base = cc.UserPlannerOptions()
+    office_profile = replace(
+        base.zone_profiles[zone], comfort_temp_c=19.0, inactive_temp_c=16.5
+    )
+    options = replace(base, zone_profiles={**base.zone_profiles, zone: office_profile})
+
+    def _resolve(
+        day: datetime.date, hour: int, *, air_temp_c: float = 16.8
+    ) -> cc.ActiveTarget:
+        ctx = schedule_projection.ScheduleContext(
+            now_utc=_local_utc(day, hour, 0),
+            mode=_make_mode(cc.SystemMode.SLIM),
+            options=options,
+            live_states={zone: _make_live_state(zone, t_air_c=air_temp_c)},
+            schedules_by_entity=_standard_schedules(),
+        )
+        demand = schedule_projection.resolve_zone_demand(ctx, zone)
+        assert isinstance(demand, cc.ActiveTarget)
+        return demand
+
+    sunday = datetime.date(2026, 2, 15)
+    tuesday = datetime.date(2026, 2, 10)
+    saturday = datetime.date(2026, 2, 14)
+
+    assert _resolve(sunday, 8).preheat_bundled_window is False  # 25 h before Mon 09:00
+    assert _resolve(saturday, 8).preheat_bundled_window is False
+
+    sunday_in_window = _resolve(sunday, 9)  # 24 h before Mon 09:00
+    assert sunday_in_window.preheat_bundled_window is True
+    assert sunday_in_window.preheat_urgent is False
+    assert sunday_in_window.t_set_c == 16.5
+    assert sunday_in_window.t_comfort_day_c == 19.0
+
+    tuesday_night = _resolve(tuesday, 2)
+    assert tuesday_night.preheat_bundled_window is True
+    assert tuesday_night.preheat_urgent is False
+    assert tuesday_night.reason is cc.ReasonCode.SCHEDULE_PREHEAT
+
+    warm_office = _resolve(tuesday, 2, air_temp_c=19.2)
+    assert warm_office.preheat_bundled_window is False
+    assert warm_office.preheat_urgent is False
+
+
+def test_unmodeled_slow_room_bundles_9h_while_urgent_caps_at_6h() -> None:
+    """Slow upper room opens bundle window at 9 h while urgent stays capped at 6 h."""
+    zone = zones.ZoneKey.WERKKAMER_1E
+    base = cc.UserPlannerOptions()
+    slow_profile = replace(
+        base.zone_profiles[zone],
+        comfort_temp_c=19.0,
+        inactive_temp_c=16.5,
+        preheat_rate_c_per_h=0.20,
+        preheat_dead_time_min=30,
+    )
+    options = replace(base, zone_profiles={**base.zone_profiles, zone: slow_profile})
+    monday = datetime.date(2026, 2, 9)
+    tuesday = datetime.date(2026, 2, 10)
+
+    for day, hour, minute, want_bundled, want_urgent in (
+        (monday, 23, 45, False, False),  # 555 min before 09:00
+        (tuesday, 0, 0, True, False),  # 540 min (9 h) before 09:00
+        (tuesday, 2, 45, True, False),  # 375 min before 09:00
+        (tuesday, 3, 0, True, True),  # 360 min (6 h) before 09:00
+    ):
+        ctx = schedule_projection.ScheduleContext(
+            now_utc=_local_utc(day, hour, minute),
+            mode=_make_mode(cc.SystemMode.SLIM),
+            options=options,
+            live_states={zone: _make_live_state(zone, t_air_c=17.0)},
+            schedules_by_entity=_standard_schedules(),
+        )
+        demand = schedule_projection.resolve_zone_demand(ctx, zone)
+        assert isinstance(demand, cc.ActiveTarget)
+        assert demand.preheat_bundled_window is want_bundled
+        assert demand.preheat_urgent is want_urgent

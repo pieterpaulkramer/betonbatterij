@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.betonbatterij import house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.ha_bridge import actuators
+from custom_components.betonbatterij.ha_bridge import actuators, ha_state_reader
 from tests.conftest import (
     FakeHass,
     cancel_debounce,
@@ -478,7 +478,7 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
     hass.services.fail_predicate = lambda dom, _srv, data: (
         HomeAssistantError("HeishaMon MQTT offline")
         if (
-            (dom == "select" and data.get("entity_id") == e.wp_operating_mode)
+            (dom == "water_heater" and data.get("entity_id") == e.wp_water_heater)
             or (dom == "switch" and data.get("entity_id") == e.wp_force_dhw_switch)
         )
         else None
@@ -491,6 +491,111 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
         now_utc=now_utc + 420, mono_now=2300.0
     )
     assert step_retry is not None
-    assert step_retry.wp_operating_mode_cmd == "heat_dhw"
+    assert step_retry.wp_dhw_mode_cmd == "on"
+    assert step_retry.wp_operating_mode_cmd is None
     assert step_retry.wp_force_dhw_cmd is True
+    retry_keys = [
+        (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
+    ]
+    assert retry_keys.index(("water_heater", "turn_on", e.wp_water_heater)) < (
+        retry_keys.index(("switch", "turn_on", e.wp_force_dhw_switch))
+    )
     await coord.async_shutdown()
+
+
+async def _apply_step(
+    *,
+    tel: cc.ExecutionTelemetry | None = None,
+    fail_on: tuple[str, str, str] | None = None,
+    **plan_kw: Any,
+) -> tuple[frozenset[str], list[tuple[str, str, Any]]]:
+    """Apply an `ActuatorStepPlan` against a seeded `FakeHass`."""
+    now_utc = 1_770_000_000
+    e = house_config.HOUSE_ENTITIES
+    hass = FakeHass()
+    seed_house_states(hass, now_utc, entities=e)
+    if fail_on is not None:
+        hass.services.fail_predicate = lambda dom, srv, data: (
+            HomeAssistantError("injected failure")
+            if (dom, srv, data.get("entity_id")) == fail_on
+            else None
+        )
+    plan = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.IDLE,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=make_desired(),
+        **plan_kw,
+    )
+    failed = await actuators.ActuatorAdapter(hass, e).async_apply(
+        plan, live_telemetry=tel or make_telemetry(ts_utc=now_utc), active_control=True
+    )
+    calls = [
+        (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
+    ]
+    return failed, calls
+
+
+@pytest.mark.anyio
+async def test_wp_dhw_mode_barriers_and_nonblocking_dhw_target() -> None:
+    """`wp_dhw_mode_cmd` respects Barriers 1 & 4 while `dhw_target` is non-blocking."""
+    entities = house_config.HOUSE_ENTITIES
+
+    # Barrier 1: failed Sonoff turn-off blocks `water_heater.turn_on`.
+    failed_b1, calls_b1 = await _apply_step(
+        tel=make_telemetry(sonoff_heater_on=True, wp_dhw_on=False),
+        fail_on=("switch", "turn_off", entities.sonoff_dhw_heater_switch),
+        sonoff_cmd=False,
+        wp_dhw_mode_cmd="on",
+        wp_force_dhw_cmd=True,
+    )
+    assert failed_b1 == frozenset({"sonoff_off", "dhw_start"})
+    assert calls_b1 == [("switch", "turn_off", entities.sonoff_dhw_heater_switch)]
+
+    # Barrier 4: failed `water_heater.turn_off` blocks `z1_heat` and `sonoff_on`.
+    failed_b4, calls_b4 = await _apply_step(
+        tel=make_telemetry(wp_operating_mode="DHW only", wp_dhw_on=True),
+        fail_on=("water_heater", "turn_off", entities.wp_water_heater),
+        wp_dhw_mode_cmd="off",
+        wp_operating_mode_cmd="heat_only",
+        wp_z1_mode_cmd="heat",
+        sonoff_cmd=True,
+    )
+    assert failed_b4 == frozenset({"dhw_safe", "z1_heat", "sonoff_on"})
+    assert calls_b4 == [("water_heater", "turn_off", entities.wp_water_heater)]
+
+    # `dhw_target` runs in its own non-blocking bucket.
+    failed_target, calls_target = await _apply_step(
+        fail_on=("water_heater", "set_temperature", entities.wp_water_heater),
+        wp_dhw_target_cmd=56,
+        wp_z1_mode_cmd="heat",
+        sonoff_cmd=True,
+    )
+    assert failed_target == frozenset({"dhw_target"})
+    assert calls_target == [
+        ("water_heater", "set_temperature", entities.wp_water_heater),
+        ("climate", "set_hvac_mode", entities.wp_z1_climate),
+        ("switch", "turn_on", entities.sonoff_dhw_heater_switch),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw_state", "expected_wp_dhw_on"),
+    [
+        ("off", False),
+        ("heat_pump", True),
+        ("unavailable", None),
+    ],
+)
+def test_ha_state_reader_reads_wp_water_heater_into_wp_dhw_on(
+    raw_state: str, *, expected_wp_dhw_on: bool | None
+) -> None:
+    """`read_live_bundle` maps `wp_water_heater` state into `DhwLiveState.wp_dhw_on`."""
+    now_utc = 1_770_026_400
+    entities = house_config.HOUSE_ENTITIES
+    hass = FakeHass()
+    seed_house_states(hass, now_utc, entities=entities)
+    hass.states.set(entities.wp_water_heater, raw_state, {"temperature": 52.0})
+    bundle = ha_state_reader.read_live_bundle(
+        hass, entities, house_config.ROOM_SENSORS, None, now_utc=now_utc
+    )
+    assert bundle.dhw_live.wp_dhw_on is expected_wp_dhw_on

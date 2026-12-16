@@ -673,6 +673,7 @@ class DhwLiveState:
     sonoff_heater_on: bool | None
     wp_internal_heater_on: bool
     sonoff_power_w: float | None = None
+    wp_dhw_on: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -754,6 +755,7 @@ class OfficeAcIntent:
     send_command: bool = True
     override_respected: bool = False
     reason: ReasonCode = ReasonCode.ON_TARGET
+    preheat_hold: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -844,6 +846,7 @@ class ActuatorStepPlan:
     wp_z1_mode_cmd: Literal["heat", "off"] | None = None
     wp_z1_target_cmd: int | None = None
     wp_operating_mode_cmd: DhwOperatingModeIntent | None = None
+    wp_dhw_mode_cmd: Literal["on", "off"] | None = None
     wp_force_dhw_cmd: bool = False
     wp_dhw_target_cmd: int | None = None
     ec_pump_cmd: bool | None = None
@@ -854,6 +857,7 @@ class ActuatorStepPlan:
     follow_up_delay_s: float | None = None
     eeprom_writes_24h: int = 0
     eeprom_cap_hit: bool = False
+    eeprom_blocked_demand: bool = False
     eeprom_warning: bool = False
     heating_mode_mismatch: bool = False
     reasons: tuple[ReasonCode, ...] = ()
@@ -938,36 +942,61 @@ class RuntimePersistenceState:
         return payload
 
 
+AC_PREHEAT_SIM_DT_S: float = 300.0
+AC_PREHEAT_MARGIN_MIN: int = 10
+AC_PREHEAT_MIN_LEAD_MIN: int = 15
+AC_PREHEAT_MAX_LEAD_MIN: int = 60
+
+
 def estimate_office_ac_preheat_lead_time_min(
     *,
-    twin: contracts.ThermalTwinProtocol | None,
+    twin: contracts.ThermalTwinProtocol,
     t_air_c: float,
     target_temp_c: float,
-    exog_kt: Sequence[contracts.ExogenousStepInput] = (),
+    exog_kt: Sequence[contracts.ExogenousStepInput],
     p_el_ac_w: float = primitives.AC_PREHEAT_POWER_W,
     max_surface_temp_c: float = 27.0,
-    dt_s: float = float(DT_PLAN_S),
+    dt_s: float = AC_PREHEAT_SIM_DT_S,
 ) -> int:
-    """Estimates attic split-AC preheat lead time [min] on 15-min `exog_kt`.
+    """Estimates attic split-AC preheat lead time [min] using the thermal twin.
 
-    When `twin` and `exog_kt` are available, calls
-    `twin.estimate_preheat_lead_time("kantoor", ..., q_fh_max_w=0.0)`, adds a
-    5-minute margin, and clamps to `[10, 60] min`. Otherwise falls back to
-    `ceil(deficit / 4.0 °C/h + 5 min)` clamped to `[10, 45] min`.
+    Expands the first `ceil(60 / 15) = 4` 15-minute slots of `exog_kt` to
+    `dt_s` substeps (default 5 min), simulates AC-only preheat via
+    `twin.estimate_preheat_lead_time("kantoor", ..., q_fh_max_w=0.0)`, adds
+    `AC_PREHEAT_MARGIN_MIN` (10 min), and rounds up to a 15-minute boundary
+    clamped to `[15, 60] min`.
+
+    Raises:
+        ValueError: If `dt_s <= 0.0`, or if preheat is needed
+            (`t_air_c < target_temp_c`) with an empty `exog_kt`.
     """
+    if not primitives.is_finite_float(dt_s) or float(dt_s) <= 0.0:
+        raise ValueError("dt_s must be positive")
     if float(t_air_c) >= float(target_temp_c):
         return 0
-    if twin is not None and exog_kt:
-        preheat_estimate = twin.estimate_preheat_lead_time(
-            zone="kantoor",
-            target_temp_c=float(target_temp_c),
-            exog_forecast=exog_kt,
-            q_fh_max_w=0.0,
-            p_el_ac_w=float(p_el_ac_w),
-            max_surface_temp_c=float(max_surface_temp_c),
-            dt_s=float(dt_s),
-        )
-        return max(10, min(60, int(preheat_estimate.lead_time_min) + 5))
-    deficit_c = max(0.0, float(target_temp_c) - float(t_air_c))
-    raw_lead_min = math.ceil((deficit_c / 4.0) * 60.0 + 5.0)
-    return max(10, min(45, int(raw_lead_min)))
+    if not exog_kt:
+        raise ValueError("exog_kt must not be empty")
+    substeps_per_slot = max(1, round(float(DT_PLAN_S) / float(dt_s)))
+    max_plan_slots = max(
+        1, math.ceil((AC_PREHEAT_MAX_LEAD_MIN * 60.0) / float(DT_PLAN_S))
+    )
+    sim_exog = [
+        slot for slot in exog_kt[:max_plan_slots] for _ in range(substeps_per_slot)
+    ]
+    preheat_estimate = twin.estimate_preheat_lead_time(
+        zone="kantoor",
+        target_temp_c=float(target_temp_c),
+        exog_forecast=sim_exog,
+        q_fh_max_w=0.0,
+        p_el_ac_w=float(p_el_ac_w),
+        max_surface_temp_c=float(max_surface_temp_c),
+        dt_s=float(dt_s),
+    )
+    if not preheat_estimate.reachable:
+        return AC_PREHEAT_MAX_LEAD_MIN
+    raw_lead_min = int(preheat_estimate.lead_time_min) + AC_PREHEAT_MARGIN_MIN
+    aligned_lead_min = ((raw_lead_min + 14) // 15) * 15
+    return max(
+        AC_PREHEAT_MIN_LEAD_MIN,
+        min(AC_PREHEAT_MAX_LEAD_MIN, aligned_lead_min),
+    )

@@ -9,7 +9,6 @@ Summer or Cooling mode.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from homeassistant.components.climate import (
@@ -34,7 +33,6 @@ from .domain.control_contracts import (
     BoostOverride,
     ManualOffOverride,
     ManualTempOverride,
-    OfficeAcIntent,
     OfficeMode,
     ReasonCode,
     SystemMode,
@@ -61,20 +59,6 @@ _INTERNAL_CHARGE_KINDS = frozenset(
         ValveIntentKind.BATHROOM_BONUS,
     }
 )
-_PRIORITY_KINDS = frozenset(
-    {
-        ValveIntentKind.STALE_LOCKOUT,
-        ValveIntentKind.FROST_GUARD,
-    }
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _ZoneReasonDisplay:
-    """Paired reason code and rendered Dutch explanation for a zone."""
-
-    code: ReasonCode
-    text_nl: str
 
 
 class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
@@ -150,23 +134,6 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
         if snapshot is None:
             return None
         return snapshot.zone_live_states.get(self._zone_key)
-
-    def _get_office_ac_intent(
-        self, snapshot: CoordinatorSnapshot | None
-    ) -> OfficeAcIntent | None:
-        if (
-            snapshot is None
-            or snapshot.control_intent is None
-            or self._zone_key != ZoneKey.KANTOOR
-        ):
-            return None
-        return snapshot.control_intent.office_ac_intent
-
-    def _is_buffer_harvesting(
-        self,
-        snapshot: CoordinatorSnapshot | None,
-    ) -> bool:
-        return status_formatting.is_zone_buffer_harvesting(snapshot, self._zone_key)
 
     def _ensure_heating_allowed(self) -> None:
         """Reject room heating commands while Summer or Cooling is active."""
@@ -259,84 +226,10 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
     @property
     def hvac_action(self) -> HVACAction:
         """Return thermal action (`preheating`/`heating`/`idle`/`off`)."""
-        snapshot = self.snapshot
-        if self._is_global_stop(snapshot):
-            return HVACAction.OFF
-        active_override = self._active_override(snapshot)
-        if isinstance(active_override, ManualOffOverride):
-            return HVACAction.OFF
-        zone_intent = self._get_zone_intent(snapshot)
-        zone_live_state = self._get_zone_live_state(snapshot)
-        if self._is_buffer_harvesting(snapshot):
-            return HVACAction.HEATING
-        office_ac_intent = self._get_office_ac_intent(snapshot)
-        if zone_intent is not None:
-            action = HVACAction(zone_intent.hvac_action)
-            if (
-                action == HVACAction.IDLE
-                and office_ac_intent is not None
-                and office_ac_intent.hvac_mode == "heat"
-            ):
-                if office_ac_intent.mode == OfficeMode.AC_PREHEAT:
-                    return HVACAction.PREHEATING
-                return HVACAction.HEATING
-            return action
-        if zone_live_state is not None and zone_live_state.hvac_off:
-            return HVACAction.OFF
-        return HVACAction.IDLE
-
-    def _resolve_reason_display(
-        self,
-        snapshot: CoordinatorSnapshot | None,
-        zone_intent: ZoneIntent | None,
-        zone_live_state: ZoneLiveState | None,
-        office_ac_intent: OfficeAcIntent | None,
-    ) -> _ZoneReasonDisplay:
-        if snapshot is not None and self._is_global_stop(snapshot):
-            return _ZoneReasonDisplay(
-                code=snapshot.mode.reason,
-                text_nl=status_formatting.reason_to_nl(snapshot.mode.reason),
-            )
-        if zone_intent is not None and (
-            zone_intent.kind in _PRIORITY_KINDS
-            or zone_intent.reason == ReasonCode.MANUAL_OFF
-        ):
-            return _ZoneReasonDisplay(
-                code=zone_intent.reason,
-                text_nl=status_formatting.format_zone_reason_nl(zone_intent),
-            )
-        if self._is_buffer_harvesting(snapshot):
-            return _ZoneReasonDisplay(
-                code=ReasonCode.BUFFER_HARVEST,
-                text_nl=status_formatting.reason_to_nl(ReasonCode.BUFFER_HARVEST),
-            )
-        if (
-            office_ac_intent is not None
-            and (zone_intent is None or not zone_intent.valve_open)
-            and (
-                office_ac_intent.mode != OfficeMode.OFF
-                or office_ac_intent.override_respected
-                or office_ac_intent.reason == ReasonCode.OFFICE_AC_DEFROST
-            )
-        ):
-            return _ZoneReasonDisplay(
-                code=office_ac_intent.reason,
-                text_nl=status_formatting.reason_to_nl(office_ac_intent.reason),
-            )
-        if zone_intent is not None:
-            return _ZoneReasonDisplay(
-                code=zone_intent.reason,
-                text_nl=status_formatting.format_zone_reason_nl(zone_intent),
-            )
-        if zone_live_state is not None and zone_live_state.hvac_off:
-            fallback_reason = ReasonCode.MANUAL_OFF
-        elif snapshot is not None:
-            fallback_reason = snapshot.mode.reason
-        else:
-            fallback_reason = ReasonCode.ON_TARGET
-        return _ZoneReasonDisplay(
-            code=fallback_reason,
-            text_nl=status_formatting.reason_to_nl(fallback_reason),
+        return HVACAction(
+            status_formatting.resolve_zone_ui_state(
+                self.snapshot, self._zone_key
+            ).hvac_action
         )
 
     @property
@@ -345,7 +238,6 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
         snapshot = self.snapshot
         zone_intent = self._get_zone_intent(snapshot)
         zone_live_state = self._get_zone_live_state(snapshot)
-        office_ac_intent = self._get_office_ac_intent(snapshot)
 
         internal_charge_target_c: float | None = None
         if (
@@ -361,9 +253,7 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
             if zone_intent.kind in _INTERNAL_CHARGE_KINDS or differs_from_display:
                 internal_charge_target_c = round(internal_target_c, 1)
 
-        reason_display = self._resolve_reason_display(
-            snapshot, zone_intent, zone_live_state, office_ac_intent
-        )
+        ui_state = status_formatting.resolve_zone_ui_state(snapshot, self._zone_key)
 
         global_stop = self._is_global_stop(snapshot)
         active_override = self._active_override(snapshot)
@@ -414,18 +304,22 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
         attributes: dict[str, Any] = {
             "zone_key": self._zone_key.value,
             "internal_charge_target_c": internal_charge_target_c,
-            "status_reason_nl": reason_display.text_nl,
-            "reason_code": reason_display.code.value,
+            "status_reason_nl": ui_state.reason_text_nl,
+            "reason_code": ui_state.reason_code,
             "override_active": override_active,
             "override_until": override_until,
             "valve_intent": valve_intent,
             "sensor_stale": sensor_stale,
         }
         if self._zone_key == ZoneKey.KANTOOR:
-            if office_ac_intent is not None:
-                attributes["office_mode"] = office_ac_intent.mode.value
-            else:
-                attributes["office_mode"] = OfficeMode.OFF.value
+            office_ac = (
+                snapshot.control_intent.office_ac_intent
+                if snapshot is not None and snapshot.control_intent is not None
+                else None
+            )
+            attributes["office_mode"] = (
+                office_ac.mode.value if office_ac is not None else OfficeMode.OFF.value
+            )
         return attributes
 
     async def async_set_temperature(self, **kwargs: Any) -> None:

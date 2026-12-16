@@ -130,11 +130,15 @@ def encode_ac_mode(state_str: str | None) -> float:
 
 
 def is_wp_summer_mode(wp_operating_mode: str | None) -> bool:
-    """Return True when the heat pump operating mode is DHW-only or cool-only."""
+    """Return True when the heat pump operating mode is cool-only.
+
+    `"DHW only"` is used year-round for Panasonic DHW runs and remains dormant
+    on `TOP4` after `water_heater.turn_off`, so it must not set `FLAG_SUMMER`.
+    Summer mode is flagged explicitly via `SystemMode.ZOMER` in
+    `coordinator.py`.
+    """
     op_lower = (wp_operating_mode or "").strip().lower()
-    return op_lower in ("dhw", "dhw only") or (
-        "cool" in op_lower and "heat" not in op_lower
-    )
+    return "cool" in op_lower and "heat" not in op_lower
 
 
 def is_wp_floor_cooling_active(

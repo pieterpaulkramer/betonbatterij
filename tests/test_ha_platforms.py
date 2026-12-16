@@ -1889,12 +1889,11 @@ def test_buffer_harvest_ui_display_and_manual_off_precedence() -> None:
     )
     coord.async_set_updated_data(manual_snap)
     assert sl_ent.hvac_action == HVACAction.OFF
-    assert (
-        status_formatting.build_status_attrs(manual_snap)["zone_summary"]["slaapkamer"][
-            "hvac_action"
-        ]
-        == "idle"
-    )
+    manual_sl_summary = status_formatting.build_status_attrs(manual_snap)[
+        "zone_summary"
+    ]["slaapkamer"]
+    assert manual_sl_summary["hvac_action"] == "off"
+    assert manual_sl_summary["reason_code"] == cc.ReasonCode.MANUAL_OFF.value
 
     summer_snap = replace(
         base_snap,
@@ -1902,9 +1901,173 @@ def test_buffer_harvest_ui_display_and_manual_off_precedence() -> None:
     )
     coord.async_set_updated_data(summer_snap)
     assert sl_ent.hvac_action == HVACAction.OFF
-    assert (
-        status_formatting.build_status_attrs(summer_snap)["zone_summary"]["slaapkamer"][
-            "valve_open"
-        ]
-        is False
+    summer_sl_summary = status_formatting.build_status_attrs(summer_snap)[
+        "zone_summary"
+    ]["slaapkamer"]
+    assert summer_sl_summary["hvac_action"] == "off"
+    assert summer_sl_summary["valve_open"] is False
+
+
+def test_honest_ui_status_when_cv_is_blocked_and_shadow_mode_preserved() -> None:
+    """Blocked CV reports `IDLE` for water zones while keeping harvest, AC & shadow."""
+    entry_id = "honest_cv_blocked_entry"
+    _hass, _entry, coord = make_coordinator(entry_id=entry_id)
+    base_snapshot = make_populated_snapshot(coord, 1_770_026_400)
+    assert base_snapshot.control_intent is not None
+
+    open_intents = {
+        **base_snapshot.control_intent.zone_intents,
+        cc.ZoneKey.WK: cc.ZoneIntent(
+            zone_key=cc.ZoneKey.WK,
+            kind=cc.ValveIntentKind.PREHEAT_EPEX,
+            valve_open=True,
+            t_set_display_c=19.5,
+            t_set_internal_c=19.5,
+            reason=cc.ReasonCode.EPEX_CHARGING,
+        ),
+        cc.ZoneKey.SLAAPKAMER: cc.ZoneIntent(
+            zone_key=cc.ZoneKey.SLAAPKAMER,
+            kind=cc.ValveIntentKind.PIGGYBACK,
+            valve_open=True,
+            t_set_display_c=19.5,
+            t_set_internal_c=19.5,
+            reason=cc.ReasonCode.UPPER_PIGGYBACK,
+        ),
+        cc.ZoneKey.KANTOOR: cc.ZoneIntent(
+            zone_key=cc.ZoneKey.KANTOOR,
+            kind=cc.ValveIntentKind.FLOOR_PIGGYBACK,
+            valve_open=True,
+            t_set_display_c=19.5,
+            t_set_internal_c=19.5,
+            reason=cc.ReasonCode.OFFICE_FLOOR_PIGGYBACK,
+        ),
+    }
+    cv_intent = replace(
+        base_snapshot.control_intent,
+        cv_run_requested=True,
+        dhw_run_requested=False,
+        t_sup_target_c=29,
+        zone_intents=open_intents,
+        office_ac_intent=cc.OfficeAcIntent(
+            mode=cc.OfficeMode.AC_PREHEAT,
+            hvac_mode="heat",
+            target_temp_c=20.0,
+            fan_mode="medium",
+            reason=cc.ReasonCode.OFFICE_AC_PREHEAT,
+        ),
     )
+    live_zones = MappingProxyType(
+        {
+            zone: replace(state, valve_open=(zone is cc.ZoneKey.WK))
+            for zone, state in base_snapshot.zone_live_states.items()
+        }
+    )
+
+    def _make_snapshot(
+        primary: cc.PrimaryActivity,
+        secondary: cc.SecondaryActivity = cc.SecondaryActivity.IDLE,
+        *,
+        active_control: bool = True,
+        harvest_zones: tuple[cc.ZoneKey, ...] = (),
+    ) -> Any:
+        step = cc.ActuatorStepPlan(
+            primary_activity=primary,
+            secondary_activity=secondary,
+            desired=make_desired(
+                ec_pump_on=primary is cc.PrimaryActivity.CV_HEATING
+                or bool(harvest_zones)
+            ),
+            harvest_zones=harvest_zones,
+            eeprom_cap_hit=primary is cc.PrimaryActivity.IDLE,
+        )
+        return replace(
+            base_snapshot,
+            active_control=active_control,
+            control_intent=cv_intent,
+            step_plan=step,
+            zone_live_states=live_zones,
+            zone_overrides=MappingProxyType({}),
+        )
+
+    wk_climate = climate.BetonBatterijClimateEntity(coord, entry_id, cc.ZoneKey.WK)
+    sl_climate = climate.BetonBatterijClimateEntity(
+        coord, entry_id, cc.ZoneKey.SLAAPKAMER
+    )
+    kt_climate = climate.BetonBatterijClimateEntity(coord, entry_id, cc.ZoneKey.KANTOOR)
+
+    # Blocked CV (active control on): water zones report IDLE, office keeps AC action.
+    blocked_snapshot = _make_snapshot(cc.PrimaryActivity.IDLE)
+    coord.async_set_updated_data(blocked_snapshot)
+    summary = status_formatting.build_status_attrs(blocked_snapshot)["zone_summary"]
+    assert wk_climate.hvac_action == HVACAction.IDLE
+    assert summary["wk"]["hvac_action"] == "idle"
+    assert summary["wk"]["valve_open"] is True
+    assert kt_climate.hvac_action == HVACAction.PREHEATING
+    assert summary["kantoor"]["reason_code"] == cc.ReasonCode.OFFICE_AC_PREHEAT.value
+
+    # Buffer harvest during DHW shows HEATING only for harvesting zone.
+    harvest_snapshot = _make_snapshot(
+        cc.PrimaryActivity.DHW,
+        cc.SecondaryActivity.BUFFER_HARVEST,
+        harvest_zones=(cc.ZoneKey.SLAAPKAMER,),
+    )
+    coord.async_set_updated_data(harvest_snapshot)
+    assert wk_climate.hvac_action == HVACAction.IDLE
+    assert sl_climate.hvac_action == HVACAction.HEATING
+    assert (
+        sl_climate.extra_state_attributes["reason_code"]
+        == cc.ReasonCode.BUFFER_HARVEST.value
+    )
+
+    # Shadow mode (active_control=False) still displays planned preheating/heating.
+    shadow_snapshot = _make_snapshot(cc.PrimaryActivity.IDLE, active_control=False)
+    coord.async_set_updated_data(shadow_snapshot)
+    assert wk_climate.hvac_action == HVACAction.PREHEATING
+    assert kt_climate.hvac_action == HVACAction.HEATING
+
+
+def test_format_hub_status_nl_eeprom_cap_paused() -> None:
+    """Hub status reports EEPROM pause only when `eeprom_blocked_demand` is set."""
+    _hass, _entry, coord = make_coordinator(entry_id="eeprom_cap_fmt_entry")
+    snapshot = make_populated_snapshot(coord, 1_770_026_400)
+    assert snapshot.day_plan is not None
+
+    cap_blocked = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.IDLE,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=make_desired(ec_pump_on=False),
+        eeprom_cap_hit=True,
+        eeprom_blocked_demand=True,
+    )
+    assert (
+        status_formatting.format_hub_status_nl(
+            snapshot.mode,
+            snapshot.day_plan,
+            None,
+            None,
+            cap_blocked,
+            active_control=True,
+        )
+        == "Gepauzeerd — EEPROM-daglimiet bereikt"
+    )
+    cap_unblocked = replace(cap_blocked, eeprom_blocked_demand=False)
+    assert (
+        status_formatting.format_hub_status_nl(
+            snapshot.mode,
+            snapshot.day_plan,
+            None,
+            None,
+            cap_unblocked,
+            active_control=True,
+        )
+        == "Op temperatuur — gepland dalblok om 11:00"
+    )
+    cap_during_dhw = replace(cap_blocked, primary_activity=cc.PrimaryActivity.DHW)
+    assert status_formatting.format_hub_status_nl(
+        snapshot.mode,
+        snapshot.day_plan,
+        None,
+        None,
+        cap_during_dhw,
+        active_control=True,
+    ) == status_formatting.reason_to_nl(cc.ReasonCode.DHW_ACTIVE)

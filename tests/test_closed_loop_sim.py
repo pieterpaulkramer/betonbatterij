@@ -198,6 +198,7 @@ def test_solar_veto_suppresses_morning_heating_before_sunny_day() -> None:
         heishamon_dhw_target_c=52.0,
         sonoff_heater_on=False,
         wp_internal_heater_on=False,
+        wp_dhw_on=False,
     )
     sv_ts = sv_sunny.t_start_utc + 6 * 3600  # 06:00 local before sunny day
     sv_dhw_rt = cc.DhwRuntimeState(
@@ -678,6 +679,7 @@ def test_explicit_clear_releases_live_mhi_ir_override() -> None:
             sonoff_heater_on=False,
             wp_internal_heater_on=False,
             sonoff_power_w=0.0,
+            wp_dhw_on=False,
         ),
         ec_pump_on=False,
         valve_open_by_zone={zk: False for zk in cc.CANONICAL_ZONE_KEYS},
@@ -725,7 +727,7 @@ def test_closed_loop_buffer_harvesting_progression_and_safety() -> None:
     """Post-CV harvesting progresses PREOPENING -> CV_FLOW -> BUFFER_HARVEST -> IDLE."""
     base = build_scenario(
         name="buffer_harvest_progression",
-        start_local_date=datetime.date(2025, 4, 7),
+        start_local_date=datetime.date(2025, 4, 6),  # Sunday CEST
         duration_hours=14,
         point_fn=lambda ts, dt, _df: WeatherPricePoint(
             ts_utc=ts,
@@ -734,15 +736,15 @@ def test_closed_loop_buffer_harvesting_progression_and_safety() -> None:
             v_wind_ms=2.0,
             cloud_cover_frac=0.6,
             p_pv_w=0.0,
-            epex_eur_kwh=0.35 if 10 <= dt.hour < 13 else 0.04,
+            epex_eur_kwh=0.04 if dt.hour == 10 else 0.35,
         ),
         initial_last_legionella_offset_s=SECONDS_PER_DAY,
         initial_last_dhw_offset_s=4 * 3600,
-        initial_t_air_wk_c=19.7,
-        initial_t_floor_wk_c=21.2,
+        initial_t_air_wk_c=19.2,
+        initial_t_floor_wk_c=20.8,
         initial_t_dhw_top_c=54.0,
     )
-    t0 = base.t_start_utc + 10 * 3600  # Mon 10:00 CEST (occupied, high EPEX)
+    t0 = base.t_start_utc + 10 * 3600  # Sun 10:00 CEST (cheap 1 h CV, then high EPEX)
     scenario = dataclasses.replace(base, t_start_utc=t0, duration_minutes=140)
 
     transitions: list[cc.SecondaryActivity] = []
@@ -823,6 +825,8 @@ def test_closed_loop_cold_start_and_dhw_concurrent_buffer_harvest() -> None:
         initial_last_dhw_offset_s=16 * 3600,
         initial_t_air_wk_c=20.8,
         initial_t_floor_wk_c=21.8,
+        initial_t_air_kt_c=21.0,
+        initial_t_floor_kt_c=21.0,
         initial_t_dhw_top_c=45.0,
     )
     t0 = base.t_start_utc + 10 * 3600  # Sun 10:00 CEST

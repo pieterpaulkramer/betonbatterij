@@ -380,7 +380,7 @@ def build_shoulder_neg_epex_scenario(
 
     return build_scenario(
         name="shoulder_neg_epex_solar",
-        start_local_date=datetime.date(2025, 4, 7),  # Monday CEST
+        start_local_date=datetime.date(2025, 4, 6),  # Sunday CEST (negative EPEX)
         duration_hours=duration_days * 24,
         point_fn=_pt,
         initial_last_legionella_offset_s=3 * SECONDS_PER_DAY,
@@ -608,15 +608,15 @@ class SimulatedHousePlant:
         self.t_dhw_bot_c: float = initial_t_dhw_top_c - 3.0
         self.t_dhw_ntc_c: float = initial_t_dhw_top_c - 0.8
 
-        # Panasonic 9 kW T-CAP state.
+        # Panasonic 9 kW T-CAP state (TOP0 power flag + TOP4 operating mode).
         self.heishamon_online: bool = True
         self.wp_heating_mode: str = "direct"
-        self.wp_z1_hvac_mode: Literal["heat", "off"] = "off"
-        self.wp_z1_target_temp_c: int = 28
+        self.wp_hp_on: bool = False
         self.wp_operating_mode: str = "Heat only"
-        self.wp_threeway_valve: Literal["Room", "Tank"] = "Room"
-        self.wp_dhw_target_temp_c: int = 52
         self.wp_force_dhw: bool = False
+        self.wp_dhw_target_temp_c: int = 52
+        self.wp_z1_target_temp_c: int = 28
+        self.wp_threeway_valve: Literal["Room", "Tank"] = "Room"
         self.wp_internal_heater_on: bool = False
         self.wp_defrosting: bool = False
         self.wp_compressor_freq_hz: float = 0.0
@@ -684,6 +684,55 @@ class SimulatedHousePlant:
         """Returns measured air temp (frozen if `zk` is in `stale_zones`)."""
         return self.stale_zones.get(zk, self.zone_air_temp_true(zk))
 
+    @property
+    def wp_z1_hvac_mode(self) -> Literal["heat", "off"]:
+        """Derived HeishaMon Z1 climate mode from `(wp_hp_on, wp_operating_mode)`."""
+        if self.wp_hp_on and self.wp_operating_mode in ("Heat only", "Heat+DHW"):
+            return "heat"
+        return "off"
+
+    @wp_z1_hvac_mode.setter
+    def wp_z1_hvac_mode(self, mode: Literal["heat", "off"]) -> None:
+        """Applies a Z1 climate mode write using HeishaMon semantics."""
+        if mode == "off":
+            if self.wp_hp_on and self.wp_operating_mode == "Heat+DHW":
+                self.wp_operating_mode = "DHW only"
+            elif self.wp_hp_on and self.wp_operating_mode == "Heat only":
+                self.wp_hp_on = False
+        elif mode == "heat":
+            if not self.wp_hp_on:
+                self.wp_hp_on = True
+                self.wp_operating_mode = (
+                    "Heat+DHW"
+                    if self.wp_operating_mode in ("DHW only", "Heat+DHW")
+                    else "Heat only"
+                )
+            elif self.wp_operating_mode == "DHW only":
+                self.wp_operating_mode = "Heat+DHW"
+        else:
+            raise ValueError(f"Unsupported wp_z1_hvac_mode: {mode!r}")
+
+    @property
+    def wp_dhw_on(self) -> bool:
+        """Derived HeishaMon DHW active state from `(wp_hp_on, wp_operating_mode)`."""
+        return bool(
+            self.wp_hp_on and self.wp_operating_mode in ("DHW only", "Heat+DHW")
+        )
+
+    def _apply_dhw_mode_cmd(self, mode: Literal["on", "off"]) -> None:
+        if mode == "on":
+            if not self.wp_hp_on:
+                self.wp_hp_on = True
+                self.wp_operating_mode = "DHW only"
+            elif self.wp_operating_mode == "Heat only":
+                self.wp_operating_mode = "Heat+DHW"
+        elif mode == "off":
+            if self.wp_hp_on and self.wp_operating_mode == "Heat+DHW":
+                self.wp_operating_mode = "Heat only"
+            elif self.wp_hp_on and self.wp_operating_mode == "DHW only":
+                self.wp_hp_on = False
+            self.wp_force_dhw = False
+
     def _apply_mhi_ac_cmd(self, cmd: cc.MhiAcCommand) -> None:
         """Apply an MHI split-AC command to the simulated attic unit."""
         self.ac_hvac_mode = cmd.hvac_mode
@@ -699,36 +748,43 @@ class SimulatedHousePlant:
             self.ac_swing_mode = cmd.swing_mode
 
     def apply_step_plan(self, step_plan: cc.ActuatorStepPlan) -> None:
-        """Applies one `ActuatorStepPlan` from `step_domain_execution`."""
-        if step_plan.wp_z1_mode_cmd is not None:
-            self.wp_z1_hvac_mode = step_plan.wp_z1_mode_cmd
-        if step_plan.wp_z1_target_cmd is not None:
-            self.wp_z1_target_temp_c = int(step_plan.wp_z1_target_cmd)
-        if step_plan.wp_operating_mode_cmd is not None:
-            if (
-                label := _OP_MODE_LABELS.get(step_plan.wp_operating_mode_cmd)
-            ) is not None:
-                self.wp_operating_mode = label
-            if step_plan.wp_operating_mode_cmd == "heat_only":
-                self.wp_force_dhw = False
-        if step_plan.wp_force_dhw_cmd:
+        """Applies one `ActuatorStepPlan` in `ActuatorAdapter` bucket order."""
+        if step_plan.sonoff_cmd is False:
+            self.sonoff_heater_on = False
+            self.external_sonoff_active = False
+        if step_plan.wp_z1_mode_cmd == "off":
+            self.wp_z1_hvac_mode = "off"
+        if step_plan.ec_pump_cmd is False:
+            self.pump_sec_on = False
+        for zk, open_cmd in step_plan.valve_cmds.items():
+            if open_cmd and zk.manifold_node_id not in self.offline_manifolds:
+                self.valve_cmd[zk] = True
+        if step_plan.ec_pump_cmd is True:
+            self.pump_sec_on = True
+        if step_plan.wp_dhw_mode_cmd == "on":
+            self._apply_dhw_mode_cmd("on")
+        if step_plan.wp_operating_mode_cmd in ("dhw_only", "heat_dhw"):
+            self.wp_operating_mode = _OP_MODE_LABELS[step_plan.wp_operating_mode_cmd]
+        if step_plan.wp_force_dhw_cmd and self.wp_dhw_on:
             self.wp_force_dhw = True
+        if step_plan.wp_dhw_mode_cmd == "off":
+            self._apply_dhw_mode_cmd("off")
+        if step_plan.wp_operating_mode_cmd == "heat_only":
+            self.wp_operating_mode = _OP_MODE_LABELS["heat_only"]
+            self.wp_force_dhw = False
         if step_plan.wp_dhw_target_cmd is not None:
             self.wp_dhw_target_temp_c = int(step_plan.wp_dhw_target_cmd)
-        if step_plan.ec_pump_cmd is not None:
-            self.pump_sec_on = bool(step_plan.ec_pump_cmd)
-
-        for zk, open_cmd in step_plan.valve_cmds.items():
-            if zk.manifold_node_id not in self.offline_manifolds:
-                self.valve_cmd[zk] = bool(open_cmd)
-
+        if step_plan.wp_z1_mode_cmd == "heat":
+            self.wp_z1_hvac_mode = "heat"
+        if step_plan.wp_z1_target_cmd is not None:
+            self.wp_z1_target_temp_c = int(step_plan.wp_z1_target_cmd)
         if step_plan.mhi_ac_cmd is not None and self.ac_available:
             self._apply_mhi_ac_cmd(step_plan.mhi_ac_cmd)
-
-        if step_plan.sonoff_cmd is not None:
-            self.sonoff_heater_on = bool(step_plan.sonoff_cmd)
-            if not self.sonoff_heater_on:
-                self.external_sonoff_active = False
+        for zk, open_cmd in step_plan.valve_cmds.items():
+            if not open_cmd and zk.manifold_node_id not in self.offline_manifolds:
+                self.valve_cmd[zk] = False
+        if step_plan.sonoff_cmd is True:
+            self.sonoff_heater_on = True
 
     def _step_valves_and_secondary(
         self, dt_s: float
@@ -783,7 +839,7 @@ class SimulatedHousePlant:
 
     def _update_threeway_valve(self, ts_utc: int) -> None:
         """Updates the Room/Tank three-way valve state for DHW transitions."""
-        dhw_enabled = self.wp_operating_mode in ("Heat+DHW", "DHW only")
+        dhw_enabled = self.wp_dhw_on
         if self.wp_threeway_valve == "Tank":
             if (not dhw_enabled) or (
                 self.t_dhw_ntc_c >= float(self.wp_dhw_target_temp_c)
@@ -1235,6 +1291,7 @@ class SimulatedHousePlant:
             sonoff_heater_on=self.sonoff_heater_on,
             wp_internal_heater_on=self.wp_internal_heater_on,
             sonoff_power_w=self.sonoff_power_w,
+            wp_dhw_on=self.wp_dhw_on,
         )
 
     def build_live_zones(self) -> dict[cc.ZoneKey, cc.ZoneLiveState]:
@@ -1713,6 +1770,11 @@ def _check_step_safety(
         plant.wp_threeway_valve == "Tank" or plant.wp_internal_heater_on
     ):
         metrics.sonoff_mutex_violations += 1
+
+    # 6. Universal `DHW only` invariant: BetonBatterij must never write `Heat+DHW`.
+    assert step_plan.wp_operating_mode_cmd != "heat_dhw", (
+        "Executor emitted forbidden wp_operating_mode_cmd='heat_dhw'"
+    )
 
 
 class _ClosedLoopRunner:

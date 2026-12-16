@@ -667,7 +667,7 @@ def seed_house_states(
     hass.states.set(entities.wp_z1_cooling_climate, "off", last_reported=ts_dt)
     hass.states.set(
         entities.wp_water_heater,
-        "heat_pump",
+        "off",
         {"temperature": 52.0},
         last_reported=ts_dt,
     )
@@ -749,6 +749,7 @@ def make_telemetry(
         "dhw_ntc_fresh": "ntc_fresh",
         "sonoff_heater_on": "sonoff_heater_on",
         "sonoff_power_w": "sonoff_power_w",
+        "wp_dhw_on": "wp_dhw_on",
     }
     dhw_fields: dict[str, Any] = {
         "t_top_c": 48.0,
@@ -761,6 +762,7 @@ def make_telemetry(
         "sonoff_heater_on": False,
         "wp_internal_heater_on": False,
         "sonoff_power_w": 0.0,
+        "wp_dhw_on": False,
     }
     remaining = dict(overrides)
     explicit_dhw = remaining.pop("dhw", None)

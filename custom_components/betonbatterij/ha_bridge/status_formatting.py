@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
@@ -31,6 +32,7 @@ from ..domain.control_contracts import (
     LegionellaPlan,
     ManualOff,
     ManualOffOverride,
+    OfficeMode,
     PrimaryActivity,
     ReasonCode,
     SecondaryActivity,
@@ -266,6 +268,13 @@ def format_hub_status_nl(
             status_text = "Warmtapwater wordt opgewarmd · restwarmte naar vloer"
         else:
             status_text = REASON_CODE_NL[ReasonCode.DHW_ACTIVE]
+    elif (
+        step_plan is not None
+        and step_plan.eeprom_blocked_demand
+        and primary is PrimaryActivity.IDLE
+        and not is_harvesting
+    ):
+        status_text = "Gepauzeerd — EEPROM-daglimiet bereikt"
     elif effective_mode is SystemMode.ZOMER:
         status_text = "Zomerstand actief — verwarming uit"
     elif primary in (
@@ -362,6 +371,21 @@ def serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
     ]
 
 
+def is_cv_primary_active(snapshot: CoordinatorSnapshot | None) -> bool:
+    """Return whether the primary circuit is actively executing CV heating.
+
+    Returns `True` in shadow mode (`not snapshot.active_control`) or before an
+    execution `step_plan` exists so planner-intent UI display is preserved.
+    """
+    if snapshot is None or not snapshot.active_control or snapshot.step_plan is None:
+        return True
+    return snapshot.step_plan.primary_activity in (
+        PrimaryActivity.CV_HEATING,
+        PrimaryActivity.CV_START_KICK,
+        PrimaryActivity.WAITING_VALVES,
+    )
+
+
 def is_zone_buffer_harvesting(
     snapshot: CoordinatorSnapshot | None,
     zone_key: ZoneKey,
@@ -385,6 +409,156 @@ def format_status_value(snapshot: CoordinatorSnapshot) -> str:
     return (snapshot.status_summary_nl or "Initialiseren...").strip()[:MAX_HA_STATE_LEN]
 
 
+_PRIORITY_ZONE_INTENT_KINDS = frozenset(
+    {
+        ValveIntentKind.STALE_LOCKOUT,
+        ValveIntentKind.FROST_GUARD,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneUiState:
+    """Resolved per-zone UI action, valve display, and Dutch reason."""
+
+    hvac_action: str
+    valve_open: bool
+    reason_code: str
+    reason_text_nl: str
+
+
+def resolve_zone_ui_state(
+    snapshot: CoordinatorSnapshot | None,
+    zone_key: ZoneKey,
+) -> ZoneUiState:
+    """Resolve one zone's UI action, displayed valve state, and Dutch reason."""
+    if snapshot is None:
+        return ZoneUiState(
+            hvac_action="idle",
+            valve_open=False,
+            reason_code=str(ReasonCode.ON_TARGET),
+            reason_text_nl=reason_to_nl(ReasonCode.ON_TARGET),
+        )
+
+    control_intent = snapshot.control_intent
+    zone_intent = (
+        control_intent.zone_intents.get(zone_key)
+        if control_intent is not None
+        else None
+    )
+    zone_live = snapshot.zone_live_states.get(zone_key)
+    live_valve_open = bool(zone_live.valve_open) if zone_live is not None else False
+
+    if snapshot.mode.effective_mode is SystemMode.ZOMER or snapshot.mode.cooling_active:
+        return ZoneUiState(
+            hvac_action="off",
+            valve_open=live_valve_open,
+            reason_code=str(snapshot.mode.reason),
+            reason_text_nl=reason_to_nl(snapshot.mode.reason),
+        )
+
+    if isinstance(snapshot.zone_overrides.get(zone_key), ManualOffOverride):
+        if zone_intent is not None and zone_intent.kind in _PRIORITY_ZONE_INTENT_KINDS:
+            return ZoneUiState(
+                hvac_action="off",
+                valve_open=live_valve_open,
+                reason_code=str(zone_intent.reason),
+                reason_text_nl=format_zone_reason_nl(zone_intent),
+            )
+        return ZoneUiState(
+            hvac_action="off",
+            valve_open=live_valve_open,
+            reason_code=str(ReasonCode.MANUAL_OFF),
+            reason_text_nl=reason_to_nl(ReasonCode.MANUAL_OFF),
+        )
+
+    if is_zone_buffer_harvesting(snapshot, zone_key):
+        if zone_intent is not None and zone_intent.kind in _PRIORITY_ZONE_INTENT_KINDS:
+            return ZoneUiState(
+                hvac_action="heating",
+                valve_open=True,
+                reason_code=str(zone_intent.reason),
+                reason_text_nl=format_zone_reason_nl(zone_intent),
+            )
+        return ZoneUiState(
+            hvac_action="heating",
+            valve_open=True,
+            reason_code=str(ReasonCode.BUFFER_HARVEST),
+            reason_text_nl=reason_to_nl(ReasonCode.BUFFER_HARVEST),
+        )
+
+    cv_active = is_cv_primary_active(snapshot)
+    office_ac = (
+        control_intent.office_ac_intent
+        if zone_key is ZoneKey.KANTOOR and control_intent is not None
+        else None
+    )
+    ac_has_reason = office_ac is not None and (
+        office_ac.mode is not OfficeMode.OFF
+        or office_ac.override_respected
+        or office_ac.reason is ReasonCode.OFFICE_AC_DEFROST
+    )
+
+    if zone_intent is not None:
+        if zone_intent.valve_open and not cv_active:
+            valve_open = live_valve_open
+            hvac_action = "idle"
+        else:
+            valve_open = zone_intent.valve_open
+            hvac_action = str(zone_intent.hvac_action)
+
+        if (
+            hvac_action == "idle"
+            and office_ac is not None
+            and office_ac.hvac_mode == "heat"
+        ):
+            hvac_action = (
+                "preheating" if office_ac.mode is OfficeMode.AC_PREHEAT else "heating"
+            )
+
+        is_priority_intent = (
+            zone_intent.kind in _PRIORITY_ZONE_INTENT_KINDS
+            or zone_intent.reason is ReasonCode.MANUAL_OFF
+        )
+        if (
+            not is_priority_intent
+            and ac_has_reason
+            and office_ac is not None
+            and (not zone_intent.valve_open or not cv_active)
+        ):
+            reason_code = str(office_ac.reason)
+            reason_text_nl = reason_to_nl(office_ac.reason)
+        else:
+            reason_code = str(zone_intent.reason)
+            reason_text_nl = format_zone_reason_nl(zone_intent)
+
+        return ZoneUiState(
+            hvac_action=hvac_action,
+            valve_open=valve_open,
+            reason_code=reason_code,
+            reason_text_nl=reason_text_nl,
+        )
+
+    zone_hvac_off = zone_live is not None and zone_live.hvac_off
+    hvac_action = "off" if zone_hvac_off else "idle"
+    if ac_has_reason and office_ac is not None:
+        reason_code = str(office_ac.reason)
+        reason_text_nl = reason_to_nl(office_ac.reason)
+    elif zone_hvac_off:
+        reason_code = str(ReasonCode.MANUAL_OFF)
+        reason_text_nl = reason_to_nl(ReasonCode.MANUAL_OFF)
+    else:
+        reason_code = str(snapshot.mode.reason)
+        reason_text_nl = reason_to_nl(snapshot.mode.reason)
+
+    return ZoneUiState(
+        hvac_action=hvac_action,
+        valve_open=live_valve_open,
+        reason_code=reason_code,
+        reason_text_nl=reason_text_nl,
+    )
+
+
 def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
     """Build Hub status sensor attributes purely from `CoordinatorSnapshot`."""
     sp = snapshot.step_plan
@@ -400,41 +574,25 @@ def build_status_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
     zone_intents = (
         snapshot.control_intent.zone_intents
         if snapshot.control_intent is not None
-        else {}
+        else None
     )
     zone_summary: dict[str, dict[str, Any]] = {}
     for zone_key in CANONICAL_ZONE_KEYS:
         zone_live = snapshot.zone_live_states.get(zone_key)
-        zone_intent = zone_intents.get(zone_key)
-        is_harvest_zone = is_zone_buffer_harvesting(snapshot, zone_key)
+        zone_intent = zone_intents.get(zone_key) if zone_intents is not None else None
+        ui = resolve_zone_ui_state(snapshot, zone_key)
         zone_summary[str(zone_key)] = {
             "t_air_c": round_finite(zone_live.t_air_c, 2) if zone_live else None,
             "t_set_c": (
                 round_finite(zone_intent.t_set_display_c, 1) if zone_intent else None
             ),
-            "valve_open": (
-                True
-                if is_harvest_zone
-                else (
-                    zone_intent.valve_open
-                    if zone_intent is not None
-                    else (zone_live.valve_open if zone_live is not None else False)
-                )
-            ),
+            "valve_open": ui.valve_open,
             "valve_intent": (
                 str(zone_intent.kind) if zone_intent else str(ValveIntentKind.OFF)
             ),
-            "hvac_action": (
-                "heating"
-                if is_harvest_zone
-                else (str(zone_intent.hvac_action) if zone_intent else "idle")
-            ),
+            "hvac_action": ui.hvac_action,
             "sensor_stale": zone_live.sensor_stale if zone_live else False,
-            "reason_code": (
-                str(ReasonCode.BUFFER_HARVEST)
-                if is_harvest_zone
-                else (str(zone_intent.reason) if zone_intent else "")
-            ),
+            "reason_code": ui.reason_code,
         }
 
     return {
@@ -767,6 +925,7 @@ def build_autonomie_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any] | Non
 __all__ = [
     "MAX_HA_STATE_LEN",
     "REASON_CODE_NL",
+    "ZoneUiState",
     "build_autonomie_attrs",
     "build_dagplan_attrs",
     "build_kpi_comfort_attrs",
@@ -783,8 +942,10 @@ __all__ = [
     "format_status_value",
     "format_sww_status_value",
     "format_zone_reason_nl",
+    "is_cv_primary_active",
     "is_zone_buffer_harvesting",
     "reason_to_nl",
+    "resolve_zone_ui_state",
     "round_finite",
     "serialize_plan_slots",
 ]

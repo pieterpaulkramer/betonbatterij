@@ -419,7 +419,10 @@ def _check_non_actuator_file(tree: ast.Module, rel: str) -> list[str]:
                 and s_str is not None
                 and (
                     (d_str in ("climate", "water_heater") and s_str.startswith("set_"))
-                    or (d_str == "switch" and s_str.startswith("turn_"))
+                    or (
+                        d_str in ("switch", "water_heater")
+                        and s_str.startswith("turn_")
+                    )
                     or (d_str == "select" and s_str == "select_option")
                 )
             ):

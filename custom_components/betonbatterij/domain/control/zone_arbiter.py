@@ -38,7 +38,7 @@ EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 WK_ANTI_PENDEL_AIR_CEILING_C: float = 1.30
 WK_ANTI_PENDEL_SURF_MARGIN_C: float = 0.40
 ANTI_PENDEL_T_SUP_MIN_C: int = 26
-ANTI_PENDEL_T_SUP_MAX_C: int = 28
+ANTI_PENDEL_T_SUP_MAX_C: int = 30
 DEFAULT_V_PRIM_L_MIN: float = 15.0
 
 _WK_DIRECT_REASONS = frozenset(
@@ -84,14 +84,16 @@ def solo_active_zones_from_result(
 ) -> dict[zones.ZoneKey, bool]:
     """Extracts zones actively driving a solo upper-floor run for next-tick hysteresis.
 
-    Planned-CV piggybacking, `BATHROOM_BONUS`, and `ANTI_SHORT_CYCLE_SINK`
-    return `False` so planned-CV runs cannot carry over into solo hysteresis.
+    Planned-CV piggybacking, `BATHROOM_BONUS`, `ANTI_SHORT_CYCLE_SINK`, and
+    `FLOOR_PIGGYBACK` return `False` so helper or piggybacking zones cannot
+    carry over into solo or frost-guard hysteresis.
     """
     if not result.forced_wp_run:
         return {zone_key: False for zone_key in zones.CANONICAL_ZONE_KEYS}
     helper_kinds = (
         ValveIntentKind.BATHROOM_BONUS,
         ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
+        ValveIntentKind.FLOOR_PIGGYBACK,
     )
     solo_flags: dict[zones.ZoneKey, bool] = {}
     for zone_key in zones.CANONICAL_ZONE_KEYS:
@@ -280,11 +282,16 @@ def _classify_single_solo_zone(
     if zone_key is zones.ZoneKey.WK:
         return None
     if zone_key.archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR:
+        effective_target_c = (
+            preheat_target_c
+            if (zone_demand.preheat_urgent or zone_demand.preheat_bundled_window)
+            else setpoint_c
+        )
         if _schmitt_active(
             air_temp_c,
-            setpoint_c,
+            effective_target_c,
             was_active=was_open,
-            turn_off_c=setpoint_c + PIGGYBACK_HYST_C,
+            turn_off_c=effective_target_c + PIGGYBACK_HYST_C,
         ):
             return _ClassifiedSoloZone(
                 bucket=_SoloBucket.OFFICE,
@@ -293,7 +300,7 @@ def _classify_single_solo_zone(
                     ValveIntentKind.FLOOR_PIGGYBACK,
                     valve_open=True,
                     display_target_c=setpoint_c,
-                    internal_target_c=setpoint_c,
+                    internal_target_c=effective_target_c,
                     reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
                     zone_demand=zone_demand,
                 ),
@@ -424,6 +431,7 @@ def _classify_solo_zone_demands(
 
 def _compute_solo_candidate_supply_temps_c(
     urgent_zones: Mapping[zones.ZoneKey, ZoneIntent],
+    active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
     wk_snapshot: contracts.ZoneSnapshot,
     kt_snapshot: contracts.ZoneSnapshot,
     floor_proxies: Mapping[str, float],
@@ -431,13 +439,21 @@ def _compute_solo_candidate_supply_temps_c(
 ) -> tuple[int, ...]:
     """Computes ascending candidate supply temperatures for the Sink-Gate."""
     urgent_floor_temps_c: list[float] = []
-    for zone_key in urgent_zones:
+    max_urgent_deficit_c = 0.0
+    for zone_key, intent in urgent_zones.items():
         if zone_key is zones.ZoneKey.WK:
             urgent_floor_temps_c.append(float(wk_snapshot.state.t_floor_c))
         elif zone_key is zones.ZoneKey.KANTOOR:
             urgent_floor_temps_c.append(float(kt_snapshot.state.t_floor_c))
         else:
             urgent_floor_temps_c.append(float(floor_proxies.get(str(zone_key), 19.0)))
+        target_c = intent.t_set_internal_c
+        active_entry = active_targets.get(zone_key)
+        if active_entry is not None and primitives.is_finite_float(target_c):
+            _, air_c = active_entry
+            max_urgent_deficit_c = max(
+                max_urgent_deficit_c, float(target_c) - float(air_c)
+            )
     max_urgent_floor_c = max(urgent_floor_temps_c)
 
     min_supply_c = min(
@@ -449,8 +465,10 @@ def _compute_solo_candidate_supply_temps_c(
     else:
         upper_supply_cap_c = min(options.t_sup_max_c, ANTI_PENDEL_T_SUP_MAX_C)
     max_supply_c = max(min_supply_c, upper_supply_cap_c)
+    deficit_boost_c = min(3.0, max(0.0, (max_urgent_deficit_c - 0.6) * 3.0))
     initial_supply_c = max(
-        min_supply_c, min(max_supply_c, round(max_urgent_floor_c + 7.0))
+        min_supply_c,
+        min(max_supply_c, round(max_urgent_floor_c + 7.0 + deficit_boost_c)),
     )
     return tuple(range(initial_supply_c, max_supply_c + 1))
 
@@ -460,6 +478,7 @@ def _build_deferred_solo_result(
     active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
     urgent_zones: Mapping[zones.ZoneKey, ZoneIntent],
     waiting_zones: Mapping[zones.ZoneKey, ZoneIntent],
+    office_piggyback_zones: Mapping[zones.ZoneKey, ZoneIntent],
     sink_w: float,
 ) -> ArbitrationResult:
     """Builds a closed `ArbitrationResult` when no solo run is launched."""
@@ -480,6 +499,14 @@ def _build_deferred_solo_result(
                 ValveIntentKind.WAITING_FOR_PRIMARY,
                 ReasonCode.WAITING_FOR_LIVING_ROOM,
                 waiting_zones[zone_key].t_set_internal_c,
+            )
+        elif zone_key in office_piggyback_zones:
+            closed_intents[zone_key] = _build_closed_intent(
+                zone_key,
+                zone_demand,
+                ValveIntentKind.OFF,
+                ReasonCode.ON_TARGET,
+                office_piggyback_zones[zone_key].t_set_internal_c,
             )
         else:
             closed_intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
@@ -742,7 +769,7 @@ def _arbitrate_solo_upper_demand(
     1. Bundle urgent + waiting upper zones + office floor piggyback.
     2. Add eligible `BATHROOM_BONUS` rooms as extra sink.
     3. Add `wk` as `ANTI_SHORT_CYCLE_SINK` (within air/PVC margins) and step
-       `T_sup` upward (`26..28 °C`, or up to `t_sup_max_c` if `wk` is urgent).
+       `T_sup` upward (`26..30 °C`, or up to `t_sup_max_c` if `wk` is urgent).
     Any `< 15.0 °C` `FROST_GUARD` zone bypasses Sink-Gate deferral for safety.
     """
     classified = _classify_solo_zone_demands(
@@ -757,14 +784,19 @@ def _arbitrate_solo_upper_demand(
 
     if not urgent_zones:
         return _build_deferred_solo_result(
-            fixed_intents, active_targets, urgent_zones, waiting_zones, 0.0
+            fixed_intents,
+            active_targets,
+            urgent_zones,
+            waiting_zones,
+            classified.office_piggyback_zones,
+            0.0,
         )
 
     wk_snapshot = twin.get_zone_snapshot("wk")
     kt_snapshot = twin.get_zone_snapshot("kantoor")
     floor_proxies = twin.get_unmodeled_floor_proxies()
     candidate_supply_temps_c = _compute_solo_candidate_supply_temps_c(
-        urgent_zones, wk_snapshot, kt_snapshot, floor_proxies, options
+        urgent_zones, active_targets, wk_snapshot, kt_snapshot, floor_proxies, options
     )
     initial_supply_c = candidate_supply_temps_c[0]
 
@@ -844,7 +876,12 @@ def _arbitrate_solo_upper_demand(
             last_evaluated_sink_w,
         )
     return _build_deferred_solo_result(
-        fixed_intents, active_targets, urgent_zones, waiting_zones, best_sink_w
+        fixed_intents,
+        active_targets,
+        urgent_zones,
+        waiting_zones,
+        classified.office_piggyback_zones,
+        best_sink_w,
     )
 
 

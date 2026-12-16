@@ -78,6 +78,7 @@ from ..domain.control_contracts import (
     SetpointSource,
     SystemMode,
     UserPlannerOptions,
+    ValveIntentKind,
     ZoneKey,
     ZoneLiveState,
     ZoneOverride,
@@ -336,6 +337,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._plan_input_version: int = 0
         self._pending_bypass_hysteresis: bool = False
         self._plan_tick_waiting_for_lock: bool = False
+        self._lockout_replan_for_intent: ControlIntent | None = None
+        self._needs_live_restore: bool = False
 
     # --- Package Interface (`maintenance.py`) ---
 
@@ -745,27 +748,45 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             loaded_runtime.kpi,
             is_heating_mode=loaded_runtime.mode.system_mode is SystemMode.SLIM,
         )
-        _, boot_bundle = self._read_bundle(now_utc, t_mono)
-        boot_telemetry = boot_bundle.telemetry
-        self._prev_threeway_valve = boot_telemetry.dhw.threeway_valve
-        self.hp_executor.restore_from_persistence(
-            loaded_runtime.execution,
-            now_utc,
-            t_mono,
-            live_telemetry=boot_telemetry,
-        )
-        if loaded_runtime.active_control:
-            self.runtime_state = replace(
-                self.runtime_state,
-                execution=self.hp_executor.export_persistence(
-                    utc_now=now_utc, mono_now=t_mono
-                ),
+        if self.hass.is_running:
+            _, boot_bundle = self._read_bundle(now_utc, t_mono)
+            self._restore_executor_from_live(now_utc, t_mono, boot_bundle)
+        else:
+            self._needs_live_restore = True
+            self.hp_executor.restore_from_persistence(
+                loaded_runtime.execution,
+                now_utc,
+                t_mono,
+                live_telemetry=None,
             )
         self.mhi_guard.restore_override(
             loaded_runtime.overrides.mhi_override_until_utc,
             loaded_runtime.overrides.mhi_last_sent_cmd,
         )
         self._runtime_restored = True
+
+    def _restore_executor_from_live(
+        self,
+        utc_now: int,
+        t_mono: float,
+        bundle: ha_state_reader.LiveTelemetryBundle,
+    ) -> None:
+        tel = bundle.telemetry
+        self._prev_threeway_valve = tel.dhw.threeway_valve
+        self.hp_executor.restore_from_persistence(
+            self.runtime_state.execution,
+            utc_now,
+            t_mono,
+            live_telemetry=tel,
+        )
+        if self.runtime_state.active_control:
+            self.runtime_state = replace(
+                self.runtime_state,
+                execution=self.hp_executor.export_persistence(
+                    utc_now=utc_now, mono_now=t_mono
+                ),
+            )
+        self._needs_live_restore = False
 
     async def _async_setup_telemetry_and_eval_tasks(
         self, now_utc: int, t_mono: float
@@ -1155,6 +1176,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 step_plan.wp_z1_mode_cmd,
                 step_plan.wp_z1_target_cmd,
                 step_plan.wp_operating_mode_cmd,
+                step_plan.wp_dhw_mode_cmd,
                 step_plan.wp_dhw_target_cmd,
             )
         )
@@ -1173,6 +1195,32 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 or exec_res.dhw_runtime.saved_dhw_target_c != prev_saved_dhw
             ),
         )
+
+    def _maybe_schedule_lockout_replan(
+        self,
+        watchdog_result: watchdog.WatchdogCheckResult,
+        bundle: ha_state_reader.LiveTelemetryBundle,
+    ) -> None:
+        intent = self.last_control_intent
+        if intent is None or self._lockout_replan_for_intent is intent:
+            return
+        recovered_zones = [
+            zone_key
+            for zone_key, zone_intent in intent.zone_intents.items()
+            if zone_intent.kind is ValveIntentKind.STALE_LOCKOUT
+            and zone_key not in watchdog_result.stale_zones
+            and zone_key not in watchdog_result.unavailable_valve_zones
+            and zone_key.manifold_node_id not in watchdog_result.offline_manifolds
+            and primitives.is_finite_float(bundle.telemetry.t_air_by_zone.get(zone_key))
+        ]
+        if not recovered_zones:
+            return
+        self._lockout_replan_for_intent = intent
+        _LOGGER.info(
+            "Zone(s) %s recovered from stale lockout; scheduling immediate replan",
+            ", ".join(sorted(zone_key.value for zone_key in recovered_zones)),
+        )
+        self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
 
     def _schedule_post_tick_actions(
         self,
@@ -1227,6 +1275,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             )
             self.runtime_state = runtime
             watchdog_result, bundle = self._read_bundle(utc_now, t_mono)
+            if self._needs_live_restore and self.hass.is_running:
+                self._restore_executor_from_live(utc_now, t_mono, bundle)
+                runtime = self.runtime_state
             current_mode, effective_mode, mode_changed = self._evaluate_mode_step(
                 runtime, bundle, utc_now, dt_exec_s
             )
@@ -1321,6 +1372,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 critical_save=critical_save,
                 mode_changed=mode_changed,
             )
+            self._maybe_schedule_lockout_replan(watchdog_result, bundle)
 
         # Run repairs and persistence outside _execution_lock so disk I/O and
         # repair updates never block actuator ticks or nest _runtime_save_lock.
@@ -1366,6 +1418,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.last_day_plan = plan_output.day_plan
         self.last_dhw_plan = plan_output.dhw_plan
         self.last_control_intent = plan_output.control_intent
+        self._lockout_replan_for_intent = None
 
         next_hybrid_fan_mode: FanModeLiteral | None = (
             plan_output.office_intent.fan_mode
@@ -1401,16 +1454,24 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         return plan_output.control_intent
 
     async def _async_run_debounced_plan_tick(self) -> None:
+        if not self.hass.is_running or self.is_shut_down():
+            self._plan_tick_waiting_for_lock = False
+            self._lockout_replan_for_intent = None
+            return
         try:
             await self._planner_lock.acquire()
         except BaseException:
             self._plan_tick_waiting_for_lock = False
+            self._lockout_replan_for_intent = None
             raise
         self._plan_tick_waiting_for_lock = False
         try:
             should_bypass = self._pending_bypass_hysteresis
             self._pending_bypass_hysteresis = False
             await self._async_run_plan_tick_locked(bypass_hysteresis=should_bypass)
+        except BaseException:
+            self._lockout_replan_for_intent = None
+            raise
         finally:
             self._planner_lock.release()
 
@@ -1863,6 +1924,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self._cancel_named_unsub("drain_followup")
                 self.last_step_plan = None
                 self._pending_clear_ac_override = False
+                self._needs_live_restore = False
                 clean_execution = replace(
                     self.runtime_state.execution,
                     wp_currently_running=False,
@@ -1887,18 +1949,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 utc_now = int(dt_util.utcnow().timestamp())
                 t_mono = time.monotonic()
                 _, live_bundle = self._read_bundle(utc_now, t_mono)
-                self.hp_executor.restore_from_persistence(
-                    self.runtime_state.execution,
-                    utc_now,
-                    t_mono,
-                    live_telemetry=live_bundle.telemetry,
-                )
-                self.runtime_state = replace(
-                    self.runtime_state,
-                    execution=self.hp_executor.export_persistence(
-                        utc_now=utc_now, mono_now=t_mono
-                    ),
-                )
+                self._restore_executor_from_live(utc_now, t_mono, live_bundle)
                 self.mhi_guard.restore_override(
                     self.runtime_state.overrides.mhi_override_until_utc,
                     self.runtime_state.overrides.mhi_last_sent_cmd,

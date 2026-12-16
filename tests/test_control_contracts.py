@@ -22,6 +22,7 @@ from custom_components.betonbatterij.domain import (
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.twin import priors
 from custom_components.betonbatterij.ha_bridge import snapshot as bridge_snapshot
+from tests.conftest import StubTwin
 
 
 def _make_zone_snapshot(zone: contracts.ZoneId, ts_utc: int) -> contracts.ZoneSnapshot:
@@ -478,7 +479,7 @@ def test_control_intent_room_xor_tank_and_zone_intent_hvac_action() -> None:
 
 
 def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> None:
-    """Verifies block slot spans, 23:00 rollover, and AC preheat fallback helper."""
+    """Verifies block slot spans, 23:00 rollover, and twin-only AC preheat lead."""
     assert cc.HeatingBlock(start_slot=2, end_slot=10, t_sup_c=30).n_slots == 8
     assert cc.HeatingBlock(start_slot=10, end_slot=6, t_sup_c=30).n_slots == 0
     assert cc.ScheduledBlock(4, 8, 3600, 7200).n_slots == 4
@@ -491,13 +492,65 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
     assert cc.compute_next_2300_local_utc(before_23) == at_23
     assert cc.compute_next_2300_local_utc(at_23) == next_day_23
 
-    # AC preheat fallback: 0 when warm, else ceil(dT/4*60 + 5) clamped to [10, 45].
-    for t_air_c, expected_min in ((20.0, 0), (19.9, 10), (19.0, 20), (15.0, 45)):
-        assert (
-            cc.estimate_office_ac_preheat_lead_time_min(
-                twin=None, t_air_c=t_air_c, target_temp_c=20.0
+    # Twin-only AC preheat lead: 5-min substeps over 4 15-min slots, 600 W,
+    # +10 min margin rounded up to 15-min steps, clamped to [15, 60] min.
+    class _OfficeLeadTwin(StubTwin):
+        def __init__(self, lead_min: int, *, reachable: bool = True) -> None:
+            super().__init__()
+            self.lead_min = lead_min
+            self.reachable = reachable
+            self.last_kwargs: dict[str, Any] = {}
+
+        def estimate_preheat_lead_time(
+            self, *args: Any, **kwargs: Any
+        ) -> contracts.PreheatEstimate:
+            del args
+            self.last_kwargs = kwargs
+            return contracts.PreheatEstimate(
+                reachable=self.reachable,
+                lead_time_min=self.lead_min,
+                predicted_t_air_end_c=float(kwargs["target_temp_c"]),
+                predicted_t_floor_end_c=20.0,
+                total_thermal_energy_kwh=0.5,
             )
-            == expected_min
+
+    exog_slots = tuple(contracts.ExogenousStepInput(t_out_c=float(i)) for i in range(6))
+    office_twin = _OfficeLeadTwin(lead_min=20)
+    lead_min = cc.estimate_office_ac_preheat_lead_time_min(
+        twin=office_twin,
+        t_air_c=17.5,
+        target_temp_c=20.0,
+        exog_kt=exog_slots,
+    )
+    assert lead_min == 30
+    assert len(office_twin.last_kwargs["exog_forecast"]) == 12
+    assert office_twin.last_kwargs["p_el_ac_w"] == 600.0
+    assert office_twin.last_kwargs["dt_s"] == 300.0
+
+    office_twin.lead_min = 5
+    assert (
+        cc.estimate_office_ac_preheat_lead_time_min(
+            twin=office_twin, t_air_c=17.5, target_temp_c=20.0, exog_kt=exog_slots
+        )
+        == 15
+    )
+    office_twin.reachable = False
+    office_twin.lead_min = 30
+    assert (
+        cc.estimate_office_ac_preheat_lead_time_min(
+            twin=office_twin, t_air_c=16.0, target_temp_c=20.0, exog_kt=exog_slots[:2]
+        )
+        == 60
+    )
+    assert (
+        cc.estimate_office_ac_preheat_lead_time_min(
+            twin=office_twin, t_air_c=20.0, target_temp_c=20.0, exog_kt=()
+        )
+        == 0
+    )
+    with pytest.raises(ValueError, match="exog_kt"):
+        cc.estimate_office_ac_preheat_lead_time_min(
+            twin=office_twin, t_air_c=18.0, target_temp_c=20.0, exog_kt=()
         )
 
 

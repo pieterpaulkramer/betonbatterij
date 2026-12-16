@@ -29,7 +29,7 @@ DHW_STANDBY_LOSS_C_PER_H: float = 0.33
 # Shared planner / control constants.
 FLAT_REF_PRICE_EUR_KWH: float = 0.10
 DHW_COP_REF: float = 2.0
-AC_PREHEAT_POWER_W: float = 900.0
+AC_PREHEAT_POWER_W: float = 600.0
 PIGGYBACK_HYST_C: float = 0.15
 DHW_MIN_INTERVAL_S: int = 12 * 3600
 

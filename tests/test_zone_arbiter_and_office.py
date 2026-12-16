@@ -138,6 +138,7 @@ class _SpyTwin:
             {
                 "zone": zone,
                 "target_temp_c": target_temp_c,
+                "exog_len": len(exog_forecast),
                 "t_supply_sec_c": t_supply_sec_c,
                 "q_fh_max_w": q_fh_max_w,
                 "p_el_ac_w": p_el_ac_w,
@@ -929,12 +930,13 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
 
 
 def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
-    """15-min AC preheat lead-time, arbiter independence, maintain, and vacation."""
+    """5-min substep AC preheat lead-time, arbiter order, maintain, and vacation."""
     # zone_arbiter.arbitrate does not accept or mutate OfficeAcIntent.
     sig = inspect.signature(zone_arbiter.arbitrate)
     assert "office_ac_intent" not in sig.parameters
 
-    # Lead time calls twin with dt_s=900.0, q_fh_max_w=0.0, max_surface=27.0.
+    # Lead time calls twin with dt_s=300.0, q_fh_max_w=0.0, p_el_ac_w=600.0,
+    # expanding the first 4 15-min slots to 12 5-min substeps.
     twin = _make_twin(t_air_kt=16.0, t_floor_kt=16.5)
     exog_kt = [
         contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
@@ -943,21 +945,17 @@ def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
     lead = cc.estimate_office_ac_preheat_lead_time_min(
         twin=twin, t_air_c=16.0, target_temp_c=20.0, exog_kt=exog_kt
     )
-    assert 10 <= lead <= 60
+    assert 15 <= lead <= 60
+    assert lead % 15 == 0
     assert len(twin.preheat_calls) == 1
     assert twin.preheat_calls[0]["zone"] == "kantoor"
-    assert twin.preheat_calls[0]["dt_s"] == 900.0
+    assert twin.preheat_calls[0]["exog_len"] == 12
+    assert twin.preheat_calls[0]["dt_s"] == 300.0
     assert twin.preheat_calls[0]["q_fh_max_w"] == 0.0
-    assert twin.preheat_calls[0]["p_el_ac_w"] == 900.0
+    assert twin.preheat_calls[0]["p_el_ac_w"] == 600.0
     assert twin.preheat_calls[0]["max_surface_temp_c"] == 27.0
 
-    # Fallback heuristic without twin/exog and 0 min when already warm.
-    assert (
-        cc.estimate_office_ac_preheat_lead_time_min(
-            twin=None, t_air_c=18.0, target_temp_c=20.0
-        )
-        == 35
-    )
+    # Returns 0 min when already warm without querying twin.
     assert (
         cc.estimate_office_ac_preheat_lead_time_min(
             twin=twin, t_air_c=20.5, target_temp_c=20.0, exog_kt=exog_kt
@@ -1300,3 +1298,249 @@ def test_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() ->
     )
     lead_min = schedule_projection.compute_wk_vacation_lead_min(ctx)
     assert lead_min == 360
+
+
+def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
+    """Bundled office piggybacks CV, never forces WP, and never latches frost."""
+    options = cc.UserPlannerOptions()
+    twin = _make_twin(
+        t_air_wk=19.5,
+        t_floor_wk=20.0,
+        t_air_kt=17.5,
+        t_floor_kt=17.8,
+        proxies={"werkkamer_1e": 17.5, "slaapkamer": 18.5},
+    )
+    office_bundled = _target(
+        16.5,
+        t_comfort_day_c=19.0,
+        source=_SRC.SCHEDULE_INACTIVE,
+        reason=_RC.SCHEDULE_PREHEAT,
+        preheat_bundled_window=True,
+        preheat_urgent=False,
+    )
+
+    # Planned CV opens FLOOR_PIGGYBACK with internal 19.0 while display stays 16.5.
+    demands, live = _default_9(
+        bonus_allowed=False,
+        demands={_ZK.KANTOOR: office_bundled},
+        air={_ZK.WK: 19.0, _ZK.KANTOOR: 17.5},
+    )
+    planned_res = zone_arbiter.arbitrate(
+        demands=demands,
+        live_zones=live,
+        twin=twin,
+        options=options,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=True,
+        planned_t_sup_c=28,
+        t_out_c=2.0,
+    )
+    office_intent = planned_res.zone_intents[_ZK.KANTOOR]
+    assert office_intent.kind is _VK.FLOOR_PIGGYBACK
+    assert office_intent.valve_open is True
+    assert office_intent.t_set_display_c == 16.5
+    assert office_intent.t_set_internal_c == 19.0
+
+    # Without planned CV, bundled office never forces solo WP.
+    idle_demands, idle_live = _default_9(
+        bonus_allowed=False,
+        demands={_ZK.KANTOOR: office_bundled},
+        air={_ZK.WK: 19.6, _ZK.KANTOOR: 17.5},
+    )
+    idle_res = zone_arbiter.arbitrate(
+        demands=idle_demands,
+        live_zones=idle_live,
+        twin=twin,
+        options=options,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert idle_res.forced_wp_run is False
+    assert idle_res.zone_intents[_ZK.KANTOOR].valve_open is False
+
+    # Solo upper-floor run piggybacks office without latching next-tick FROST_GUARD.
+    solo_demands, solo_live = _default_9(
+        bonus_allowed=False,
+        air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 17.0, _ZK.KANTOOR: 15.2},
+    )
+    solo_res = zone_arbiter.arbitrate(
+        demands=solo_demands,
+        live_zones=solo_live,
+        twin=twin,
+        options=options,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+        office_ac_available=False,
+    )
+    solo_flags = zone_arbiter.solo_active_zones_from_result(solo_res)
+    assert solo_res.zone_intents[_ZK.KANTOOR].kind is _VK.FLOOR_PIGGYBACK
+    assert solo_flags[_ZK.WERKKAMER_1E] is True
+    assert solo_flags[_ZK.KANTOOR] is False
+
+
+def test_office_ac_preheat_holds_maintain_until_schedule_without_boost_leak() -> None:
+    """Pre-workday `preheat_hold` survives dips & defrost and never leaks from Boost."""
+    twin = _make_twin(t_air_kt=17.5, t_floor_kt=17.5)
+    exog_kt = [
+        contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
+        for _ in range(8)
+    ]
+    next_start = _utc_ts(2026, 1, 19, 8, 0)  # Monday 09:00 CET
+    inactive_demand = _target(16.0, t_comfort_day_c=20.0, source=_SRC.SCHEDULE_INACTIVE)
+    active_demand = _target(20.0, t_comfort_day_c=20.0, source=_SRC.SCHEDULE_ACTIVE)
+
+    preheat = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start - 15 * 60,
+        kt_demand=inactive_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=17.5),
+        floor_heat_available=False,
+        twin=twin,
+        exog_kt=exog_kt,
+        next_active_start_utc=next_start,
+    )
+    assert preheat.mode is _OM.AC_PREHEAT
+    assert preheat.fan_mode == "medium"
+    assert preheat.preheat_hold is True
+
+    # Once preheat approaches setpoint, it steps down to quiet AC_MAINTAIN and holds
+    # across a small dip (19.75 °C) and defrost until SCHEDULE_ACTIVE takes over.
+    maintain = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start - 10 * 60,
+        kt_demand=inactive_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=19.85),
+        floor_heat_available=False,
+        twin=twin,
+        exog_kt=exog_kt,
+        next_active_start_utc=next_start,
+        prev_intent=preheat,
+    )
+    assert maintain.mode is _OM.AC_MAINTAIN
+    assert maintain.fan_mode == "quiet"
+    assert maintain.preheat_hold is True
+
+    dip_hold = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start - 8 * 60,
+        kt_demand=inactive_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=19.75),
+        floor_heat_available=False,
+        twin=twin,
+        exog_kt=exog_kt,
+        next_active_start_utc=next_start,
+        prev_intent=maintain,
+    )
+    assert dip_hold.mode is _OM.AC_MAINTAIN
+    assert dip_hold.fan_mode == "quiet"
+
+    defrost_hold = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start - 60,
+        kt_demand=inactive_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=20.05),
+        floor_heat_available=False,
+        ac_status=hybrid_office.OfficeAcStatus(defrosting=True),
+        twin=twin,
+        exog_kt=exog_kt,
+        next_active_start_utc=next_start,
+        prev_intent=dip_hold,
+    )
+    assert defrost_hold.target_temp_c == 20.0
+    assert defrost_hold.preheat_hold is True
+
+    active = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start,
+        kt_demand=active_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=20.1),
+        floor_heat_available=False,
+        prev_intent=defrost_hold,
+    )
+    assert active.mode is _OM.AC_MAINTAIN
+    assert active.preheat_hold is False
+
+    # A cancelled Boost never leaks `preheat_hold` into a subsequent inactive pause.
+    boost = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start + 3600,
+        kt_demand=_target(20.0, t_comfort_day_c=20.0, source=_SRC.BOOST),
+        live_state=_live(_ZK.KANTOOR, t_air_c=18.0),
+        floor_heat_available=False,
+    )
+    after_boost = hybrid_office.evaluate_hybrid_office(
+        now_utc=next_start + 3900,
+        kt_demand=inactive_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=20.0),
+        floor_heat_available=False,
+        next_active_start_utc=next_start + 7500,
+        prev_intent=boost,
+    )
+    assert after_boost.mode is _OM.OFF
+    assert after_boost.preheat_hold is False
+
+
+def test_office_vacation_preheat_deadband_and_floor_mutual_exclusion() -> None:
+    """`VACATION_PREHEAT` keeps AC_MAINTAIN deadband and floor/AC mutual exclusion."""
+    now_utc = _utc_ts(2026, 1, 19, 8, 45)
+    vac_demand = _target(
+        20.0, source=_SRC.VACATION_PREHEAT, reason=_RC.VACATION_PREHEAT
+    )
+
+    # Without floor heat, AC_MAINTAIN stays off across [19.70, 20.50] without bouncing.
+    ac_maint = hybrid_office.evaluate_hybrid_office(
+        now_utc=now_utc,
+        kt_demand=vac_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=20.6),
+        floor_heat_available=False,
+    )
+    ac_deadband = hybrid_office.evaluate_hybrid_office(
+        now_utc=now_utc + 60,
+        kt_demand=vac_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=19.75),
+        floor_heat_available=False,
+        prev_intent=ac_maint,
+    )
+    assert ac_deadband.mode is _OM.AC_MAINTAIN
+    assert ac_deadband.hvac_mode == "off"
+
+    # With floor heat available and near setpoint, office uses floor only (AC off).
+    floor_only = hybrid_office.evaluate_hybrid_office(
+        now_utc=now_utc,
+        kt_demand=vac_demand,
+        live_state=_live(_ZK.KANTOOR, t_air_c=19.9),
+        floor_heat_available=True,
+    )
+    assert floor_only.mode is _OM.FLOOR_PIGGYBACK
+    assert floor_only.hvac_mode == "off"
+    assert floor_only.request_floor_valve is True
+
+
+def test_arbiter_solo_upper_t_sup_deficit_boost_and_30c_cap() -> None:
+    """Upper solo `T_sup` scales up with room deficit and caps at 30 °C."""
+    options = cc.UserPlannerOptions()
+    for proxy_c, demand, air_c, expected_t_sup in (
+        (19.5, _target(16.5, t_comfort_day_c=18.5, preheat_urgent=True), 18.0, 26),
+        (19.5, _target(16.5, t_comfort_day_c=18.5, preheat_urgent=True), 17.1, 29),
+        (21.0, _target(20.0), 16.0, 30),
+    ):
+        twin = _make_twin(
+            t_air_wk=19.2,
+            t_floor_wk=17.5,
+            proxies={"werkkamer_1e": proxy_c, "slaapkamer": 18.5, "badkamer": 19.0},
+        )
+        demands, live = _default_9(
+            bonus_allowed=False,
+            demands={_ZK.WERKKAMER_1E: demand},
+            air={_ZK.WK: 19.2, _ZK.WERKKAMER_1E: air_c},
+        )
+        res = zone_arbiter.arbitrate(
+            demands=demands,
+            live_zones=live,
+            twin=twin,
+            options=options,
+            system_mode=_MODE.SLIM,
+            wp_cv_planned=False,
+            planned_t_sup_c=None,
+            t_out_c=-5.0,
+        )
+        assert res.forced_wp_run is True
+        assert res.forced_t_sup_c == expected_t_sup

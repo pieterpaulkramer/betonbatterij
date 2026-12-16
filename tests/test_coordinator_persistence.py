@@ -19,7 +19,7 @@ from homeassistant.util import dt as dt_util
 from custom_components.betonbatterij import async_setup_entry, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.planner import planning_pipeline
-from custom_components.betonbatterij.ha_bridge import persistence, snapshot
+from custom_components.betonbatterij.ha_bridge import coordinator, persistence, snapshot
 from tests.conftest import (
     FakeHass,
     cancel_debounce,
@@ -827,8 +827,9 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
     assert coord.runtime_state.dhw.saved_dhw_target_c == pytest.approx(52.0)
     assert not any(dom == "water_heater" for dom, _, _, _ in hass.services.calls)
 
-    # Water heater returns at 56 °C, guests OFF -> restores 52 °C, then clears backup
-    hass.states.set(e.wp_water_heater, "heat_pump", {"temperature": 56.0})
+    # Water heater returns online (idle) at 56 °C, guests OFF -> restores 52 °C,
+    # then clears backup without emitting spurious turn_off commands.
+    hass.states.set(e.wp_water_heater, "off", {"temperature": 56.0})
     await coord.async_set_guests(enabled=False)
     cancel_debounce(coord)
     hass.services.calls.clear()
@@ -839,7 +840,11 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
         and data.get("temperature") == 52
         for dom, srv, data, _ in hass.services.calls
     )
-    hass.states.set(e.wp_water_heater, "heat_pump", {"temperature": 52.0})
+    assert not any(
+        dom == "water_heater" and srv == "turn_off"
+        for dom, srv, _, _ in hass.services.calls
+    )
+    hass.states.set(e.wp_water_heater, "off", {"temperature": 52.0})
     await coord.async_run_execution_tick(now_utc=now_utc + 240, mono_now=1240.0)
     assert coord.runtime_state.dhw.saved_dhw_target_c is None
     await coord.async_shutdown()
@@ -1127,3 +1132,184 @@ async def test_coordinator_presence_sync_and_clean_shutdown() -> None:
     assert coord._unsubs == []
     assert coord._named_unsubs == {}
     assert hass.bus.unsub_calls == 1
+
+
+def _capture_call_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[float, Any]]:
+    """Capture `async_call_later` `(delay_s, action)` registrations."""
+    timers: list[tuple[float, Any]] = []
+
+    def _fake_call_later(_hass: Any, delay: float, action: Any) -> Any:
+        timers.append((float(delay), action))
+        return lambda: None
+
+    monkeypatch.setattr(coordinator, "async_call_later", _fake_call_later)
+    return timers
+
+
+def _run_debounced_plan_timer(
+    hass: FakeHass, timer: tuple[float, Any]
+) -> asyncio.Task[Any]:
+    """Invoke a captured debounced plan timer and return its background task."""
+    before_count = len(hass.created_bg_tasks)
+    timer[1](dt_util.utcnow())
+    return next(
+        task
+        for task in reversed(hass.created_bg_tasks[before_count:])
+        if task.get_name().endswith("debounced_plan_tick")
+    )
+
+
+@pytest.mark.anyio
+async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold HA boot ignores pre-start unavailable entities and restores once running."""
+    t_boot = 1_770_026_400
+    monkeypatch.setattr(
+        dt_util, "utcnow", lambda: datetime.fromtimestamp(t_boot, tz=UTC)
+    )
+    timers = _capture_call_later(monkeypatch)
+    entities = house_config.HOUSE_ENTITIES
+
+    hass = FakeHass()
+    hass.is_running = False
+    wk_sensor = house_config.ROOM_SENSORS["wk"].temp_entity_id
+    hass.states.set(wk_sensor, "unavailable")
+    hass.states.set(entities.valve_bg, "unavailable")
+    hass.states.set(entities.valve_werkkamer_1e, "unavailable")
+    _hass, _entry, coord = make_coordinator(hass, entry_id="cold_boot_entry")
+    await coord.runtime_store.async_save(
+        cc.RuntimePersistenceState(
+            active_control=True,
+            mode=cc.ModeState(system_mode=cc.SystemMode.AFWEZIG),
+            execution=cc.ExecutionPersistenceState(
+                wp_currently_running=True, run_started_utc=t_boot - 600
+            ),
+        )
+    )
+    await coord.async_config_entry_first_refresh()
+
+    # Pre-start: watchdog untouched, CV preserved, early presence plan skipped.
+    assert coord.watchdog_manager.last_check is None
+    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    await coord._async_on_presence_change(
+        Event("state_changed", {"new_state": State(entities.presence_boolean, "on")})
+    )
+    await _run_debounced_plan_timer(hass, timers[-1])
+    assert coord.watchdog_manager.last_check is None
+    assert coord.last_control_intent is None
+
+    # HA starts with live sensors and running CV -> clean plan & live restore.
+    ts_dt = datetime.fromtimestamp(t_boot + 60, tz=UTC)
+    seed_house_states(hass, t_boot + 60, wk_temp="18.0")
+    hass.states.set(entities.valve_bg, "on", last_reported=ts_dt)
+    hass.states.set(entities.pump_secondary_switch, "on", last_reported=ts_dt)
+    hass.states.set(entities.wp_compressor_freq, "25.0", last_reported=ts_dt)
+    hass.states.set(
+        entities.wp_z1_climate, "heat", {"temperature": 29.0}, last_reported=ts_dt
+    )
+    hass.is_running = True
+    started_cbs = [
+        cb for ev, cb in hass.bus.listeners if ev == EVENT_HOMEASSISTANT_STARTED
+    ]
+    started_cbs[0](Event(EVENT_HOMEASSISTANT_STARTED))
+    await _run_debounced_plan_timer(hass, timers[-1])
+    assert coord.last_control_intent is not None
+    assert all(
+        intent.kind is not cc.ValveIntentKind.STALE_LOCKOUT
+        for intent in coord.last_control_intent.zone_intents.values()
+    )
+
+    step = await coord.async_run_execution_tick(
+        now_utc=t_boot + 60, mono_now=time.monotonic() + 60.0
+    )
+    assert step is not None
+    assert step.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert step.secondary_activity is cc.SecondaryActivity.CV_FLOW
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_runtime_lockout_auto_recovery_schedules_single_debounced_replan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovered lockout zone schedules one 0.2 s replan and clears STALE_LOCKOUT."""
+    now_utc = 1_770_026_400
+    clock = [now_utc]
+    monkeypatch.setattr(
+        dt_util, "utcnow", lambda: datetime.fromtimestamp(clock[0], tz=UTC)
+    )
+    timers = _capture_call_later(monkeypatch)
+    entities = house_config.HOUSE_ENTITIES
+    hass, _entry, coord = make_coordinator(
+        entry_id="lockout_recover_entry", now_utc=now_utc, seed_house=True
+    )
+    await coord.async_config_entry_first_refresh()
+    timers.clear()
+
+    # Take 1st-floor manifold offline so werkkamer_1e enters STALE_LOCKOUT.
+    manifold_valves = (
+        entities.valve_werkkamer_1e,
+        entities.valve_slaapkamer_voor,
+        entities.valve_badkamer,
+    )
+    for entity_id in manifold_valves:
+        hass.states.set(entity_id, "unavailable")
+    await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+    locked_intent = await coord.async_run_plan_tick(
+        now_utc=now_utc, refresh_forecasts=False
+    )
+    assert locked_intent is not None
+    assert (
+        locked_intent.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
+        is cc.ValveIntentKind.STALE_LOCKOUT
+    )
+
+    # Restore manifold valves -> two 1m ticks schedule exactly one 0.2 s replan.
+    recover_utc = now_utc + 60
+    clock[0] = recover_utc
+    recover_dt = datetime.fromtimestamp(recover_utc, tz=UTC)
+    for entity_id in manifold_valves:
+        hass.states.set(entity_id, "off", last_reported=recover_dt)
+    await coord.async_run_execution_tick(now_utc=recover_utc, mono_now=1060.0)
+    await coord.async_run_execution_tick(now_utc=recover_utc, mono_now=1120.0)
+    replan_timers = [t for t in timers if t[0] == pytest.approx(0.2)]
+    assert len(replan_timers) == 1
+
+    await _run_debounced_plan_timer(hass, replan_timers[0])
+    assert coord.last_control_intent is not None
+    assert (
+        coord.last_control_intent.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
+        is not cc.ValveIntentKind.STALE_LOCKOUT
+    )
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_wp_dhw_mode_cmd_triggers_immediate_critical_runtime_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`wp_dhw_mode_cmd` counts as an EEPROM write and persists immediately."""
+    now_utc = 1_770_026_400
+    entities = house_config.HOUSE_ENTITIES
+    timers = _capture_call_later(monkeypatch)
+    hass, _entry, coord = make_coordinator(
+        entry_id="dhw_mode_save_entry", now_utc=now_utc, seed_house=True
+    )
+    await coord.async_config_entry_first_refresh()
+    await coord.async_set_active_control(enabled=True)
+    cancel_debounce(coord)
+    timers.clear()
+    coord.last_control_intent = make_control_intent(now_utc)
+
+    hass.states.set(entities.wp_water_heater, "heat_pump", {"temperature": 52.0})
+    step = await coord.async_run_execution_tick(now_utc=now_utc + 60, mono_now=1060.0)
+    assert step is not None
+    assert step.wp_dhw_mode_cmd == "off"
+    assert not any(delay == pytest.approx(30.0) for delay, _ in timers)
+    assert coord.runtime_store.is_dirty is False
+    reloaded = await coord.runtime_store.async_load()
+    assert reloaded.execution.eeprom_write_timestamps_24h == (now_utc + 60,)
+    await coord.async_shutdown()

@@ -33,6 +33,7 @@ EEPROM_WINDOW_S: int = 86_400
 EEPROM_WARNING_RATIO: float = 0.80
 BUFFER_HARVEST_START_MARGIN_C: float = 2.5
 BUFFER_HARVEST_STOP_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
+BUFFER_HARVEST_MIN_START_TEMP_C: float = 22.0
 BUFFER_HARVEST_ROOM_HYST_C: float = 0.20
 BUFFER_HARVEST_COOLDOWN_S: float = 1500.0
 BUFFER_HARVEST_MAX_S: float = 1800.0
@@ -350,12 +351,20 @@ class BufferHarvestGuard:
         floor_ref_c = resolve_zone_floor_ref_c(zone_key, telemetry)
         if floor_ref_c is None:
             return False
+        air_c = telemetry.t_air_by_zone.get(zone_key)
+        effective_ref_c = (
+            max(floor_ref_c, float(air_c))
+            if primitives.is_finite_float(air_c)
+            else floor_ref_c
+        )
         if use_stop_margin:
             return cal_buf_top_c > (
-                floor_ref_c + BUFFER_HARVEST_STOP_MARGIN_C + TEMP_EPS_C
+                effective_ref_c + BUFFER_HARVEST_STOP_MARGIN_C + TEMP_EPS_C
             )
         return cal_buf_top_c >= (
-            floor_ref_c + BUFFER_HARVEST_START_MARGIN_C - TEMP_EPS_C
+            BUFFER_HARVEST_MIN_START_TEMP_C - TEMP_EPS_C
+        ) and cal_buf_top_c >= (
+            effective_ref_c + BUFFER_HARVEST_START_MARGIN_C - TEMP_EPS_C
         )
 
     def evaluate(
@@ -372,8 +381,9 @@ class BufferHarvestGuard:
         """Evaluates which zones should harvest residual 200 L buffer heat.
 
         Supports both cold-start harvesting (from idle, during `min_off`, or
-        during DHW — strictly into demanding safe zones with `+2.5 °C` start
-        margin and `25 min` cooldown) and post-CV continuation (draining into
+        during DHW — strictly into demanding safe zones with `>= 22.0 °C`
+        cold-start floor, `+2.5 °C` start margin above `max(T_floor_ref, T_air)`,
+        and `25 min` cooldown) and post-CV continuation (draining into
         already-open safe zones down to `+1.5 °C` with per-zone `60 s`
         debounce and `30 min` max duration).
         """
