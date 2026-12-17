@@ -257,7 +257,7 @@ _CANONICAL_ZONE_KEYS: frozenset[str] = frozenset(ROOM_SENSORS.keys())
 
 
 def _parse_zone_valves_overrides(
-    raw_val: Any, context_label: str
+    raw_val: object, context_label: str
 ) -> dict[str, tuple[str, ...]]:
     """Validate and normalize an explicit `zone_valves` JSON mapping."""
     if not isinstance(raw_val, Mapping):
@@ -302,7 +302,7 @@ def _parse_zone_valves_overrides(
     return parsed
 
 
-def _validate_optional_entity_field(raw_val: Any, context_label: str) -> str | None:
+def _validate_optional_entity_field(raw_val: object, context_label: str) -> str | None:
     """Validate and normalize an optional string-or-null entity ID field."""
     if raw_val is None:
         return None
@@ -312,7 +312,7 @@ def _validate_optional_entity_field(raw_val: Any, context_label: str) -> str | N
 
 
 def _validate_bounded_float(
-    raw_val: Any,
+    raw_val: object,
     *,
     context_label: str,
     lower: float | None = None,
@@ -320,7 +320,7 @@ def _validate_bounded_float(
     strict_lower: bool = False,
 ) -> float:
     """Validate a finite non-boolean float against optional numeric bounds."""
-    if isinstance(raw_val, bool):
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, str)):
         raise ValueError(f"Expected finite number for {context_label}")
     try:
         fval = float(raw_val)
@@ -337,8 +337,8 @@ def _validate_bounded_float(
 
 
 def _parse_single_entity_override(
-    field_name: str, raw_val: Any, cfg_path: Path
-) -> tuple[bool, Any]:
+    field_name: str, raw_val: object, cfg_path: Path
+) -> tuple[bool, str | float | None]:
     """Validate and coerce one entity field override; return `(should_set, value)`."""
     if field_name == "bg_manifold_return_offset_c":
         if raw_val is None:
@@ -369,7 +369,7 @@ def _parse_single_entity_override(
 
 
 def _parse_entity_overrides(
-    payload: Mapping[str, Any], cfg_path: Path
+    payload: Mapping[str, object], cfg_path: Path
 ) -> dict[str, Any]:
     """Parse `entities` and `zone_valves` override sections from JSON payload."""
     entity_overrides: dict[str, Any] = {}
@@ -417,7 +417,7 @@ def _parse_entity_overrides(
 
 def _parse_room_sensor_override(
     room_key: str,
-    room_val: Any,
+    room_val: object,
     base_cfg: RoomSensorConfig | None,
     cfg_path: Path,
 ) -> RoomSensorConfig:
@@ -460,7 +460,7 @@ def _parse_room_sensor_override(
         swap_raw = room_val["swap_timestamp_utc"]
         if swap_raw is None:
             swap_ts: int | None = None
-        elif isinstance(swap_raw, bool):
+        elif isinstance(swap_raw, bool) or not isinstance(swap_raw, (int, float, str)):
             raise ValueError(
                 f"Expected integer or null for "
                 f"room_sensors.{room_key}.swap_timestamp_utc"
@@ -497,7 +497,7 @@ def _parse_room_sensor_override(
 
 
 def _parse_room_sensor_overrides(
-    payload: Mapping[str, Any], cfg_path: Path
+    payload: Mapping[str, object], cfg_path: Path
 ) -> dict[str, RoomSensorConfig]:
     """Merge optional `room_sensors` JSON overrides onto `ROOM_SENSORS`."""
     merged_rooms: dict[str, RoomSensorConfig] = dict(ROOM_SENSORS)

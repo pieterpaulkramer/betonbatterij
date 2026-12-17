@@ -224,7 +224,7 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
     # during encoding while row 2 is appended concurrently.
     entered = threading.Event()
     release = threading.Event()
-    orig_encode = maintenance.encode_telemetry_snapshot
+    orig_encode = telemetry_export.encode_telemetry_snapshot
 
     def _gated_encode(*args: Any, **kwargs: Any) -> dict[str, Any]:
         entered.set()

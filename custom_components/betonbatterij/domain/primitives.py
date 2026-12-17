@@ -39,7 +39,7 @@ DHW_HOT_SKIP_HOLD_S: int = 300
 SUMMER_EXERCISE_INTERVAL_S: int = 604_800
 
 
-def is_finite_float(val: Any) -> TypeGuard[int | float]:
+def is_finite_float(val: object) -> TypeGuard[int | float]:
     """Returns True when `val` is a finite, non-boolean `int` or `float`."""
     return (
         isinstance(val, (int, float))
@@ -48,9 +48,9 @@ def is_finite_float(val: Any) -> TypeGuard[int | float]:
     )
 
 
-def parse_finite_float(val: Any) -> float | None:
+def parse_finite_float(val: object) -> float | None:
     """Parses `val` into a finite non-boolean `float`, or returns `None`."""
-    if val is None or isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return None
     try:
         fval = float(val)
@@ -59,7 +59,7 @@ def parse_finite_float(val: Any) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
-def opt_float(val: Any, min_valid: float = -100.0) -> float | None:
+def opt_float(val: object, min_valid: float = -100.0) -> float | None:
     """Returns `float(val)` if finite, non-boolean, and `>= min_valid`."""
     if not is_finite_float(val):
         return None
@@ -67,7 +67,7 @@ def opt_float(val: Any, min_valid: float = -100.0) -> float | None:
     return fval if fval >= min_valid else None
 
 
-def to_jsonable(obj: Any) -> Any:
+def to_jsonable(obj: object) -> Any:
     """Recursively converts dataclasses, enums, and containers to JSON primitives.
 
     Sanitizes `NaN`/`±Inf` to `None`, `StrEnum` to plain `str`, `tuple`/`set`/

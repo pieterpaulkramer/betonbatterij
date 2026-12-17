@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant, State
 
@@ -77,7 +77,7 @@ def _get_online_state(hass: HomeAssistant, entity_id: str | None) -> State | Non
     return ha_state
 
 
-def parse_state_float(state_obj: Any) -> float | None:
+def parse_state_float(state_obj: State | None) -> float | None:
     """Parse finite float from an HA `State`, or `None` when unavailable."""
     if state_obj is None:
         return None
@@ -87,7 +87,7 @@ def parse_state_float(state_obj: Any) -> float | None:
     return primitives.parse_finite_float(raw_state)
 
 
-def state_timestamp_utc(state_obj: Any) -> int | None:
+def state_timestamp_utc(state_obj: State | None) -> int | None:
     """Extract UTC epoch [s] (`last_reported` -> `last_updated` -> `last_changed`)."""
     if state_obj is None:
         return None

@@ -37,12 +37,10 @@ from custom_components.betonbatterij.ha_bridge.accumulator_core import (
     WaxValveTracker,
     WindowAccumulatorCore,
     convert_power_to_w,
+    is_wp_floor_cooling_active,
     is_wp_summer_mode,
 )
 from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
-from custom_components.betonbatterij.ha_bridge.ha_state_reader import (
-    is_wp_floor_cooling_active,
-)
 from custom_components.betonbatterij.ha_bridge.telemetry_db import (
     HATelemetryStore,
     TelemetryDatabase,

@@ -12,6 +12,7 @@ Pure Python (`"requirements": []`).
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from .. import primitives
 from ..control_contracts import (
@@ -50,7 +51,7 @@ def _resolve_ref_temp_c(dhw_live: DhwLiveState) -> float | None:
 def _update_streaks(
     dhw_rt: DhwRuntimeState,
     reference_tank_temp_c: float | None,
-    threeway_valve: str | None,
+    threeway_valve: Literal["Room", "Tank", "unknown"],
     target_c: float,
     now_utc: int,
     step_s: int,

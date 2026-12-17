@@ -110,7 +110,7 @@ _SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
 )
 
 
-def round_finite(value: Any, ndigits: int = 2) -> float | None:
+def round_finite(value: object, ndigits: int = 2) -> float | None:
     """Round finite numeric values, returning `None` for missing/non-finite."""
     if not primitives.is_finite_float(value):
         return None

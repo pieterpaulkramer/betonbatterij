@@ -643,7 +643,8 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
     ex_still.restore_from_persistence(exp, boot_utc, boot_mono, live_telemetry=tel_def)
     assert ex_still.primary_activity is _PA.DEFROST_HOLD
     assert ex_still.secondary_activity is _SA.HOLD
-    assert ex_still._defrost_ended_mono is None
+    assert ex_still._defrost is not None
+    assert ex_still._defrost.ended_mono is None
 
     # Remains in active DEFROST_HOLD past 300 s while defrosting continues.
     assert (
@@ -652,7 +653,8 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
         ).primary_activity
         is _PA.DEFROST_HOLD
     )
-    assert ex_still._defrost_ended_mono is None
+    assert ex_still._defrost is not None
+    assert ex_still._defrost.ended_mono is None
 
     # Recovery countdown starts only once wp_defrosting turns False.
     p_end = ex_still.step(it_cv, tel_post, boot_utc + 420, boot_mono + 420.0)

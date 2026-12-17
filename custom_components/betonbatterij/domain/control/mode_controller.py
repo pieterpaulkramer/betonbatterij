@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from .. import primitives
 from ..control_contracts import (
@@ -27,13 +28,27 @@ SUMMER_EMERGENCY_UNLOCK_WK_C: float = primitives.EMERGENCY_MIN_AIR_C
 MANUAL_SUMMER_EXIT_COOLDOWN_S: int = 24 * 3600  # 24 h manual exit guard
 
 
+type ModeTransitionReason = Literal[
+    "away",
+    "wp_cooling",
+    "t_out_72h_above_enter",
+    "manual_exit_cooldown",
+    "heating_season",
+    "wk_emergency_unlock",
+    "manual_summer_lock",
+    "t_out_72h_below_exit",
+    "wk_deficit_30m",
+    "summer_hold",
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ModeTransitionResult:
     """Outcome of a single summer-hysteresis mode evaluation tick."""
 
     mode_state: ModeState
     wk_cold_streak_s: int
-    reason: str
+    reason: ModeTransitionReason
 
 
 def _build_summer_exit_state(
@@ -243,10 +258,11 @@ def evaluate_mode_step(
             )
 
         next_mode_state = _with_manual_exit_guard(mode_state, manual_exit_guard_utc)
-        if manual_exit_guard_utc is not None:
-            transition_reason = "manual_exit_cooldown"
-        else:
-            transition_reason = "heating_season"
+        transition_reason: ModeTransitionReason = (
+            "manual_exit_cooldown"
+            if manual_exit_guard_utc is not None
+            else "heating_season"
+        )
         return ModeTransitionResult(
             mode_state=next_mode_state,
             wk_cold_streak_s=0,

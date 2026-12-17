@@ -19,7 +19,7 @@ import collections
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from custom_components.betonbatterij import const
 
@@ -158,6 +158,16 @@ class _HindcastEntry:
     t_air_c: float
     t_floor_c: float
     d_est_w: float
+
+
+class HindcastReseedStep(NamedTuple):
+    """Typed historical step for reseeding `LiveHindcastTracker`."""
+
+    posterior_state: contracts.ThermalState
+    exog: contracts.ExogenousStepInput
+    q_fh_w: float = 0.0
+    q_ac_w: float = 0.0
+    dt_s: float = float(const.DT_STEP_S)
 
 
 class LiveHindcastTracker:
@@ -300,7 +310,7 @@ class LiveHindcastTracker:
 
     def reseed_from_history(
         self,
-        steps_data: Sequence[dict[str, Any]],
+        steps_data: Sequence[HindcastReseedStep],
         params: contracts.ZoneParameters,
     ) -> float | None:
         """Rebuilds the 72-step FIFO queue after a parameter update or rollback."""
@@ -312,12 +322,14 @@ class LiveHindcastTracker:
 
         last_pub: float | None = None
         for item in tail:
-            post: contracts.ThermalState = item["posterior_state"]
-            exog: contracts.ExogenousStepInput = item["exog"]
-            q_fh = float(item.get("q_fh_w", 0.0))
-            q_ac = float(item.get("q_ac_w", 0.0))
-            dt_step = float(item.get("dt_s", const.DT_STEP_S))
-            last_pub, _ = self.step(post, params, exog, q_fh, q_ac, dt_step)
+            last_pub, _ = self.step(
+                item.posterior_state,
+                params,
+                item.exog,
+                float(item.q_fh_w),
+                float(item.q_ac_w),
+                float(item.dt_s),
+            )
 
         return last_pub
 

@@ -564,7 +564,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     )
     assert hf_kwh_short.quality is cc.ForecastQuality.SHORT_HORIZON
     assert hf_kwh_short.has_live_epex_prices is False
-    assert len(hf_kwh_short.slots) < forecast_bridge.HORIZON_NOMINAL_MIN_SLOTS
+    assert len(hf_kwh_short.slots) < cc.HORIZON_NOMINAL_MIN_SLOTS
     assert all(s.p_kaal_eur_kwh == pytest.approx(0.10) for s in hf_kwh_short.slots)
 
     # 5. OptimizationGoal.KWH + weather outage -> 96-slot FALLBACK horizon.

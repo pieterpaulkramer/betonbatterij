@@ -20,6 +20,7 @@ from .. import (
     zones,
 )
 from ..control_contracts import (
+    DT_PLAN_S,
     HORIZON_MAX_SLOTS,
     ActiveTarget,
     BoostOverride,
@@ -77,7 +78,7 @@ def _ceil_to_15min(minutes: float) -> int:
 
 
 def _slot_evaluation_ts_utc(ts_utc: int) -> int:
-    if (ts_utc % forecast_bridge.DT_PLAN_S) == 0:
+    if (ts_utc % DT_PLAN_S) == 0:
         return ts_utc + forecast_bridge.HALF_SLOT_S
     return ts_utc
 
@@ -169,11 +170,9 @@ def find_next_active_block_start_utc(
     """Returns the UTC start of the next active 15-min slot after `ts_utc`."""
     if not profile.has_schedule or max_lookahead_slots <= 0:
         return None
-    first_candidate_utc = (
-        forecast_bridge.align_to_quarter_utc(ts_utc) + forecast_bridge.DT_PLAN_S
-    )
+    first_candidate_utc = forecast_bridge.align_to_quarter_utc(ts_utc) + DT_PLAN_S
     for step in range(max_lookahead_slots):
-        candidate_ts_utc = first_candidate_utc + step * forecast_bridge.DT_PLAN_S
+        candidate_ts_utc = first_candidate_utc + step * DT_PLAN_S
         if _is_schedule_active(
             profile,
             schedules_by_entity,
@@ -261,7 +260,7 @@ def find_next_zone_active_start_utc(
     ):
         if ctx.vacation_return_utc is None:
             return None
-        max_lookahead_s = HORIZON_MAX_SLOTS * forecast_bridge.DT_PLAN_S
+        max_lookahead_s = HORIZON_MAX_SLOTS * DT_PLAN_S
         delta_to_return_s = ctx.vacation_return_utc - eval_ts_utc
         if delta_to_return_s > max_lookahead_s:
             return None
@@ -284,9 +283,7 @@ def find_next_zone_active_start_utc(
         if return_comfort_c <= away_target_c + 1e-6:
             return None
 
-        remaining_slots = (
-            max_lookahead_s - delta_to_return_s
-        ) // forecast_bridge.DT_PLAN_S + 1
+        remaining_slots = (max_lookahead_s - delta_to_return_s) // DT_PLAN_S + 1
         next_after = find_next_active_block_start_utc(
             zone_profile,
             ctx.vacation_return_utc,

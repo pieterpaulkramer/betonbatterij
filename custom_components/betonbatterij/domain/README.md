@@ -2,7 +2,7 @@
 
 Pure-Python thermal physics, Kalman state estimation, 15-minute receding-horizon
 planning, and 1-minute hardware-safe control logic for **BetonBatterij
-`v0.3.6`**.
+`v0.3.7`**.
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 

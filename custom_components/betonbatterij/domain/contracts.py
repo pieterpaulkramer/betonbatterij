@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import Literal, NamedTuple, Protocol, runtime_checkable
 
 from . import primitives
 
@@ -104,7 +104,7 @@ class ZoneParameters:
     @classmethod
     def from_dict(
         cls,
-        raw: Mapping[str, Any] | None,
+        raw: Mapping[str, object] | None,
         defaults: ZoneParameters | None = None,
     ) -> ZoneParameters:
         """Deserializes `ZoneParameters` with strict finite-float checks.
@@ -166,7 +166,7 @@ class CopParameters:
     @classmethod
     def from_dict(
         cls,
-        raw: Mapping[str, Any] | None,
+        raw: Mapping[str, object] | None,
         defaults: CopParameters | None = None,
     ) -> CopParameters:
         """Deserializes `CopParameters` with finite-float checks and fallback.
@@ -212,7 +212,7 @@ class BufferSensorOffsets:
     @classmethod
     def from_dict(
         cls,
-        raw: Mapping[str, Any] | None,
+        raw: Mapping[str, object] | None,
         defaults: BufferSensorOffsets | None = None,
     ) -> BufferSensorOffsets:
         """Deserializes `BufferSensorOffsets` with finite-float checks."""

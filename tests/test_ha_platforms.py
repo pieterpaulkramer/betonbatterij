@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1231,7 +1232,7 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
     eng = DigitalTwinEngine()
     eng.cop_diagnostics = {"n_cv_samples": 12}
     mono_now = 1000.0
-    monkeypatch.setattr(sensor.time, "monotonic", lambda: mono_now)
+    monkeypatch.setattr(time, "monotonic", lambda: mono_now)
 
     coord = SimpleNamespace(
         fit_sensor_generation=1,
@@ -1383,12 +1384,12 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
 
     class _NanFitEngine:
         def __init__(self) -> None:
-            self.cop_params: dict[str, Any] = {
-                "eta_carnot_cv": float("nan"),
-                "beta_defrost": 0.08,
-                "eta_carnot_dhw": float("inf"),
-                "delta_p_wp_bias_w": 50.0,
-            }
+            self.cop_params: contracts.CopParameters = contracts.CopParameters(
+                eta_carnot_cv=float("nan"),
+                beta_defrost=0.08,
+                eta_carnot_dhw=float("inf"),
+                delta_p_wp_bias_w=50.0,
+            )
             self.cop_diagnostics: dict[str, Any] = {
                 "rmse_cop_14d": float("nan"),
                 "nested": [1.0, float("-inf")],

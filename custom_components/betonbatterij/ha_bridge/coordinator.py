@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -360,9 +361,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Return True once shutdown has begun."""
         return self._is_shut_down
 
-    async def async_run_in_executor(self, func: Callable[..., Any], *args: Any) -> Any:
+    async def async_run_in_executor[**P, R](
+        self, func: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+    ) -> R:
         """Run a CPU- or I/O-bound callable in Home Assistant's executor pool."""
-        return await self.hass.async_add_executor_job(func, *args)
+        if kwargs:
+            bound = functools.partial(func, *args, **kwargs)
+            result: R = await self.hass.async_add_executor_job(bound)
+            return result
+        result_pos: R = await self.hass.async_add_executor_job(func, *args)
+        return result_pos
 
     def publish_fit_update(self, *, replan: bool = False) -> None:
         """Bump fit-sensor generation, optionally schedule replan, and notify."""
@@ -518,7 +526,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     "runtime_save", 30.0, self._spawn_debounced_runtime_save
                 )
 
-    def _spawn_background_task(self, coro: Any, name: str) -> asyncio.Task[Any] | None:
+    def _spawn_background_task(
+        self, coro: Coroutine[Any, Any, object], name: str
+    ) -> asyncio.Task[Any] | None:
         if self.is_shut_down():
             coro.close()
             return None
@@ -1711,7 +1721,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     t_out_c,
                 )
                 if new_ring != self.runtime_state.mode.t_out_72h_ring:
-                    self._set_mode(t_out_72h_ring=new_ring)
+                    self._replace_mode(
+                        replace(self.runtime_state.mode, t_out_72h_ring=new_ring)
+                    )
         self._notify_listeners()
 
     # --- 2-Way Presence Sync & UI Mutators ---
@@ -1810,10 +1822,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         except Exception as err:
             _LOGGER.warning("Failed syncing %s -> %s: %s", entity_id, service_name, err)
 
-    def _set_mode(self, **changes: Any) -> None:
-        self.runtime_state = replace(
-            self.runtime_state, mode=replace(self.runtime_state.mode, **changes)
-        )
+    def _replace_mode(self, mode: ModeState) -> None:
+        self.runtime_state = replace(self.runtime_state, mode=mode)
 
     def _mark_ui_changed(self, *, delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S) -> None:
         self._plan_input_version += 1
@@ -1827,7 +1837,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S,
         serialize_execution: bool = False,
     ) -> None:
-        lock_ctx: Any = (
+        lock_ctx: contextlib.AbstractAsyncContextManager[object] = (
             self._execution_lock if serialize_execution else contextlib.nullcontext()
         )
         async with lock_ctx:
@@ -1910,7 +1920,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
         def _apply_comfort_value(_utc_now: int) -> None:
-            self._set_mode(comfort_value_ct_per_c2h=clamped_ct_per_h)
+            self._replace_mode(
+                replace(
+                    self.runtime_state.mode,
+                    comfort_value_ct_per_c2h=clamped_ct_per_h,
+                )
+            )
 
         await self._async_ui_edit(_apply_comfort_value)
 
@@ -1965,7 +1980,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
         def _apply_guests(utc_now: int) -> None:
             if not enabled:
-                self._set_mode(guests_active=False, guests_until_utc=None)
+                self._replace_mode(
+                    replace(
+                        self.runtime_state.mode,
+                        guests_active=False,
+                        guests_until_utc=None,
+                    )
+                )
                 return
             candidate = (
                 int(until_utc)
@@ -1978,7 +1999,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             resolved_enabled = (
                 valid_until is not None if until_utc is not None else True
             )
-            self._set_mode(guests_active=resolved_enabled, guests_until_utc=valid_until)
+            self._replace_mode(
+                replace(
+                    self.runtime_state.mode,
+                    guests_active=resolved_enabled,
+                    guests_until_utc=valid_until,
+                )
+            )
 
         await self._async_ui_edit(_apply_guests)
 
@@ -1986,11 +2013,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Set a future vacation return timestamp, or clear it when `None`/past."""
 
         def _apply_vacation_return(utc_now: int) -> None:
-            self._set_mode(
-                vacation_return_utc=(
-                    int(return_utc)
-                    if return_utc is not None and int(return_utc) > utc_now
-                    else None
+            self._replace_mode(
+                replace(
+                    self.runtime_state.mode,
+                    vacation_return_utc=(
+                        int(return_utc)
+                        if return_utc is not None and int(return_utc) > utc_now
+                        else None
+                    ),
                 )
             )
 

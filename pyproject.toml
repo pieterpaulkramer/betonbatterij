@@ -1,6 +1,6 @@
 [project]
 name = "betonbatterij"
-version = "0.3.6"
+version = "0.3.7"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 
@@ -77,19 +77,32 @@ python_version = "3.12"
 explicit_package_bases = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+warn_unused_configs = true
 disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_calls = true
+disallow_any_generics = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
 warn_return_any = true
 warn_unreachable = true
 enable_error_code = ["unused-awaitable", "ignore-without-code", "truthy-bool"]
 
 [[tool.mypy.overrides]]
+module = ["custom_components.betonbatterij.domain.*"]
+disallow_subclassing_any = true
+disallow_untyped_decorators = true
+disallow_any_unimported = true
+
+[[tool.mypy.overrides]]
 module = ["tests.*"]
-disallow_untyped_defs = false
 warn_unreachable = false
+strict_equality = false
 
 [[tool.mypy.overrides]]
 module = [
-    "homeassistant",
     "homeassistant.*",
     "voluptuous",
     "voluptuous.*",

@@ -426,7 +426,7 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
             translation_key="fit_warmtepomp_cop",
         )
         self._last_fit_gen: int | None = None
-        self._cached_cop_params: dict[str, Any] = {}
+        self._cached_cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS
         self._cached_cop_diag: dict[str, Any] = {}
         self._cached_buf_offsets: dict[str, Any] = {}
         self._throttle = DeadbandThrottle(deadband=0.05, max_interval_s=3600.0)
@@ -457,7 +457,7 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
         gen_changed = self._last_fit_gen is None or fit_generation != self._last_fit_gen
         if force or gen_changed:
             engine = self.coordinator.engine
-            self._cached_cop_params = row_utils.to_plain_dict(engine.cop_params)
+            self._cached_cop_params = engine.cop_params
             self._cached_cop_diag = row_utils.to_plain_dict(engine.cop_diagnostics)
             self._cached_buf_offsets = row_utils.to_plain_dict(engine.buffer_offsets)
             self._last_fit_gen = fit_generation
@@ -470,26 +470,13 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
             return
 
         cached_params = self._cached_cop_params
-        default_params = priors.DAY1_COP_PARAMS
         self._attr_native_value = live_cop
         self._attr_extra_state_attributes = primitives.to_jsonable(
             {
-                "eta_carnot_cv": round_finite(
-                    cached_params.get("eta_carnot_cv", default_params.eta_carnot_cv), 4
-                ),
-                "beta_defrost": round_finite(
-                    cached_params.get("beta_defrost", default_params.beta_defrost), 4
-                ),
-                "eta_carnot_dhw": round_finite(
-                    cached_params.get("eta_carnot_dhw", default_params.eta_carnot_dhw),
-                    4,
-                ),
-                "delta_p_wp_bias_w": round_finite(
-                    cached_params.get(
-                        "delta_p_wp_bias_w", default_params.delta_p_wp_bias_w
-                    ),
-                    1,
-                ),
+                "eta_carnot_cv": round_finite(cached_params.eta_carnot_cv, 4),
+                "beta_defrost": round_finite(cached_params.beta_defrost, 4),
+                "eta_carnot_dhw": round_finite(cached_params.eta_carnot_dhw, 4),
+                "delta_p_wp_bias_w": round_finite(cached_params.delta_p_wp_bias_w, 1),
                 "live_expected_cop": round_finite(live_cop, 2),
                 "cop_diagnostics": self._cached_cop_diag,
                 "buffer_offsets": self._cached_buf_offsets,

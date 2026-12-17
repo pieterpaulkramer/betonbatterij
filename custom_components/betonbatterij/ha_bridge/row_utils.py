@@ -45,7 +45,7 @@ def parse_threeway_valve(raw_state: str | None) -> Literal["Room", "Tank", "unkn
     return "unknown"
 
 
-def to_plain_dict(obj: Any) -> dict[str, Any]:
+def to_plain_dict(obj: object) -> dict[str, Any]:
     """Convert a dataclass or mapping into an `orjson`-safe plain `dict`.
 
     Args:
@@ -87,7 +87,7 @@ def make_empty_raw_row(ts_utc: int, flags: int = 0) -> dict[str, float | int]:
 
 def apply_engine_outputs_to_row(
     raw_row: dict[str, float | int],
-    outputs: Mapping[str, Any],
+    outputs: Mapping[str, float | int | bool],
     *,
     engine: ThermalTwinProtocol | None = None,
     open_window_wk: bool = False,
@@ -124,7 +124,7 @@ def apply_engine_outputs_to_row(
 
 
 def extract_flow_rates_from_options(
-    options: Mapping[str, Any] | None,
+    options: Mapping[str, object] | None,
 ) -> dict[str, float]:
     """Read and clamp the 10 manifold rotameter flow rates from an options mapping.
 
@@ -141,8 +141,8 @@ def extract_flow_rates_from_options(
         opt_key = FLOW_OPTION_KEYS[group]
         raw = opts.get(opt_key, DEFAULT_FLOW_RATES_L_MIN[group])
         try:
-            if isinstance(raw, bool):
-                raise TypeError("Boolean flow rate is invalid")
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                raise TypeError("Non-numeric flow rate is invalid")
             val = float(raw)
             if not math.isfinite(val):
                 raise ValueError("Non-finite flow rate")

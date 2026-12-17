@@ -402,7 +402,10 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
             columns: Mapping[str, Sequence[float | int]],
             context: Mapping[str, Any],
             mode: str = "manual",
+            *,
+            inhibit_reason: str | None = None,
         ) -> Any:
+            _ = inhibit_reason
             self.solver_input_ts = [int(ts) for ts in columns["ts_utc"]]
             self.solver_modes.append(mode)
             self.solver_started.set()
@@ -599,7 +602,15 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def capture_calibration_context(self) -> dict[str, Any]:
             return {}
 
-        def compute_calibration_plan(self, _cols: Any, _ctx: Any, _mode: str) -> Any:
+        def compute_calibration_plan(
+            self,
+            _cols: Any,
+            _ctx: Any,
+            _mode: str,
+            *,
+            inhibit_reason: str | None = None,
+        ) -> Any:
+            _ = inhibit_reason
             return SimpleNamespace(ok=True, accepted_any=True)
 
         def apply_calibration_plan(
@@ -934,7 +945,7 @@ async def test_cold_start_maintenance_live_tick_race_and_shutdown_guard(
     # Part 2: Shutdown mid-backfill before commit aborts with 0 rows written.
     _hass2, _entry2, coord2 = make_coordinator(use_thread_executor=True)
     await coord2.telemetry_store.async_initialize()
-    orig_reconstruct = maintenance.reconstruct_backfill_rows
+    orig_reconstruct = backfill.reconstruct_backfill_rows
     reconstruct_started = threading.Event()
     allow_reconstruct_finish = threading.Event()
 
@@ -1335,7 +1346,9 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
         monkeypatch.setattr(
             coord.engine,
             "compute_calibration_plan",
-            lambda _cols, _ctx, _mode: SimpleNamespace(accepted_any=True),
+            lambda _cols, _ctx, _mode, *, inhibit_reason=None: (  # noqa: ARG005
+                SimpleNamespace(accepted_any=True)
+            ),
         )
 
         def _spy_apply_plan(

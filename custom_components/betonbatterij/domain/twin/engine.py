@@ -89,13 +89,13 @@ def _scaled_day1_k_hx_by_group(
     }
 
 
-def _parse_finite_float_map(raw: Any) -> dict[str, float] | None:
+def _parse_finite_float_map(raw: object) -> dict[str, float] | None:
     if not isinstance(raw, Mapping):
         return None
     return {str(k): float(v) for k, v in raw.items() if primitives.is_finite_float(v)}
 
 
-def _parse_nested_float_map(raw: Any) -> dict[str, dict[str, float]] | None:
+def _parse_nested_float_map(raw: object) -> dict[str, dict[str, float]] | None:
     if not isinstance(raw, Mapping):
         return None
     return {
@@ -109,7 +109,7 @@ def _parse_nested_float_map(raw: Any) -> dict[str, dict[str, float]] | None:
     }
 
 
-def _parse_str_list(raw: Any) -> list[str] | None:
+def _parse_str_list(raw: object) -> list[str] | None:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return None
     return [str(x) for x in raw]
@@ -165,6 +165,145 @@ class ZoneRuntime:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class ZoneParameterSnapshot:
+    """Immutable per-zone parameter and fit-diagnostics snapshot for rollback."""
+
+    params: contracts.ZoneParameters
+    posterior_std: Mapping[str, float] = dataclasses.field(default_factory=dict)
+    corr: Mapping[str, Mapping[str, float]] = dataclasses.field(default_factory=dict)
+    collinear: tuple[str, ...] = ()
+    bound_warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "posterior_std",
+            types.MappingProxyType(
+                {str(k): float(v) for k, v in self.posterior_std.items()}
+            ),
+        )
+        object.__setattr__(
+            self,
+            "corr",
+            types.MappingProxyType(
+                {
+                    str(k): types.MappingProxyType(
+                        {str(m): float(val) for m, val in row.items()}
+                    )
+                    for k, row in self.corr.items()
+                }
+            ),
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ParameterSnapshot:
+    """Immutable parameter snapshot stored on the 8-deep rollback stack."""
+
+    ts_utc: int
+    reason: str
+    k_hx_by_group_w_k: Mapping[str, float]
+    buffer_offsets: contracts.BufferSensorOffsets
+    cop_params: contracts.CopParameters
+    wk: ZoneParameterSnapshot
+    kantoor: ZoneParameterSnapshot
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "k_hx_by_group_w_k",
+            types.MappingProxyType(
+                {str(k): float(v) for k, v in self.k_hx_by_group_w_k.items()}
+            ),
+        )
+
+    def zone(self, zone: contracts.ZoneId) -> ZoneParameterSnapshot:
+        """Returns the immutable zone snapshot for `'wk'` or `'kantoor'`."""
+        return self.wk if zone == "wk" else self.kantoor
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializes snapshot into the legacy flat `betonbatterij.state` format."""
+        snap: dict[str, Any] = {
+            "ts_utc": int(self.ts_utc),
+            "reason": self.reason,
+            "k_hx_by_group_w_k": dict(self.k_hx_by_group_w_k),
+            "buffer_offsets": self.buffer_offsets.to_dict(),
+            "cop_params": self.cop_params.to_dict(),
+        }
+        for zone in _ZONE_IDS:
+            z_snap = self.zone(zone)
+            snap[f"params_{zone}"] = z_snap.params.to_dict()
+            snap[f"posterior_std_{zone}"] = dict(z_snap.posterior_std)
+            snap[f"corr_{zone}"] = {k: dict(v) for k, v in z_snap.corr.items()}
+            snap[f"collinear_{zone}"] = list(z_snap.collinear)
+            snap[f"bound_warnings_{zone}"] = list(z_snap.bound_warnings)
+        return snap
+
+    @classmethod
+    def from_dict(
+        cls,
+        snap: Mapping[str, object],
+        *,
+        default_flow_rates_l_min: Mapping[str, float] | None = None,
+    ) -> ParameterSnapshot:
+        """Deserializes a persisted snapshot mapping, normalizing fixed priors."""
+        flows = (
+            default_flow_rates_l_min
+            if default_flow_rates_l_min is not None
+            else const.DEFAULT_FLOW_RATES_L_MIN
+        )
+        k_hx_map = _scaled_day1_k_hx_by_group(flows)
+        khx_parsed = _parse_finite_float_map(snap.get("k_hx_by_group_w_k"))
+        if khx_parsed is not None:
+            k_hx_map.update(khx_parsed)
+
+        zone_snaps: dict[contracts.ZoneId, ZoneParameterSnapshot] = {}
+        for zone in _ZONE_IDS:
+            raw_params = snap.get(f"params_{zone}")
+            params = _sync_fixed_zone_params(
+                zone,
+                contracts.ZoneParameters.from_dict(
+                    raw_params if isinstance(raw_params, Mapping) else None,
+                    defaults=_day1_priors_for_zone(zone),
+                ),
+            )
+            k_hx_map[zone] = params.k_hx_w_k
+            zone_snaps[zone] = ZoneParameterSnapshot(
+                params=params,
+                posterior_std=(
+                    _parse_finite_float_map(snap.get(f"posterior_std_{zone}")) or {}
+                ),
+                corr=_parse_nested_float_map(snap.get(f"corr_{zone}")) or {},
+                collinear=tuple(_parse_str_list(snap.get(f"collinear_{zone}")) or ()),
+                bound_warnings=tuple(
+                    _parse_str_list(snap.get(f"bound_warnings_{zone}")) or ()
+                ),
+            )
+
+        ts_raw = snap.get("ts_utc")
+        ts_utc = int(ts_raw) if primitives.is_finite_float(ts_raw) else 0
+        raw_reason = snap.get("reason")
+        reason = str(raw_reason) if raw_reason is not None else ""
+        raw_buf = snap.get("buffer_offsets")
+        raw_cop = snap.get("cop_params")
+        return cls(
+            ts_utc=ts_utc,
+            reason=reason,
+            k_hx_by_group_w_k=k_hx_map,
+            buffer_offsets=contracts.BufferSensorOffsets.from_dict(
+                raw_buf if isinstance(raw_buf, Mapping) else None,
+                defaults=priors.DAY1_BUFFER_OFFSETS,
+            ),
+            cop_params=contracts.CopParameters.from_dict(
+                raw_cop if isinstance(raw_cop, Mapping) else None,
+                defaults=priors.DAY1_COP_PARAMS,
+            ),
+            wk=zone_snaps["wk"],
+            kantoor=zone_snaps["kantoor"],
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class CalibrationContext:
     """Immutable `< 1 ms` calibration context captured under lock."""
 
@@ -177,7 +316,7 @@ class CalibrationContext:
     cop_params: contracts.CopParameters
     episode_bank: episode_bank_mod.SeasonalEpisodeBank
     site_geometry: contracts.SiteGeometry
-    pre_snap: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    pre_snap: ParameterSnapshot | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -242,7 +381,7 @@ class CalibrationPlan:
     blocked_by_seasonal_gate: bool = False
     reason: str = ""
     cop_changed: bool = False
-    pre_snap: Mapping[str, Any] | None = None
+    pre_snap: ParameterSnapshot | None = None
     episode_bank: episode_bank_mod.SeasonalEpisodeBank | None = None
     outcome_wk: contracts.CalibrationZoneOutcome | None = None
     outcome_kantoor: contracts.CalibrationZoneOutcome | None = None
@@ -1051,7 +1190,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         )
         self.cop_diagnostics: dict[str, Any] = {}
         self.calibration_history: list[dict[str, Any]] = []
-        self.snapshot_stack: collections.deque[dict[str, Any]] = collections.deque(
+        self.snapshot_stack: collections.deque[ParameterSnapshot] = collections.deque(
             maxlen=SNAPSHOT_STACK_MAX_DEPTH
         )
 
@@ -1513,13 +1652,13 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 horizon_steps=evaluation.HORIZON_6H_STEPS
             )
             steps = [
-                {
-                    "posterior_state": states[k],
-                    "exog": exog_list[k],
-                    "q_fh_w": q_fh_arr[k],
-                    "q_ac_w": q_ac_arr[k] if zone == "kantoor" else 0.0,
-                    "dt_s": hist.dt_s[k],
-                }
+                evaluation.HindcastReseedStep(
+                    posterior_state=states[k],
+                    exog=exog_list[k],
+                    q_fh_w=q_fh_arr[k],
+                    q_ac_w=q_ac_arr[k] if zone == "kantoor" else 0.0,
+                    dt_s=hist.dt_s[k],
+                )
                 for k in range(tail_start, hist.n_rows)
             ]
             hindcast.reseed_from_history(steps, params)
@@ -1611,58 +1750,47 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self,
         reason: str,
         ts_utc: int | None = None,
-    ) -> dict[str, Any]:
-        """Captures an immutable parameter snapshot dict for the rollback stack."""
-        snap: dict[str, Any] = {
-            "ts_utc": int(ts_utc if ts_utc is not None else self._last_ts_utc),
-            "reason": reason,
-            "k_hx_by_group_w_k": dict(self._k_hx_by_group_w_k),
-            "buffer_offsets": self._buffer_offsets.to_dict(),
-            "cop_params": self.cop_params.to_dict(),
+    ) -> ParameterSnapshot:
+        """Captures an immutable parameter snapshot for the rollback stack."""
+        zone_snaps: dict[contracts.ZoneId, ZoneParameterSnapshot] = {
+            zone: ZoneParameterSnapshot(
+                params=rt.params,
+                posterior_std=rt.posterior_std,
+                corr=rt.corr,
+                collinear=tuple(rt.collinear),
+                bound_warnings=tuple(rt.bound_warnings),
+            )
+            for zone, rt in self._zones.items()
         }
-        for zone in _ZONE_IDS:
-            rt = self._zones[zone]
-            snap[f"params_{zone}"] = rt.params.to_dict()
-            snap[f"posterior_std_{zone}"] = dict(rt.posterior_std)
-            snap[f"corr_{zone}"] = {k: dict(v) for k, v in rt.corr.items()}
-            snap[f"collinear_{zone}"] = list(rt.collinear)
-            snap[f"bound_warnings_{zone}"] = list(rt.bound_warnings)
-        return snap
+        return ParameterSnapshot(
+            ts_utc=int(ts_utc if ts_utc is not None else self._last_ts_utc),
+            reason=reason,
+            k_hx_by_group_w_k=self._k_hx_by_group_w_k,
+            buffer_offsets=self._buffer_offsets,
+            cop_params=self.cop_params,
+            wk=zone_snaps["wk"],
+            kantoor=zone_snaps["kantoor"],
+        )
 
-    def _apply_snapshot_dict(self, snap: Mapping[str, Any]) -> None:
+    def _apply_snapshot(self, snap: ParameterSnapshot) -> None:
         """Restores active parameters and fit diagnostics from `snap`."""
         k_hx_map = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
-        khx_parsed = _parse_finite_float_map(snap.get("k_hx_by_group_w_k"))
-        if khx_parsed is not None:
-            k_hx_map.update(khx_parsed)
+        k_hx_map.update(snap.k_hx_by_group_w_k)
 
         for zone in _ZONE_IDS:
             rt = self._zones[zone]
-            params = _sync_fixed_zone_params(
-                zone,
-                contracts.ZoneParameters.from_dict(
-                    snap.get(f"params_{zone}"),
-                    defaults=_day1_priors_for_zone(zone),
-                ),
-            )
+            z_snap = snap.zone(zone)
+            params = _sync_fixed_zone_params(zone, z_snap.params)
             rt.set_params(params)
-            rt.posterior_std = (
-                _parse_finite_float_map(snap.get(f"posterior_std_{zone}")) or {}
-            )
-            rt.corr = _parse_nested_float_map(snap.get(f"corr_{zone}")) or {}
-            rt.collinear = _parse_str_list(snap.get(f"collinear_{zone}")) or []
-            rt.bound_warnings = (
-                _parse_str_list(snap.get(f"bound_warnings_{zone}")) or []
-            )
+            rt.posterior_std = dict(z_snap.posterior_std)
+            rt.corr = {k: dict(row) for k, row in z_snap.corr.items()}
+            rt.collinear = list(z_snap.collinear)
+            rt.bound_warnings = list(z_snap.bound_warnings)
             k_hx_map[zone] = params.k_hx_w_k
 
         self._k_hx_by_group_w_k = k_hx_map
-        self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
-            snap.get("buffer_offsets"), defaults=priors.DAY1_BUFFER_OFFSETS
-        )
-        self.cop_params = contracts.CopParameters.from_dict(
-            snap.get("cop_params"), defaults=priors.DAY1_COP_PARAMS
-        )
+        self._buffer_offsets = snap.buffer_offsets
+        self.cop_params = snap.cop_params
         self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
         self.hydraulics.update_buffer_offsets(self._buffer_offsets)
 
@@ -1748,11 +1876,15 @@ class DigitalTwinEngine(_ThermalTwinBase):
                     eval_kantoor=eval_kt_blk,
                 )
 
-        pre_snap = {
-            **context.pre_snap,
-            "ts_utc": ts_now,
-            "reason": f"{mode}_calibration",
-        }
+        pre_snap = (
+            dataclasses.replace(
+                context.pre_snap,
+                ts_utc=ts_now,
+                reason=f"{mode}_calibration",
+            )
+            if context.pre_snap is not None
+            else None
+        )
         local_bank = context.episode_bank.clone()
 
         is_lts_all = cache.is_lts_row
@@ -1926,7 +2058,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     ) -> None:
         """Applies accepted parameter updates and increments `param_epoch`."""
         if plan.pre_snap is not None:
-            self.snapshot_stack.append(dict(plan.pre_snap))
+            self.snapshot_stack.append(plan.pre_snap)
 
         outcomes: dict[contracts.ZoneId, contracts.CalibrationZoneOutcome] = {
             "wk": out_wk,
@@ -2061,7 +2193,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             return False
 
         snap = self.snapshot_stack.pop()
-        self._apply_snapshot_dict(snap)
+        self._apply_snapshot(snap)
         self._param_epoch += 1
 
         if columns is not None and len(columns.get("ts_utc", ())) > 0:
@@ -2074,7 +2206,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             {
                 "ts_utc": self._last_ts_utc,
                 "event": "rollback",
-                "restored_snapshot_ts_utc": snap.get("ts_utc", 0),
+                "restored_snapshot_ts_utc": snap.ts_utc,
                 "snapshot_depth": len(self.snapshot_stack),
             }
         )
@@ -2164,7 +2296,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     def refresh_14d_evaluation(
         self,
         columns: Mapping[str, Sequence[float | int]],
-    ) -> dict[str, Any]:
+    ) -> dict[contracts.ZoneId, contracts.ZoneEvaluationReport]:
         """Re-evaluates 14-day multi-regime open-loop hindcast for `wk` & `kantoor`."""
         rep_wk, rep_kt = self.compute_14d_evaluation_reports(columns)
         self.apply_14d_evaluation_reports(rep_wk, rep_kt)
@@ -2194,7 +2326,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 "collinearity_warnings": list(self._zones[zone].collinear),
                 "bound_warnings": list(self._zones[zone].bound_warnings),
                 "parameters_previous_snapshot": (
-                    prev_snap.get(f"params_{zone}") if prev_snap else None
+                    prev_snap.zone(zone).params.to_dict() if prev_snap else None
                 ),
                 "parameters_day1_prior": _day1_priors_for_zone(zone).to_dict(),
                 "evaluation_14d": evaluation.zone_eval_report_to_dict(
@@ -2395,7 +2527,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "cop_params": self.cop_params.to_dict(),
             "cop_diagnostics": dict(self.cop_diagnostics),
             "calibration_history": [dict(entry) for entry in self.calibration_history],
-            "snapshot_stack": [dict(snap) for snap in self.snapshot_stack],
+            "snapshot_stack": [snap.to_dict() for snap in self.snapshot_stack],
         }
         for zone in _ZONE_IDS:
             rt = self._zones[zone]
@@ -2555,7 +2687,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
         ):
             self.snapshot_stack = collections.deque(
                 (
-                    dict(snap)
+                    ParameterSnapshot.from_dict(
+                        snap, default_flow_rates_l_min=self._flow_rates_l_min
+                    )
                     for snap in raw_stack[-SNAPSHOT_STACK_MAX_DEPTH:]
                     if isinstance(snap, Mapping)
                 ),

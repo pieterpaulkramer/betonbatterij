@@ -423,7 +423,7 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     )
     st = contracts.ThermalState(t_air_c=20.0, t_floor_c=21.5, d_est_w=0.0)
 
-    hist_records: list[dict[str, Any]] = []
+    hist_records: list[evaluation.HindcastReseedStep] = []
     pub: float | None = None
     rem = 0
     for _ in range(75):
@@ -437,13 +437,13 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
         )
         pub, rem = tracker.step(st, params, ex, 0.0, 0.0, 300.0)
         hist_records.append(
-            {
-                "posterior_state": st,
-                "exog": ex,
-                "q_fh_w": 0.0,
-                "q_ac_w": 0.0,
-                "dt_s": 300.0,
-            }
+            evaluation.HindcastReseedStep(
+                posterior_state=st,
+                exog=ex,
+                q_fh_w=0.0,
+                q_ac_w=0.0,
+                dt_s=300.0,
+            )
         )
 
     assert pub is not None
@@ -1138,11 +1138,16 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     )
 
     # Push a legacy v0.1.0 snapshot with `kt.h_down_w_k = 75.0` and custom K_hx
-    legacy_snap = eng_10._capture_snapshot(reason="legacy_v010")
-    legacy_snap["params_wk"]["k_hx_w_k"] = 195.0
-    legacy_snap["params_kantoor"]["h_down_w_k"] = 75.0
-    legacy_snap["params_kantoor"]["h_loss_w_k"] = 21.0
-    eng_10.snapshot_stack.append(legacy_snap)
+    legacy_snap_dict = eng_10._capture_snapshot(reason="legacy_v010").to_dict()
+    legacy_snap_dict["params_wk"]["k_hx_w_k"] = 195.0
+    legacy_snap_dict["params_kantoor"]["h_down_w_k"] = 75.0
+    legacy_snap_dict["params_kantoor"]["h_loss_w_k"] = 21.0
+    eng_10.snapshot_stack.append(
+        engine.ParameterSnapshot.from_dict(
+            legacy_snap_dict,
+            default_flow_rates_l_min=eng_10._flow_rates_l_min,
+        )
+    )
     assert eng_10.rollback_parameters() is True
     assert eng_10.get_zone_snapshot("wk").params.k_hx_w_k == 195.0
     assert (

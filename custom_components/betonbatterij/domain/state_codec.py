@@ -11,7 +11,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import replace
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Literal
 
 from . import (
     primitives,
@@ -69,7 +69,7 @@ _WEEKDAY_MAP: Mapping[str, int] = {
 }
 
 
-def _parse_int(raw: Any) -> int | None:
+def _parse_int(raw: object) -> int | None:
     """Parses a non-boolean exact integer from `int`, integral `float`, or `str`."""
     if raw is None or isinstance(raw, bool):
         return None
@@ -85,18 +85,18 @@ def _parse_int(raw: Any) -> int | None:
     return None
 
 
-def _get_bool(raw: Mapping[str, Any], key: str, *, default: bool) -> bool:
+def _get_bool(raw: Mapping[str, object], key: str, *, default: bool) -> bool:
     val = raw.get(key)
     return val if isinstance(val, bool) else default
 
 
-def _get_str(raw: Mapping[str, Any], key: str, default: str) -> str:
+def _get_str(raw: Mapping[str, object], key: str, default: str) -> str:
     val = raw.get(key)
     return val if isinstance(val, str) else default
 
 
 def _get_int(
-    raw: Mapping[str, Any],
+    raw: Mapping[str, object],
     key: str,
     default: int,
     *,
@@ -108,20 +108,20 @@ def _get_int(
     return max(0, parsed) if nonneg else parsed
 
 
-def _get_opt_int(raw: Mapping[str, Any], key: str) -> int | None:
+def _get_opt_int(raw: Mapping[str, object], key: str) -> int | None:
     return _parse_int(raw.get(key))
 
 
-def _get_float(raw: Mapping[str, Any], key: str, default: float) -> float:
+def _get_float(raw: Mapping[str, object], key: str, default: float) -> float:
     parsed = primitives.parse_finite_float(raw.get(key))
     return default if parsed is None else parsed
 
 
-def _get_opt_float(raw: Mapping[str, Any], key: str) -> float | None:
+def _get_opt_float(raw: Mapping[str, object], key: str) -> float | None:
     return primitives.parse_finite_float(raw.get(key))
 
 
-def _parse_enum[E: StrEnum](raw: Any, enum_cls: type[E], default: E) -> E:
+def _parse_enum[E: StrEnum](raw: object, enum_cls: type[E], default: E) -> E:
     if isinstance(raw, enum_cls):
         return raw
     if isinstance(raw, str):
@@ -132,7 +132,7 @@ def _parse_enum[E: StrEnum](raw: Any, enum_cls: type[E], default: E) -> E:
     return default
 
 
-def _parse_zone_key(raw: Any) -> zones.ZoneKey | None:
+def _parse_zone_key(raw: object) -> zones.ZoneKey | None:
     if isinstance(raw, zones.ZoneKey):
         return raw
     if isinstance(raw, str):
@@ -143,7 +143,7 @@ def _parse_zone_key(raw: Any) -> zones.ZoneKey | None:
     return None
 
 
-def _parse_fan_mode(raw: Any) -> FanModeLiteral | None:
+def _parse_fan_mode(raw: object) -> FanModeLiteral | None:
     if raw == "quiet":
         return "quiet"
     if raw == "low":
@@ -153,7 +153,7 @@ def _parse_fan_mode(raw: Any) -> FanModeLiteral | None:
     return None
 
 
-def _parse_rh_source(raw: Any) -> RhSource:
+def _parse_rh_source(raw: object) -> RhSource:
     if raw == "forecast":
         return "forecast"
     if raw == "condition_fallback":
@@ -161,13 +161,13 @@ def _parse_rh_source(raw: Any) -> RhSource:
     return "default"
 
 
-def _parse_price_resolution(raw: Any) -> PriceResolution:
+def _parse_price_resolution(raw: object) -> PriceResolution:
     if raw == "hour_expanded":
         return "hour_expanded"
     return "quarter"
 
 
-def _parse_weekday(raw: Any) -> int | None:
+def _parse_weekday(raw: object) -> int | None:
     if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 6:
         return raw
     if isinstance(raw, str):
@@ -175,7 +175,7 @@ def _parse_weekday(raw: Any) -> int | None:
     return None
 
 
-def _parse_hhmm(raw: Any, *, is_end: bool = False) -> int | None:
+def _parse_hhmm(raw: object, *, is_end: bool = False) -> int | None:
     """Parses minutes-since-midnight from integer minutes or `HH:MM[:SS]`."""
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         return _parse_int(raw)
@@ -203,7 +203,7 @@ def _parse_hhmm(raw: Any, *, is_end: bool = False) -> int | None:
     return hour * 60 + minute
 
 
-def _decode_time_block(raw: Any) -> TimeBlock | None:
+def _decode_time_block(raw: object) -> TimeBlock | None:
     if isinstance(raw, TimeBlock):
         start_min, end_min = int(raw.start_min), int(raw.end_min)
     else:
@@ -226,12 +226,12 @@ def _decode_time_block(raw: Any) -> TimeBlock | None:
     return None
 
 
-def decode_weekly_schedule(raw: Mapping[Any, Any] | None) -> WeeklySchedule:
+def decode_weekly_schedule(raw: object) -> WeeklySchedule:
     """Parses HA `schedule.get_schedule` or JSON-serialized weekly schedules."""
     if not isinstance(raw, Mapping):
         return WeeklySchedule()
     raw_days = raw.get("days")
-    source: Mapping[Any, Any] = raw_days if isinstance(raw_days, Mapping) else raw
+    source = raw_days if isinstance(raw_days, Mapping) else raw
     parsed_days: dict[int, tuple[TimeBlock, ...]] = {}
     for raw_day, raw_blocks in source.items():
         weekday = _parse_weekday(raw_day)
@@ -248,7 +248,7 @@ def decode_weekly_schedule(raw: Mapping[Any, Any] | None) -> WeeklySchedule:
     return WeeklySchedule(days=parsed_days)
 
 
-def _decode_weather_anchor(raw: Any) -> WeatherAnchor | None:
+def _decode_weather_anchor(raw: object) -> WeatherAnchor | None:
     if isinstance(raw, WeatherAnchor):
         return raw
     if not isinstance(raw, Mapping):
@@ -276,7 +276,7 @@ def _decode_weather_anchor(raw: Any) -> WeatherAnchor | None:
     )
 
 
-def _decode_int_float_map(raw: Any) -> dict[int, float]:
+def _decode_int_float_map(raw: object) -> dict[int, float]:
     if not isinstance(raw, Mapping):
         return {}
     result: dict[int, float] = {}
@@ -289,7 +289,7 @@ def _decode_int_float_map(raw: Any) -> dict[int, float]:
 
 
 def decode_forecast_cache(
-    raw: Mapping[str, Any] | None,
+    raw: Mapping[str, object] | None,
 ) -> ForecastCacheSnapshot | None:
     """Deserializes `ForecastCacheSnapshot` with finite-number filtering."""
     if not isinstance(raw, Mapping):
@@ -332,7 +332,7 @@ def decode_forecast_cache(
 
 def _decode_zone_profile(
     base: ZoneProfile,
-    raw: Mapping[str, Any],
+    raw: Mapping[str, object],
 ) -> ZoneProfile:
     if "schedule_entity_id" in raw:
         raw_sched = raw["schedule_entity_id"]
@@ -377,7 +377,7 @@ def _decode_zone_profile(
 
 
 def decode_planner_options(
-    options: Mapping[str, Any] | None,
+    options: Mapping[str, object] | None,
 ) -> UserPlannerOptions:
     """Hydrates `UserPlannerOptions` from HA `entry.options` or serialized dict."""
     raw = options if isinstance(options, Mapping) else {}
@@ -441,7 +441,7 @@ def decode_planner_options(
     )
 
 
-def _decode_zone_override(raw: Any) -> ZoneOverride | None:
+def _decode_zone_override(raw: object) -> ZoneOverride | None:
     if isinstance(
         raw,
         (ManualTempOverride, BoostOverride, ManualOffOverride),
@@ -467,7 +467,7 @@ def _decode_zone_override(raw: Any) -> ZoneOverride | None:
     return None
 
 
-def _decode_mhi_ac_command(raw: Any) -> MhiAcCommand | None:
+def _decode_mhi_ac_command(raw: object) -> MhiAcCommand | None:
     if isinstance(raw, MhiAcCommand):
         return raw
     if not isinstance(raw, Mapping):
@@ -491,7 +491,7 @@ def _decode_mhi_ac_command(raw: Any) -> MhiAcCommand | None:
     )
 
 
-def _decode_mode_state(raw: Any) -> ModeState:
+def _decode_mode_state(raw: object) -> ModeState:
     d = ModeState()
     if not isinstance(raw, Mapping):
         return d
@@ -527,7 +527,7 @@ def _decode_mode_state(raw: Any) -> ModeState:
     )
 
 
-def _decode_override_state(raw: Any) -> OverrideState:
+def _decode_override_state(raw: object) -> OverrideState:
     if not isinstance(raw, Mapping):
         return OverrideState()
     raw_overrides = raw.get("zone_overrides")
@@ -548,7 +548,7 @@ def _decode_override_state(raw: Any) -> OverrideState:
     )
 
 
-def _decode_dhw_runtime_state(raw: Any) -> DhwRuntimeState:
+def _decode_dhw_runtime_state(raw: object) -> DhwRuntimeState:
     d = DhwRuntimeState()
     if not isinstance(raw, Mapping):
         return d
@@ -571,7 +571,7 @@ def _decode_dhw_runtime_state(raw: Any) -> DhwRuntimeState:
     )
 
 
-def _decode_execution_state(raw: Any) -> ExecutionPersistenceState:
+def _decode_execution_state(raw: object) -> ExecutionPersistenceState:
     d = ExecutionPersistenceState()
     if not isinstance(raw, Mapping):
         return d
@@ -597,7 +597,7 @@ def _decode_execution_state(raw: Any) -> ExecutionPersistenceState:
     )
 
 
-def _decode_zone_count_map(raw: Any) -> dict[zones.ZoneKey, int]:
+def _decode_zone_count_map(raw: object) -> dict[zones.ZoneKey, int]:
     if not isinstance(raw, Mapping):
         return {}
     result: dict[zones.ZoneKey, int] = {}
@@ -609,7 +609,7 @@ def _decode_zone_count_map(raw: Any) -> dict[zones.ZoneKey, int]:
     return result
 
 
-def _decode_kpi_day_record(raw: Any) -> KpiDayRecord:
+def _decode_kpi_day_record(raw: object) -> KpiDayRecord:
     d = KpiDayRecord()
     if not isinstance(raw, Mapping):
         return d
@@ -627,7 +627,7 @@ def _decode_kpi_day_record(raw: Any) -> KpiDayRecord:
     )
 
 
-def _decode_kpi_state(raw: Any) -> KpiState:
+def _decode_kpi_state(raw: object) -> KpiState:
     if not isinstance(raw, Mapping):
         return KpiState()
     raw_hist = raw.get("history_7d")
@@ -653,7 +653,7 @@ def _decode_kpi_state(raw: Any) -> KpiState:
 
 
 def decode_runtime_state(
-    raw: Mapping[str, Any] | None,
+    raw: Mapping[str, object] | None,
 ) -> RuntimePersistenceState:
     """Deserializes runtime store state with fail-safe `active_control=False`."""
     if not isinstance(raw, Mapping):

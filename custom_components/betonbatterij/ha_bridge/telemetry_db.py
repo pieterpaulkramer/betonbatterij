@@ -23,7 +23,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ..const import (
     RINGBUFFER_ALL_COLS,
@@ -96,9 +96,9 @@ def _is_corrupt_sqlite_error(err: sqlite3.DatabaseError) -> bool:
     return (errcode & 0xFF) in _CORRUPT_SQLITE_CODES
 
 
-def _coerce_ts_utc(val: Any) -> int | None:
+def _coerce_ts_utc(val: object) -> int | None:
     """Validate positive uint32 UTC epoch timestamp without wrap-around."""
-    if val is None or isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return None
     if isinstance(val, float) and not math.isfinite(val):
         return None
@@ -109,8 +109,8 @@ def _coerce_ts_utc(val: Any) -> int | None:
     return ival if 0 < ival <= 0xFFFFFFFF else None
 
 
-def _coerce_uint32(val: Any) -> int:
-    if val is None or isinstance(val, bool):
+def _coerce_uint32(val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return 0
     if isinstance(val, float) and not math.isfinite(val):
         return 0
@@ -121,8 +121,8 @@ def _coerce_uint32(val: Any) -> int:
     return max(0, ival) & 0xFFFFFFFF
 
 
-def _coerce_real_or_null(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
+def _coerce_real_or_null(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return None
     try:
         fval = float(val)
@@ -131,9 +131,9 @@ def _coerce_real_or_null(val: Any) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
-def _decode_int_cell(val: Any) -> int:
+def _decode_int_cell(val: object) -> int:
     """Decode an SQLite integer cell safely, tolerating `NULL` or empty text."""
-    if val is None or isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return 0
     if isinstance(val, int):
         return val
@@ -144,9 +144,9 @@ def _decode_int_cell(val: Any) -> int:
     return int(fval) if math.isfinite(fval) else 0
 
 
-def _decode_float_cell(val: Any) -> float:
+def _decode_float_cell(val: object) -> float:
     """Decode an SQLite real cell safely, mapping `NULL`/empty text to `NaN`."""
-    if val is None or isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return math.nan
     if isinstance(val, float):
         return val if math.isfinite(val) else math.nan
@@ -157,7 +157,9 @@ def _decode_float_cell(val: Any) -> float:
     return fval if math.isfinite(fval) else math.nan
 
 
-def _row_to_params(row: Mapping[str, float | int | None]) -> tuple[Any, ...] | None:
+def _row_to_params(
+    row: Mapping[str, float | int | None],
+) -> tuple[int | float | None, ...] | None:
     ts_utc = _coerce_ts_utc(row.get("ts_utc"))
     if ts_utc is None:
         return None
@@ -169,7 +171,7 @@ def _row_to_params(row: Mapping[str, float | int | None]) -> tuple[Any, ...] | N
     )
 
 
-def _tuple_to_row_dict(raw_row: tuple[Any, ...]) -> dict[str, float | int]:
+def _tuple_to_row_dict(raw_row: tuple[object, ...]) -> dict[str, float | int]:
     n_int = len(RINGBUFFER_INT_COLS)
     result: dict[str, float | int] = {
         col: _decode_int_cell(raw_row[idx])

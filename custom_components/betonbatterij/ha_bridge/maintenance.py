@@ -413,9 +413,6 @@ async def async_run_calibration_job(
         telemetry_db = coordinator.telemetry_store.database
 
         start_perf_s = time.perf_counter()
-        extra_kwargs: dict[str, Any] = {}
-        if inhibit_reason is not None:
-            extra_kwargs["inhibit_reason"] = inhibit_reason
 
         def _extract_and_plan() -> CalibrationPlan:
             columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
@@ -423,7 +420,7 @@ async def async_run_calibration_job(
                 columns,
                 calibration_context,
                 mode,
-                **extra_kwargs,
+                inhibit_reason=inhibit_reason,
             )
 
         calibration_result: CalibrationPlan = await coordinator.async_run_in_executor(
