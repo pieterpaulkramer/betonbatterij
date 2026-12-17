@@ -120,7 +120,6 @@ _ACTIVE_COMFORT_SOURCES: frozenset[SetpointSource] = frozenset(
         SetpointSource.GUESTS,
         SetpointSource.OVERRIDE,
         SetpointSource.BOOST,
-        SetpointSource.VACATION_PREHEAT,
     }
 )
 

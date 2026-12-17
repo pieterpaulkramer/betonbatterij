@@ -47,7 +47,6 @@ from custom_components.betonbatterij.domain.control import (
     hp_executor,
     mhi_ac_guard,
     mode_controller,
-    zone_arbiter,
 )
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.domain.twin import engine
@@ -66,6 +65,23 @@ from tests.sim_harness import (
     refresh_forecast_cache,
     run_closed_loop_simulation,
 )
+
+
+def _idle_dhw_live(
+    t_top_c: float = 52.0, t_bot_c: float = 50.0, t_ntc_c: float = 52.0
+) -> cc.DhwLiveState:
+    return cc.DhwLiveState(
+        t_top_c,
+        t_bot_c,
+        t_ntc_c,
+        top_fresh=True,
+        ntc_fresh=True,
+        threeway_valve="Room",
+        heishamon_dhw_target_c=52.0,
+        sonoff_heater_on=False,
+        wp_internal_heater_on=False,
+        wp_dhw_on=False,
+    )
 
 
 def test_cold_winter_epex_goal_saves_cost_and_preserves_comfort() -> None:
@@ -188,18 +204,6 @@ def test_solar_veto_suppresses_morning_heating_before_sunny_day() -> None:
         )
         for zk in cc.CANONICAL_ZONE_KEYS
     }
-    sv_dhw = cc.DhwLiveState(
-        t_top_c=53.0,
-        t_bot_c=50.0,
-        t_ntc_c=52.0,
-        top_fresh=True,
-        ntc_fresh=True,
-        threeway_valve="Room",
-        heishamon_dhw_target_c=52.0,
-        sonoff_heater_on=False,
-        wp_internal_heater_on=False,
-        wp_dhw_on=False,
-    )
     sv_ts = sv_sunny.t_start_utc + 6 * 3600  # 06:00 local before sunny day
     sv_dhw_rt = cc.DhwRuntimeState(
         last_dhw_completed_utc=sv_ts - 3600,
@@ -221,7 +225,7 @@ def test_solar_veto_suppresses_morning_heating_before_sunny_day() -> None:
                 ),
                 options=sv_opts,
                 live_zones=sv_lz,
-                dhw_live=sv_dhw,
+                dhw_live=_idle_dhw_live(t_top_c=53.0),
                 t_out_live_c=6.0,
                 t_buf_top_cal_c=21.0,
             )
@@ -598,9 +602,10 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
     assert dhw_at_return is not None
     assert dhw_at_return >= 48.0
 
-    # Explicit Sink-Gate bypass check: even when `wk` is ineligible as
-    # anti-short-cycle sink and a single small upper zone drops below 15.0 °C
-    # (`FROST_GUARD`), zone arbitration must still force WP run (never deferred).
+    # Explicit Sink-Gate bypass + office-piggyback internal target gate via the real
+    # pipeline: when `wk` is ineligible as sink and one upper zone drops < 15.0 °C
+    # (`FROST_GUARD`), WP still runs; indefinite AFWEZIG keeps `kantoor` internal target
+    # at 15.5 °C while an in-window return lifts it to 20.0 °C.
     twin = engine.DigitalTwinEngine()
     twin.zone_runtime("wk").estimator.state = contracts.ThermalState(22.5, 28.0, 0.0)
     opts = cc.UserPlannerOptions()
@@ -614,32 +619,46 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
         )
         for zk in cc.CANONICAL_ZONE_KEYS
     }
-    demands = {
-        zk: cc.ActiveTarget(
-            t_set_c=15.5,
-            t_comfort_day_c=15.5,
-            source=cc.SetpointSource.AWAY,
-            reason=cc.ReasonCode.AWAY,
-            bathroom_bonus_allowed=False,
+    prev_floor = cc.OfficeAcIntent(
+        cc.OfficeMode.FLOOR_PIGGYBACK, "off", None, "quiet", request_floor_valve=True
+    )
+    fc_cache = refresh_forecast_cache(None, scenario, t0, epex_outage=False)
+    twin_snap = twin.capture_planning_snapshot()
+    kt_zone = live_zones[cc.ZoneKey.KANTOOR]
+    for ret_utc, kt_air_c, exp_internal_c in (
+        (None, 15.55, 15.5),
+        (vac_return_utc, 20.05, 20.0),
+    ):
+        live_zones[cc.ZoneKey.KANTOOR] = dataclasses.replace(kt_zone, t_air_c=kt_air_c)
+        mode_state = cc.ModeState(cc.SystemMode.AFWEZIG, vacation_return_utc=ret_utc)
+        runtime = cc.RuntimePersistenceState(
+            active_control=True, mode=mode_state, forecast_cache=fc_cache
         )
-        for zk in cc.CANONICAL_ZONE_KEYS
-    }
-    arb = zone_arbiter.arbitrate(
-        demands=demands,
-        live_zones=live_zones,
-        twin=twin.capture_planning_snapshot(),
-        options=opts,
-        system_mode=cc.SystemMode.AFWEZIG,
-        wp_cv_planned=False,
-        planned_t_sup_c=None,
-        t_out_c=-8.0,
-    )
-    assert arb.forced_wp_run is True
-    assert arb.cv_active_for_zones is True
-    assert (
-        arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind is cc.ValveIntentKind.FROST_GUARD
-    )
-    assert arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].valve_open is True
+        out = planning_pipeline.run_planning_pipeline(
+            planning_pipeline.PlanningPipelineInput(
+                now_utc=t0,
+                twin=twin_snap,
+                runtime=runtime,
+                options=opts,
+                live_zones=live_zones,
+                dhw_live=_idle_dhw_live(),
+                t_out_live_c=-8.0,
+                t_buf_top_cal_c=24.0,
+                prev_office_intent=prev_floor,
+            )
+        )
+        arb = out.arbitration
+        assert arb.forced_wp_run is True
+        assert arb.cv_active_for_zones is True
+        assert (
+            arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
+            is cc.ValveIntentKind.FROST_GUARD
+        )
+        assert arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].valve_open is True
+        assert arb.zone_intents[cc.ZoneKey.KANTOOR].valve_open is False
+        kt_intent = out.control_intent.zone_intents[cc.ZoneKey.KANTOOR]
+        assert kt_intent.valve_open is True
+        assert kt_intent.t_set_internal_c == exp_internal_c
 
 
 def test_explicit_clear_releases_live_mhi_ir_override() -> None:
@@ -668,19 +687,7 @@ def test_explicit_clear_releases_live_mhi_ir_override() -> None:
         wp_cooling_active=False,
         t_buf_top_raw_c=23.0,
         t_buf_bot_raw_c=22.5,
-        dhw=cc.DhwLiveState(
-            t_top_c=48.0,
-            t_bot_c=44.0,
-            t_ntc_c=47.0,
-            top_fresh=True,
-            ntc_fresh=True,
-            threeway_valve="Room",
-            heishamon_dhw_target_c=52.0,
-            sonoff_heater_on=False,
-            wp_internal_heater_on=False,
-            sonoff_power_w=0.0,
-            wp_dhw_on=False,
-        ),
+        dhw=dataclasses.replace(_idle_dhw_live(48.0, 44.0, 47.0), sonoff_power_w=0.0),
         ec_pump_on=False,
         valve_open_by_zone={zk: False for zk in cc.CANONICAL_ZONE_KEYS},
         offline_manifolds=frozenset(),

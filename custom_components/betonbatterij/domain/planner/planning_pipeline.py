@@ -178,9 +178,11 @@ def _resolve_schedules_and_demands(
     horizon: HorizonForecast,
     effective_options: UserPlannerOptions,
     schedules_by_entity: Mapping[str, WeeklySchedule],
-    exog_wk: tuple[contracts.ExogenousStepInput, ...],
-    exog_kt: tuple[contracts.ExogenousStepInput, ...],
-) -> tuple[Mapping[ZoneKey, ZoneDemand], WkHorizonSchedule]:
+) -> tuple[
+    schedule_projection.ScheduleContext,
+    Mapping[ZoneKey, ZoneDemand],
+    WkHorizonSchedule,
+]:
     mode_state = inp.runtime.mode
     schedule_ctx = schedule_projection.ScheduleContext(
         now_utc=inp.now_utc,
@@ -193,33 +195,18 @@ def _resolve_schedules_and_demands(
         guests_active=mode_state.guests_active,
         guests_until_utc=mode_state.guests_until_utc,
         vacation_return_utc=mode_state.vacation_return_utc,
-        twin=inp.twin,
-        exog_wk=exog_wk,
-        exog_kt=exog_kt,
         tz_name=inp.tz_name,
     )
-    vacation_leads_min = schedule_projection.compute_vacation_lead_times_min(
-        schedule_ctx
-    )
-    wk_lead_time_min = (
-        vacation_leads_min[ZoneKey.WK]
-        if ZoneKey.WK in vacation_leads_min
-        else schedule_projection.compute_wk_vacation_lead_min(schedule_ctx)
-    )
-    zone_demands = schedule_projection.resolve_all_zone_demands(
-        schedule_ctx, vacation_leads_min=vacation_leads_min
-    )
-    wk_schedule = schedule_projection.build_wk_horizon_schedule(
-        schedule_ctx, horizon, wk_lead_time_min=wk_lead_time_min
-    )
-    return zone_demands, wk_schedule
+    zone_demands = schedule_projection.resolve_all_zone_demands(schedule_ctx)
+    wk_schedule = schedule_projection.build_wk_horizon_schedule(schedule_ctx, horizon)
+    return schedule_ctx, zone_demands, wk_schedule
 
 
 def _evaluate_office_intent(
     inp: PlanningPipelineInput,
     office_demand: ZoneDemand,
     effective_options: UserPlannerOptions,
-    schedules_by_entity: Mapping[str, WeeklySchedule],
+    schedule_ctx: schedule_projection.ScheduleContext,
     exog_kt: tuple[contracts.ExogenousStepInput, ...],
     *,
     floor_heat_available: bool,
@@ -235,19 +222,14 @@ def _evaluate_office_intent(
             valve_open=False,
         ),
     )
-    office_profile = effective_options.zone_profiles.get(ZoneKey.KANTOOR)
-    if (
-        isinstance(office_demand, ActiveTarget)
-        and office_demand.source is SetpointSource.SCHEDULE_INACTIVE
-        and office_profile is not None
+    if isinstance(office_demand, ActiveTarget) and office_demand.source in (
+        SetpointSource.SCHEDULE_INACTIVE,
+        SetpointSource.AWAY,
     ):
-        office_next_active_utc = schedule_projection.find_next_active_block_start_utc(
-            office_profile,
-            inp.now_utc,
-            schedules_by_entity=schedules_by_entity,
-            ref_today=time_utils.utc_to_local_dt(inp.now_utc, inp.tz_name).date(),
-            ha_workday_today=inp.ha_workday_today,
-            tz_name=inp.tz_name,
+        office_next_active_utc = schedule_projection.find_next_zone_active_start_utc(
+            schedule_ctx,
+            ZoneKey.KANTOOR,
+            ts_utc=inp.now_utc,
         )
     else:
         office_next_active_utc = None
@@ -301,12 +283,22 @@ def _assemble_control_intent(
         and office_zone_intent is not None
         and not office_zone_intent.valve_open
     ):
+        office_preheating = (
+            office_demand.preheat_urgent
+            or office_demand.preheat_bundled_window
+            or office_intent.preheat_hold
+        )
+        office_internal_target_c = (
+            max(office_demand.t_set_c, office_demand.t_comfort_day_c)
+            if office_preheating
+            else office_demand.t_set_c
+        )
         zone_intents[ZoneKey.KANTOOR] = ZoneIntent(
             zone_key=ZoneKey.KANTOOR,
             kind=ValveIntentKind.FLOOR_PIGGYBACK,
             valve_open=True,
             t_set_display_c=office_demand.t_set_c,
-            t_set_internal_c=max(office_demand.t_set_c, office_demand.t_comfort_day_c),
+            t_set_internal_c=office_internal_target_c,
             reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
             override_active=bool(office_demand.is_override or office_demand.is_boost),
             override_until_utc=office_demand.override_until_utc,
@@ -402,14 +394,12 @@ def run_planning_pipeline(
     effective_options, schedules_by_entity = _merge_schedules(
         inp.options, forecast_cache, inp.schedules
     )
-    zone_demands, wk_schedule = _resolve_schedules_and_demands(
+    schedule_ctx, zone_demands, wk_schedule = _resolve_schedules_and_demands(
         inp,
         mode,
         horizon,
         effective_options,
         schedules_by_entity,
-        exog_wk,
-        exog_kt,
     )
 
     # 5-6. Compile ZOH context, plan coupled CV/DHW/Legionella, compute SoC%.
@@ -517,7 +507,7 @@ def run_planning_pipeline(
         inp,
         office_demand,
         effective_options,
-        schedules_by_entity,
+        schedule_ctx,
         exog_kt,
         floor_heat_available=arbitration.cv_active_for_zones,
         mhi_override_active=mhi_override_active,

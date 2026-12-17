@@ -30,8 +30,8 @@ Covers:
    - Active `wk` `BoostOverride` sets `wk_boost_active=True`.
    - `SLIM` (including `KWH` / EPEX fallback) keeps
      `t_warm_anchor_c == t_comfort_day_c` overnight.
-   - Vacation-return preheat (`t_comfort_day_c=19.5`, `dt_s=900.0`,
-     `max_surface_temp_c=27.0`) and upper-room leads.
+   - Unified `AFWEZIG` vacation-return projection (`AWAY` until return,
+     `enable_terminal_value`, `find_next_zone_active_start_utc`, and preheat windows).
    - Downward/upward `wk` overrides (`tot 23:00`) without corrupting `t_comfort_day_c`.
    - `werkkamer_1e` unmodeled preheat lead slots & bundled/urgent windows (`120m` flex).
 """
@@ -43,7 +43,6 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
 
 import pytest
 
@@ -1289,46 +1288,7 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
 
 
 def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
-    """Verifies vacation preheat (`19.5 °C`, `dt_s=900`, `27 °C`) & werkkamer_1e."""
-
-    class _SpyTwin(StubTwin):
-        def __init__(self) -> None:
-            super().__init__()
-            self.calls: list[dict[str, Any]] = []
-
-        def estimate_preheat_lead_time(
-            self,
-            zone: contracts.ZoneId,
-            target_temp_c: float,
-            exog_forecast: Sequence[contracts.ExogenousStepInput],
-            t_supply_sec_c: float = 30.0,
-            q_fh_max_w: float | None = None,
-            p_el_ac_w: float = 0.0,
-            initial_state: contracts.ThermalState | None = None,
-            max_surface_temp_c: float = 27.5,
-            dt_s: float = 300.0,
-        ) -> contracts.PreheatEstimate:
-            self.calls.append(
-                {
-                    "zone": zone,
-                    "target_temp_c": target_temp_c,
-                    "exog_len": len(exog_forecast),
-                    "t_supply_sec_c": t_supply_sec_c,
-                    "q_fh_max_w": q_fh_max_w,
-                    "p_el_ac_w": p_el_ac_w,
-                    "has_initial_state": initial_state is not None,
-                    "max_surface_temp_c": max_surface_temp_c,
-                    "dt_s": dt_s,
-                }
-            )
-            return contracts.PreheatEstimate(
-                reachable=True,
-                lead_time_min=450 if zone == "wk" else 20,
-                predicted_t_air_end_c=target_temp_c,
-                predicted_t_floor_end_c=24.0,
-                total_thermal_energy_kwh=10.0,
-            )
-
+    """Verifies unified `AFWEZIG` vacation return, terminal value, and preheat leads."""
     opts = cc.UserPlannerOptions()
     day = datetime.date(2026, 2, 10)  # Workday Tuesday
     t_now = _local_utc(day, 6, 0)
@@ -1347,80 +1307,101 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
         covers_tomorrow=False,
         has_live_epex_prices=True,
     )
-    spy = _SpyTwin()
     ctx_vac = schedule_projection.ScheduleContext(
         now_utc=t_now,
         mode=_make_mode(cc.SystemMode.AFWEZIG),
         options=opts,
-        live_states={
-            zk: _make_live_state(zk, t_air_c=15.5) for zk in opts.zone_profiles
-        },
+        live_states={z: _make_live_state(z, t_air_c=15.5) for z in opts.zone_profiles},
         schedules_by_entity=_standard_schedules(),
         vacation_return_utc=t_return,
-        twin=spy,
-        exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
-        exog_kt=tuple(contracts.ExogenousStepInput(t_out_c=2.0) for _ in range(48)),
+    )
+    ctx_guests = replace(ctx_vac, guests_active=True)
+    t_late = _local_utc(day, 23, 30)  # Outside wk (07-23) & office (09-17)
+    ctx_late = replace(ctx_vac, vacation_return_utc=t_late)
+    ctx_indef = replace(ctx_vac, vacation_return_utc=None)
+
+    def _assert_away(
+        ctx: schedule_projection.ScheduleContext,
+        zone: cc.ZoneKey,
+        comfort_c: float,
+        *,
+        ts_utc: int | None = None,
+        bundled: bool = False,
+        urgent: bool = False,
+    ) -> None:
+        demand = schedule_projection.resolve_zone_demand(ctx, zone, ts_utc=ts_utc)
+        assert isinstance(demand, cc.ActiveTarget)
+        assert demand.source is cc.SetpointSource.AWAY
+        assert demand.t_set_c == pytest.approx(15.5)
+        assert demand.t_comfort_day_c == pytest.approx(comfort_c)
+        assert demand.preheat_bundled_window is bundled
+        assert demand.preheat_urgent is urgent
+
+    # Pre-return AWAY: 15.5 °C, return comfort (or guests_temp_c), & preheat windows.
+    _assert_away(ctx_vac, cc.ZoneKey.WK, 19.5, ts_utc=grid[8])
+    _assert_away(ctx_guests, cc.ZoneKey.LOGEERKAMER, 19.5)
+    _assert_away(ctx_vac, cc.ZoneKey.KANTOOR, 20.0, bundled=True)
+    _assert_away(ctx_late, cc.ZoneKey.KANTOOR, 20.0)
+    _assert_away(ctx_vac, cc.ZoneKey.WERKKAMER_1E, 20.0, ts_utc=grid[0])
+    _assert_away(ctx_vac, cc.ZoneKey.WERKKAMER_1E, 20.0, ts_utc=grid[8], bundled=True)
+    _assert_away(
+        ctx_vac,
+        cc.ZoneKey.WERKKAMER_1E,
+        20.0,
+        ts_utc=grid[16],
+        bundled=True,
+        urgent=True,
     )
 
-    leads = schedule_projection.compute_vacation_lead_times_min(ctx_vac)
-    assert leads[zones.ZoneKey.WK] == 480  # ceil15(450 + 30)
-    assert leads[zones.ZoneKey.KANTOOR] == 30  # ceil15(20 + 10)
-    assert leads[zones.ZoneKey.LOGEERKAMER] == 0
-    assert leads[zones.ZoneKey.WERKKAMER_1E] == 360
-
-    wk_call = next(c for c in spy.calls if c["zone"] == "wk")
-    kt_call = next(c for c in spy.calls if c["zone"] == "kantoor")
-    assert wk_call["target_temp_c"] == pytest.approx(19.5)
-    assert wk_call["max_surface_temp_c"] == pytest.approx(27.0)
-    assert wk_call["dt_s"] == pytest.approx(900.0)
-    assert kt_call["q_fh_max_w"] == pytest.approx(0.0)
-    assert kt_call["p_el_ac_w"] == pytest.approx(600.0)
-    assert kt_call["max_surface_temp_c"] == pytest.approx(27.0)
-    assert kt_call["dt_s"] == pytest.approx(300.0)
-    assert kt_call["exog_len"] == 12
-
-    # Missing twin or empty exog_kt guards return 0 for kantoor without raising.
-    for guard_ctx in (replace(ctx_vac, exog_kt=()), replace(ctx_vac, twin=None)):
-        assert (
-            schedule_projection.compute_vacation_lead_times_min(guard_ctx)[
-                zones.ZoneKey.KANTOOR
-            ]
-            == 0
+    # At/after return: falls through to Priorities 5-7 (incl. night setback 17.5 °C).
+    for ctx_ret, ts_ret, want_source, want_set_c in (
+        (ctx_vac, t_return, cc.SetpointSource.SCHEDULE_ACTIVE, 19.5),
+        (ctx_late, t_late, cc.SetpointSource.SCHEDULE_INACTIVE, 17.5),
+    ):
+        wk_at = schedule_projection.resolve_zone_demand(
+            ctx_ret, cc.ZoneKey.WK, ts_utc=ts_ret
         )
+        assert isinstance(wk_at, cc.ActiveTarget)
+        assert wk_at.source is want_source
+        assert wk_at.t_set_c == pytest.approx(want_set_c)
 
-    # Inside preheat window (08:00 local = slot 8): promoted to t_comfort_day_c = 19.5!
-    d_in = schedule_projection.resolve_zone_demand(
-        ctx_vac, zones.ZoneKey.WK, ts_utc=grid[8], vacation_lead_time_min=480
+    # find_next_zone_active_start_utc: in-schedule, skip-to-next-block, guests,
+    # indefinite away, >36 h lookahead cutoffs, and post-return fallthrough.
+    find_next_active = schedule_projection.find_next_zone_active_start_utc
+    next_kt = _local_utc(datetime.date(2026, 2, 11), 9, 0)
+    assert find_next_active(ctx_vac, cc.ZoneKey.KANTOOR) == t_return
+    assert find_next_active(ctx_late, cc.ZoneKey.KANTOOR) == next_kt
+    assert find_next_active(ctx_guests, cc.ZoneKey.LOGEERKAMER) == t_return
+    assert find_next_active(ctx_vac, cc.ZoneKey.LOGEERKAMER) is None
+    assert find_next_active(ctx_indef, cc.ZoneKey.KANTOOR) is None
+    ctx_over_36h = replace(ctx_vac, vacation_return_utc=t_now + 37 * 3600)
+    assert find_next_active(ctx_over_36h, cc.ZoneKey.WK) is None
+    t_after_36h = _local_utc(datetime.date(2026, 2, 12), 8, 45)
+    ctx_after = replace(ctx_vac, vacation_return_utc=t_after_36h)
+    t_eval_after = _local_utc(day, 20, 45)
+    assert find_next_active(ctx_after, cc.ZoneKey.KANTOOR, ts_utc=t_eval_after) is None
+    assert find_next_active(ctx_late, cc.ZoneKey.KANTOOR, ts_utc=t_late) == next_kt
+    assert (
+        find_next_active(ctx_vac, cc.ZoneKey.KANTOOR, ts_utc=t_return + 3600) == next_kt
     )
-    assert isinstance(d_in, cc.ActiveTarget)
-    assert d_in.source is cc.SetpointSource.VACATION_PREHEAT
-    assert d_in.t_set_c == pytest.approx(19.5)
-    assert d_in.t_comfort_day_c == pytest.approx(19.5)
 
-    wk_sched = schedule_projection.build_wk_horizon_schedule(
-        ctx_vac, horizon, wk_lead_time_min=480
-    )
-    assert all(not wk_sched.vacation_preheat_slots[k] for k in range(8))
-    assert all(wk_sched.vacation_preheat_slots[k] for k in range(8, 48))
-    assert all(wk_sched.t_warm_anchor_c[k] == pytest.approx(19.5) for k in range(8, 48))
+    # build_wk_horizon_schedule: step-up at return, uniform 19.5 anchor, terminal flag.
+    for ctx_wk, want_t_set, want_terminal in (
+        (ctx_vac, (15.5,) * 40 + (19.5,) * 8, True),
+        (ctx_late, (15.5,) * 48, False),
+        (ctx_indef, (15.5,) * 48, False),
+    ):
+        sched = schedule_projection.build_wk_horizon_schedule(ctx_wk, horizon)
+        assert sched.t_set_c == want_t_set
+        assert sched.t_warm_anchor_c == (19.5,) * 48
+        assert sched.enable_terminal_value is want_terminal
 
     # `werkkamer_1e` unmodeled preheat lead slots [2..24] & bundled/urgent windows.
-    assert (
-        schedule_projection.compute_unmodeled_preheat_lead_slots(17.5, 19.0, 0.45, 30)
-        == 16
-    )
-    assert (
-        schedule_projection.compute_unmodeled_preheat_lead_slots(16.5, 19.0, 0.45, 30)
-        == 24
-    )
-    assert (
-        schedule_projection.compute_unmodeled_preheat_lead_slots(18.9, 19.0, 0.45, 30)
-        == 3
-    )
-    assert (
-        schedule_projection.compute_unmodeled_preheat_lead_slots(19.5, 19.0, 0.45, 30)
-        == 2
-    )
+    for t_air_c, want_slots in ((17.5, 16), (16.5, 24), (18.9, 3), (19.5, 2)):
+        lead = schedule_projection.compute_unmodeled_preheat_lead_slots(
+            t_air_c, 19.0, 0.45, 30
+        )
+        assert lead == want_slots
 
     prof_wk1 = replace(
         opts.zone_profiles[zones.ZoneKey.WERKKAMER_1E], comfort_temp_c=19.0

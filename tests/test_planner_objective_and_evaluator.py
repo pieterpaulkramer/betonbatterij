@@ -35,6 +35,7 @@ import pytest
 
 from custom_components.betonbatterij.domain import (
     contracts,
+    primitives,
     time_utils,
     zones,
 )
@@ -120,7 +121,7 @@ def _make_request(
     t_set: Sequence[float] | float = 19.5,
     t_warm: Sequence[float] | float | None = None,
     t_comfort_day_c: float = 19.5,
-    vacation_preheat_slots: Sequence[bool] | None = None,
+    enable_terminal_value: bool = True,
     wk_boost_active: bool = False,
     wk_heating_blocked: Sequence[bool] | None = None,
     mode: cc.EffectiveModeSnapshot | None = None,
@@ -173,15 +174,9 @@ def _make_request(
         t_warm_t = tuple(float(x) for x in t_warm[:n_slots])
     else:
         t_warm_t = (float(t_warm),) * n_slots
-    vac_t = (
-        tuple(bool(v) for v in vacation_preheat_slots[:n_slots])
-        if vacation_preheat_slots is not None
-        else (False,) * n_slots
-    )
     wk_sched = cc.WkHorizonSchedule(
         t_set_c=t_set_t,
         t_warm_anchor_c=t_warm_t,
-        vacation_preheat_slots=vac_t,
         t_comfort_day_c=float(t_comfort_day_c),
         wk_boost_active=wk_boost_active,
         wk_heating_blocked=(
@@ -189,6 +184,7 @@ def _make_request(
             if wk_heating_blocked is not None
             else ()
         ),
+        enable_terminal_value=enable_terminal_value,
     )
     return cc.PlanRequest(
         horizon=horizon,
@@ -205,6 +201,16 @@ def _make_request(
         bypass_hysteresis=bypass_hysteresis,
         active_cv_t_sup_c=active_cv_t_sup_c,
     )
+
+
+def _epex_with_post_valleys(
+    n_slots: int, trough: tuple[int, int, float], post_start: int, post_p0: float
+) -> list[float]:
+    epex = [0.30] * n_slots
+    epex[trough[0] : trough[1]] = [trough[2]] * (trough[1] - trough[0])
+    for i in range(4):
+        epex[post_start + 16 * i : post_start + 16 * i + 8] = [post_p0 + 0.002 * i] * 8
+    return epex
 
 
 # ============================================================================
@@ -407,7 +413,7 @@ def test_flat_price_kwh_and_epex_fallback_anchor_warm_cost_on_daytime_target() -
         eng_warm,
         t0_utc=t0,
         n_slots=n,
-        epex=planner_objective.FLAT_REF_PRICE_EUR_KWH,
+        epex=primitives.FLAT_REF_PRICE_EUR_KWH,
         t_out=4.0,
         t_set=t_set,
         t_warm=t_warm_day,
@@ -462,7 +468,6 @@ def test_flat_price_kwh_and_epex_fallback_anchor_warm_cost_on_daytime_target() -
     wk_sched = cc.WkHorizonSchedule(
         t_set_c=tuple(t_set),
         t_warm_anchor_c=tuple(t_warm_day),
-        vacation_preheat_slots=(False,) * n,
         t_comfort_day_c=19.5,
     )
 
@@ -1080,37 +1085,77 @@ def test_hardware_timing_room_xor_tank_hysteresis_zomer_and_vacation() -> None:
     assert p_switch.hysteresis_kept_previous is False
     assert p_switch.blocks != p1.blocks
 
-    # Afwezig with vacation_preheat_slots: no away charge, shifts to cheap preheat.
-    eng_v = _make_engine(t_air_c=17.4, t_floor_c=19.8)
-    vac_mask = [False] * 32 + [True] * 16
-    req_vac = _make_request(
-        eng_v,
-        t0_utc=t0,
-        n_slots=48,
-        epex=[-0.10] * 32 + [-0.04] * 8 + [0.32] * 8,
-        t_out=6.0,
-        t_set=[15.5] * 44 + [19.5] * 4,
-        t_warm=[15.5] * 32 + [19.5] * 16,
-        vacation_preheat_slots=vac_mask,
-        mode=_make_mode(cc.SystemMode.AFWEZIG),
-    )
-    plan_vac = block_search.plan_blocks(eng_v, req_vac)
-    assert all(not plan_vac.slots[k].wp_active for k in range(32))
-    assert sum(1 for k in range(32, 40) if plan_vac.slots[k].wp_active) >= 4
+    # Afwezig: negative EPEX with V_term == 0, pre-return trough beating 4
+    # cheaper post-return valleys (`pre_step_valleys`), and double-step return.
+    away = _make_mode(cc.SystemMode.AFWEZIG)
+
+    def _plan_case(
+        t_air: float,
+        t_floor: float,
+        epex: Sequence[float],
+        t_set: Sequence[float] | float,
+        *,
+        t0_utc: int = t0,
+        t_out: float = 6.0,
+        t_warm: Sequence[float] | None = None,
+        v_term: bool = True,
+        min_off: int = 0,
+        mode: cc.EffectiveModeSnapshot | None = away,
+    ) -> cc.DayPlan:
+        eng_a = _make_engine(t_air_c=t_air, t_floor_c=t_floor)
+        req = _make_request(
+            eng_a,
+            t0_utc=t0_utc,
+            n_slots=len(epex),
+            epex=epex,
+            t_out=t_out,
+            t_set=t_set,
+            t_warm=t_warm,
+            enable_terminal_value=v_term,
+            remaining_min_off_slots=min_off,
+            mode=mode,
+        )
+        return block_search.plan_blocks(eng_a, req)
+
+    plan_neg = _plan_case(17.4, 19.8, [-0.10] * 16 + [0.20] * 32, 15.5, v_term=False)
+    assert len(plan_neg.blocks) >= 1
+    assert all(not s.wp_active for s in plan_neg.slots[16:])
+    assert plan_neg.objective.terminal_value_ct == 0.0
+
+    epex_vac = _epex_with_post_valleys(96, (12, 20, 0.06), 40, -0.02)
+    t_set_vac = [15.5] * 36 + [19.5] * 60
+    plan_vac = _plan_case(18.8, 22.0, epex_vac, t_set_vac)
+    assert all(not s.wp_active for s in plan_vac.slots[:12])
+    assert all(s.wp_active for s in plan_vac.slots[12:20])
+    assert plan_vac.slots[36].predicted_t_air_c >= 19.0
+    # Unreachable early step within cooldown must not shadow reachable step at slot 36.
+    t_set_shadow = [15.5] * 2 + [19.5] * 2 + t_set_vac[4:]
+    plan_shadow = _plan_case(18.8, 22.0, epex_vac, t_set_shadow, min_off=4)
+    assert all(s.wp_active for s in plan_shadow.slots[12:20])
+
+    # Double-step return (18:00 start): 15.5 -> 17.5 (slot 22) -> 19.5 (slot 52).
+    epex_dbl = _epex_with_post_valleys(120, (30, 42, 0.03), 60, 0.01)
+    t_set_dbl = [15.5] * 22 + [17.5] * 30 + [19.5] * 68
+    t0_dbl = _utc_epoch(2026, 2, 1, 17, 0)
+    plan_dbl = _plan_case(15.5, 18.6, epex_dbl, t_set_dbl, t0_utc=t0_dbl, t_out=10.0)
+    assert all(not s.wp_active for s in plan_dbl.slots[:22])
+    assert all(s.wp_active for s in plan_dbl.slots[30:42])
+    assert all(not s.wp_active for s in plan_dbl.slots[52:60])
+    assert plan_dbl.slots[52].predicted_t_air_c >= 18.8
+
+    # SLIM morning step must not crowd out global `valleys[2]` (slot 22).
+    epex_v2 = [0.25] * 20 + [0.28] * 2 + [0.04] * 8 + [0.30] * 10 + [0.02] * 20
+    t_set_v2 = [17.5] * 20 + [19.5] * 40
+    plan_v2 = _plan_case(19.1, 21.2, epex_v2, t_set_v2, t_out=10.0, mode=None)
+    assert plan_v2.blocks[0].start_slot == 22
+    assert all(not s.wp_active for s in plan_v2.slots[32:40])
 
     # Downward warm anchor (17.0 °C until k=36) caps air temp during -0.05 EPEX.
-    eng_down = _make_engine(t_air_c=18.6, t_floor_c=20.0)
-    plan_down = block_search.plan_blocks(
-        eng_down,
-        _make_request(
-            eng_down,
-            t0_utc=t0,
-            n_slots=48,
-            epex=[-0.05] * 36 + [0.22] * 12,
-            t_out=5.0,
-            t_set=[17.0] * 36 + [17.5] * 12,
-            t_warm=[17.0] * 36 + [19.5] * 12,
-        ),
+    epex_down = [-0.05] * 36 + [0.22] * 12
+    t_set_down = [17.0] * 36 + [17.5] * 12
+    t_warm_down = [17.0] * 36 + [19.5] * 12
+    plan_down = _plan_case(
+        18.6, 20.0, epex_down, t_set_down, t_out=5.0, t_warm=t_warm_down, mode=None
     )
     assert all(
         plan_down.slots[k].predicted_t_air_c <= 18.5 + 1e-9
@@ -1222,40 +1267,35 @@ def test_rippled_night_trough_pairs_distinct_valleys_and_dodges_morning_peak() -
     )
 
 
-def test_away_flat_cop_ref_and_kwh_live_cop_optimization() -> None:
-    """Away uses flat `COP_REF_CV`; flat-price SLIM optimizes live COP."""
+def test_away_live_cop_and_kwh_live_cop_optimization() -> None:
+    """Away uses live COP/EPEX without speculative charge; KWH optimizes live COP."""
     t0 = _utc_epoch(2026, 2, 7, 0, 0)
     eng = _make_engine(t_air_c=18.6, t_floor_c=20.8)
     n = 32
     # Strong outdoor weather contrast: cold foggy start vs mild dry finish.
     t_out = [-3.0] * 16 + [12.0] * 16
     rh = [96.0] * 16 + [60.0] * 16
-    expected_flat_ct = planner_objective.effective_heat_price_ct_kwh(
-        planner_objective.FLAT_REF_PRICE_EUR_KWH,
-        planner_objective.COP_REF_CV,
-    )
-    expected_flat_lambda = planner_objective.compute_lambda_term_ct_kwh_th(
-        [planner_objective.FLAT_REF_PRICE_EUR_KWH],
-        [planner_objective.COP_REF_CV],
-    )
 
-    # 1. Non-vacation AFWEZIG keeps flat COP_REF_CV cost (never preheats an empty
-    #    house for COP arbitrage) while preserving live COP display telemetry.
+    # 1. Ongoing AFWEZIG (`enable_terminal_value=False`) uses live COP/EPEX and
+    #    schedules 0 blocks despite strong COP contrast while `t_air > 15.5 °C`.
     req_away = _make_request(
         eng,
         t0_utc=t0,
         n_slots=n,
-        epex=0.10,
+        epex=[0.25] * 16 + [0.03] * 16,
         t_out=t_out,
         rh=rh,
+        t_set=15.5,
+        enable_terminal_value=False,
         mode=_make_mode(cc.SystemMode.AFWEZIG),
     )
     ctx_away = rollout_evaluator.compile_plan_context(eng, req_away)
-    assert ctx_away.lambda_term == pytest.approx(expected_flat_lambda, abs=1e-12)
-    for slot_costs in ctx_away.c_th_eff:
-        assert all(c == pytest.approx(expected_flat_ct, abs=1e-12) for c in slot_costs)
+    c0 = planner_objective.effective_heat_price_ct_kwh(0.25, ctx_away.cop_live[0][0])
+    assert ctx_away.c_th_eff[0][0] == pytest.approx(c0, abs=1e-12)
+    assert ctx_away.c_th_eff[-1][0] < ctx_away.c_th_eff[0][0] < ctx_away.c_th_eff[0][-1]
     assert ctx_away.cop_live_28[0] < ctx_away.cop_live_28[-1] - 0.5
     plan_away = block_search.plan_blocks(eng, req_away, precompiled=ctx_away)
+    assert plan_away.blocks == ()
     assert (
         plan_away.slots[0].predicted_cop_cv < plan_away.slots[-1].predicted_cop_cv - 0.5
     )

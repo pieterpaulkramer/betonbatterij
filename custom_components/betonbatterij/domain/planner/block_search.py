@@ -202,19 +202,22 @@ class CandidateGenerator:
         self,
         min_start_slot: int,
         max_valleys: int = 4,
-        slot_mask: Sequence[bool] | None = None,
+        max_end_slot: int | None = None,
     ) -> list[int]:
         ctx = self.ctx
         pref_blk = self.prefix_blocked
+        upper = (
+            min(len(ctx.slots), max_end_slot)
+            if max_end_slot is not None
+            else len(ctx.slots)
+        )
         scored: list[tuple[float, int]] = []
-        for s in range(min_start_slot, len(ctx.slots) - 3):
+        for s in range(min_start_slot, upper - 3):
             if pref_blk[s + 4] != pref_blk[s]:
-                continue
-            if slot_mask is not None and not all(slot_mask[s : s + 4]):
                 continue
             scored.append(((ctx.prefix_s[s + 4] - ctx.prefix_s[s]) * 0.25, s))
 
-        min_sep = 16 if len(ctx.slots) - min_start_slot >= 48 else 8
+        min_sep = 16 if upper - min_start_slot >= 48 else 8
         valleys: list[int] = []
         for _, v_slot in sorted(scored):
             if all(abs(v_slot - prev) >= min_sep for prev in valleys):
@@ -239,26 +242,32 @@ class CandidateGenerator:
 
     def _collect_anchors(
         self, min_new_start_slot: int
-    ) -> tuple[list[int], list[int], list[int]]:
-        ctx = self.ctx
-        wk_sched = self.request.wk_schedule
-        horizon_len = len(ctx.slots)
-        t_sets = wk_sched.t_set_c
+    ) -> tuple[list[int], list[int], list[int], list[int]]:
+        horizon_len = len(self.ctx.slots)
+        t_sets = self.request.wk_schedule.t_set_c
+        base_air = self.base_ev.trajectory.air
         valleys = self._find_price_valleys(min_new_start_slot)
-        is_vac = ctx.effective_mode is SystemMode.AFWEZIG and any(
-            wk_sched.vacation_preheat_slots[:horizon_len]
-        )
-        if is_vac:
-            for v in self._find_price_valleys(
-                min_new_start_slot, 2, wk_sched.vacation_preheat_slots
+        step_slots: list[int] = []
+        for i in range(max(1, min_new_start_slot + 1), horizon_len):
+            if (
+                t_sets[i] > t_sets[i - 1] + 0.50
+                and base_air[i] < t_sets[i] - 0.10
+                and (not step_slots or t_sets[i] > t_sets[step_slots[-1]] + 0.50)
             ):
+                step_slots.append(i)
+        pre_step_valleys: list[int] = []
+        if step_slots:
+            pre_step_valleys = self._find_price_valleys(
+                min_new_start_slot, 2, max_end_slot=step_slots[-1]
+            )
+            for v in pre_step_valleys:
                 if v not in valleys:
                     valleys.append(v)
 
         comfort_anchors = [
             max(min_new_start_slot, i - lead)
             for i in range(horizon_len)
-            if not self.blocked[i] and self.base_ev.trajectory.air[i] < t_sets[i] - 0.10
+            if not self.blocked[i] and base_air[i] < t_sets[i] - 0.10
             for lead in (8, 4)
         ][:2]
         comfort_anchors.extend(
@@ -271,10 +280,15 @@ class CandidateGenerator:
 
         raw = ([0] if self.boost_now else []) + [
             min_new_start_slot,
-            *valleys,
-            *comfort_anchors,
+            *valleys[:2],
+            *pre_step_valleys[:1],
+            *valleys[2:3],
+            *comfort_anchors[:1],
+            *pre_step_valleys[1:],
+            *valleys[3:],
+            *comfort_anchors[1:],
         ]
-        max_anchors = 6 if is_vac else 5
+        max_anchors = 6
         anchors: list[int] = []
         for slot in raw:
             resolved = self._advance_past_blocked(slot, min_new_start_slot)
@@ -282,7 +296,7 @@ class CandidateGenerator:
                 anchors.append(resolved)
                 if len(anchors) >= max_anchors:
                     break
-        return anchors, valleys, comfort_anchors
+        return anchors, valleys, comfort_anchors, step_slots
 
     def _build_single_block_lengths(
         self,
@@ -310,15 +324,16 @@ class CandidateGenerator:
         self,
         anchors: Sequence[int],
         valleys: Sequence[int],
-        valley_set: set[int],
         comfort_anchors: Sequence[int],
         candidate_lengths: Sequence[int],
         min_new_start_slot: int,
-        max_new_block_len: int,
         add_candidate: Callable[[Sequence[HeatingBlock]], None],
         *,
         has_large_setpoint_gap: bool,
+        step_slots: Sequence[int] = (),
     ) -> None:
+        max_new_block_len = len(self.ctx.slots) - min_new_start_slot
+        valley_set = set(valleys)
         long_anchors = {
             a
             for a in (*anchors[:1], *valleys[:1], *comfort_anchors[:1])
@@ -342,6 +357,20 @@ class CandidateGenerator:
                 )
                 if start is None:
                     continue
+                grid = (
+                    _LONG_BLOCK_SUPPLY_TEMPS_C
+                    if block_len > 20
+                    else _SINGLE_BLOCK_SUPPLY_TEMPS_C
+                )
+                self._add_single_block_candidates(
+                    start, block_len, self.min_blk, grid, add_candidate
+                )
+
+        for step_slot in step_slots:
+            for block_len in candidate_lengths:
+                if block_len > max_new_block_len:
+                    continue
+                start = max(min_new_start_slot, step_slot - block_len)
                 grid = (
                     _LONG_BLOCK_SUPPLY_TEMPS_C
                     if block_len > 20
@@ -587,7 +616,9 @@ class CandidateGenerator:
                 seen.add(normalized)
                 generated.append(normalized)
 
-        anchors, valleys, comfort_anchors = self._collect_anchors(min_new_start)
+        anchors, valleys, comfort_anchors, step_slots = self._collect_anchors(
+            min_new_start
+        )
         mean_tout = ctx.prefix_tout[horizon_len] / max(1, horizon_len)
         large_gap = (
             max(self.request.wk_schedule.t_set_c[:horizon_len]) - ctx.init_state.t_air_c
@@ -605,23 +636,21 @@ class CandidateGenerator:
         lengths = self._build_single_block_lengths(
             max_new_len, is_high_load=high_load, has_large_setpoint_gap=large_gap
         )
-        valley_set = set(valleys)
         self._add_single_blocks(
             anchors,
             valleys,
-            valley_set,
             comfort_anchors,
             lengths,
             min_new_start,
-            max_new_len,
             _add,
             has_large_setpoint_gap=large_gap,
+            step_slots=step_slots,
         )
         if self.r_run == 0 and horizon_len >= 64 and len(anchors) >= 2:
             self._add_two_block(
                 anchors,
                 valleys,
-                valley_set,
+                set(valleys),
                 comfort_anchors,
                 min_new_start,
                 mean_tout,
@@ -962,6 +991,9 @@ def plan_blocks(
         request, context, blocked_slots, blocked_prefix
     )
 
+    effective_enable_v_term = bool(
+        enable_terminal_value and request.wk_schedule.enable_terminal_value
+    )
     base_evaluator = RolloutEvaluator(
         ctx=context,
         request=request,
@@ -969,7 +1001,7 @@ def plan_blocks(
         r_run=r_run,
         init_wp_run=wp_running,
         init_t_buf=init_buf,
-        enable_v_term=enable_terminal_value,
+        enable_v_term=effective_enable_v_term,
     )
     if context.effective_mode is SystemMode.ZOMER or request.mode.cooling_active:
         summer_eval = base_evaluator.evaluate(

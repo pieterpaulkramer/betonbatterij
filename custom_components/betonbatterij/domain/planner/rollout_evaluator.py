@@ -255,7 +255,6 @@ def compile_plan_context(
 
     heat_price_fn = planner_objective.effective_heat_price_ct_kwh
     effective_mode = request.mode.effective_mode
-    vacation_slots = request.wk_schedule.vacation_preheat_slots
     warm_anchors = request.wk_schedule.t_warm_anchor_c
 
     eff_prices: list[float] = []
@@ -263,41 +262,22 @@ def compile_plan_context(
     c_th_grid: list[tuple[float, ...]] = []
     c_aux_list: list[float] = []
     cop_live_28_list: list[float] = []
-    cop_eff_28_list: list[float] = []
     air_ceilings: list[float] = []
     prefix_s: list[float] = [0.0]
     prefix_tout: list[float] = [0.0]
 
-    away_price = planner_objective.FLAT_REF_PRICE_EUR_KWH
-    away_cop = planner_objective.COP_REF_CV
-    flat_c_th = (heat_price_fn(away_price, away_cop),) * len(supply_grid)
-    flat_c_aux = planner_objective.compute_energy_cost_ct(
-        away_price, 0.0, 1.0, _DT_PLAN_H, _P_AUX_EC_PUMP_W
-    )
-
     for idx, slot in enumerate(forecast_slots):
-        is_vac = (
-            effective_mode is SystemMode.AFWEZIG
-            and idx < len(vacation_slots)
-            and bool(vacation_slots[idx])
-        )
-        use_flat_away = effective_mode is SystemMode.AFWEZIG and not is_vac
         t_out_c = float(slot.t_out_c)
         raw_cops = twin.predict_cop_cv_grid(t_out_c, float(slot.rh_out_pct), cop_query)
         slot_cops = tuple(
             max(1.0, c) for c in (raw_cops if has_ref_28 else raw_cops[:-1])
         )
         cop_28 = slot_cops[28 - t_sup_min] if has_ref_28 else max(1.0, raw_cops[-1])
-
-        if use_flat_away:
-            p_eff, cop_eff_28, c_aux, c_th = away_price, away_cop, flat_c_aux, flat_c_th
-        else:
-            p_eff = float(slot.p_kaal_eur_kwh)
-            cop_eff_28 = cop_28
-            c_aux = planner_objective.compute_energy_cost_ct(
-                p_eff, 0.0, 1.0, _DT_PLAN_H, _P_AUX_EC_PUMP_W
-            )
-            c_th = tuple(heat_price_fn(p_eff, c) for c in slot_cops)
+        p_eff = float(slot.p_kaal_eur_kwh)
+        c_aux = planner_objective.compute_energy_cost_ct(
+            p_eff, 0.0, 1.0, _DT_PLAN_H, _P_AUX_EC_PUMP_W
+        )
+        c_th = tuple(heat_price_fn(p_eff, c) for c in slot_cops)
 
         ceil_c = planner_objective.air_ceiling_c(warm_anchors[idx])
         if not air_ceilings or ceil_c >= air_ceilings[-1]:
@@ -312,15 +292,14 @@ def compile_plan_context(
         c_th_grid.append(c_th)
         c_aux_list.append(c_aux)
         cop_live_28_list.append(cop_28)
-        cop_eff_28_list.append(cop_eff_28)
-        prefix_s.append(prefix_s[-1] + heat_price_fn(p_eff, cop_eff_28))
+        prefix_s.append(prefix_s[-1] + heat_price_fn(p_eff, cop_28))
         prefix_tout.append(prefix_tout[-1] + t_out_c)
 
     p_air, p_floor, p_dist = stepper.rollout_passive(initial_state)
     gamma = stepper.gamma_surface
     p_surf = tuple(a + gamma * (f - a) for a, f in zip(p_air, p_floor, strict=True))
     lambda_term = planner_objective.compute_lambda_term_ct_kwh_th(
-        eff_prices, cop_eff_28_list
+        eff_prices, cop_live_28_list
     )
 
     return CompiledPlanContext(

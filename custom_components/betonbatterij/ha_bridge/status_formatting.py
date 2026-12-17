@@ -96,7 +96,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
 )
 _CONTEXT_REASONS = frozenset(
     {
-        ReasonCode.VACATION_PREHEAT,
         ReasonCode.BOOST_ACTIVE,
         ReasonCode.MANUAL_OVERRIDE,
         ReasonCode.GUESTS_ACTIVE,
@@ -170,8 +169,19 @@ def _format_active_heating_status_nl(
     else:
         supply_temp_c = None
     current_slot = day_plan.current_slot if day_plan is not None else None
+    wk_intent = (
+        control_intent.zone_intents.get(ZoneKey.WK)
+        if control_intent is not None
+        else None
+    )
+    away_allows_epex = (
+        mode.effective_mode is not SystemMode.AFWEZIG
+        or wk_intent is None
+        or wk_intent.kind is ValveIntentKind.PREHEAT_EPEX
+    )
     is_epex_charging = (
-        mode.effective_mode is SystemMode.SLIM
+        mode.effective_mode is not SystemMode.ZOMER
+        and away_allows_epex
         and day_plan is not None
         and day_plan.has_live_epex_prices
         and current_slot is not None
@@ -283,7 +293,7 @@ def format_hub_status_nl(
         PrimaryActivity.WAITING_VALVES,
     ) or (intent_fallback is not None and intent_fallback.cv_run_requested):
         status_text = _format_active_heating_status_nl(
-            mode, day_plan, step_plan, control_intent=intent_fallback
+            mode, day_plan, step_plan, control_intent=control_intent
         )
     elif is_harvesting:
         status_text = REASON_CODE_NL[ReasonCode.BUFFER_HARVEST]

@@ -45,9 +45,11 @@ _ACTIVE_SOURCES = frozenset(
         SetpointSource.FIXED_COMFORT,
         SetpointSource.BOOST,
         SetpointSource.OVERRIDE,
-        SetpointSource.VACATION_PREHEAT,
         SetpointSource.GUESTS,
     }
+)
+_PREHEAT_ELIGIBLE_SOURCES: frozenset[SetpointSource] = frozenset(
+    {SetpointSource.SCHEDULE_INACTIVE, SetpointSource.AWAY}
 )
 
 
@@ -108,6 +110,7 @@ def _floor_piggyback(
     was_floor_open: bool,
     ac_available: bool,
     idle_reason: ReasonCode,
+    preheat_hold: bool = False,
 ) -> OfficeAcIntent:
     """Floor-only `FLOOR_PIGGYBACK` mode (keeps split-AC off while floor runs)."""
     needs_floor_heat = air_temp_c < setpoint_c or (
@@ -118,6 +121,7 @@ def _floor_piggyback(
             OfficeMode.OFF,
             send_command=ac_available,
             reason=idle_reason,
+            preheat_hold=preheat_hold,
         )
     return _build_intent(
         OfficeMode.FLOOR_PIGGYBACK,
@@ -126,6 +130,7 @@ def _floor_piggyback(
         request_floor_valve=True,
         send_command=ac_available,
         reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
+        preheat_hold=preheat_hold,
     )
 
 
@@ -167,11 +172,15 @@ def _evaluate_defrost(
     floor_heat_available: bool,
     want_floor: bool,
     mhi_override_active: bool,
-    prev_preheat_hold: bool = False,
+    preheat_hold: bool = False,
 ) -> OfficeAcIntent:
     """Handles MHI outdoor-unit defrost veto with optional floor piggyback."""
     floor_piggyback_ok = bool(floor_heat_available and want_floor)
-    defrost_mode = OfficeMode.FLOOR_PIGGYBACK if floor_piggyback_ok else previous_mode
+    defrost_mode = (
+        OfficeMode.FLOOR_PIGGYBACK
+        if (floor_piggyback_ok and previous_mode is not OfficeMode.AC_PREHEAT)
+        else previous_mode
+    )
     defrost_hvac: Literal["heat", "off"] = "heat" if prev_ac_heating else "off"
     defrost_target_c = setpoint_c if prev_ac_heating else None
     defrost_fan: FanModeLiteral = (
@@ -186,10 +195,7 @@ def _evaluate_defrost(
         send_command=False,
         override_active=mhi_override_active,
         reason=ReasonCode.OFFICE_AC_DEFROST,
-        preheat_hold=(
-            prev_preheat_hold
-            and defrost_mode in (OfficeMode.AC_PREHEAT, OfficeMode.AC_MAINTAIN)
-        ),
+        preheat_hold=preheat_hold,
     )
 
 
@@ -232,8 +238,8 @@ def _is_in_schedule_preheat_window(
     exog_kt: Sequence[contracts.ExogenousStepInput],
     max_surface_temp_c: float,
 ) -> bool:
-    """True when `SCHEDULE_INACTIVE` is inside the pre-workday AC preheat window."""
-    if office_demand.source is not SetpointSource.SCHEDULE_INACTIVE:
+    """True when inactive schedule or away pre-return is in the AC preheat window."""
+    if office_demand.source not in _PREHEAT_ELIGIBLE_SOURCES:
         return False
     if office_demand.preheat_urgent:
         return True
@@ -403,21 +409,29 @@ def evaluate_hybrid_office(  # noqa: PLR0913
         air_temp_c, was_active=was_floor_open
     )
 
+    in_schedule_preheat_hold = (
+        prev_preheat_hold
+        and office_demand.source in _PREHEAT_ELIGIBLE_SOURCES
+        and (
+            office_demand.preheat_urgent
+            or (
+                next_active_start_utc is not None
+                and 0
+                < (next_active_start_utc - now_utc)
+                <= AC_PREHEAT_MAX_LEAD_MIN * 60
+            )
+        )
+    )
     if ac_status.defrosting:
         return _evaluate_defrost(
-            setpoint_c=(
-                preheat_target_c
-                if prev_preheat_hold
-                and office_demand.source is SetpointSource.SCHEDULE_INACTIVE
-                else setpoint_c
-            ),
+            setpoint_c=preheat_target_c if in_schedule_preheat_hold else setpoint_c,
             previous_mode=previous_mode,
             prev_ac_heating=prev_ac_heating,
             previous_fan_mode=previous_fan_mode,
             floor_heat_available=floor_heat_available,
             want_floor=want_floor,
             mhi_override_active=ac_status.override_active,
-            prev_preheat_hold=prev_preheat_hold,
+            preheat_hold=in_schedule_preheat_hold,
         )
 
     if ac_status.override_active:
@@ -427,18 +441,8 @@ def evaluate_hybrid_office(  # noqa: PLR0913
             frost_floor_needed=frost_floor_needed,
         )
 
-    # Pre-workday AC_PREHEAT via twin-driven lead time (5-min substeps).
+    # Pre-workday & away-return AC_PREHEAT via twin-driven lead time (5-min substeps).
     active_comfort = office_demand.source in _ACTIVE_SOURCES
-    from_schedule_preheat = prev_preheat_hold and previous_mode in (
-        OfficeMode.AC_PREHEAT,
-        OfficeMode.AC_MAINTAIN,
-    )
-    in_schedule_preheat_hold = (
-        office_demand.source is SetpointSource.SCHEDULE_INACTIVE
-        and from_schedule_preheat
-        and next_active_start_utc is not None
-        and 0 < (next_active_start_utc - now_utc) <= AC_PREHEAT_MAX_LEAD_MIN * 60
-    )
     schedule_preheat_hold_active = False
     if _is_in_schedule_preheat_window(
         now_utc=now_utc,
@@ -451,14 +455,14 @@ def evaluate_hybrid_office(  # noqa: PLR0913
         max_surface_temp_c=max_surface_temp_c,
     ):
         if air_temp_c < (preheat_target_c - 0.20) and not (
-            from_schedule_preheat and previous_mode is OfficeMode.AC_MAINTAIN
+            prev_preheat_hold and previous_mode is not OfficeMode.AC_PREHEAT
         ):
             return _build_preheat_intent(
                 preheat_target_c,
                 ac_available=ac_status.available,
                 floor_heat_available=floor_heat_available,
             )
-        if from_schedule_preheat:
+        if prev_preheat_hold:
             active_comfort = True
             setpoint_c = preheat_target_c
             floor_target_c = preheat_target_c
@@ -468,30 +472,6 @@ def evaluate_hybrid_office(  # noqa: PLR0913
         setpoint_c = preheat_target_c
         floor_target_c = preheat_target_c
         schedule_preheat_hold_active = True
-
-    # VACATION_PREHEAT runs AC_PREHEAT ("medium") plus optional floor
-    # piggyback while the slab preheats, with Schmitt hysteresis so the
-    # room does not immediately cool below target before return.
-    vac_stop_c = (
-        setpoint_c + 0.20
-        if previous_mode is OfficeMode.AC_PREHEAT
-        else setpoint_c - 0.20
-    )
-    if (
-        office_demand.source is SetpointSource.VACATION_PREHEAT
-        and previous_mode is not OfficeMode.AC_MAINTAIN
-        and air_temp_c < vac_stop_c
-        and ac_status.available
-    ):
-        return _build_intent(
-            OfficeMode.AC_PREHEAT,
-            hvac_mode="heat",
-            target_temp_c=setpoint_c,
-            fan_mode="medium",
-            request_floor_valve=floor_heat_available,
-            send_command=True,
-            reason=ReasonCode.OFFICE_AC_PREHEAT,
-        )
 
     # Hard 15.0 °C minimum/frost protection: when attic air drops below
     # 15.0 °C outside active comfort (or while piggybacking during severe
@@ -526,6 +506,7 @@ def evaluate_hybrid_office(  # noqa: PLR0913
             was_floor_open=was_floor_open,
             ac_available=ac_status.available,
             idle_reason=idle_reason,
+            preheat_hold=schedule_preheat_hold_active,
         )
 
     if not ac_status.available:

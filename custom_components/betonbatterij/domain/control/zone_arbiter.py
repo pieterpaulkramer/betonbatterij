@@ -23,7 +23,6 @@ from ..control_contracts import (
     ManualOff,
     ReasonCode,
     SensorLockout,
-    SetpointSource,
     SystemMode,
     UserPlannerOptions,
     ValveIntentKind,
@@ -45,7 +44,6 @@ _WK_DIRECT_REASONS = frozenset(
     {
         ReasonCode.BOOST_ACTIVE,
         ReasonCode.MANUAL_OVERRIDE,
-        ReasonCode.VACATION_PREHEAT,
         ReasonCode.AWAY,
     }
 )
@@ -175,8 +173,6 @@ def _piggyback_reason(
     """Selects reason code for standard upper-floor piggyback heating."""
     if zone_demand.is_boost:
         return ReasonCode.BOOST_ACTIVE
-    if zone_demand.source is SetpointSource.VACATION_PREHEAT:
-        return ReasonCode.VACATION_PREHEAT
     if air_temp_c < EMERGENCY_MIN_AIR_C:
         return ReasonCode.FROST_GUARD
     return ReasonCode.UPPER_PIGGYBACK
@@ -570,7 +566,6 @@ def _maybe_add_wk_sink(
     active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
     wk_snapshot: contracts.ZoneSnapshot,
     options: UserPlannerOptions,
-    system_mode: SystemMode,
 ) -> tuple[dict[zones.ZoneKey, ZoneIntent], bool]:
     """Step 3 helper: adds `wk` as anti-short-cycle sink within ceilings."""
     with_living_room_sink_zones = dict(base_open_zones)
@@ -581,13 +576,7 @@ def _maybe_add_wk_sink(
         return with_living_room_sink_zones, False
 
     wk_demand, wk_air_temp_c = active_targets[zones.ZoneKey.WK]
-    if (
-        system_mode is SystemMode.AFWEZIG
-        and wk_demand.source is not SetpointSource.VACATION_PREHEAT
-    ):
-        wk_anchor_c = wk_demand.t_set_c
-    else:
-        wk_anchor_c = wk_demand.t_comfort_day_c
+    wk_anchor_c = wk_demand.t_comfort_day_c
     within_air_ceiling = wk_air_temp_c < (wk_anchor_c + WK_ANTI_PENDEL_AIR_CEILING_C)
     within_pvc_margin = wk_snapshot.t_surface_est_c < (
         options.max_surface_temp_c - WK_ANTI_PENDEL_SURF_MARGIN_C
@@ -627,21 +616,22 @@ def _arbitrate_with_planned_cv(
         was_open = was_open_by_zone[zone_key]
 
         if zone_key is zones.ZoneKey.WK:
-            is_epex = (
-                has_live_epex_prices
-                and system_mode is SystemMode.SLIM
+            is_proactive_preheat = (
+                system_mode is not SystemMode.ZOMER
                 and air_temp_c >= (setpoint_c - 0.05)
                 and not zone_demand.is_boost
                 and not zone_demand.is_override
-                and zone_demand.source is not SetpointSource.VACATION_PREHEAT
             )
-            if is_epex:
+            if has_live_epex_prices and is_proactive_preheat:
                 wk_reason = ReasonCode.EPEX_CHARGING
                 wk_kind = ValveIntentKind.PREHEAT_EPEX
             else:
+                is_direct_reason = zone_demand.reason in _WK_DIRECT_REASONS and not (
+                    is_proactive_preheat and zone_demand.reason is ReasonCode.AWAY
+                )
                 wk_reason = (
                     zone_demand.reason
-                    if zone_demand.reason in _WK_DIRECT_REASONS
+                    if is_direct_reason
                     else ReasonCode.PRIMARY_DEMAND
                 )
                 wk_kind = ValveIntentKind.PRIMARY_DEMAND
@@ -756,7 +746,6 @@ def _arbitrate_solo_upper_demand(
     was_solo_by_zone: Mapping[zones.ZoneKey, bool],
     twin: contracts.ThermalTwinProtocol,
     options: UserPlannerOptions,
-    system_mode: SystemMode,
     t_out_c: float,
     *,
     office_ac_available: bool,
@@ -853,7 +842,6 @@ def _arbitrate_solo_upper_demand(
         active_targets,
         wk_snapshot,
         options,
-        system_mode,
     )
     last_evaluated_sink_w = latest_sink_w
     for supply_temp_c in candidate_supply_temps_c:
@@ -1012,7 +1000,6 @@ def arbitrate(  # noqa: PLR0913
         was_solo_active or {},
         twin,
         options,
-        system_mode,
         t_out_c,
         office_ac_available=office_ac_available,
     )

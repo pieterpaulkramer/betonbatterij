@@ -84,7 +84,6 @@ _ACTIVE_COMFORT_SOURCES: frozenset[cc.SetpointSource] = frozenset(
         cc.SetpointSource.GUESTS,
         cc.SetpointSource.OVERRIDE,
         cc.SetpointSource.BOOST,
-        cc.SetpointSource.VACATION_PREHEAT,
     }
 )
 
@@ -2000,7 +1999,10 @@ class _ClosedLoopRunner:
             elif (
                 zk is cc.ZoneKey.WK
                 and isinstance(dem, cc.ActiveTarget)
-                and dem.source is cc.SetpointSource.VACATION_PREHEAT
+                and dem.source is cc.SetpointSource.AWAY
+                and (wk_i := plan_out.control_intent.zone_intents.get(zk)) is not None
+                and wk_i.valve_open
+                and wk_i.kind is cc.ValveIntentKind.PREHEAT_EPEX
             ):
                 events["vacation_preheat_wk_seen"] = True
         if (
@@ -2008,7 +2010,7 @@ class _ClosedLoopRunner:
             and isinstance(
                 kt_d := plan_out.zone_demands.get(cc.ZoneKey.KANTOOR), cc.ActiveTarget
             )
-            and kt_d.source is cc.SetpointSource.VACATION_PREHEAT
+            and kt_d.source is cc.SetpointSource.AWAY
         ):
             events["vacation_preheat_kt_ac_seen"] = True
 

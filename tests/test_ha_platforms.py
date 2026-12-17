@@ -756,30 +756,44 @@ def test_status_formatting_live_epex_non_epex_and_sww_legionella_priority() -> N
         == "1 blok · 15,5 ct/kWh"
     )
     assert status_formatting.format_day_plan_state(flat_plan, pop.mode) == "1 blok"
-    assert (
-        status_formatting.format_hub_status_nl(
-            pop.mode, epex_plan, None, None, pop.step_plan, active_control=True
+    assert pop.control_intent is not None
+
+    def _hub(
+        mode: cc.EffectiveModeSnapshot,
+        plan: cc.DayPlan,
+        step: cc.ActuatorStepPlan | None = None,
+        intent: cc.ControlIntent | None = None,
+    ) -> str:
+        return status_formatting.format_hub_status_nl(
+            mode, plan, None, None, step, active_control=True, control_intent=intent
         )
-        == "Voorverwarmen op goedkope stroom (29 °C)"
+
+    assert _hub(pop.mode, epex_plan, pop.step_plan) == (
+        "Voorverwarmen op goedkope stroom (29 °C)"
     )
-    assert (
-        status_formatting.format_hub_status_nl(
-            pop.mode, flat_plan, None, None, pop.step_plan, active_control=True
+    away_mode = replace(pop.mode, effective_mode=cc.SystemMode.AFWEZIG)
+    wk_base = pop.control_intent.zone_intents[cc.ZoneKey.WK]
+    for wk_kind, wk_reason, expected_status in (
+        (
+            cc.ValveIntentKind.PREHEAT_EPEX,
+            cc.ReasonCode.EPEX_CHARGING,
+            "Voorverwarmen op goedkope stroom (29 °C)",
+        ),
+        (
+            cc.ValveIntentKind.PRIMARY_DEMAND,
+            cc.ReasonCode.AWAY,
+            "Verwarmt vloer op 29 °C",
+        ),
+    ):
+        wk_intent = replace(wk_base, kind=wk_kind, reason=wk_reason)
+        away_intent = replace(
+            pop.control_intent,
+            zone_intents={**pop.control_intent.zone_intents, cc.ZoneKey.WK: wk_intent},
         )
-        == "Verwarmt vloer op 29 °C"
-    )
-    assert (
-        status_formatting.format_hub_status_nl(
-            pop.mode, epex_plan, None, None, None, active_control=True
-        )
-        == "Op temperatuur — gepland dalblok om 11:00"
-    )
-    assert (
-        status_formatting.format_hub_status_nl(
-            pop.mode, flat_plan, None, None, None, active_control=True
-        )
-        == "Op temperatuur — gepland blok om 11:00"
-    )
+        assert _hub(away_mode, epex_plan, pop.step_plan, away_intent) == expected_status
+    assert _hub(pop.mode, flat_plan, pop.step_plan) == "Verwarmt vloer op 29 °C"
+    assert _hub(pop.mode, epex_plan) == "Op temperatuur — gepland dalblok om 11:00"
+    assert _hub(pop.mode, flat_plan) == "Op temperatuur — gepland blok om 11:00"
     assert "27" not in status_formatting.reason_to_nl(cc.ReasonCode.PVC_FLOOR_CAP)
 
     # SWW status surfaces legionella schedule_sonoff over hot skip.

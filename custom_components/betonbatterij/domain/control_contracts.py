@@ -192,7 +192,6 @@ class SetpointSource(StrEnum):
     OVERRIDE = "override"
     BOOST = "boost"
     AWAY = "away"
-    VACATION_PREHEAT = "vacation_preheat"
 
 
 @dataclass(frozen=True, slots=True)
@@ -520,12 +519,12 @@ class WkHorizonSchedule:
 
     t_set_c: tuple[float, ...]
     # Anchors the warm-brake/ceiling to daytime comfort so overnight setback
-    # still permits cheap pre-charging.
+    # and away periods still permit clean pre-charging.
     t_warm_anchor_c: tuple[float, ...]
-    vacation_preheat_slots: tuple[bool, ...]
     t_comfort_day_c: float
     wk_boost_active: bool = False
     wk_heating_blocked: tuple[bool, ...] = ()
+    enable_terminal_value: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,6 +15,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import pytest
+
 from custom_components.betonbatterij.domain import (
     contracts,
     time_utils,
@@ -31,7 +33,6 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
-from tests.conftest import StubTwin
 from tests.conftest import utc_ts as _utc_ts
 
 LIVE_24L_FLOWS: dict[str, float] = {
@@ -461,33 +462,65 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() ->
     assert res_hold.zone_intents[_ZK.SLAAPKAMER].valve_open is True
     assert res_hold.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
 
-    # In Afwezig (bathroom_bonus_allowed=False), badkamer bonus stays OFF;
-    # during VACATION_PREHEAT (bathroom_bonus_allowed=True), bonus returns.
+    # In Afwezig: badkamer bonus OFF; wk < 15.5 -> PRIMARY_DEMAND/AWAY,
+    # wk >= 15.5 -> PREHEAT_EPEX (EPEX) or PRIMARY_DEMAND (non-EPEX), and
+    # solo-upper wk sink uses t_comfort_day_c (19.5).
+    t_wk = _target(15.5, t_comfort_day_c=19.5, source=_SRC.AWAY, reason=_RC.AWAY)
+    t_bad = _target(15.5, source=_SRC.AWAY, reason=_RC.AWAY)
     dem_away, live_away = _default_9(
         bonus_allowed=False,
-        demands={
-            _ZK.WK: _target(15.5, source=_SRC.AWAY, reason=_RC.AWAY),
-            _ZK.BADKAMER: _target(
-                15.5,
-                source=_SRC.AWAY,
-                reason=_RC.AWAY,
-                bathroom_bonus_allowed=False,
-            ),
-        },
+        demands={_ZK.WK: t_wk, _ZK.BADKAMER: t_bad},
         air={_ZK.WK: 15.0, _ZK.BADKAMER: 16.0},
     )
-    res_away = zone_arbiter.arbitrate(
-        demands=dem_away,
-        live_zones=live_away,
+    for wk_air_c, has_epex, exp_kind, exp_reason in (
+        (15.0, True, _VK.PRIMARY_DEMAND, _RC.AWAY),
+        (16.5, True, _VK.PREHEAT_EPEX, _RC.EPEX_CHARGING),
+        (16.5, False, _VK.PRIMARY_DEMAND, _RC.PRIMARY_DEMAND),
+    ):
+        res_away = zone_arbiter.arbitrate(
+            demands=dem_away,
+            live_zones={**live_away, _ZK.WK: _live(_ZK.WK, t_air_c=wk_air_c)},
+            twin=twin,
+            options=opts,
+            system_mode=_MODE.AFWEZIG,
+            wp_cv_planned=True,
+            planned_t_sup_c=28,
+            t_out_c=0.0,
+            has_live_epex_prices=has_epex,
+        )
+        wk_intent = res_away.zone_intents[_ZK.WK]
+        assert wk_intent.valve_open is True
+        assert wk_intent.kind is exp_kind
+        assert wk_intent.reason is exp_reason
+        assert res_away.zone_intents[_ZK.BADKAMER].valve_open is False
+
+    t_wk1 = _target(
+        15.5,
+        t_comfort_day_c=20.0,
+        source=_SRC.AWAY,
+        reason=_RC.SCHEDULE_PREHEAT,
+        preheat_urgent=True,
+    )
+    dem_sink, live_sink = _default_9(
+        bonus_allowed=False,
+        demands={_ZK.WK: t_wk, _ZK.WERKKAMER_1E: t_wk1},
+        air={_ZK.WK: 17.5, _ZK.WERKKAMER_1E: 16.0},
+    )
+    res_sink = zone_arbiter.arbitrate(
+        demands=dem_sink,
+        live_zones=live_sink,
         twin=twin,
         options=opts,
         system_mode=_MODE.AFWEZIG,
-        wp_cv_planned=True,
-        planned_t_sup_c=28,
-        t_out_c=0.0,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
     )
-    assert res_away.zone_intents[_ZK.WK].valve_open is True
-    assert res_away.zone_intents[_ZK.BADKAMER].valve_open is False
+    wk_sink = res_sink.zone_intents[_ZK.WK]
+    assert res_sink.forced_wp_run is True
+    assert wk_sink.kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert wk_sink.t_set_display_c == 15.5
+    assert wk_sink.t_set_internal_c == 19.5
 
 
 def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
@@ -963,32 +996,9 @@ def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
         == 0
     )
 
-    # Pre-workday SCHEDULE_INACTIVE enters AC_PREHEAT on "medium" and reflects
-    # floor_heat_available in request_floor_valve.
-    now = _utc_ts(2026, 1, 19, 7, 30)
-    dem_inact = _target(
-        16.0,
-        t_comfort_day_c=20.0,
-        source=_SRC.SCHEDULE_INACTIVE,
-        reason=_RC.SCHEDULE_INACTIVE,
-    )
-    i_pre = hybrid_office.evaluate_hybrid_office(
-        now_utc=now,
-        kt_demand=dem_inact,
-        live_state=_live(_ZK.KANTOOR, t_air_c=16.5),
-        floor_heat_available=True,
-        twin=twin,
-        exog_kt=exog_kt,
-        next_active_start_utc=now + 15 * 60,
-    )
-    assert i_pre.mode is _OM.AC_PREHEAT
-    assert i_pre.hvac_mode == "heat"
-    assert i_pre.fan_mode == "medium"
-    assert i_pre.target_temp_c == 20.0
-    assert i_pre.request_floor_valve is True
-
     # With floor_heat_available=False, active comfort uses AC_MAINTAIN
     # with fan hysteresis (>0.50 -> low, <=0.30 -> quiet).
+    now = _utc_ts(2026, 1, 19, 7, 30)
     dem_act = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
     i_low = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 900,
@@ -1015,23 +1025,6 @@ def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
         prev_intent=i_dead,
     )
     assert i_quiet.fan_mode == "quiet"
-
-    # VACATION_PREHEAT (and cold BOOST) trigger AC_PREHEAT on "medium".
-    dem_vac = _target(
-        20.0,
-        source=_SRC.VACATION_PREHEAT,
-        reason=_RC.VACATION_PREHEAT,
-    )
-    i_vac = hybrid_office.evaluate_hybrid_office(
-        now_utc=now,
-        kt_demand=dem_vac,
-        live_state=_live(_ZK.KANTOOR, t_air_c=15.5),
-        floor_heat_available=False,
-    )
-    assert i_vac.mode is _OM.AC_PREHEAT
-    assert i_vac.hvac_mode == "heat"
-    assert i_vac.fan_mode == "medium"
-    assert i_vac.reason is _RC.OFFICE_AC_PREHEAT
 
 
 def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
@@ -1143,7 +1136,7 @@ def test_office_mhi_override_defrost_and_away_frost_fallback() -> None:
 
 
 # ============================================================================
-# 3. Schedule Preheat, Mode Cooldown, and Vacation Lead-Time Regressions
+# 3. Schedule Preheat and Mode Cooldown Regressions
 # ============================================================================
 
 
@@ -1264,42 +1257,6 @@ def test_manual_summer_exit_cooldown_preserved_across_afwezig() -> None:
     assert step_res.reason == "manual_exit_cooldown"
 
 
-def test_wk_vacation_lead_short_unreachable_horizon_uses_unmodeled_fallback() -> None:
-    """Unreachable short horizon uses `unmodeled_fallback_min`, not 90 min."""
-
-    class _ShortUnreachableTwin(StubTwin):
-        def estimate_preheat_lead_time(
-            self, *_args: Any, **_kwargs: Any
-        ) -> contracts.PreheatEstimate:
-            return contracts.PreheatEstimate(
-                reachable=False,
-                lead_time_min=60,
-                predicted_t_air_end_c=16.2,
-                predicted_t_floor_end_c=17.5,
-                total_thermal_energy_kwh=1.5,
-            )
-
-    t_now = _utc_ts(2026, 2, 10, 6, 0)
-    opts = cc.UserPlannerOptions()
-    ctx = schedule_projection.ScheduleContext(
-        now_utc=t_now,
-        mode=cc.EffectiveModeSnapshot(
-            configured_mode=_MODE.AFWEZIG,
-            effective_mode=_MODE.AFWEZIG,
-            cooling_active=False,
-            manual_summer_lock=False,
-            reason=_RC.AWAY,
-        ),
-        options=opts,
-        live_states={_ZK.WK: _live(_ZK.WK, t_air_c=15.5)},
-        vacation_return_utc=t_now + 12 * 3600,
-        twin=_ShortUnreachableTwin(),
-        exog_wk=tuple(contracts.ExogenousStepInput(t_out_c=0.0) for _ in range(4)),
-    )
-    lead_min = schedule_projection.compute_wk_vacation_lead_min(ctx)
-    assert lead_min == 360
-
-
 def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
     """Bundled office piggybacks CV, never forces WP, and never latches frost."""
     options = cc.UserPlannerOptions()
@@ -1382,136 +1339,132 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
     assert solo_flags[_ZK.KANTOOR] is False
 
 
-def test_office_ac_preheat_holds_maintain_until_schedule_without_boost_leak() -> None:
-    """Pre-workday `preheat_hold` survives dips & defrost and never leaks from Boost."""
+@pytest.mark.parametrize(
+    ("source", "base_setpoint_c"),
+    [(_SRC.SCHEDULE_INACTIVE, 16.0), (_SRC.AWAY, 15.5)],
+)
+def test_office_ac_preheat_holds_maintain_until_schedule_without_boost_leak(
+    source: cc.SetpointSource,
+    base_setpoint_c: float,
+) -> None:
+    """`preheat_hold` survives dips, defrost & floor handoff without Boost leak."""
     twin = _make_twin(t_air_kt=17.5, t_floor_kt=17.5)
-    exog_kt = [
-        contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
-        for _ in range(8)
-    ]
+    exog_kt = [contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)] * 8
     next_start = _utc_ts(2026, 1, 19, 8, 0)  # Monday 09:00 CET
-    inactive_demand = _target(16.0, t_comfort_day_c=20.0, source=_SRC.SCHEDULE_INACTIVE)
-    active_demand = _target(20.0, t_comfort_day_c=20.0, source=_SRC.SCHEDULE_ACTIVE)
-
-    preheat = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start - 15 * 60,
-        kt_demand=inactive_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=17.5),
-        floor_heat_available=False,
-        twin=twin,
-        exog_kt=exog_kt,
-        next_active_start_utc=next_start,
+    inactive_demand = _target(
+        base_setpoint_c,
+        t_comfort_day_c=20.0,
+        source=source,
+        reason=_RC.SCHEDULE_PREHEAT,
+        preheat_bundled_window=True,
     )
+
+    def _eval(
+        air_c: float,
+        *,
+        remaining_min: int | None = 15,
+        demand: cc.ActiveTarget = inactive_demand,
+        floor_heat: bool = False,
+        defrosting: bool = False,
+        prev: cc.OfficeAcIntent | None = None,
+        eval_twin: _SpyTwin | None = twin,
+        eval_exog: Sequence[contracts.ExogenousStepInput] = exog_kt,
+    ) -> cc.OfficeAcIntent:
+        offset_s = 0 if remaining_min is None else remaining_min * 60
+        return hybrid_office.evaluate_hybrid_office(
+            now_utc=next_start - offset_s,
+            kt_demand=demand,
+            live_state=_live(_ZK.KANTOOR, t_air_c=air_c),
+            floor_heat_available=floor_heat,
+            ac_status=hybrid_office.OfficeAcStatus(defrosting=defrosting),
+            twin=eval_twin,
+            exog_kt=eval_exog,
+            next_active_start_utc=None if remaining_min is None else next_start,
+            prev_intent=prev,
+        )
+
+    def _assert_defrost(
+        intent: cc.OfficeAcIntent, expected_mode: cc.OfficeMode, *, floor_valve: bool
+    ) -> None:
+        assert intent.mode is expected_mode
+        assert intent.request_floor_valve is floor_valve
+        assert intent.target_temp_c == 20.0
+        assert intent.preheat_hold is True
+        assert intent.send_command is False
+        assert intent.reason is _RC.OFFICE_AC_DEFROST
+
+    def _assert_maintain(intent: cc.OfficeAcIntent, *, heating: bool) -> None:
+        assert intent.mode is _OM.AC_MAINTAIN
+        assert intent.hvac_mode == ("heat" if heating else "off")
+        if heating:
+            assert intent.fan_mode == "quiet"
+        assert intent.preheat_hold is True
+
+    # Fail-safe guard: missing twin or empty exog returns OFF without raising.
+    assert _eval(16.0, eval_twin=None).mode is _OM.OFF
+    assert _eval(16.0, eval_exog=()).mode is _OM.OFF
+
+    # Cold preheat, defrost during AC_PREHEAT with floor heat, and recovery.
+    preheat = _eval(17.5)
     assert preheat.mode is _OM.AC_PREHEAT
+    assert preheat.hvac_mode == "heat"
     assert preheat.fan_mode == "medium"
+    assert preheat.target_temp_c == 20.0
     assert preheat.preheat_hold is True
+    assert preheat.reason is _RC.OFFICE_AC_PREHEAT
 
-    # Once preheat approaches setpoint, it steps down to quiet AC_MAINTAIN and holds
-    # across a small dip (19.75 °C) and defrost until SCHEDULE_ACTIVE takes over.
-    maintain = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start - 10 * 60,
-        kt_demand=inactive_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=19.85),
-        floor_heat_available=False,
-        twin=twin,
-        exog_kt=exog_kt,
-        next_active_start_utc=next_start,
-        prev_intent=preheat,
-    )
-    assert maintain.mode is _OM.AC_MAINTAIN
-    assert maintain.fan_mode == "quiet"
-    assert maintain.preheat_hold is True
+    def_pre = _eval(16.8, floor_heat=True, defrosting=True, prev=preheat)
+    _assert_defrost(def_pre, _OM.AC_PREHEAT, floor_valve=True)
+    resumed = _eval(16.8, floor_heat=True, prev=def_pre)
+    assert resumed.mode is _OM.AC_PREHEAT
+    assert resumed.fan_mode == "medium"
+    assert resumed.request_floor_valve is True
+    assert resumed.preheat_hold is True
+    maintain = _eval(19.85, prev=def_pre)
+    _assert_maintain(maintain, heating=True)
 
-    dip_hold = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start - 8 * 60,
-        kt_demand=inactive_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=19.75),
-        floor_heat_available=False,
-        twin=twin,
-        exog_kt=exog_kt,
-        next_active_start_utc=next_start,
-        prev_intent=maintain,
+    # Overshoot + [19.70, 20.50] deadband via `elif in_schedule_preheat_hold:`.
+    over = _eval(20.6, prev=maintain)
+    _assert_maintain(over, heating=False)
+    twin_warm = _make_twin(t_air_kt=19.75, t_floor_kt=19.5)
+    lead_warm = cc.estimate_office_ac_preheat_lead_time_min(
+        twin=twin_warm, t_air_c=19.75, target_temp_c=20.0, exog_kt=exog_kt
     )
-    assert dip_hold.mode is _OM.AC_MAINTAIN
-    assert dip_hold.fan_mode == "quiet"
+    assert lead_warm < 45
+    dead_hold = _eval(19.75, remaining_min=45, prev=over, eval_twin=twin_warm)
+    _assert_maintain(dead_hold, heating=False)
 
-    defrost_hold = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start - 60,
-        kt_demand=inactive_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=20.05),
-        floor_heat_available=False,
-        ac_status=hybrid_office.OfficeAcStatus(defrosting=True),
-        twin=twin,
-        exog_kt=exog_kt,
-        next_active_start_utc=next_start,
-        prev_intent=dip_hold,
-    )
-    assert defrost_hold.target_temp_c == 20.0
-    assert defrost_hold.preheat_hold is True
+    # Heating dip, defrost (with/without floor), post-defrost hold, & floor handoff.
+    dip_heat = _eval(19.65, prev=dead_hold)
+    _assert_maintain(dip_heat, heating=True)
+    def_ac = _eval(19.65, defrosting=True, prev=dip_heat)
+    _assert_defrost(def_ac, _OM.AC_MAINTAIN, floor_valve=False)
+    def_floor = _eval(19.65, floor_heat=True, defrosting=True, prev=dip_heat)
+    _assert_defrost(def_floor, _OM.FLOOR_PIGGYBACK, floor_valve=True)
+    after_def = _eval(19.75, prev=def_floor)
+    _assert_maintain(after_def, heating=True)
+    # Cleared return (`remaining_min=None`) drops preheat_hold even during defrost.
+    def_indef = _eval(19.65, remaining_min=None, defrosting=True, prev=dip_heat)
+    assert def_indef.target_temp_c == base_setpoint_c
+    assert def_indef.preheat_hold is False
+    assert _eval(19.65, remaining_min=None, prev=dip_heat).mode is _OM.OFF
 
-    active = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start,
-        kt_demand=active_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=20.1),
-        floor_heat_available=False,
-        prev_intent=defrost_hold,
-    )
+    floor_hold = _eval(19.85, floor_heat=True, prev=dead_hold)
+    assert floor_hold.mode is _OM.FLOOR_PIGGYBACK
+    assert floor_hold.hvac_mode == "off"
+    assert floor_hold.request_floor_valve is True
+    assert floor_hold.preheat_hold is True
+    after_floor = _eval(19.75, prev=floor_hold)
+    _assert_maintain(after_floor, heating=True)
+
+    # SCHEDULE_ACTIVE takeover clears preheat_hold; cancelled Boost never leaks it.
+    active = _eval(20.1, remaining_min=None, demand=_target(20.0), prev=after_floor)
     assert active.mode is _OM.AC_MAINTAIN
     assert active.preheat_hold is False
-
-    # A cancelled Boost never leaks `preheat_hold` into a subsequent inactive pause.
-    boost = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start + 3600,
-        kt_demand=_target(20.0, t_comfort_day_c=20.0, source=_SRC.BOOST),
-        live_state=_live(_ZK.KANTOOR, t_air_c=18.0),
-        floor_heat_available=False,
-    )
-    after_boost = hybrid_office.evaluate_hybrid_office(
-        now_utc=next_start + 3900,
-        kt_demand=inactive_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=20.0),
-        floor_heat_available=False,
-        next_active_start_utc=next_start + 7500,
-        prev_intent=boost,
-    )
+    boost = _eval(18.0, remaining_min=None, demand=_target(20.0, source=_SRC.BOOST))
+    after_boost = _eval(20.0, remaining_min=60, prev=boost)
     assert after_boost.mode is _OM.OFF
     assert after_boost.preheat_hold is False
-
-
-def test_office_vacation_preheat_deadband_and_floor_mutual_exclusion() -> None:
-    """`VACATION_PREHEAT` keeps AC_MAINTAIN deadband and floor/AC mutual exclusion."""
-    now_utc = _utc_ts(2026, 1, 19, 8, 45)
-    vac_demand = _target(
-        20.0, source=_SRC.VACATION_PREHEAT, reason=_RC.VACATION_PREHEAT
-    )
-
-    # Without floor heat, AC_MAINTAIN stays off across [19.70, 20.50] without bouncing.
-    ac_maint = hybrid_office.evaluate_hybrid_office(
-        now_utc=now_utc,
-        kt_demand=vac_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=20.6),
-        floor_heat_available=False,
-    )
-    ac_deadband = hybrid_office.evaluate_hybrid_office(
-        now_utc=now_utc + 60,
-        kt_demand=vac_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=19.75),
-        floor_heat_available=False,
-        prev_intent=ac_maint,
-    )
-    assert ac_deadband.mode is _OM.AC_MAINTAIN
-    assert ac_deadband.hvac_mode == "off"
-
-    # With floor heat available and near setpoint, office uses floor only (AC off).
-    floor_only = hybrid_office.evaluate_hybrid_office(
-        now_utc=now_utc,
-        kt_demand=vac_demand,
-        live_state=_live(_ZK.KANTOOR, t_air_c=19.9),
-        floor_heat_available=True,
-    )
-    assert floor_only.mode is _OM.FLOOR_PIGGYBACK
-    assert floor_only.hvac_mode == "off"
-    assert floor_only.request_floor_valve is True
 
 
 def test_arbiter_solo_upper_t_sup_deficit_boost_and_30c_cap() -> None:

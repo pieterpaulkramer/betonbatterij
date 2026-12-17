@@ -48,32 +48,36 @@ permitted by AST rules to import `domain/control/`.)*
 ## 3. `ZoneDemand` Sum-Type & `t_warm_anchor_c` (`schedule_projection.py`)
 
 - **7-priority discriminated union:** `resolve_zone_demand()` evaluates global
-  stops, sensor lockouts, manual `OFF`, boosts, overrides, guests, vacation
-  return, and weekly schedules in strict precedence, emitting a typed
-  `ZoneDemand` (`GlobalStop | SensorLockout | ManualOff | ActiveTarget`).
+  stops, sensor lockouts, manual `OFF`, away mode (`AFWEZIG` until
+  `vacation_return_utc`, falling through to regular targets and schedules at
+  return), boosts, overrides, guests, and weekly schedules in strict precedence,
+  emitting a typed `ZoneDemand`
+  (`GlobalStop | SensorLockout | ManualOff | ActiveTarget`).
 - **Why `WkHorizonSchedule` splits `t_set_c` and `t_warm_anchor_c`:** During
-  night setback (`t_set_c` low), the house should still be allowed to pre-charge
-  the slab on cheap overnight EPEX hours up to the daytime comfort level without
-  paying warm-overshoot penalties. `t_set_c` drives the under-temperature floor,
-  while `t_warm_anchor_c` anchors the warm-brake and ceiling checks.
-- **Lead times:**
+  night setback and `AFWEZIG` until `vacation_return_utc` (`t_set_c` low), the
+  house should still be allowed to pre-charge the slab on cheap EPEX hours up to
+  the daytime/return comfort level without paying warm-overshoot penalties.
+  `t_set_c` drives the under-temperature floor, while `t_warm_anchor_c` anchors
+  the warm-brake and ceiling checks. When the horizon ends in
+  `SetpointSource.AWAY`, `WkHorizonSchedule.enable_terminal_value` is `False` so
+  speculative end-of-horizon charging is suppressed.
+- **Lead times (shared across night setback and `AFWEZIG` before
+  `vacation_return_utc` via `find_next_zone_active_start_utc()`):**
   - *Unmodeled floor zones:* Static slope-based lead-time estimate;
     `preheat_urgent` remains capped at `6 h` (`UNMODELED_LEAD_MAX_M = 360` min),
     while the uncapped raw lead plus `BUNDLE_FLEX_WINDOW_MIN` (`120` min) opens
     `preheat_bundled_window` up to `9 h` (`UNMODELED_BUNDLE_MAX_M = 540` min) so
-    slower rooms can piggyback on earlier overnight EPEX blocks.
+    slower rooms can piggyback on earlier EPEX blocks.
   - *`HYBRIDE_KANTOOR` floor piggybacking:* Opens `preheat_bundled_window`
-    whenever the office is below daytime comfort within `24 h`
-    (`OFFICE_BUNDLE_MAX_M = 1440` min) of the next active workday block so the
-    price optimizer picks the cheapest overnight EPEX slots; `preheat_urgent` is
-    always `False`, so the office floor never forces a solo heat-pump run or
-    early AC preheat.
+    whenever the office is below daytime/return comfort within `24 h`
+    (`OFFICE_BUNDLE_MAX_M = 1440` min) of the next active comfort block so the
+    price optimizer picks the cheapest EPEX slots; `preheat_urgent` is always
+    `False`, so the office floor never forces a solo heat-pump run or early AC
+    preheat.
   - *`kantoor` AC preheat:* Twin-only
     (`estimate_office_ac_preheat_lead_time_min` at `dt_s=300` s, `600 W`
     electrical input, `+10` min margin, 15-min alignment clamped to `[15, 60]`
     min; no static fallback when the twin or `exog_kt` is missing).
-  - *`wk` vacation return:* Queries `ThermalTwinProtocol` when available,
-    falling back to a conservative clamped slope rate.
 
 ## 4. Objective Math & Baseline-Relaxed Guardrails (`planner_objective.py`)
 
