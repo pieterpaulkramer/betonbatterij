@@ -61,6 +61,10 @@ permitted by AST rules to import `domain/control/`.)*
   the warm-brake and ceiling checks. When the horizon ends in
   `SetpointSource.AWAY`, `WkHorizonSchedule.enable_terminal_value` is `False` so
   speculative end-of-horizon charging is suppressed.
+- **Per-zone `flex_margin_c` propagation:** Each `ActiveTarget` carries its
+  resolved non-negative `flex_margin_c` (zeroed on `guests_controlled` zones
+  when away or when guests are inactive) so both the living-room planner and
+  downstream zone arbitration share one unified buffer-flexibility contract.
 - **Lead times (shared across night setback and `AFWEZIG` before
   `vacation_return_utc` via `find_next_zone_active_start_utc()`):**
   - *Unmodeled floor zones:* Static slope-based lead-time estimate;
@@ -94,6 +98,21 @@ permitted by AST rules to import `domain/control/`.)*
   profit by over-charging at the horizon boundary. Note the sign convention on
   `ObjectiveBreakdown`: `terminal_value_ct` is positive for stored value and
   **subtracted** when computing `total_ct`.
+- **Unified `wk` `flex_margin_c` coupling (`air_ceiling_c`,
+  `warm_free_margin_c`, `compute_battery_charge_telemetry`):** The living-room
+  buffer margin `flex_margin_wk = options.zone_flex_margin_c(ZoneKey.WK)`
+  (default `1.5 °C`) drives three coupled limits simultaneously:
+  - Hard per-slot air ceiling:
+    `air_ceiling_c(t_warm_anchor_c, flex_margin_wk) = min(25.5, t_warm_anchor_c + flex_margin_wk)`.
+  - Soft warm-penalty free margin:
+    `warm_free_margin_c(flex_margin_wk) = min(0.3, flex_margin_wk)`, so lowering
+    `flex_margin_wk` below `0.3 °C` tightens the warm brake all the way to
+    `0.0 °C`.
+  - BetonBatterij `SoC%` band: `compute_battery_charge_telemetry()` computes the
+    air-limited upper equilibrium slab temperature at
+    `air_ceiling_c(t_comfort_day_c, flex_margin_wk)` (respecting
+    `T_AIR_ABS_MAX_C = 25.5 °C`) so reported `SoC%` stays consistent with the
+    planner's active ceiling.
 - **`+0.02 °C` passive-baseline guardrail relaxation
   (`check_guardrails_step`):** Hard air/PVC ceilings are relaxed to
   `max(limit, passive_baseline + 0.02 °C)` at each slot. Without this, an
@@ -104,8 +123,10 @@ permitted by AST rules to import `domain/control/`.)*
 
 - **Per-tick `CompiledPlanContext`:** Pre-computes exogenous vectors, passive
   baseline trajectories (including exponential decay `tau_passive_h` of any
-  initial warm overshoot), and hydraulic sink parameters once per 15-min tick so
-  evaluating 50–150 candidates stays fast in pure Python.
+  initial warm overshoot), `wk_flex_margin_c` / `wk_warm_free_margin_c`, and
+  hydraulic sink parameters once per 15-min tick so evaluating 50–150 candidates
+  stays fast in pure Python (`_resolve_context` invalidates cached contexts when
+  `wk`'s `flex_margin_c` changes).
 - **First-Law buffer balance:** Each active WP slot solves the coupled 9 kW /
   200 L buffer heat balance across the `wk` + `gang` ground-floor manifold
   split, accounting for the Panasonic `+1.0 °C` min-load float when thermal
@@ -132,6 +153,13 @@ permitted by AST rules to import `domain/control/`.)*
 - **Stage 2 (local refinement):** Takes the top Stage-1 winners and runs bounded
   coordinate hill-climbing on start slot, duration, and supply temperature (with
   `target_free` selecting whether flow temperature is free or fixed).
+- **Solo upper-floor CV decoupling (`planning_pipeline.py`):** When CV is
+  already running due to a solo upper-floor run (`was_solo_active`, closed `wk`
+  valve after restart, or an unplanned previous slot during the `min_run_s`
+  tail), `planning_pipeline` passes `remaining_min_run_slots=0` and
+  `active_cv_t_sup_c=None` into the `wk`-only 24-hour CV optimizer so it does
+  not hijack slot 0 onto `wk`, while still forwarding the real
+  `remaining_min_run_slots` to `dhw_planner` for DHW coupling.
 - **Receding-horizon hysteresis (`_apply_hysteresis`):** Keeps the previous
   shifted plan unless the new winner beats it by `>= 1.5 ct`, **except** when
   safety/feasibility changes, mode/targets shift, or the horizon jumps sharply
@@ -159,6 +187,7 @@ permitted by AST rules to import `domain/control/`.)*
   from energy + comfort penalties to obtain `total_ct`.
 - **`ZoneIntent.t_set_display_c` vs. `t_set_internal_c`:** `display` reflects
   the user-visible climate entity target; `internal` carries the effective
-  arbiter target (e.g. bathroom piggyback bonus or preheat lift).
+  arbiter target (e.g. anti-short-cycle sink lift (`flex_margin_c`) or preheat
+  lift).
 - **`KpiTracker` (`kpi_tracker.py`):** Guards compressor `operations_counter`
   deltas (`KPI_MAX_OPS_STEP`) against HeishaMon reboot resets/glitches.

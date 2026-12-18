@@ -32,9 +32,8 @@ from ..control_contracts import (
 )
 
 PIGGYBACK_HYST_C: float = primitives.PIGGYBACK_HYST_C
-BATHROOM_BONUS_HYST_C: float = 0.20
+SINK_FLEX_HYST_C: float = 0.20
 EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
-WK_ANTI_PENDEL_AIR_CEILING_C: float = 1.30
 WK_ANTI_PENDEL_SURF_MARGIN_C: float = 0.40
 ANTI_PENDEL_T_SUP_MIN_C: int = 26
 ANTI_PENDEL_T_SUP_MAX_C: int = 30
@@ -82,14 +81,13 @@ def solo_active_zones_from_result(
 ) -> dict[zones.ZoneKey, bool]:
     """Extracts zones actively driving a solo upper-floor run for next-tick hysteresis.
 
-    Planned-CV piggybacking, `BATHROOM_BONUS`, `ANTI_SHORT_CYCLE_SINK`, and
-    `FLOOR_PIGGYBACK` return `False` so helper or piggybacking zones cannot
-    carry over into solo or frost-guard hysteresis.
+    Planned-CV piggybacking, `ANTI_SHORT_CYCLE_SINK`, and `FLOOR_PIGGYBACK`
+    return `False` so helper or piggybacking zones cannot carry over into solo
+    or frost-guard hysteresis.
     """
     if not result.forced_wp_run:
         return {zone_key: False for zone_key in zones.CANONICAL_ZONE_KEYS}
     helper_kinds = (
-        ValveIntentKind.BATHROOM_BONUS,
         ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
         ValveIntentKind.FLOOR_PIGGYBACK,
     )
@@ -118,9 +116,11 @@ def _build_zone_intent(
     if zone_demand is not None:
         override_active = bool(zone_demand.is_override or zone_demand.is_boost)
         override_until_utc = zone_demand.override_until_utc
+        flex_margin_c: float | None = max(0.0, float(zone_demand.flex_margin_c))
     else:
         override_active = False
         override_until_utc = None
+        flex_margin_c = None
     return ZoneIntent(
         zone_key=zone_key,
         kind=kind,
@@ -130,6 +130,7 @@ def _build_zone_intent(
         reason=reason,
         override_active=override_active,
         override_until_utc=override_until_utc,
+        flex_margin_c=flex_margin_c,
     )
 
 
@@ -178,36 +179,49 @@ def _piggyback_reason(
     return ReasonCode.UPPER_PIGGYBACK
 
 
-def _bathroom_bonus_intent(
+def _zone_flex_anchor_c(
+    zone_key: zones.ZoneKey,
+    zone_demand: ActiveTarget,
+) -> float:
+    """Returns the flex-ceiling anchor temperature for a Sink-Gate candidate."""
+    if zone_key is zones.ZoneKey.WK:
+        return zone_demand.t_comfort_day_c
+    return zone_demand.t_set_c
+
+
+def _sink_flex_intent(
     zone_key: zones.ZoneKey,
     zone_demand: ActiveTarget,
     air_temp_c: float,
     *,
     was_open: bool,
+    wk_snapshot: contracts.ZoneSnapshot,
     options: UserPlannerOptions,
 ) -> ZoneIntent | None:
-    """Returns `BATHROOM_BONUS` intent when allowed and inside Schmitt band."""
-    if not zone_demand.bathroom_bonus_allowed:
+    """Returns `ANTI_SHORT_CYCLE_SINK` intent when flex margin and guards allow."""
+    margin_c = max(0.0, float(zone_demand.flex_margin_c))
+    if margin_c <= 0.0:
         return None
-    zone_profile = options.zone_profiles.get(zone_key)
-    if zone_profile is not None:
-        raw_bonus_delta_c = zone_profile.bathroom_bonus_delta_c
-    else:
-        raw_bonus_delta_c = options.bathroom_bonus_delta_c
-    bonus_delta_c = max(0.0, float(raw_bonus_delta_c))
-    bonus_off_c = zone_demand.t_set_c + bonus_delta_c
-    bonus_on_c = zone_demand.t_set_c + max(0.0, bonus_delta_c - BATHROOM_BONUS_HYST_C)
+    if zone_key is zones.ZoneKey.WK and not (
+        wk_snapshot.t_surface_est_c
+        < options.max_surface_temp_c - WK_ANTI_PENDEL_SURF_MARGIN_C
+    ):
+        return None
+    anchor_c = _zone_flex_anchor_c(zone_key, zone_demand)
+    ceiling_c = anchor_c + margin_c
+    hyst_c = min(SINK_FLEX_HYST_C, 0.5 * margin_c)
+    turn_on_c = ceiling_c - hyst_c
     if not _schmitt_active(
-        air_temp_c, bonus_on_c, was_active=was_open, turn_off_c=bonus_off_c
+        air_temp_c, turn_on_c, was_active=was_open, turn_off_c=ceiling_c
     ):
         return None
     return _build_zone_intent(
         zone_key,
-        ValveIntentKind.BATHROOM_BONUS,
+        ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
         valve_open=True,
         display_target_c=zone_demand.t_set_c,
-        internal_target_c=bonus_off_c,
-        reason=ReasonCode.BATHROOM_BONUS,
+        internal_target_c=ceiling_c,
+        reason=ReasonCode.ANTI_SHORT_CYCLE_SINK,
         zone_demand=zone_demand,
     )
 
@@ -538,64 +552,6 @@ def _build_forced_solo_result(
     )
 
 
-def _add_bathroom_bonus_zones(
-    base_open_zones: Mapping[zones.ZoneKey, ZoneIntent],
-    active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
-    was_open_by_zone: Mapping[zones.ZoneKey, bool],
-    options: UserPlannerOptions,
-) -> dict[zones.ZoneKey, ZoneIntent]:
-    """Step 2 helper: appends eligible bonus bathrooms to the candidate set."""
-    with_bathroom_bonus_zones = dict(base_open_zones)
-    for zone_key, (zone_demand, air_temp_c) in active_targets.items():
-        if zone_key in with_bathroom_bonus_zones:
-            continue
-        bonus_intent = _bathroom_bonus_intent(
-            zone_key,
-            zone_demand,
-            air_temp_c,
-            was_open=was_open_by_zone[zone_key],
-            options=options,
-        )
-        if bonus_intent is not None:
-            with_bathroom_bonus_zones[zone_key] = bonus_intent
-    return with_bathroom_bonus_zones
-
-
-def _maybe_add_wk_sink(
-    base_open_zones: Mapping[zones.ZoneKey, ZoneIntent],
-    active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
-    wk_snapshot: contracts.ZoneSnapshot,
-    options: UserPlannerOptions,
-) -> tuple[dict[zones.ZoneKey, ZoneIntent], bool]:
-    """Step 3 helper: adds `wk` as anti-short-cycle sink within ceilings."""
-    with_living_room_sink_zones = dict(base_open_zones)
-    if (
-        zones.ZoneKey.WK not in active_targets
-        or zones.ZoneKey.WK in with_living_room_sink_zones
-    ):
-        return with_living_room_sink_zones, False
-
-    wk_demand, wk_air_temp_c = active_targets[zones.ZoneKey.WK]
-    wk_anchor_c = wk_demand.t_comfort_day_c
-    within_air_ceiling = wk_air_temp_c < (wk_anchor_c + WK_ANTI_PENDEL_AIR_CEILING_C)
-    within_pvc_margin = wk_snapshot.t_surface_est_c < (
-        options.max_surface_temp_c - WK_ANTI_PENDEL_SURF_MARGIN_C
-    )
-    if not (within_air_ceiling and within_pvc_margin):
-        return with_living_room_sink_zones, False
-
-    with_living_room_sink_zones[zones.ZoneKey.WK] = _build_zone_intent(
-        zones.ZoneKey.WK,
-        ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
-        valve_open=True,
-        display_target_c=wk_demand.t_set_c,
-        internal_target_c=wk_anchor_c,
-        reason=ReasonCode.ANTI_SHORT_CYCLE_SINK,
-        zone_demand=wk_demand,
-    )
-    return with_living_room_sink_zones, True
-
-
 def _arbitrate_with_planned_cv(
     fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
     active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
@@ -704,19 +660,6 @@ def _arbitrate_with_planned_cv(
                 reason=_piggyback_reason(zone_demand, air_temp_c),
                 zone_demand=zone_demand,
             )
-        elif archetype is zones.ZoneArchetype.BADKAMER:
-            bonus_intent = _bathroom_bonus_intent(
-                zone_key,
-                zone_demand,
-                air_temp_c,
-                was_open=was_open,
-                options=options,
-            )
-            intents[zone_key] = (
-                bonus_intent
-                if bonus_intent is not None
-                else _build_closed_intent(zone_key, zone_demand)
-            )
         else:
             intents[zone_key] = _build_closed_intent(zone_key, zone_demand)
 
@@ -750,15 +693,18 @@ def _arbitrate_solo_upper_demand(
     *,
     office_ac_available: bool,
 ) -> ArbitrationResult:
-    """Arbitrates solo upper-floor demand via 3-step Sink-Gate & frost bypass.
+    """Arbitrates solo upper-floor demand via manifold-first 3-step Sink-Gate.
 
     Running the 9 kW T-CAP (~3.5 kW minimum at 19-20 Hz) into a single small
     upper room causes destructive short-cycling, so solo launches escalate sink
     capacity across three steps before deferring (`DEFERRED_NO_SINK`):
-    1. Bundle urgent + waiting upper zones + office floor piggyback.
-    2. Add eligible `BATHROOM_BONUS` rooms as extra sink.
-    3. Add `wk` as `ANTI_SHORT_CYCLE_SINK` (within air/PVC margins) and step
-       `T_sup` upward (`26..30 °C`, or up to `t_sup_max_c` if `wk` is urgent).
+    1. Bundle urgent + waiting upper zones + office floor piggyback at
+       `initial_supply_c`.
+    2. Add eligible same-manifold flex zones (`ANTI_SHORT_CYCLE_SINK`) using
+       per-zone `flex_margin_c` and sweep `T_sup` upward (`26..30 °C`, or up to
+       `t_sup_max_c` if `wk` is urgent).
+    3. Add remaining other-manifold flex zones (including `wk` within its air
+       flex ceiling and PVC margin) and sweep `T_sup` upward.
     Any `< 15.0 °C` `FROST_GUARD` zone bypasses Sink-Gate deferral for safety.
     """
     classified = _classify_solo_zone_demands(
@@ -810,58 +756,78 @@ def _arbitrate_solo_upper_demand(
             )
         return None, sink_capacity_w
 
-    # Step 1: Urgent + waiting upper + office piggyback.
-    urgent_and_waiting_zones = {
+    # Step 1: Urgent + waiting upper + office piggyback at initial supply temp.
+    step1_open = {
         **waiting_zones,
         **classified.office_piggyback_zones,
         **urgent_zones,
     }
-    arbitration_result, best_sink_w = _try_sink_gate(
-        urgent_and_waiting_zones, initial_supply_c
-    )
+    arbitration_result, latest_sink_w = _try_sink_gate(step1_open, initial_supply_c)
     if arbitration_result is not None:
         return arbitration_result
+    best_sink_w = latest_sink_w
 
-    # Step 2: Add available bonus bathrooms.
-    with_bathroom_bonus_zones = _add_bathroom_bonus_zones(
-        urgent_and_waiting_zones, active_targets, was_open_by_zone, options
-    )
-    latest_sink_w = best_sink_w
-    if len(with_bathroom_bonus_zones) > len(urgent_and_waiting_zones):
-        arbitration_result, latest_sink_w = _try_sink_gate(
-            with_bathroom_bonus_zones, initial_supply_c
+    # Step 2: Same-manifold flex zones + supply-temperature escalation.
+    active_manifolds = {zone_key.manifold_node_id for zone_key in step1_open}
+    step2_open = dict(step1_open)
+    for zone_key, (zone_demand, air_temp_c) in active_targets.items():
+        if zone_key in step2_open or zone_key.manifold_node_id not in active_manifolds:
+            continue
+        flex_intent = _sink_flex_intent(
+            zone_key,
+            zone_demand,
+            air_temp_c,
+            was_open=was_open_by_zone[zone_key],
+            wk_snapshot=wk_snapshot,
+            options=options,
         )
+        if flex_intent is not None:
+            step2_open[zone_key] = flex_intent
+
+    step2_temps_c = (
+        candidate_supply_temps_c
+        if len(step2_open) > len(step1_open)
+        else candidate_supply_temps_c[1:]
+    )
+    for supply_temp_c in step2_temps_c:
+        arbitration_result, latest_sink_w = _try_sink_gate(step2_open, supply_temp_c)
         if arbitration_result is not None:
             return arbitration_result
         best_sink_w = max(best_sink_w, latest_sink_w)
 
-    # Step 3: Add `wk` as ANTI_SHORT_CYCLE_SINK (within air/PVC ceiling)
-    # and escalate t_sup.
-    with_living_room_sink_zones, wk_sink_added = _maybe_add_wk_sink(
-        with_bathroom_bonus_zones,
-        active_targets,
-        wk_snapshot,
-        options,
-    )
-    last_evaluated_sink_w = latest_sink_w
-    for supply_temp_c in candidate_supply_temps_c:
-        if not wk_sink_added and supply_temp_c == initial_supply_c:
+    # Step 3: Other-manifold flex zones (incl. `wk`) + supply-temp sweep.
+    step3_open = dict(step2_open)
+    for zone_key, (zone_demand, air_temp_c) in active_targets.items():
+        if zone_key in step3_open or zone_key.manifold_node_id in active_manifolds:
             continue
-        arbitration_result, last_evaluated_sink_w = _try_sink_gate(
-            with_living_room_sink_zones, supply_temp_c
+        flex_intent = _sink_flex_intent(
+            zone_key,
+            zone_demand,
+            air_temp_c,
+            was_open=was_open_by_zone[zone_key],
+            wk_snapshot=wk_snapshot,
+            options=options,
         )
-        if arbitration_result is not None:
-            return arbitration_result
-        best_sink_w = max(best_sink_w, last_evaluated_sink_w)
+        if flex_intent is not None:
+            step3_open[zone_key] = flex_intent
+
+    if len(step3_open) > len(step2_open):
+        for supply_temp_c in candidate_supply_temps_c:
+            arbitration_result, latest_sink_w = _try_sink_gate(
+                step3_open, supply_temp_c
+            )
+            if arbitration_result is not None:
+                return arbitration_result
+            best_sink_w = max(best_sink_w, latest_sink_w)
 
     # FROST_GUARD (< 15.0 °C) is never deferred by the Sink-Gate.
     if classified.frost_override:
         return _build_forced_solo_result(
             fixed_intents,
             active_targets,
-            with_living_room_sink_zones,
+            step3_open,
             candidate_supply_temps_c[-1],
-            last_evaluated_sink_w,
+            latest_sink_w,
         )
     return _build_deferred_solo_result(
         fixed_intents,

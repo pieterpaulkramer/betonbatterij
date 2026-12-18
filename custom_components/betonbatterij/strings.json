@@ -34,14 +34,14 @@
       },
       "zone_edit": {
         "title": "Zone settings",
-        "description": "Configure comfort, inactive, and away setpoints, optional schedule and workday coupling, and preheat parameters for {zone_name}.",
+        "description": "Configure comfort, inactive, and away setpoints, buffer flex margin, optional schedule and workday coupling, and preheat parameters for {zone_name}.",
         "data": {
           "comfort_temp_c": "Comfort temperature (°C)",
           "inactive_temp_c": "Inactive temperature (°C)",
           "away_temp_c": "Away temperature (°C)",
           "schedule_entity_id": "Schedule entity",
           "use_workday": "Follow workday sensor",
-          "bathroom_bonus_enabled": "Allow bathroom piggyback bonus",
+          "flex_margin_c": "Buffer flex margin (°C)",
           "preheat_rate_c_per_h": "Preheat slope (°C/h)"
         },
         "data_description": {
@@ -50,7 +50,7 @@
           "away_temp_c": "Target temperature while system mode is Away (15.0–19.0 °C).",
           "schedule_entity_id": "Optional Home Assistant schedule.* entity defining active comfort blocks. Leave empty for constant comfort.",
           "use_workday": "Skip scheduled comfort blocks on non-workdays and holidays.",
-          "bathroom_bonus_enabled": "Allow extra warmth piggybacking when the heat pump is already running for space heating.",
+          "flex_margin_c": "Extra temperature margin above setpoint this room may store during cheap EPEX runs (living room), anti-short-cycling, or buffer harvesting (0.0–2.5 °C; 0.0 disables buffering).",
           "preheat_rate_c_per_h": "Expected room warm-up rate for lead-time calculation on unmodeled floor zones (0.1–3.0 °C/h)."
         }
       },
@@ -84,10 +84,9 @@
       },
       "comfort_and_seasons": {
         "title": "Optimization, comfort and seasons",
-        "description": "Choose the optimization goal, upper-zone offsets, and automatic 72-hour Summer mode hysteresis.",
+        "description": "Choose the optimization goal, solo upper-zone deficit threshold, and automatic 72-hour Summer mode hysteresis.",
         "data": {
           "optimization_goal": "Optimization goal",
-          "bathroom_bonus_delta_c": "Bathroom piggyback offset (°C)",
           "solo_upper_deficit_c": "Solo upper-zone deficit threshold (°C)",
           "summer_enter_72h_c": "Summer mode enter threshold (72h avg °C)",
           "summer_exit_72h_c": "Summer mode exit threshold (72h avg °C)",
@@ -95,7 +94,6 @@
         },
         "data_description": {
           "optimization_goal": "Choose whether BetonBatterij optimizes for dynamic EPEX electricity prices (lowest cost) or lowest electrical kWh consumption (highest heat-pump COP, ideal for fixed-rate tariffs).",
-          "bathroom_bonus_delta_c": "Extra target temperature allowed in enabled bathrooms while the heat pump runs (0.0–3.0 °C).",
           "solo_upper_deficit_c": "Temperature deficit before an upper zone forces a solo heat-pump run (0.2–2.0 °C).",
           "summer_enter_72h_c": "72-hour mean outdoor temperature above which Summer mode activates automatically (12.0–22.0 °C).",
           "summer_exit_72h_c": "72-hour mean outdoor temperature below which heating season resumes automatically (8.0–20.0 °C).",

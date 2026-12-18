@@ -68,7 +68,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.EPEX_CHARGING: "Laden op goedkope EPEX-stroom",
         ReasonCode.PRIMARY_DEMAND: "Verwarmt naar doeltemperatuur",
         ReasonCode.UPPER_PIGGYBACK: "Lift mee met draaiende warmtepomp",
-        ReasonCode.BATHROOM_BONUS: "Badkamerbonus — extra warmte tijdens run",
         ReasonCode.ANTI_SHORT_CYCLE_SINK: "Extra warmteafname tegen kort pendelen",
         ReasonCode.WAITING_FOR_LIVING_ROOM: "Wacht op woonkamer-verwarmingsblok",
         ReasonCode.WAITING_FOR_SINK: "Uitgesteld — onvoldoende warmteafname",

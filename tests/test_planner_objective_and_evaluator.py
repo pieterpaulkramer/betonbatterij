@@ -1504,3 +1504,203 @@ def test_context_and_hysteresis_invalidate_on_goal_or_fallback_change() -> None:
     plan_back = block_search.plan_blocks(eng, req_back_flat, precompiled=ctx_live)
     assert plan_back.hysteresis_kept_previous is False
     assert plan_back.has_live_epex_prices is False
+
+
+def test_wk_flex_margin_warm_deadband_guardrails_cache_and_soc_band() -> None:
+    """Custom `wk` `flex_margin_c` updates deadband, ceilings, cache, and SoC%."""
+
+    def _opts_with_wk_flex(margin_c: float) -> cc.UserPlannerOptions:
+        base = cc.UserPlannerOptions()
+        wk_prof = replace(base.zone_profiles[zones.ZoneKey.WK], flex_margin_c=margin_c)
+        return replace(
+            base, zone_profiles={**base.zone_profiles, zones.ZoneKey.WK: wk_prof}
+        )
+
+    # 1. warm_free_margin_c(flex_margin_wk) == min(0.3, max(0.0, flex_margin_wk)).
+    assert planner_objective.warm_free_margin_c(1.5) == pytest.approx(0.3)
+    assert planner_objective.warm_free_margin_c(0.2) == pytest.approx(0.2)
+    assert planner_objective.warm_free_margin_c(0.0) == pytest.approx(0.0)
+    assert planner_objective.warm_free_margin_c(-0.5) == pytest.approx(0.0)
+
+    # 2. air_ceiling_c and check_guardrails_step honor custom max_air_overshoot_c.
+    assert planner_objective.air_ceiling_c(19.5, 1.5) == pytest.approx(21.0)
+    assert planner_objective.air_ceiling_c(19.5, 0.5) == pytest.approx(20.0)
+    assert planner_objective.air_ceiling_c(19.5, 0.0) == pytest.approx(19.5)
+    assert planner_objective.air_ceiling_c(19.5, -0.5) == pytest.approx(19.5)
+    assert planner_objective.air_ceiling_c(25.0, 1.5) == pytest.approx(25.5)
+
+    assert planner_objective.check_guardrails_step(
+        t_air_c=20.2,
+        t_surf_c=24.0,
+        t_surf_before_c=24.0,
+        t_warm_anchor_c=19.5,
+        wp_active=True,
+        slot_index=0,
+        remaining_min_run_slots=0,
+        max_air_overshoot_c=1.5,
+    ) == (False, False)
+    assert planner_objective.check_guardrails_step(
+        t_air_c=20.2,
+        t_surf_c=24.0,
+        t_surf_before_c=24.0,
+        t_warm_anchor_c=19.5,
+        wp_active=True,
+        slot_index=0,
+        remaining_min_run_slots=0,
+        max_air_overshoot_c=0.5,
+    ) == (False, True)
+    assert planner_objective.check_guardrails_step(
+        t_air_c=19.6,
+        t_surf_c=24.0,
+        t_surf_before_c=24.0,
+        t_warm_anchor_c=19.5,
+        wp_active=True,
+        slot_index=0,
+        remaining_min_run_slots=0,
+        max_air_overshoot_c=0.0,
+    ) == (False, True)
+
+    # 3. Rollout warm-cost deadband & hard guardrails respect wk flex_margin_c.
+    t0 = _utc_epoch(2026, 2, 10, 0, 0)
+    # T_air=19.70 with T_floor=22.5 peaks at ~19.68 °C: inside (19.6, 19.8).
+    eng_warm = _make_engine(t_air_c=19.70, t_floor_c=22.5)
+    opts_15 = _opts_with_wk_flex(1.5)
+    opts_05 = _opts_with_wk_flex(0.5)
+    opts_01 = _opts_with_wk_flex(0.1)
+    opts_00 = _opts_with_wk_flex(0.0)
+
+    req_15 = _make_request(
+        eng_warm, t0_utc=t0, n_slots=24, epex=0.20, t_out=5.0, options=opts_15
+    )
+    req_01 = _make_request(
+        eng_warm, t0_utc=t0, n_slots=24, epex=0.20, t_out=5.0, options=opts_01
+    )
+    req_00 = _make_request(
+        eng_warm, t0_utc=t0, n_slots=24, epex=0.20, t_out=5.0, options=opts_00
+    )
+    ctx_15 = rollout_evaluator.compile_plan_context(eng_warm, req_15)
+    ctx_01 = rollout_evaluator.compile_plan_context(eng_warm, req_01)
+    ctx_00 = rollout_evaluator.compile_plan_context(eng_warm, req_00)
+    assert ctx_15.wk_flex_margin_c == pytest.approx(1.5)
+    assert ctx_15.wk_warm_free_margin_c == pytest.approx(0.3)
+    assert ctx_01.wk_flex_margin_c == pytest.approx(0.1)
+    assert ctx_01.wk_warm_free_margin_c == pytest.approx(0.1)
+    assert ctx_00.wk_flex_margin_c == pytest.approx(0.0)
+    assert ctx_00.wk_warm_free_margin_c == pytest.approx(0.0)
+    assert ctx_15.air_max_passive[0] == pytest.approx(21.0)
+    assert ctx_01.air_max_passive[0] == pytest.approx(19.6)
+    assert ctx_00.air_max_passive[0] == pytest.approx(19.5)
+
+    def _rollout_warm_ct(
+        ctx: rollout_evaluator.CompiledPlanContext, req: cc.PlanRequest
+    ) -> float:
+        ev = rollout_evaluator.RolloutEvaluator(
+            ctx=ctx,
+            request=req,
+            dhw=(False,) * len(ctx.slots),
+            r_run=0,
+            init_wp_run=False,
+            init_t_buf=ctx.init_state.t_floor_c,
+            enable_v_term=True,
+        )
+        base_ev, _ = ev.evaluate_passive_baseline()
+        full_ev = ev.evaluate(())
+        assert full_ev.objective.warm_ct == pytest.approx(
+            base_ev.objective.warm_ct, abs=1e-12
+        )
+        return base_ev.objective.warm_ct
+
+    # At T_air ~ 19.70 °C (anchor 19.5): 1.5 flex has 0.3 °C free band (0 warm_ct),
+    # while 0.1 and 0.0 flex shrink the deadband and incur strictly higher warm_ct.
+    warm_15 = _rollout_warm_ct(ctx_15, req_15)
+    warm_01 = _rollout_warm_ct(ctx_01, req_01)
+    warm_00 = _rollout_warm_ct(ctx_00, req_00)
+    assert warm_15 == pytest.approx(0.0, abs=1e-9)
+    assert warm_01 > 0.0
+    assert warm_00 > warm_01
+
+    # Hard rollout guardrail under deep negative EPEX: flex=0.5 caps active air at
+    # 20.0 °C while default flex=1.5 charges warmer past 20.0 °C.
+    eng_neg = _make_engine(t_air_c=19.2, t_floor_c=21.5)
+    plan_neg_15 = block_search.plan_blocks(
+        eng_neg,
+        _make_request(
+            eng_neg, t0_utc=t0, n_slots=48, epex=-0.15, t_out=4.0, options=opts_15
+        ),
+    )
+    plan_neg_05 = block_search.plan_blocks(
+        eng_neg,
+        _make_request(
+            eng_neg, t0_utc=t0, n_slots=48, epex=-0.15, t_out=4.0, options=opts_05
+        ),
+    )
+    assert plan_neg_05.objective.feasible is True
+    assert all(
+        s.predicted_t_air_c <= 20.0 + 1e-9 for s in plan_neg_05.slots if s.wp_active
+    )
+    assert max(s.predicted_t_air_c for s in plan_neg_15.slots) > 20.1
+
+    # 4. block_search._resolve_context invalidates cache when wk flex_margin_c changes.
+    assert block_search._resolve_context(eng_warm, req_15, ctx_15) is ctx_15
+    req_05 = replace(req_15, options=opts_05)
+    ctx_05 = block_search._resolve_context(eng_warm, req_05, ctx_15)
+    assert ctx_05 is not ctx_15
+    assert ctx_05.wk_flex_margin_c == pytest.approx(0.5)
+    assert ctx_05.wk_warm_free_margin_c == pytest.approx(0.3)
+    assert block_search._resolve_context(eng_warm, req_05, ctx_05) is ctx_05
+    ctx_01_re = block_search._resolve_context(eng_warm, req_01, ctx_05)
+    assert ctx_01_re is not ctx_05
+    assert ctx_01_re.wk_flex_margin_c == pytest.approx(0.1)
+    assert ctx_01_re.wk_warm_free_margin_c == pytest.approx(0.1)
+
+    # 5. compute_battery_charge_telemetry scales max floor temp & SoC% with wk flex.
+    eng_soc = _make_engine(t_air_c=19.5, t_floor_c=23.0)
+    req_soc = _make_request(eng_soc, t0_utc=t0, n_slots=48, t_out=5.0)
+    tel_15 = planner_objective.compute_battery_charge_telemetry(
+        eng_soc, req_soc.exog_wk, t_comfort_day_c=19.5, options=opts_15
+    )
+    tel_05 = planner_objective.compute_battery_charge_telemetry(
+        eng_soc, req_soc.exog_wk, t_comfort_day_c=19.5, options=opts_05
+    )
+    tel_00 = planner_objective.compute_battery_charge_telemetry(
+        eng_soc, req_soc.exog_wk, t_comfort_day_c=19.5, options=opts_00
+    )
+    wk_params = eng_soc.get_zone_snapshot("wk").params
+    expected_max_05 = (
+        planner_objective.compute_floor_equilibrium_temp_c(19.5 + 0.5, wk_params)
+        + planner_objective.BATTERY_DT_DYN_C
+    )
+    assert tel_05.t_floor_max_eff_c == pytest.approx(expected_max_05, abs=1e-6)
+    assert (
+        tel_00.t_floor_max_eff_c < tel_05.t_floor_max_eff_c < tel_15.t_floor_max_eff_c
+    )
+    assert tel_00.max_usable_kwh < tel_05.max_usable_kwh < tel_15.max_usable_kwh
+    assert tel_00.soc_pct > tel_05.soc_pct > tel_15.soc_pct
+    assert tel_05.usable_kwh == pytest.approx(tel_15.usable_kwh, abs=1e-9)
+
+    # Air-limited SoC% ceiling respects `T_AIR_ABS_MAX_C` (25.5 °C): with high
+    # `max_surface_temp_c` (35.0 °C) so the air limit binds before PVC,
+    # `t_comfort_day_c=24.0` + `flex_margin_c=2.5` clamps to 25.5 °C (identical
+    # to `flex_margin_c=1.5`), NOT 26.5 °C!
+    opts_hi_15 = replace(opts_15, max_surface_temp_c=35.0)
+    opts_hi_25 = replace(_opts_with_wk_flex(2.5), max_surface_temp_c=35.0)
+    tel_cap_15 = planner_objective.compute_battery_charge_telemetry(
+        eng_soc, req_soc.exog_wk, t_comfort_day_c=24.0, options=opts_hi_15
+    )
+    tel_cap_25 = planner_objective.compute_battery_charge_telemetry(
+        eng_soc, req_soc.exog_wk, t_comfort_day_c=24.0, options=opts_hi_25
+    )
+    expected_abs_cap = (
+        planner_objective.compute_floor_equilibrium_temp_c(
+            planner_objective.T_AIR_ABS_MAX_C, wk_params
+        )
+        + planner_objective.BATTERY_DT_DYN_C
+    )
+    assert tel_cap_15.t_floor_max_eff_c < tel_cap_15.t_floor_max_pvc_c
+    assert tel_cap_25.t_floor_max_eff_c < tel_cap_25.t_floor_max_pvc_c
+    assert tel_cap_15.t_floor_max_eff_c == pytest.approx(expected_abs_cap, abs=1e-6)
+    assert tel_cap_25.t_floor_max_eff_c == pytest.approx(expected_abs_cap, abs=1e-6)
+    assert tel_cap_25.max_usable_kwh == pytest.approx(
+        tel_cap_15.max_usable_kwh, abs=1e-6
+    )
+    assert tel_cap_25.soc_pct == pytest.approx(tel_cap_15.soc_pct, abs=1e-6)

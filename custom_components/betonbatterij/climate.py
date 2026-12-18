@@ -56,7 +56,7 @@ _INTERNAL_CHARGE_KINDS = frozenset(
         ValveIntentKind.PREHEAT_EPEX,
         ValveIntentKind.PREHEAT_BUNDLED,
         ValveIntentKind.PREHEAT_URGENT,
-        ValveIntentKind.BATHROOM_BONUS,
+        ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
     }
 )
 

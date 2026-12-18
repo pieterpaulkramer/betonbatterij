@@ -53,7 +53,26 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
         "hardware_limits",
     ]
 
-    # Archetype field visibility across zone schemas
+    # Archetype field visibility & flex_margin_c (0.0..2.5) across all 9 zone schemas
+    all_zone_keys: set[str] = set()
+    for zk in const.CANONICAL_ZONE_KEYS:
+        z_schema = config_flow.build_zone_edit_schema(zk)
+        z_keys = _schema_keys(z_schema)
+        all_zone_keys |= z_keys
+        assert "flex_margin_c" in z_keys
+        assert "bathroom_bonus_enabled" not in z_keys
+        assert "bathroom_bonus_delta_c" not in z_keys
+        flex_validator = next(
+            validator
+            for k, validator in z_schema.schema.items()
+            if getattr(k, "schema", k) == "flex_margin_c"
+        )
+        assert flex_validator(0.0) == pytest.approx(0.0)
+        assert flex_validator(2.5) == pytest.approx(2.5)
+        for bad_flex in (-0.1, 2.6):
+            with pytest.raises(vol.Invalid):
+                flex_validator(bad_flex)
+
     wk_schema = config_flow.build_zone_edit_schema("wk")
     wk_keys = _schema_keys(wk_schema)
     bad_keys = _schema_keys(config_flow.build_zone_edit_schema("badkamer"))
@@ -61,10 +80,8 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
     w1_keys = _schema_keys(config_flow.build_zone_edit_schema("werkkamer_1e"))
     log_keys = _schema_keys(config_flow.build_zone_edit_schema("logeerkamer"))
     assert "use_workday" not in wk_keys
-    assert "bathroom_bonus_enabled" not in wk_keys
     assert "preheat_rate_c_per_h" not in wk_keys
     assert "unmodeled_heat_rate_c_per_h" not in wk_keys
-    assert "bathroom_bonus_enabled" in bad_keys
     assert "preheat_rate_c_per_h" in bad_keys
     assert "use_workday" not in bad_keys
     assert "use_workday" in kt_keys
@@ -73,31 +90,62 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
     assert "preheat_rate_c_per_h" in log_keys
     assert "use_workday" not in log_keys
 
-    # 15.0 °C lower bound enforced on comfort/inactive/away temperatures
+    # 15.0 °C lower bound enforced on comfort/inactive/away & 0.0..2.5 on flex_margin_c
     valid_min = wk_schema(
-        {"comfort_temp_c": 15.0, "inactive_temp_c": 15.0, "away_temp_c": 15.0}
+        {
+            "comfort_temp_c": 15.0,
+            "inactive_temp_c": 15.0,
+            "away_temp_c": 15.0,
+            "flex_margin_c": 0.0,
+        }
     )
     assert valid_min["away_temp_c"] == pytest.approx(15.0)
+    assert valid_min["flex_margin_c"] == pytest.approx(0.0)
+    valid_max_flex = wk_schema(
+        {
+            "comfort_temp_c": 19.5,
+            "inactive_temp_c": 17.5,
+            "away_temp_c": 15.5,
+            "flex_margin_c": 2.5,
+        }
+    )
+    assert valid_max_flex["flex_margin_c"] == pytest.approx(2.5)
+    for bad_flex in (-0.1, 2.6):
+        with pytest.raises(vol.Invalid):
+            wk_schema(
+                {
+                    "comfort_temp_c": 19.5,
+                    "inactive_temp_c": 17.5,
+                    "away_temp_c": 15.5,
+                    "flex_margin_c": bad_flex,
+                }
+            )
     for field_name in ("comfort_temp_c", "inactive_temp_c", "away_temp_c"):
         below_min = {
             "comfort_temp_c": 18.0,
             "inactive_temp_c": 17.0,
             "away_temp_c": 15.5,
+            "flex_margin_c": 1.0,
             field_name: 14.9,
         }
         with pytest.raises(vol.Invalid):
             wk_schema(below_min)
 
-    # Single source of truth: no UI-entity fields or obsolete options in OptionsFlow
+    # Single source of truth: 5-field comfort_and_seasons & no obsolete options
     comfort_keys = _schema_keys(config_flow.build_comfort_and_seasons_schema())
-    assert const.CONF_OPTIMIZATION_GOAL in comfort_keys
+    assert comfort_keys == {
+        const.CONF_OPTIMIZATION_GOAL,
+        const.CONF_SOLO_UPPER_DEFICIT_C,
+        const.CONF_SUMMER_ENTER_C,
+        const.CONF_SUMMER_EXIT_C,
+        const.CONF_SUMMER_EXIT_WK_DEFICIT_C,
+    }
+    assert not hasattr(const, "CONF_BATHROOM_BONUS_DELTA_C")
     all_opt_keys = (
         _schema_keys(config_flow.build_hydraulics_options_schema())
         | comfort_keys
         | _schema_keys(config_flow.build_hardware_limits_schema())
-        | wk_keys
-        | bad_keys
-        | w1_keys
+        | all_zone_keys
     )
     for forbidden in (
         "comfort_value_ct_per_c2h",
@@ -105,6 +153,8 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
         "auto_calibrate",
         "auto_calibrate_enabled",
         "fixed_supply_temp_c",
+        "bathroom_bonus_delta_c",
+        "bathroom_bonus_enabled",
     ):
         assert forbidden not in all_opt_keys
     assert not any(k.startswith("flow_cap_") for k in all_opt_keys)
@@ -132,7 +182,6 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
     bad_sum = await oflow.async_step_comfort_and_seasons(
         {
             const.CONF_OPTIMIZATION_GOAL: "epex",
-            const.CONF_BATHROOM_BONUS_DELTA_C: 1.5,
             const.CONF_SOLO_UPPER_DEFICIT_C: 0.6,
             const.CONF_SUMMER_ENTER_C: 15.0,
             const.CONF_SUMMER_EXIT_C: 15.0,
@@ -164,11 +213,15 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
             "comfort_temp_c": 21.0,
             "inactive_temp_c": 18.0,
             "away_temp_c": 15.5,
+            "flex_margin_c": 2.0,
             "schedule_entity_id": "schedule.woonkamer",
         }
     )
     assert ok_zone["type"] == "create_entry"
     assert "zone_settings" not in ok_zone["data"]
+    assert ok_zone["data"][const.CONF_ZONE_PROFILES]["wk"][
+        "flex_margin_c"
+    ] == pytest.approx(2.0)
     assert ok_zone["data"][const.CONF_ZONE_PROFILES]["slaapkamer"][
         "comfort_temp_c"
     ] == pytest.approx(18.5)
@@ -177,7 +230,6 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
     ok_cs = await oflow.async_step_comfort_and_seasons(
         {
             const.CONF_OPTIMIZATION_GOAL: "kwh",
-            const.CONF_BATHROOM_BONUS_DELTA_C: 1.5,
             const.CONF_SOLO_UPPER_DEFICIT_C: 0.6,
             const.CONF_SUMMER_ENTER_C: 16.0,
             const.CONF_SUMMER_EXIT_C: 14.0,
@@ -201,6 +253,7 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
     assert ok_hw["type"] == "create_entry"
     merged = ok_hw["data"]
     assert merged[const.CONF_ZONE_PROFILES]["wk"]["comfort_temp_c"] == 21.0
+    assert merged[const.CONF_ZONE_PROFILES]["wk"]["flex_margin_c"] == pytest.approx(2.0)
     assert "zone_settings" not in merged
     assert merged[const.FLOW_OPTION_KEYS["wk"]] == pytest.approx(5.0)
     assert merged[const.CONF_OPTIMIZATION_GOAL] == "kwh"
@@ -219,6 +272,7 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
     assert coord.runtime_state.active_control is True
     assert coord.planner_options.optimization_goal is cc.OptimizationGoal.KWH
     assert coord.planner_options.dhw_guest_target_c == pytest.approx(58.0)
+    assert coord.planner_options.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(2.0)
     await coord.async_shutdown()
 
 

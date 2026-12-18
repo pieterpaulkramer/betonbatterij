@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import replace
 from enum import StrEnum
 from typing import Literal
 
@@ -18,6 +17,7 @@ from . import (
     zones,
 )
 from .control_contracts import (
+    MAX_FLEX_MARGIN_C,
     BoostOverride,
     DhwRuntimeState,
     ExecutionPersistenceState,
@@ -354,6 +354,14 @@ def _decode_zone_profile(
         if isinstance(raw_weekly, Mapping)
         else base.weekly_schedule
     )
+    flex_margin_c = max(
+        0.0,
+        min(
+            MAX_FLEX_MARGIN_C,
+            _get_float(raw, "flex_margin_c", base.flex_margin_c),
+        ),
+    )
+
     return ZoneProfile(
         zone_key=base.zone_key,
         comfort_temp_c=_get_float(raw, "comfort_temp_c", base.comfort_temp_c),
@@ -361,12 +369,7 @@ def _decode_zone_profile(
         away_temp_c=_get_float(raw, "away_temp_c", base.away_temp_c),
         schedule_entity_id=schedule_entity_id,
         use_workday=_get_bool(raw, "use_workday", default=base.use_workday),
-        bathroom_bonus_enabled=_get_bool(
-            raw, "bathroom_bonus_enabled", default=base.bathroom_bonus_enabled
-        ),
-        bathroom_bonus_delta_c=_get_float(
-            raw, "bathroom_bonus_delta_c", base.bathroom_bonus_delta_c
-        ),
+        flex_margin_c=flex_margin_c,
         guests_temp_c=_get_float(raw, "guests_temp_c", base.guests_temp_c),
         preheat_rate_c_per_h=preheat_rate,
         preheat_dead_time_min=_get_int(
@@ -385,18 +388,7 @@ def decode_planner_options(
     t_sup_min_c = max(20, _get_int(raw, "t_sup_min_c", d.t_sup_min_c))
     t_sup_max_c = max(t_sup_min_c, _get_int(raw, "t_sup_max_c", d.t_sup_max_c))
     eeprom_daily_cap = max(1, _get_int(raw, "eeprom_daily_cap", d.eeprom_daily_cap))
-    bathroom_bonus_delta_c = _get_float(
-        raw, "bathroom_bonus_delta_c", d.bathroom_bonus_delta_c
-    )
-
-    profiles: dict[zones.ZoneKey, ZoneProfile] = {}
-    for zone_key, default_profile in default_zone_profiles().items():
-        if zone_key.archetype is zones.ZoneArchetype.BADKAMER:
-            profiles[zone_key] = replace(
-                default_profile, bathroom_bonus_delta_c=bathroom_bonus_delta_c
-            )
-        else:
-            profiles[zone_key] = default_profile
+    profiles: dict[zones.ZoneKey, ZoneProfile] = dict(default_zone_profiles())
 
     raw_zone_overrides = raw.get("zone_profiles") or raw.get("zone_settings")
     if isinstance(raw_zone_overrides, Mapping):
@@ -411,7 +403,6 @@ def decode_planner_options(
         optimization_goal=_parse_enum(
             raw.get("optimization_goal"), OptimizationGoal, d.optimization_goal
         ),
-        bathroom_bonus_delta_c=bathroom_bonus_delta_c,
         solo_upper_deficit_c=_get_float(
             raw, "solo_upper_deficit_c", d.solo_upper_deficit_c
         ),

@@ -1313,7 +1313,12 @@ class HpExecutor:
         )
         return bool(
             self._harvest.filter_safe_valves(
-                candidates, ctx.telemetry, ctx.intent, self.options, check_pvc=False
+                candidates,
+                ctx.telemetry,
+                ctx.intent,
+                self.options,
+                check_pvc=False,
+                min_overheat_margin_c=hp_guards.CV_EMERGENCY_OVERHEAT_MARGIN_C,
             )
         )
 
@@ -1327,6 +1332,7 @@ class HpExecutor:
                 ctx.intent,
                 self.options,
                 check_pvc=False,
+                min_overheat_margin_c=hp_guards.CV_EMERGENCY_OVERHEAT_MARGIN_C,
             )
         )
 

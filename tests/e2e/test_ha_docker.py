@@ -147,7 +147,6 @@ def _build_hydraulics_payload(*, wk_flow: float | None = None) -> dict[str, Any]
 def _build_comfort_and_seasons_payload(
     *,
     optimization_goal: str = "epex",
-    bathroom_bonus_delta_c: float = 1.5,
     solo_upper_deficit_c: float = 0.6,
     summer_enter_c: float = 16.0,
     summer_exit_c: float = 14.0,
@@ -155,7 +154,6 @@ def _build_comfort_and_seasons_payload(
 ) -> dict[str, Any]:
     return {
         const.CONF_OPTIMIZATION_GOAL: str(optimization_goal),
-        const.CONF_BATHROOM_BONUS_DELTA_C: float(bathroom_bonus_delta_c),
         const.CONF_SOLO_UPPER_DEFICIT_C: float(solo_upper_deficit_c),
         const.CONF_SUMMER_ENTER_C: float(summer_enter_c),
         const.CONF_SUMMER_EXIT_C: float(summer_exit_c),
@@ -378,7 +376,7 @@ def test_options_flow_validation_and_update(
         assert bool(bad_cs.get("errors"))
 
         cs_resp = ha_client_session.submit_options_flow(
-            cs_flow_id, _build_comfort_and_seasons_payload(bathroom_bonus_delta_c=2.0)
+            cs_flow_id, _build_comfort_and_seasons_payload(solo_upper_deficit_c=0.9)
         )
         assert cs_resp.get("type") == "create_entry"
 
@@ -389,15 +387,15 @@ def test_options_flow_validation_and_update(
                 abs(
                     float(
                         (d.get("entry_options") or {}).get(
-                            const.CONF_BATHROOM_BONUS_DELTA_C, 0.0
+                            const.CONF_SOLO_UPPER_DEFICIT_C, 0.0
                         )
                     )
-                    - 2.0
+                    - 0.9
                 )
                 < 1e-6
             ),
             timeout_s=10.0,
-            description="bathroom_bonus_delta_c updated to 2.0",
+            description="solo_upper_deficit_c updated to 0.9",
         )
         assert float(merged_diag["flow_rates_l_min"]["wk"]) == pytest.approx(
             6.5, abs=1e-6
@@ -418,7 +416,7 @@ def test_options_flow_validation_and_update(
             )
             ha_client_session.submit_options_flow(
                 restore_cs,
-                _build_comfort_and_seasons_payload(bathroom_bonus_delta_c=1.5),
+                _build_comfort_and_seasons_payload(solo_upper_deficit_c=0.6),
             )
 
     conftest.wait_for_diagnostics(
@@ -433,10 +431,10 @@ def test_options_flow_validation_and_update(
             and abs(
                 float(
                     (d.get("entry_options") or {}).get(
-                        const.CONF_BATHROOM_BONUS_DELTA_C, 0.0
+                        const.CONF_SOLO_UPPER_DEFICIT_C, 0.0
                     )
                 )
-                - 1.5
+                - 0.6
             )
             < 1e-6
         ),

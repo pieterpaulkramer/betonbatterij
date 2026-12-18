@@ -34,14 +34,14 @@
       },
       "zone_edit": {
         "title": "Kamerinstellingen",
-        "description": "Stel comfort-, inactieve- en afwezig-doeltemperaturen, optionele schemakoppeling en voorloopparameters in voor {zone_name}.",
+        "description": "Stel comfort-, inactieve- en afwezig-doeltemperaturen, buffermarge, optionele schemakoppeling en voorloopparameters in voor {zone_name}.",
         "data": {
           "comfort_temp_c": "Comforttemperatuur (°C)",
           "inactive_temp_c": "Inactieve temperatuur (°C)",
           "away_temp_c": "Afwezig-temperatuur (°C)",
           "schedule_entity_id": "Schema-entiteit",
           "use_workday": "Volg werkdag-sensor",
-          "bathroom_bonus_enabled": "Badkamer-meelift toestaan",
+          "flex_margin_c": "Buffermarge (°C)",
           "preheat_rate_c_per_h": "Opwarmsnelheid voorloop (°C/u)"
         },
         "data_description": {
@@ -50,7 +50,7 @@
           "away_temp_c": "Doeltemperatuur in systeemmodus Afwezig (15,0–19,0 °C).",
           "schedule_entity_id": "Optionele Home Assistant schedule.*-entiteit voor actieve blokken. Laat leeg voor vast comfort.",
           "use_workday": "Sla geplande comfortblokken over op vrije dagen en feestdagen.",
-          "bathroom_bonus_enabled": "Sta extra voorverwarmen toe wanneer de warmtepomp toch al draait voor ruimteverwarming.",
+          "flex_margin_c": "Extra temperatuurmarge boven het doel waarin deze kamer warmte mag bufferen bij goedkope EPEX-runs (woonkamer), anti-pendelen of buffer-oogst (0,0–2,5 °C; 0,0 schakelt bufferen uit).",
           "preheat_rate_c_per_h": "Verwachte opwarmsnelheid voor voorlooptijd van ongemodelleerde vloerkamers (0,1–3,0 °C/u)."
         }
       },
@@ -84,10 +84,9 @@
       },
       "comfort_and_seasons": {
         "title": "Optimalisatie, comfort en seizoen",
-        "description": "Kies het optimalisatiedoel en stel de bovenkamer-drempels en automatische 72u Zomerstand-hysterese in.",
+        "description": "Kies het optimalisatiedoel en stel de solo-bovenkamer drempel en automatische 72u Zomerstand-hysterese in.",
         "data": {
           "optimization_goal": "Optimalisatiedoel",
-          "bathroom_bonus_delta_c": "Badkamer meelift-offset (°C)",
           "solo_upper_deficit_c": "Solo-boven onderschrijdingsdrempel (°C)",
           "summer_enter_72h_c": "Zomerstand in-drempel (72u gem. °C)",
           "summer_exit_72h_c": "Zomerstand uit-drempel (72u gem. °C)",
@@ -95,7 +94,6 @@
         },
         "data_description": {
           "optimization_goal": "Kies of BetonBatterij optimaliseert op dynamische EPEX-stroomprijzen (laagste kosten) of op het laagste elektrische kWh-verbruik (hoogste warmtepomp-COP, ideaal bij een vast energiecontract).",
-          "bathroom_bonus_delta_c": "Extra doeltemperatuur voor ingeschakelde badkamers tijdens een CV-run (0,0–3,0 °C).",
           "solo_upper_deficit_c": "Temperatuurtekort voordat een bovenkamer zelfstandig een warmtepomprun start (0,2–2,0 °C).",
           "summer_enter_72h_c": "72-uurs gemiddelde buitentemperatuur waarboven Zomerstand automatisch inschakelt (12,0–22,0 °C).",
           "summer_exit_72h_c": "72-uurs gemiddelde buitentemperatuur waaronder het stookseizoen hervat (8,0–20,0 °C).",

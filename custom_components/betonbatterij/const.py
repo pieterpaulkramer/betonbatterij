@@ -13,7 +13,7 @@ import it directly without Home Assistant installed.
 from __future__ import annotations
 
 DOMAIN: str = "betonbatterij"
-VERSION: str = "0.3.7"
+VERSION: str = "0.3.8"
 
 PLATFORMS: tuple[str, ...] = (
     "sensor",
@@ -233,7 +233,6 @@ REPAIR_ISSUE_FORECAST_OUTAGE_24H: str = "forecast_outage_24h"
 # OptionsFlow keys (4-menu OptionsFlow in config_flow.py)
 CONF_ZONE_PROFILES: str = "zone_profiles"
 CONF_OPTIMIZATION_GOAL: str = "optimization_goal"
-CONF_BATHROOM_BONUS_DELTA_C: str = "bathroom_bonus_delta_c"
 CONF_SOLO_UPPER_DEFICIT_C: str = "solo_upper_deficit_c"
 CONF_SUMMER_ENTER_C: str = "summer_enter_72h_c"
 CONF_SUMMER_EXIT_C: str = "summer_exit_72h_c"

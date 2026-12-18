@@ -244,7 +244,11 @@ def test_solar_veto_suppresses_morning_heating_before_sunny_day() -> None:
 def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
     """Negative EPEX charging and external 65 °C PV-excess Sonoff boost."""
     shoulder_24h = dataclasses.replace(
-        build_shoulder_neg_epex_scenario(duration_days=1, clear_sky_day0=False),
+        build_shoulder_neg_epex_scenario(
+            duration_days=1,
+            clear_sky_day0=False,
+            start_local_date=datetime.date(2025, 4, 6),  # Sunday CEST
+        ),
         initial_t_air_wk_c=18.6,
         initial_t_floor_wk_c=20.2,
     )
@@ -608,7 +612,16 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
     # at 15.5 °C while an in-window return lifts it to 20.0 °C.
     twin = engine.DigitalTwinEngine()
     twin.zone_runtime("wk").estimator.state = contracts.ThermalState(22.5, 28.0, 0.0)
-    opts = cc.UserPlannerOptions()
+    base_opts = cc.UserPlannerOptions()
+    opts = dataclasses.replace(
+        base_opts,
+        zone_profiles={
+            **base_opts.zone_profiles,
+            cc.ZoneKey.KANTOOR: dataclasses.replace(
+                base_opts.zone_profiles[cc.ZoneKey.KANTOOR], flex_margin_c=0.0
+            ),
+        },
+    )
     live_zones = {
         zk: cc.ZoneLiveState(
             zone_key=zk,
@@ -772,6 +785,8 @@ def test_closed_loop_buffer_harvesting_progression_and_safety() -> None:
         nonlocal harvest_ticks, cooldown_with_harvest_seen
         nonlocal pump_on_during_preopen, pump_on_during_harvest, min_buf_top_c
         if now_utc == t0:
+            plant.upper_air_c[cc.ZoneKey.SLAAPKAMER] = 17.4
+            plant.upper_floor_c[cc.ZoneKey.SLAAPKAMER] = 18.0
             plant.t_buf_mean_c = 30.0
             plant.t_buf_top_c = 30.5
             plant.t_buf_bot_c = 29.5
@@ -916,6 +931,71 @@ def test_closed_loop_cold_start_and_dhw_concurrent_buffer_harvest() -> None:
     assert res.dhw_runs_started >= 1
     assert dhw_with_harvest_ticks >= 10
     assert dhw_with_harvest_pump_on is True
+    assert res.pump_deadhead_violations == 0
+    assert res.pvc_overheat_violations == 0
+    assert res.defrost_veto_violations == 0
+    assert res.min_run_violations == 0
+    assert res.sonoff_mutex_violations == 0
+
+
+def test_manifold_first_step2_solo_upper_run_keeps_wk_closed() -> None:
+    """Manifold-first Step 2 runs solo `verdeler_1e` heating without opening `wk`."""
+    base = build_scenario(
+        name="manifold_first_step2_solo",
+        start_local_date=datetime.date(2025, 1, 13),  # Monday CET
+        duration_hours=14,
+        point_fn=lambda ts, dt, _df: WeatherPricePoint(
+            ts_utc=ts,
+            t_out_c=0.0,
+            rh_out_pct=70.0,
+            v_wind_ms=2.0,
+            cloud_cover_frac=0.7,
+            p_pv_w=0.0,
+            epex_eur_kwh=0.35 if 9 <= dt.hour < 12 else 0.04,
+        ),
+        initial_last_legionella_offset_s=SECONDS_PER_DAY,
+        initial_last_dhw_offset_s=4 * 3600,
+        initial_t_air_wk_c=20.4,
+        initial_t_floor_wk_c=22.4,
+        initial_t_air_kt_c=20.6,
+        initial_t_floor_kt_c=20.8,
+        initial_t_dhw_top_c=54.0,
+    )
+    t0 = base.t_start_utc + 9 * 3600  # Mon 09:00 CET (workday, expensive EPEX)
+    scenario = dataclasses.replace(base, t_start_utc=t0, duration_minutes=75)
+
+    cv_ticks = 0
+    wk_valve_opened = False
+    v1_flex_sink_opened = False
+
+    def _step2_hook(
+        _now_utc: int,
+        _mono_s: float,
+        plant: SimulatedHousePlant,
+        executor: hp_executor.HpExecutor,
+        _mhi_guard: mhi_ac_guard.MhiAcGuard,
+        _ctrl: SimControl,
+    ) -> None:
+        nonlocal cv_ticks, wk_valve_opened, v1_flex_sink_opened
+        if plant.valve_cmd[cc.ZoneKey.WK] or plant.valve_pos[cc.ZoneKey.WK] > 0.0:
+            wk_valve_opened = True
+        if executor.primary_activity is cc.PrimaryActivity.CV_HEATING:
+            cv_ticks += 1
+            if (
+                plant.valve_cmd[cc.ZoneKey.WERKKAMER_1E]
+                and plant.valve_cmd[cc.ZoneKey.SLAAPKAMER]
+                and not plant.valve_cmd[cc.ZoneKey.WK]
+            ):
+                v1_flex_sink_opened = True
+
+    res = run_closed_loop_simulation(
+        scenario, mode=cc.SystemMode.SLIM, minute_hook=_step2_hook
+    )
+
+    assert res.exec_ticks == scenario.duration_minutes
+    assert cv_ticks >= 55
+    assert v1_flex_sink_opened is True
+    assert wk_valve_opened is False
     assert res.pump_deadhead_violations == 0
     assert res.pvc_overheat_violations == 0
     assert res.defrost_veto_violations == 0

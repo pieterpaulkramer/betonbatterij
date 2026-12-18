@@ -33,6 +33,7 @@ from .domain import (
     zones,
 )
 from .domain.control_contracts import (
+    MAX_FLEX_MARGIN_C,
     OptimizationGoal,
     UserPlannerOptions,
     ZoneArchetype,
@@ -64,9 +65,6 @@ class _NumFieldSpec:
 
 
 _COMFORT_SPECS: tuple[_NumFieldSpec, ...] = (
-    _NumFieldSpec(
-        const.CONF_BATHROOM_BONUS_DELTA_C, "bathroom_bonus_delta_c", 0.0, 3.0
-    ),
     _NumFieldSpec(const.CONF_SOLO_UPPER_DEFICIT_C, "solo_upper_deficit_c", 0.2, 2.0),
     _NumFieldSpec(
         const.CONF_SUMMER_ENTER_C, "summer_enter_72h_c", 12.0, 22.0, ndigits=1
@@ -179,6 +177,24 @@ def _resolve_zone_profile(
     return resolved_zone_key, zone_profile
 
 
+def _clamped_flex_margin_c(value: float) -> float:
+    return round(min(MAX_FLEX_MARGIN_C, max(0.0, float(value))), 1)
+
+
+def _copy_zone_profiles(options: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw_zone_profiles = options.get(const.CONF_ZONE_PROFILES) or options.get(
+        "zone_settings"
+    )
+    copied: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_zone_profiles, Mapping):
+        for stored_zone_key, stored_zone_cfg in raw_zone_profiles.items():
+            if isinstance(stored_zone_key, str) and isinstance(
+                stored_zone_cfg, Mapping
+            ):
+                copied[stored_zone_key] = dict(stored_zone_cfg)
+    return copied
+
+
 def _zone_suggested(
     zone_spec: zones.ZoneSpec, zone_profile: ZoneProfile
 ) -> dict[str, Any]:
@@ -191,10 +207,9 @@ def _zone_suggested(
         suggested_values["schedule_entity_id"] = zone_profile.schedule_entity_id
     if _zone_supports_workday(zone_spec):
         suggested_values["use_workday"] = bool(zone_profile.use_workday)
-    if zone_spec.archetype is ZoneArchetype.BADKAMER:
-        suggested_values["bathroom_bonus_enabled"] = bool(
-            zone_profile.bathroom_bonus_enabled
-        )
+    suggested_values["flex_margin_c"] = _clamped_flex_margin_c(
+        zone_profile.flex_margin_c
+    )
     if not zone_spec.has_twin_model:
         suggested_values["preheat_rate_c_per_h"] = float(
             zone_profile.preheat_rate_c_per_h
@@ -289,13 +304,12 @@ def build_zone_edit_schema(
         schema_fields[vol.Required("use_workday", default=zone_profile.use_workday)] = (
             bool
         )
-    if zone_spec.archetype is ZoneArchetype.BADKAMER:
-        schema_fields[
-            vol.Required(
-                "bathroom_bonus_enabled",
-                default=zone_profile.bathroom_bonus_enabled,
-            )
-        ] = bool
+    schema_fields[
+        vol.Required(
+            "flex_margin_c",
+            default=_clamped_flex_margin_c(zone_profile.flex_margin_c),
+        )
+    ] = _num_selector(0.0, MAX_FLEX_MARGIN_C, step=0.1)
     if not zone_spec.has_twin_model:
         schema_fields[
             vol.Required(
@@ -309,7 +323,7 @@ def build_zone_edit_schema(
 def build_comfort_and_seasons_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build schema for the `comfort_and_seasons` submenu (6 options)."""
+    """Build schema for the `comfort_and_seasons` submenu (5 options)."""
     planner_options = state_codec.decode_planner_options(current_options)
     return _fields_schema(
         planner_options,
@@ -407,23 +421,15 @@ class BetonBatterijOptionsFlow(OptionsFlow):
         else:
             use_workday = False
 
-        if zone_spec.archetype is ZoneArchetype.BADKAMER:
-            bathroom_bonus_enabled = bool(
-                user_input.get(
-                    "bathroom_bonus_enabled",
-                    zone_profile.bathroom_bonus_enabled,
-                )
-            )
-        else:
-            bathroom_bonus_enabled = False
-
         zone_update: dict[str, Any] = {
             "comfort_temp_c": round(float(user_input["comfort_temp_c"]), 1),
             "inactive_temp_c": round(float(user_input["inactive_temp_c"]), 1),
             "away_temp_c": round(float(user_input["away_temp_c"]), 1),
             "schedule_entity_id": schedule_entity_id,
             "use_workday": use_workday,
-            "bathroom_bonus_enabled": bathroom_bonus_enabled,
+            "flex_margin_c": _clamped_flex_margin_c(
+                user_input.get("flex_margin_c", zone_profile.flex_margin_c)
+            ),
         }
         if not zone_spec.has_twin_model:
             preheat_rate = user_input.get(
@@ -431,17 +437,8 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             )
             zone_update["preheat_rate_c_per_h"] = round(float(preheat_rate), 2)
 
-        raw_zone_profiles = current_options.get(
-            const.CONF_ZONE_PROFILES
-        ) or current_options.get("zone_settings")
-        merged_zone_profiles: dict[str, dict[str, Any]] = {}
-        if isinstance(raw_zone_profiles, Mapping):
-            for stored_zone_key, stored_zone_cfg in raw_zone_profiles.items():
-                if isinstance(stored_zone_key, str) and isinstance(
-                    stored_zone_cfg, Mapping
-                ):
-                    merged_zone_profiles[stored_zone_key] = dict(stored_zone_cfg)
-        existing_zone_cfg = merged_zone_profiles.get(zone_key, {})
+        merged_zone_profiles = _copy_zone_profiles(current_options)
+        existing_zone_cfg = dict(merged_zone_profiles.get(zone_key, {}))
         merged_zone_profiles[zone_key] = {**existing_zone_cfg, **zone_update}
         merged_options = {
             **current_options,
@@ -547,7 +544,7 @@ class BetonBatterijOptionsFlow(OptionsFlow):
     async def async_step_comfort_and_seasons(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage optimization goal, upper-zone offsets, and Summer hysteresis."""
+        """Manage optimization goal, solo upper-zone deficit, and Summer hysteresis."""
         errors: dict[str, str] = {}
         if user_input is not None:
             updates = {

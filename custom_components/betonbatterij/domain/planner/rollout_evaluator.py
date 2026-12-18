@@ -23,6 +23,7 @@ from ..control_contracts import (
     PlanRequest,
     PlanSlot,
     SystemMode,
+    ZoneKey,
 )
 from . import planner_objective
 
@@ -37,8 +38,6 @@ BUFFER_HARVEST_MAX_SLOTS: int = 2
 
 _DT_PLAN_S: float = float(DT_PLAN_S)
 _DT_PLAN_H: float = planner_objective.DT_PLAN_H
-_WARM_FREE_MARGIN_C: float = planner_objective.WARM_FREE_MARGIN_C
-_MAX_AIR_OVERSHOOT_C: float = planner_objective.MAX_AIR_OVERSHOOT_C
 _T_AIR_ABS_MAX_C: float = planner_objective.T_AIR_ABS_MAX_C
 _P_AUX_EC_PUMP_W: float = planner_objective.P_AUX_EC_PUMP_W
 _SLOT_AUX_ENERGY_KWH: float = _P_AUX_EC_PUMP_W * _DT_PLAN_H * 0.001
@@ -107,6 +106,8 @@ class CompiledPlanContext:
     alpha_buf_harv: float
     t_sup_min: int
     t_sup_max: int
+    wk_flex_margin_c: float
+    wk_warm_free_margin_c: float
     slots: tuple[ForecastSlot, ...]
     cop_live: tuple[tuple[float, ...], ...]
     c_th_eff: tuple[tuple[float, ...], ...]
@@ -245,6 +246,8 @@ def compile_plan_context(
 
     t_sup_min = int(request.options.t_sup_min_c)
     t_sup_max = max(t_sup_min, int(request.options.t_sup_max_c))
+    wk_flex_margin_c = request.options.zone_flex_margin_c(ZoneKey.WK)
+    wk_warm_free_margin_c = planner_objective.warm_free_margin_c(wk_flex_margin_c)
     supply_grid = tuple(float(t) for t in range(t_sup_min, t_sup_max + 1))
     has_ref_28 = t_sup_min <= 28 <= t_sup_max
     cop_query = (
@@ -279,7 +282,7 @@ def compile_plan_context(
         )
         c_th = tuple(heat_price_fn(p_eff, c) for c in slot_cops)
 
-        ceil_c = planner_objective.air_ceiling_c(warm_anchors[idx])
+        ceil_c = planner_objective.air_ceiling_c(warm_anchors[idx], wk_flex_margin_c)
         if not air_ceilings or ceil_c >= air_ceilings[-1]:
             air_ceilings.append(ceil_c)
         else:
@@ -314,6 +317,8 @@ def compile_plan_context(
         alpha_buf_harv=math.exp(-_DT_PLAN_H * k_hx_bg / C_BUF_WH_K),
         t_sup_min=t_sup_min,
         t_sup_max=t_sup_max,
+        wk_flex_margin_c=wk_flex_margin_c,
+        wk_warm_free_margin_c=wk_warm_free_margin_c,
         slots=forecast_slots,
         cop_live=tuple(live_cops),
         c_th_eff=tuple(c_th_grid),
@@ -399,6 +404,7 @@ def _is_slot_guardrail_violated(
     warm_anchor_c: float,
     passive_ceil_c: float,
     max_surf_c: float,
+    max_air_overshoot_c: float,
     *,
     wp_active: bool,
 ) -> bool:
@@ -412,6 +418,7 @@ def _is_slot_guardrail_violated(
         slot_index=slot_idx,
         remaining_min_run_slots=state.remaining_min_run_slots,
         max_surface_temp_c=max_surf_c,
+        max_air_overshoot_c=max_air_overshoot_c,
         base_t_air_c=None
         if state.baseline_air_c is None
         else state.baseline_air_c[slot_idx],
@@ -504,6 +511,7 @@ class RolloutEvaluator:
         horizon_len = len(ctx.slots)
         cv_ct = self.request.comfort_value_ct_per_c2h
         max_surf_c = self.request.options.max_surface_temp_c
+        wk_warm_free_margin_c = ctx.wk_warm_free_margin_c
         passive = ctx.passive_traj
 
         cold_pref: list[float] = [0.0]
@@ -517,6 +525,7 @@ class RolloutEvaluator:
                 wk_sched.t_warm_anchor_c[idx],
                 cv_ct,
                 _DT_PLAN_H,
+                wk_warm_free_margin_c,
             )
             cold_pref.append(cold_pref[-1] + c_ct)
             warm_pref.append(warm_pref[-1] + w_ct)
@@ -818,6 +827,8 @@ class RolloutEvaluator:
         gamma = ctx.stepper.gamma_surface
         cv_ct = self.request.comfort_value_ct_per_c2h
         max_surf_c = self.request.options.max_surface_temp_c
+        wk_flex_margin_c = ctx.wk_flex_margin_c
+        wk_warm_free_margin_c = ctx.wk_warm_free_margin_c
         t_sets = wk_sched.t_set_c
         warm_anchors = wk_sched.t_warm_anchor_c
         passive_ceils = ctx.air_max_passive
@@ -868,10 +879,15 @@ class RolloutEvaluator:
             cold_ct = warm_ct = 0.0
             if (
                 next_air < t_sets[slot_idx]
-                or next_air > warm_anchor_c + _WARM_FREE_MARGIN_C
+                or next_air > warm_anchor_c + wk_warm_free_margin_c
             ):
                 cold_ct, warm_ct = comfort_fn(
-                    next_air, t_sets[slot_idx], warm_anchor_c, cv_ct, _DT_PLAN_H
+                    next_air,
+                    t_sets[slot_idx],
+                    warm_anchor_c,
+                    cv_ct,
+                    _DT_PLAN_H,
+                    wk_warm_free_margin_c,
                 )
                 state.total_cold_ct += cold_ct
                 state.total_warm_ct += warm_ct
@@ -900,7 +916,7 @@ class RolloutEvaluator:
             needs_check = (
                 state.surface_temp_c > max_surf_c
                 or (wp_active and surf_before_c > max_surf_c)
-                or next_air > warm_anchor_c + _MAX_AIR_OVERSHOOT_C
+                or next_air > warm_anchor_c + wk_flex_margin_c
                 or next_air > _T_AIR_ABS_MAX_C
             )
             if needs_check and _is_slot_guardrail_violated(
@@ -910,6 +926,7 @@ class RolloutEvaluator:
                 warm_anchor_c,
                 passive_ceil_c,
                 max_surf_c,
+                wk_flex_margin_c,
                 wp_active=wp_active,
             ):
                 state.upper_guardrails_ok = False

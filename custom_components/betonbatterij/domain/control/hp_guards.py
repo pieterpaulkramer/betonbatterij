@@ -38,7 +38,7 @@ BUFFER_HARVEST_ROOM_HYST_C: float = 0.20
 BUFFER_HARVEST_COOLDOWN_S: float = 1500.0
 BUFFER_HARVEST_MAX_S: float = 1800.0
 BUFFER_HARVEST_LOW_DEBOUNCE_S: float = 60.0
-BUFFER_HARVEST_OVERHEAT_MARGIN_C: float = 1.5
+CV_EMERGENCY_OVERHEAT_MARGIN_C: float = 1.5
 START_KICK_INLET_BOOST_C: float = 3.5
 MONO_EPS_S: float = 1e-9
 TEMP_EPS_C: float = 1e-9
@@ -282,8 +282,9 @@ class BufferHarvestGuard:
         options: UserPlannerOptions,
         *,
         check_pvc: bool = True,
+        min_overheat_margin_c: float = 0.0,
     ) -> list[zones.ZoneKey]:
-        """Filters online zones safe to receive buffer heat (lockout, PVC, overheat)."""
+        """Filters online zones safe to receive heat (lockout, PVC, overheat)."""
         safe: list[zones.ZoneKey] = []
         for zone_key in candidates:
             if zone_key.manifold_node_id in telemetry.offline_manifolds:
@@ -311,11 +312,19 @@ class BufferHarvestGuard:
                     else []
                 ),
             ]
+            effective_flex_c = (
+                max(0.0, float(z_intent.flex_margin_c))
+                if z_intent is not None
+                and z_intent.flex_margin_c is not None
+                and primitives.is_finite_float(z_intent.flex_margin_c)
+                else options.zone_flex_margin_c(zone_key)
+            )
+            overheat_margin_c = max(min_overheat_margin_c, effective_flex_c)
             air_c = telemetry.t_air_by_zone.get(zone_key)
             if (
                 primitives.is_finite_float(air_c)
                 and ref_temps
-                and air_c >= max(ref_temps) + BUFFER_HARVEST_OVERHEAT_MARGIN_C
+                and air_c >= max(ref_temps) + overheat_margin_c
             ):
                 continue
             safe.append(zone_key)

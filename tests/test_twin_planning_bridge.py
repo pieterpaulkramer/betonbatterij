@@ -1256,7 +1256,20 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
         assert zones.ZoneKey.WK.manifold_node_id == "bg_heishamon"
         assert zones.ZoneKey.KANTOOR.archetype is zones.ZoneArchetype.HYBRIDE_KANTOOR
         assert zones.ZoneKey.KANTOOR.manifold_node_id == "verdeler_2e"
-        assert zones.ZoneKey.BADKAMER.spec.default_bathroom_bonus is True
+        expected_flex_margins: dict[zones.ZoneKey, float] = {
+            zones.ZoneKey.WK: 1.5,
+            zones.ZoneKey.SLAAPKAMER: 1.0,
+            zones.ZoneKey.BADKAMER: 1.5,
+            zones.ZoneKey.WERKKAMER_1E: 0.5,
+            zones.ZoneKey.KAMER_1E_MIDDEN: 0.5,
+            zones.ZoneKey.KAMER_1E_ZUID: 0.5,
+            zones.ZoneKey.KANTOOR: 0.5,
+            zones.ZoneKey.BADKAMER_BOVEN: 1.5,
+            zones.ZoneKey.LOGEERKAMER: 0.0,
+        }
+        assert set(expected_flex_margins) == set(zones.CANONICAL_ZONE_KEYS)
+        for zk, expected_margin in expected_flex_margins.items():
+            assert zk.spec.default_flex_margin_c == pytest.approx(expected_margin)
         assert zones.ZoneKey.LOGEERKAMER.spec.guests_controlled is True
         with pytest.raises(TypeError):
             zones.ZONE_REGISTRY[zones.ZoneKey.WK] = zones.ZoneKey.WK.spec  # type: ignore[index]

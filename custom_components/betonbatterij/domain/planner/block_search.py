@@ -25,6 +25,7 @@ from ..control_contracts import (
     PlanRequest,
     ReasonCode,
     SystemMode,
+    ZoneKey,
 )
 from . import planner_objective, rollout_evaluator
 from .rollout_evaluator import (
@@ -535,7 +536,8 @@ class CandidateGenerator:
         if (
             winter_trigger
             and valleys
-            and self.ctx.init_state.t_air_c <= planner_objective.air_ceiling_c(warm0)
+            and self.ctx.init_state.t_air_c
+            <= planner_objective.air_ceiling_c(warm0, self.ctx.wk_flex_margin_c)
             and self.ctx.init_state.t_air_c < warm0 + 1.0
         ):
             winter_spec = self._find_winter_early_pair_spec(
@@ -698,6 +700,7 @@ def _resolve_context(
 ) -> CompiledPlanContext:
     t_min = int(request.options.t_sup_min_c)
     t_max = max(t_min, int(request.options.t_sup_max_c))
+    wk_flex_margin_c = request.options.zone_flex_margin_c(ZoneKey.WK)
     if (
         precompiled is not None
         and len(precompiled.slots) == len(request.horizon.slots)
@@ -708,6 +711,7 @@ def _resolve_context(
         == bool(request.horizon.has_live_epex_prices)
         and precompiled.t_sup_min == t_min
         and precompiled.t_sup_max == t_max
+        and precompiled.wk_flex_margin_c == wk_flex_margin_c
     ):
         return precompiled
     return rollout_evaluator.compile_plan_context(twin, request)

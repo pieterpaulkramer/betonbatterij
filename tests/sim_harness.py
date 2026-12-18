@@ -340,7 +340,10 @@ def build_winter_scenario(duration_days: int = 3) -> SimScenario:
 
 
 def build_shoulder_neg_epex_scenario(
-    duration_days: int = 2, *, clear_sky_day0: bool = True
+    duration_days: int = 2,
+    *,
+    clear_sky_day0: bool = True,
+    start_local_date: datetime.date = datetime.date(2025, 4, 6),
 ) -> SimScenario:
     """Shoulder days with sunny solar gain and `-0.08 €/kWh` afternoon EPEX."""
 
@@ -379,7 +382,7 @@ def build_shoulder_neg_epex_scenario(
 
     return build_scenario(
         name="shoulder_neg_epex_solar",
-        start_local_date=datetime.date(2025, 4, 6),  # Sunday CEST (negative EPEX)
+        start_local_date=start_local_date,
         duration_hours=duration_days * 24,
         point_fn=_pt,
         initial_last_legionella_offset_s=3 * SECONDS_PER_DAY,

@@ -246,7 +246,7 @@ def _target(
     t_comfort_day_c: float | None = None,
     source: cc.SetpointSource = _SRC.SCHEDULE_ACTIVE,
     reason: cc.ReasonCode = _RC.SCHEDULE_ACTIVE,
-    bathroom_bonus_allowed: bool = False,
+    flex_margin_c: float = 0.0,
     preheat_urgent: bool = False,
     preheat_bundled_window: bool = False,
     override_until_utc: int | None = None,
@@ -256,7 +256,7 @@ def _target(
         t_comfort_day_c=t_set_c if t_comfort_day_c is None else t_comfort_day_c,
         source=source,
         reason=reason,
-        bathroom_bonus_allowed=bathroom_bonus_allowed,
+        flex_margin_c=flex_margin_c,
         preheat_urgent=preheat_urgent,
         preheat_bundled_window=preheat_bundled_window,
         override_until_utc=override_until_utc,
@@ -287,7 +287,7 @@ def _default_9(
     air: Mapping[zones.ZoneKey, float | None] | None = None,
     demands: Mapping[zones.ZoneKey, cc.ZoneDemand] | None = None,
     live: Mapping[zones.ZoneKey, cc.ZoneLiveState] | None = None,
-    bonus_allowed: bool = True,
+    flex_margins: Mapping[zones.ZoneKey, float] | None = None,
 ) -> tuple[dict[zones.ZoneKey, cc.ZoneDemand], dict[zones.ZoneKey, cc.ZoneLiveState]]:
     """Builds warm, satisfied default `ZoneDemand` & `ZoneLiveState` maps."""
     profiles = cc.default_zone_profiles()
@@ -295,10 +295,13 @@ def _default_9(
     out_l: dict[zones.ZoneKey, cc.ZoneLiveState] = {}
     for zk in zones.CANONICAL_ZONE_KEYS:
         prof = profiles[zk]
-        out_d[zk] = _target(
-            prof.comfort_temp_c,
-            bathroom_bonus_allowed=(bonus_allowed and prof.bathroom_bonus_enabled),
+        default_flex = 0.0 if zk.spec.guests_controlled else prof.flex_margin_c
+        flex_c = (
+            flex_margins[zk]
+            if (flex_margins is not None and zk in flex_margins)
+            else default_flex
         )
+        out_d[zk] = _target(prof.comfort_temp_c, flex_margin_c=flex_c)
         t_air = (
             air[zk] if (air is not None and zk in air) else prof.comfort_temp_c + 2.0
         )
@@ -379,14 +382,17 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
     assert res_mix.zone_intents[_ZK.WERKKAMER_1E].t_set_display_c is None
 
 
-def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() -> None:
-    """Planned CV: wk EPEX/primary, piggyback hysteresis, bathroom bonus off in Away."""
+def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> None:
+    """Planned CV: wk EPEX/primary, piggyback hysteresis, strict setpoint semantics."""
+    assert "BATHROOM_BONUS" not in _VK.__members__
+    assert "BATHROOM_BONUS" not in _RC.__members__
+
     twin = _make_twin()
     opts = cc.UserPlannerOptions()
 
     # In SLIM: wk warm -> PREHEAT_EPEX, werkkamer_1e bundled -> PREHEAT_BUNDLED,
     # slaapkamer cold -> PIGGYBACK, kantoor cold -> FLOOR_PIGGYBACK,
-    # badkamer at 21.0 (< 20.5 + 1.5 - 0.2 = 21.8) -> BATHROOM_BONUS.
+    # badkamer at 21.0 (> 20.5) stays closed (strict setpoint: no overheat bonus!).
     dem, live_z = _default_9(
         demands={
             _ZK.WERKKAMER_1E: _target(
@@ -438,11 +444,31 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() ->
     assert res.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_BUNDLED
     assert res.zone_intents[_ZK.WERKKAMER_1E].hvac_action == "preheating"
     assert res.zone_intents[_ZK.KANTOOR].kind is _VK.FLOOR_PIGGYBACK
-    assert res.zone_intents[_ZK.BADKAMER].kind is _VK.BATHROOM_BONUS
+    assert res.zone_intents[_ZK.BADKAMER].valve_open is False
+    assert res.zone_intents[_ZK.BADKAMER].kind is _VK.OFF
+    assert res.zone_intents[_ZK.BADKAMER].reason is _RC.ON_TARGET
     assert res.zone_intents[_ZK.BADKAMER].t_set_display_c == 20.5
-    assert res.zone_intents[_ZK.BADKAMER].t_set_internal_c == 22.0
+    assert res.zone_intents[_ZK.BADKAMER].t_set_internal_c == 20.5
     assert twin.sink_calls[-1][2] == zone_arbiter.DEFAULT_V_PRIM_L_MIN
     assert "bg" in twin.sink_calls[-1][1]
+
+    # Below setpoint (20.0 < 20.5), badkamer opens cleanly as standard PIGGYBACK.
+    dem_bk, live_bk = _default_9(air={_ZK.WK: 19.0, _ZK.BADKAMER: 20.0})
+    res_bk = zone_arbiter.arbitrate(
+        demands=dem_bk,
+        live_zones=live_bk,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=True,
+        planned_t_sup_c=28,
+        t_out_c=5.0,
+    )
+    assert res_bk.zone_intents[_ZK.BADKAMER].valve_open is True
+    assert res_bk.zone_intents[_ZK.BADKAMER].kind is _VK.PIGGYBACK
+    assert res_bk.zone_intents[_ZK.BADKAMER].reason is _RC.UPPER_PIGGYBACK
+    assert res_bk.zone_intents[_ZK.BADKAMER].t_set_display_c == 20.5
+    assert res_bk.zone_intents[_ZK.BADKAMER].t_set_internal_c == 20.5
 
     # Piggyback hysteresis: slaapkamer at 18.10 (< 18.0 + 0.15) holds if valve open.
     dem_h, live_h = _default_9(
@@ -462,13 +488,14 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() ->
     assert res_hold.zone_intents[_ZK.SLAAPKAMER].valve_open is True
     assert res_hold.zone_intents[_ZK.WK].kind is _VK.PRIMARY_DEMAND
 
-    # In Afwezig: badkamer bonus OFF; wk < 15.5 -> PRIMARY_DEMAND/AWAY,
+    # In Afwezig: badkamer above 15.5 °C stays closed; wk < 15.5 -> PRIMARY_DEMAND/AWAY,
     # wk >= 15.5 -> PREHEAT_EPEX (EPEX) or PRIMARY_DEMAND (non-EPEX), and
     # solo-upper wk sink uses t_comfort_day_c (19.5).
-    t_wk = _target(15.5, t_comfort_day_c=19.5, source=_SRC.AWAY, reason=_RC.AWAY)
-    t_bad = _target(15.5, source=_SRC.AWAY, reason=_RC.AWAY)
+    t_wk = _target(
+        15.5, t_comfort_day_c=19.5, source=_SRC.AWAY, reason=_RC.AWAY, flex_margin_c=1.5
+    )
+    t_bad = _target(15.5, source=_SRC.AWAY, reason=_RC.AWAY, flex_margin_c=1.5)
     dem_away, live_away = _default_9(
-        bonus_allowed=False,
         demands={_ZK.WK: t_wk, _ZK.BADKAMER: t_bad},
         air={_ZK.WK: 15.0, _ZK.BADKAMER: 16.0},
     )
@@ -502,7 +529,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() ->
         preheat_urgent=True,
     )
     dem_sink, live_sink = _default_9(
-        bonus_allowed=False,
         demands={_ZK.WK: t_wk, _ZK.WERKKAMER_1E: t_wk1},
         air={_ZK.WK: 17.5, _ZK.WERKKAMER_1E: 16.0},
     )
@@ -520,7 +546,7 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_bathroom_bonus_away() ->
     assert res_sink.forced_wp_run is True
     assert wk_sink.kind is _VK.ANTI_SHORT_CYCLE_SINK
     assert wk_sink.t_set_display_c == 15.5
-    assert wk_sink.t_set_internal_c == 19.5
+    assert wk_sink.t_set_internal_c == pytest.approx(21.0)
 
 
 def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
@@ -559,7 +585,6 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
     # Step 1 sufficient: 4 cold upper rooms + office piggyback satisfy Q_min alone
     # without needing wk as ANTI_SHORT_CYCLE_SINK.
     dem_s1, live_s1 = _default_9(
-        bonus_allowed=False,
         air={
             _ZK.WK: 19.6,
             _ZK.SLAAPKAMER: 17.0,  # deficit 1.0 > 0.6 -> Exception (iii)
@@ -609,9 +634,9 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
     assert res_s3.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
     assert res_s3.zone_intents[_ZK.WK].valve_open is True
 
-    # Step 2 (bonus bathroom) + Exception (ii) boost: when wk is at air ceiling
-    # (>= 19.5 + 1.30 = 20.8 °C), boost room cannot pull wk -> DEFERRED_NO_SINK
-    # if upper rooms + bonus don't reach Q_min.
+    # Exception (ii) boost: when wk & upper flex zones are at air ceiling
+    # (>= 19.5 + 1.5 = 21.0 °C), boost room cannot pull sinks -> DEFERRED_NO_SINK
+    # if upper rooms don't reach Q_min.
     dem_def, live_def = _default_9(
         demands={
             _ZK.WERKKAMER_1E: _target(20.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE),
@@ -642,7 +667,6 @@ def test_arbiter_frost_guard_never_deferred_by_sink_gate() -> None:
 
     # Case 1 ("Uit is uit"): ManualOff stays OFF even at < 10 °C (9.2 °C).
     dem_m, live_m = _default_9(
-        bonus_allowed=False,
         demands={_ZK.WERKKAMER_1E: cc.ManualOff()},
         air={_ZK.WK: 25.0, _ZK.WERKKAMER_1E: 9.2},
     )
@@ -664,7 +688,6 @@ def test_arbiter_frost_guard_never_deferred_by_sink_gate() -> None:
 
     # Case 2: ActiveTarget emergency (< 15 °C) is never deferred by Sink-Gate.
     dem_e, live_e = _default_9(
-        bonus_allowed=False,
         air={_ZK.WK: 25.0, _ZK.LOGEERKAMER: 14.3},
     )
     res_e = zone_arbiter.arbitrate(
@@ -866,7 +889,6 @@ def test_arbiter_wk_blocked_skips_planned_cv_and_enforces_sink_gate() -> None:
         (cc.SensorLockout(_RC.SENSOR_STALE), _VK.STALE_LOCKOUT, _RC.SENSOR_STALE),
     ):
         dem, live_z = _default_9(
-            bonus_allowed=False,
             demands={_ZK.WK: wk_demand},
             air={
                 _ZK.WK: 18.0,
@@ -891,6 +913,442 @@ def test_arbiter_wk_blocked_skips_planned_cv_and_enforces_sink_gate() -> None:
         assert res.zone_intents[_ZK.BADKAMER].kind is _VK.DEFERRED_NO_SINK
         assert res.zone_intents[_ZK.BADKAMER].reason is _RC.WAITING_FOR_SINK
         assert res.zone_intents[_ZK.BADKAMER].valve_open is False
+
+
+def test_arbiter_step2_manifold_first_clears_qmin_without_opening_wk() -> None:
+    """Step 2 opens same-manifold `verdeler_1e` flex sinks & sweeps to 28 °C."""
+    opts = cc.UserPlannerOptions()
+    twin = _make_twin(
+        t_air_wk=19.5,
+        t_floor_wk=20.0,
+        proxies={
+            "gang": 19.0,
+            "slaapkamer": 17.5,
+            "werkkamer_1e": 17.5,
+            "kamer_1e_midden": 17.5,
+            "kamer_1e_zuid": 17.5,
+            "badkamer": 17.5,
+            "badkamer_boven": 18.5,
+        },
+    )
+
+    # werkkamer_1e demands on verdeler_1e; sibling verdeler_1e rooms are above
+    # setpoint (not Step 1) yet below `t_set + flex_margin_c - hyst`. wk is also
+    # eligible (19.5 < 20.8) but Step 2 must clear Q_min on verdeler_1e alone!
+    dem, live_z = _default_9(
+        demands={
+            _ZK.WERKKAMER_1E: _target(
+                16.5, t_comfort_day_c=20.0, flex_margin_c=0.5, preheat_urgent=True
+            ),
+        },
+        air={
+            _ZK.WK: 19.5,
+            _ZK.WERKKAMER_1E: 17.5,
+            _ZK.SLAAPKAMER: 18.2,  # comfort 18.0 + 1.0 -> turn-on 18.8
+            _ZK.BADKAMER: 20.8,  # comfort 20.5 + 1.5 -> turn-on 21.8
+            _ZK.KAMER_1E_MIDDEN: 18.6,  # comfort 18.5 + 0.5 -> turn-on 18.8
+            _ZK.KAMER_1E_ZUID: 18.6,  # comfort 18.5 + 0.5 -> turn-on 18.8
+        },
+    )
+    res = zone_arbiter.arbitrate(
+        demands=dem,
+        live_zones=live_z,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=5.0,
+    )
+    assert res.forced_wp_run is True
+    assert res.cv_active_for_zones is True
+    assert res.forced_t_sup_c == 28
+    assert res.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_URGENT
+    assert res.zone_intents[_ZK.WERKKAMER_1E].valve_open is True
+    assert res.zone_intents[_ZK.WK].valve_open is False
+
+    expected_flex_ceilings = {
+        _ZK.SLAAPKAMER: 19.0,
+        _ZK.BADKAMER: 22.0,
+        _ZK.KAMER_1E_MIDDEN: 19.0,
+        _ZK.KAMER_1E_ZUID: 19.0,
+    }
+    for zk, ceiling_c in expected_flex_ceilings.items():
+        zi = res.zone_intents[zk]
+        assert zi.valve_open is True
+        assert zi.kind is _VK.ANTI_SHORT_CYCLE_SINK
+        assert zi.reason is _RC.ANTI_SHORT_CYCLE_SINK
+        assert zi.t_set_internal_c == ceiling_c
+
+    # solo_active_zones_from_result must exclude all ANTI_SHORT_CYCLE_SINK zones.
+    solo_flags = zone_arbiter.solo_active_zones_from_result(res)
+    assert solo_flags[_ZK.WERKKAMER_1E] is True
+    for zk in (*expected_flex_ceilings, _ZK.WK):
+        assert solo_flags[zk] is False
+
+
+def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
+    """Step 3 opens cross-manifold sinks honoring Schmitt hyst & `wk` PVC cap."""
+    opts = cc.UserPlannerOptions()
+    twin = _make_twin(
+        t_air_wk=19.5,
+        t_floor_wk=20.0,
+        t_air_kt=14.5,
+        t_floor_kt=16.5,
+        proxies={
+            "gang": 19.0,
+            "slaapkamer": 18.0,
+            "werkkamer_1e": 18.0,
+            "kamer_1e_midden": 18.0,
+            "kamer_1e_zuid": 18.0,
+            "badkamer": 18.0,
+            "badkamer_boven": 18.0,
+            "logeerkamer": 18.0,
+        },
+    )
+
+    # (a) verdeler_1e flex zones at ceiling -> Step 2 insufficient -> Step 3 pulls wk.
+    dem_v1_full, live_v1_full = _default_9(
+        demands={
+            _ZK.WERKKAMER_1E: _target(
+                16.5, t_comfort_day_c=20.0, flex_margin_c=0.5, preheat_urgent=True
+            ),
+        },
+        air={
+            _ZK.WK: 19.5,
+            _ZK.WERKKAMER_1E: 17.5,
+            _ZK.SLAAPKAMER: 19.0,  # at 18.0 + 1.0 ceiling
+            _ZK.BADKAMER: 22.0,  # at 20.5 + 1.5 ceiling
+            _ZK.KAMER_1E_MIDDEN: 19.0,  # at 18.5 + 0.5 ceiling
+            _ZK.KAMER_1E_ZUID: 19.0,  # at 18.5 + 0.5 ceiling
+        },
+    )
+    res_v1_full = zone_arbiter.arbitrate(
+        demands=dem_v1_full,
+        live_zones=live_v1_full,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_v1_full.forced_wp_run is True
+    assert res_v1_full.zone_intents[_ZK.SLAAPKAMER].valve_open is False
+    assert res_v1_full.zone_intents[_ZK.BADKAMER].valve_open is False
+    assert res_v1_full.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_v1_full.zone_intents[_ZK.WK].valve_open is True
+
+    # (b) verdeler_2e solo demand with no guests (badkamer_boven & logeerkamer
+    # have flex_margin_c=0.0): Step 2 adds nothing on verdeler_2e; Step 3 opens
+    # other-manifold flex sinks including wk to clear Q_min!
+    # Verify both (i) a non-frost verdeler_2e boost (no frost_override -> fails if
+    # Step 3 misses Q_min) and (ii) kantoor frost guard clearing Q_min at T_sup=26.
+    dem_v2, live_v2 = _default_9(
+        demands={
+            _ZK.LOGEERKAMER: _target(
+                20.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE, flex_margin_c=0.0
+            ),
+        },
+        air={
+            _ZK.WK: 19.5,
+            _ZK.LOGEERKAMER: 18.0,  # non-frost boost on verdeler_2e
+            _ZK.BADKAMER_BOVEN: 15.6,  # stays closed (no guests -> flex=0.0)
+            _ZK.SLAAPKAMER: 18.2,  # verdeler_1e flex eligible
+        },
+    )
+    res_v2 = zone_arbiter.arbitrate(
+        demands=dem_v2,
+        live_zones=live_v2,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_v2.forced_wp_run is True
+    assert res_v2.forced_t_sup_c is not None
+    assert res_v2.zone_intents[_ZK.LOGEERKAMER].kind is _VK.PIGGYBACK
+    assert res_v2.zone_intents[_ZK.LOGEERKAMER].kind is not _VK.FROST_GUARD
+    assert res_v2.estimated_sink_w >= twin.tcap_min_thermal_power_w(
+        2.0, float(res_v2.forced_t_sup_c)
+    )
+    assert res_v2.zone_intents[_ZK.BADKAMER_BOVEN].valve_open is False
+    assert res_v2.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_v2.zone_intents[_ZK.WK].valve_open is True
+    assert res_v2.zone_intents[_ZK.SLAAPKAMER].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_v2.zone_intents[_ZK.SLAAPKAMER].valve_open is True
+
+    dem_kt, live_kt = _default_9(
+        air={
+            _ZK.WK: 19.5,
+            _ZK.KANTOOR: 14.5,  # < 15.0 frost guard with AC unavailable
+            _ZK.BADKAMER_BOVEN: 15.6,  # would be within +1.5 if guests were active
+            _ZK.LOGEERKAMER: 15.6,
+            _ZK.SLAAPKAMER: 18.2,  # verdeler_1e flex eligible
+        },
+    )
+    res_kt = zone_arbiter.arbitrate(
+        demands=dem_kt,
+        live_zones=live_kt,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+        office_ac_available=False,
+    )
+    assert res_kt.forced_wp_run is True
+    assert res_kt.forced_t_sup_c == 26
+    assert res_kt.estimated_sink_w >= twin.tcap_min_thermal_power_w(2.0, 26.0)
+    assert res_kt.zone_intents[_ZK.KANTOOR].kind is _VK.FROST_GUARD
+    assert res_kt.zone_intents[_ZK.BADKAMER_BOVEN].valve_open is False
+    assert res_kt.zone_intents[_ZK.LOGEERKAMER].valve_open is False
+    assert res_kt.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_kt.zone_intents[_ZK.WK].valve_open is True
+    assert res_kt.zone_intents[_ZK.SLAAPKAMER].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_kt.zone_intents[_ZK.SLAAPKAMER].valve_open is True
+
+    # (c) Schmitt hysteresis: hyst = min(0.20, 0.5 * margin_c).
+    # Large margin (wk=1.5 -> ceiling 21.0, hyst 0.20, turn-on 20.80):
+    def _run_wk_sink(wk_margin: float, wk_air: float, *, wk_open: bool) -> Any:
+        dem_h, live_h = _default_9(
+            demands={
+                _ZK.WERKKAMER_1E: _target(
+                    16.5, t_comfort_day_c=20.0, flex_margin_c=0.5, preheat_urgent=True
+                ),
+            },
+            flex_margins={_ZK.WK: wk_margin},
+            air={_ZK.WERKKAMER_1E: 17.5},
+            live={_ZK.WK: _live(_ZK.WK, t_air_c=wk_air, valve_open=wk_open)},
+        )
+        return zone_arbiter.arbitrate(
+            demands=dem_h,
+            live_zones=live_h,
+            twin=twin,
+            options=opts,
+            system_mode=_MODE.SLIM,
+            wp_cv_planned=False,
+            planned_t_sup_c=None,
+            t_out_c=2.0,
+        )
+
+    assert _run_wk_sink(1.5, 20.85, wk_open=False).forced_wp_run is False
+    res_lg_hold = _run_wk_sink(1.5, 20.85, wk_open=True)
+    assert res_lg_hold.forced_wp_run is True
+    assert res_lg_hold.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert _run_wk_sink(1.5, 21.00, wk_open=True).forced_wp_run is False
+
+    # Small margin (wk=0.20 -> ceiling 19.70, hyst 0.10 = 0.5 * 0.20, turn-on 19.60):
+    res_sm_on = _run_wk_sink(0.20, 19.55, wk_open=False)
+    assert res_sm_on.forced_wp_run is True
+    assert res_sm_on.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_sm_on.zone_intents[_ZK.WK].t_set_internal_c == 19.70
+    assert _run_wk_sink(0.20, 19.65, wk_open=False).forced_wp_run is False
+    res_sm_hold = _run_wk_sink(0.20, 19.65, wk_open=True)
+    assert res_sm_hold.forced_wp_run is True
+    assert res_sm_hold.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert _run_wk_sink(0.20, 19.70, wk_open=True).forced_wp_run is False
+
+    # (d) wk PVC surface cap: blocks wk sink when t_surface >= max_surface - 0.40.
+    wk_surf_c = twin.get_zone_snapshot("wk").t_surface_est_c
+    surf_cap_c = wk_surf_c + zone_arbiter.WK_ANTI_PENDEL_SURF_MARGIN_C
+    opts_allow = dataclasses.replace(opts, max_surface_temp_c=surf_cap_c + 0.05)
+    opts_block = dataclasses.replace(opts, max_surface_temp_c=surf_cap_c - 0.05)
+    dem_pvc, live_pvc = _default_9(
+        demands={
+            _ZK.WERKKAMER_1E: _target(
+                16.5, t_comfort_day_c=20.0, flex_margin_c=0.5, preheat_urgent=True
+            ),
+        },
+        air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 17.5},
+    )
+    res_pvc_ok = zone_arbiter.arbitrate(
+        demands=dem_pvc,
+        live_zones=live_pvc,
+        twin=twin,
+        options=opts_allow,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_pvc_ok.forced_wp_run is True
+    assert res_pvc_ok.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+
+    res_pvc_blk = zone_arbiter.arbitrate(
+        demands=dem_pvc,
+        live_zones=live_pvc,
+        twin=twin,
+        options=opts_block,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_pvc_blk.forced_wp_run is False
+    assert res_pvc_blk.zone_intents[_ZK.WK].valve_open is False
+    assert res_pvc_blk.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.DEFERRED_NO_SINK
+
+    # NaN `t_surface_est_c` must fail-safe closed (never allow wk as flex sink).
+    twin_nan = _make_twin(t_air_wk=float("nan"), t_floor_wk=float("nan"))
+    assert math.isnan(twin_nan.get_zone_snapshot("wk").t_surface_est_c)
+    res_pvc_nan = zone_arbiter.arbitrate(
+        demands=dem_pvc,
+        live_zones=live_pvc,
+        twin=twin_nan,
+        options=opts_allow,
+        system_mode=_MODE.SLIM,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_pvc_nan.forced_wp_run is False
+    assert res_pvc_nan.zone_intents[_ZK.WK].valve_open is False
+    assert res_pvc_nan.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.DEFERRED_NO_SINK
+
+
+def test_schedule_projection_guest_flex_protection_and_afwezig_anchor() -> None:
+    """Guest rooms zero flex when no guests; AFWEZIG anchors sink on away_temp_c."""
+    base_opts = cc.UserPlannerOptions()
+    # Give logeerkamer a non-zero profile flex margin so gating is proven on both.
+    prof_log = dataclasses.replace(
+        base_opts.zone_profiles[_ZK.LOGEERKAMER], flex_margin_c=0.5
+    )
+    opts = dataclasses.replace(
+        base_opts,
+        zone_profiles={**base_opts.zone_profiles, _ZK.LOGEERKAMER: prof_log},
+    )
+    now_utc = _utc_ts(2026, 2, 10, 12, 0)
+    live_all = {zk: _live(zk, t_air_c=19.0) for zk in zones.CANONICAL_ZONE_KEYS}
+    mode_slim = cc.EffectiveModeSnapshot(
+        configured_mode=_MODE.SLIM,
+        effective_mode=_MODE.SLIM,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=_RC.EPEX_CHARGING,
+    )
+
+    # 1. guests_active=False -> both badkamer_boven and logeerkamer get 0.0 flex
+    #    (both under FIXED_COMFORT and even if a schedule is active on the zone).
+    ctx_no_guests = schedule_projection.ScheduleContext(
+        now_utc=now_utc,
+        mode=mode_slim,
+        options=opts,
+        live_states=live_all,
+        guests_active=False,
+    )
+    dem_bb_off = schedule_projection.resolve_zone_demand(
+        ctx_no_guests, _ZK.BADKAMER_BOVEN
+    )
+    dem_lg_off = schedule_projection.resolve_zone_demand(ctx_no_guests, _ZK.LOGEERKAMER)
+    assert isinstance(dem_bb_off, cc.ActiveTarget)
+    assert isinstance(dem_lg_off, cc.ActiveTarget)
+    assert dem_bb_off.flex_margin_c == 0.0
+    assert dem_lg_off.flex_margin_c == 0.0
+
+    # Active schedule on a guests_controlled zone still yields 0.0 flex without guests.
+    bb_sched = cc.WeeklySchedule(
+        days={day: (cc.TimeBlock(0, 24 * 60),) for day in range(7)}
+    )
+    opts_bb_sched = dataclasses.replace(
+        opts,
+        zone_profiles={
+            **opts.zone_profiles,
+            _ZK.BADKAMER_BOVEN: dataclasses.replace(
+                opts.zone_profiles[_ZK.BADKAMER_BOVEN], weekly_schedule=bb_sched
+            ),
+        },
+    )
+    dem_bb_sched_off = schedule_projection.resolve_zone_demand(
+        dataclasses.replace(ctx_no_guests, options=opts_bb_sched), _ZK.BADKAMER_BOVEN
+    )
+    assert isinstance(dem_bb_sched_off, cc.ActiveTarget)
+    assert dem_bb_sched_off.source is _SRC.SCHEDULE_ACTIVE
+    assert dem_bb_sched_off.flex_margin_c == 0.0
+
+    # 2. guests_active=True -> guest rooms receive their configured flex margins.
+    ctx_guests = dataclasses.replace(ctx_no_guests, guests_active=True)
+    dem_bb_on = schedule_projection.resolve_zone_demand(ctx_guests, _ZK.BADKAMER_BOVEN)
+    dem_lg_on = schedule_projection.resolve_zone_demand(ctx_guests, _ZK.LOGEERKAMER)
+    assert isinstance(dem_bb_on, cc.ActiveTarget)
+    assert isinstance(dem_lg_on, cc.ActiveTarget)
+    assert dem_bb_on.flex_margin_c == 1.5
+    assert dem_lg_on.flex_margin_c == 0.5
+
+    # 3. AFWEZIG anchor: wk anchors sink on t_comfort_day_c (19.5 + 1.5 = 21.0 °C,
+    # turn-on 20.8 °C) while non-wk zones anchor on away_temp_c (15.5 + margin) and
+    # guest rooms stay at 0.0 flex.
+    mode_away = cc.EffectiveModeSnapshot(
+        configured_mode=_MODE.AFWEZIG,
+        effective_mode=_MODE.AFWEZIG,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=_RC.AWAY,
+    )
+    ctx_away = schedule_projection.ScheduleContext(
+        now_utc=now_utc,
+        mode=mode_away,
+        options=opts,
+        live_states=live_all,
+        guests_active=False,
+    )
+    away_demands = schedule_projection.resolve_all_zone_demands(ctx_away)
+    wk_away = away_demands[_ZK.WK]
+    bb_away = away_demands[_ZK.BADKAMER_BOVEN]
+    lg_away = away_demands[_ZK.LOGEERKAMER]
+    assert isinstance(wk_away, cc.ActiveTarget)
+    assert isinstance(bb_away, cc.ActiveTarget)
+    assert isinstance(lg_away, cc.ActiveTarget)
+    assert wk_away.t_set_c == 15.5
+    assert wk_away.t_comfort_day_c == 19.5
+    assert wk_away.flex_margin_c == 1.5
+    assert bb_away.flex_margin_c == 0.0
+    assert lg_away.flex_margin_c == 0.0
+
+    twin = _make_twin(t_air_wk=20.5, t_floor_wk=17.5)
+    away_demands_urg = {
+        **away_demands,
+        _ZK.WERKKAMER_1E: _target(
+            20.0, source=_SRC.BOOST, reason=_RC.BOOST_ACTIVE, flex_margin_c=0.5
+        ),
+    }
+    warm_upper = {zk: _live(zk, t_air_c=18.5) for zk in zones.CANONICAL_ZONE_KEYS}
+    warm_upper[_ZK.WERKKAMER_1E] = _live(_ZK.WERKKAMER_1E, t_air_c=17.5)
+
+    # At wk=20.5 (< 19.5 + 1.5 - 0.2 = 20.8): wk opens as sink with internal=21.0.
+    live_below = {**warm_upper, _ZK.WK: _live(_ZK.WK, t_air_c=20.5)}
+    res_below = zone_arbiter.arbitrate(
+        demands=away_demands_urg,
+        live_zones=live_below,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.AFWEZIG,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_below.forced_wp_run is True
+    assert res_below.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_below.zone_intents[_ZK.WK].t_set_internal_c == pytest.approx(21.0)
+
+    # At wk=21.0 (>= 19.5 + 1.5): wk stays closed and solo run is deferred.
+    live_above = {**warm_upper, _ZK.WK: _live(_ZK.WK, t_air_c=21.0)}
+    res_above = zone_arbiter.arbitrate(
+        demands=away_demands_urg,
+        live_zones=live_above,
+        twin=twin,
+        options=opts,
+        system_mode=_MODE.AFWEZIG,
+        wp_cv_planned=False,
+        planned_t_sup_c=None,
+        t_out_c=2.0,
+    )
+    assert res_above.forced_wp_run is False
+    assert res_above.zone_intents[_ZK.WK].valve_open is False
+    assert res_above.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.DEFERRED_NO_SINK
 
 
 # ============================================================================
@@ -1278,7 +1736,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
 
     # Planned CV opens FLOOR_PIGGYBACK with internal 19.0 while display stays 16.5.
     demands, live = _default_9(
-        bonus_allowed=False,
         demands={_ZK.KANTOOR: office_bundled},
         air={_ZK.WK: 19.0, _ZK.KANTOOR: 17.5},
     )
@@ -1300,7 +1757,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
 
     # Without planned CV, bundled office never forces solo WP.
     idle_demands, idle_live = _default_9(
-        bonus_allowed=False,
         demands={_ZK.KANTOOR: office_bundled},
         air={_ZK.WK: 19.6, _ZK.KANTOOR: 17.5},
     )
@@ -1319,7 +1775,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
 
     # Solo upper-floor run piggybacks office without latching next-tick FROST_GUARD.
     solo_demands, solo_live = _default_9(
-        bonus_allowed=False,
         air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 17.0, _ZK.KANTOOR: 15.2},
     )
     solo_res = zone_arbiter.arbitrate(
@@ -1481,7 +1936,6 @@ def test_arbiter_solo_upper_t_sup_deficit_boost_and_30c_cap() -> None:
             proxies={"werkkamer_1e": proxy_c, "slaapkamer": 18.5, "badkamer": 19.0},
         )
         demands, live = _default_9(
-            bonus_allowed=False,
             demands={_ZK.WERKKAMER_1E: demand},
             air={_ZK.WK: 19.2, _ZK.WERKKAMER_1E: air_c},
         )

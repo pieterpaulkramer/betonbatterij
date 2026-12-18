@@ -302,6 +302,7 @@ def _assemble_control_intent(
             reason=ReasonCode.OFFICE_FLOOR_PIGGYBACK,
             override_active=bool(office_demand.is_override or office_demand.is_boost),
             override_until_utc=office_demand.override_until_utc,
+            flex_margin_c=max(0.0, float(office_demand.flex_margin_c)),
         )
 
     cv_run_requested = (not dhw_active_now) and arbitration.cv_active_for_zones
@@ -403,6 +404,20 @@ def run_planning_pipeline(
     )
 
     # 5-6. Compile ZOH context, plan coupled CV/DHW/Legionella, compute SoC%.
+    # Do not lock the wk-only 24h optimizer into slot 0 when the running CV
+    # session is a solo upper-floor run (including its min_run_s tail or after
+    # an HA restart with wk's valve closed); otherwise wp_cv_planned turns True
+    # at the next 15-minute replan and hijacks wk, defeating manifold-first
+    # Step 2.
+    wk_live = inp.live_zones.get(ZoneKey.WK)
+    wk_valve_closed = wk_live is not None and wk_live.valve_open is False
+    prev_slot_unplanned = inp.previous_plan is not None and not (
+        inp.previous_plan.current_slot is not None
+        and inp.previous_plan.current_slot.wp_active
+    )
+    solo_cv_in_progress = inp.wp_cv_running_now and (
+        any(inp.was_solo_active.values()) or wk_valve_closed or prev_slot_unplanned
+    )
     mode_state = inp.runtime.mode
     base_plan_request = PlanRequest(
         horizon=horizon,
@@ -412,12 +427,18 @@ def run_planning_pipeline(
         comfort_value_ct_per_c2h=mode_state.comfort_value_ct_per_c2h,
         options=effective_options,
         t_buf_top_cal_c=inp.t_buf_top_cal_c,
-        remaining_min_run_slots=inp.remaining_min_run_slots,
+        remaining_min_run_slots=(
+            0 if solo_cv_in_progress else inp.remaining_min_run_slots
+        ),
         remaining_min_off_slots=inp.remaining_min_off_slots,
         dhw_reserved_slots=frozenset(),
         previous_plan=inp.previous_plan,
         bypass_hysteresis=inp.bypass_hysteresis,
-        active_cv_t_sup_c=_resolve_active_cv_supply_c(inp, effective_options),
+        active_cv_t_sup_c=(
+            None
+            if solo_cv_in_progress
+            else _resolve_active_cv_supply_c(inp, effective_options)
+        ),
     )
     compiled_context = rollout_evaluator.compile_plan_context(
         inp.twin, base_plan_request

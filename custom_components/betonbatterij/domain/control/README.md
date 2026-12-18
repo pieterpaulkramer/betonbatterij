@@ -165,8 +165,14 @@ flowchart TD
      from `resolve_zone_floor_ref_c()` (`t_floor_wk_c` / `t_floor_kt_c` ->
      `t_floor_proxies_c` -> `T_air + 1.0 °C`), filters out offline,
      stale/locked-out, PVC-capped `wk`, and overheated
-     (`>= max(comfort, display) + 1.5 °C`) zones, and evaluates calibrated
-     `T_buf_top` with a Schmitt trigger: **`22.0 °C` cold-start floor**
+     (`>= max(comfort, display) + effective_flex_margin_c`, using
+     `ZoneIntent.flex_margin_c` when present so guest rooms without active
+     guests stay at `0.0 °C`, falling back to
+     `options.zone_flex_margin_c(zone_key)`), while active-CV / Start-Kick
+     emergency sink checks enforce a `1.5 °C` minimum floor
+     (`CV_EMERGENCY_OVERHEAT_MARGIN_C`) so `min_run_s` is never aborted on
+     `flex_margin_c = 0.0` zones, and evaluates calibrated `T_buf_top` with a
+     Schmitt trigger: **`22.0 °C` cold-start floor**
      (`BUFFER_HARVEST_MIN_START_TEMP_C`) plus **`+2.5 °C` start margin** on cold
      starts, **`+1.5 °C` stop margin** (without cold-start floor cutoff) with
      **`60 s` low-ΔT debounce**, **`+0.2 °C` room demand hysteresis**
@@ -223,17 +229,36 @@ flowchart TD
 
 ## 4. Waterside Arbitration & Solo Sink-Gate (`zone_arbiter.py`)
 
-- **Two distinct paths:** When the planner schedules CV (`planned_cv_active`),
-  `zone_arbiter` opens `wk` plus eligible piggyback zones (checking PVC limits
-  and zone schedules/overrides). When no CV is planned, it classifies upper
-  zones into solo buckets (`frost`, `boost`, `preheat`, `comfort_deficit`,
-  `office`) and applies the **3-step Sink-Gate** (`>= 3.5 kW` estimated sink
-  capacity) before allowing the 9 kW compressor to start.
-- **Frost bypass:** Any zone below `15.0 °C` bypasses Sink-Gate immediately so
-  frost protection is never blocked by short-cycling guards.
-- **Ground-floor co-run assistance:** If solo upper zones fall short of the sink
-  threshold, `wk` may temporarily co-open up to its anti-short-cycling air and
-  surface ceilings to provide thermal sink mass.
+- **Unified per-zone `flex_margin_c`:** Every zone carries a single configurable
+  flex margin (`ZoneProfile.flex_margin_c` / `ZoneSpec.default_flex_margin_c`,
+  with `0.0 °C` disabling flex participation). The same margin governs both solo
+  Sink-Gate headroom (`ANTI_SHORT_CYCLE_SINK`, Schmitt hysteresis
+  `min(0.20, 0.5 * flex_margin_c)`) and `BufferHarvestGuard` overheat caps
+  (`ZoneIntent.flex_margin_c`, falling back to
+  `options.zone_flex_margin_c(zone_key)`). For `wk`, the flex anchor is
+  `t_comfort_day_c` (falling back to `t_set_c` in `AFWEZIG` outside
+  `VACATION_PREHEAT`); all other zones anchor on `t_set_c`.
+- **Planned CV path (strict setpoint semantics):** When the planner schedules CV
+  (`wp_cv_planned` with active `wk`), `zone_arbiter` opens `wk` plus only
+  actively demanding, preheating, or hybrid-office floor-piggyback zones; no
+  unconditional bathroom overheat bonus opens during planned CV runs.
+- **Manifold-first 3-step Sink-Gate:** When no CV is planned, `zone_arbiter`
+  classifies upper zones into urgent, waiting, and office-piggyback buckets and
+  escalates thermal sink capacity across three steps before allowing the 9 kW
+  compressor (`>= tcap_min_thermal_power_w`, ~3.5 kW) to start:
+  1. **Demand bundle:** Urgent + waiting upper zones + office floor piggyback at
+     `initial_supply_c`.
+  1. **Same-manifold flex:** Eligible `ANTI_SHORT_CYCLE_SINK` zones on already
+     active manifolds (`active_manifolds`), sweeping candidate `T_sup`
+     (`26..28 °C`, or up to `t_sup_max_c` when `wk` is urgent).
+  1. **Other-manifold flex:** Remaining eligible `ANTI_SHORT_CYCLE_SINK` zones
+     on other manifolds (including `wk`, additionally guarded by
+     `t_surface_est_c < max_surface_temp_c - 0.40 °C`), sweeping candidate
+     `T_sup` from the lowest candidate upward.
+- **Frost bypass & deferral:** Any zone below `15.0 °C` (`FROST_GUARD`) bypasses
+  Sink-Gate deferral with the Step-3 valve set at the highest candidate `T_sup`;
+  otherwise insufficient sink defers urgent zones (`DEFERRED_NO_SINK`) and
+  waiting zones (`WAITING_FOR_PRIMARY`).
 
 ## 5. `MhiAcGuard` & `sonoff_guard` Internals
 

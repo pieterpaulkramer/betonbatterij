@@ -31,6 +31,7 @@ compute_next_2300_local_utc = time_utils.compute_next_2300_local_utc
 to_jsonable = primitives.to_jsonable
 
 DT_PLAN_S: int = 900
+MAX_FLEX_MARGIN_C: float = 2.5
 HORIZON_MIN_SLOTS: int = 4
 HORIZON_NOMINAL_MIN_SLOTS: int = 48
 HORIZON_MAX_SLOTS: int = 144
@@ -103,7 +104,6 @@ class ReasonCode(StrEnum):
     EPEX_CHARGING = "epex_charging"
     PRIMARY_DEMAND = "primary_demand"
     UPPER_PIGGYBACK = "upper_piggyback"
-    BATHROOM_BONUS = "bathroom_bonus"
     ANTI_SHORT_CYCLE_SINK = "anti_short_cycle_sink"
     WAITING_FOR_LIVING_ROOM = "waiting_for_living_room"
     WAITING_FOR_SINK = "waiting_for_sink"
@@ -130,7 +130,7 @@ class ReasonCode(StrEnum):
 
 
 class ValveIntentKind(StrEnum):
-    """Definitive per-zone valve intent (13 non-overlapping values)."""
+    """Definitive per-zone valve intent (12 non-overlapping values)."""
 
     OFF = "off"
     PRIMARY_DEMAND = "primary_demand"
@@ -138,7 +138,6 @@ class ValveIntentKind(StrEnum):
     PREHEAT_BUNDLED = "preheat_bundled"
     PREHEAT_URGENT = "preheat_urgent"
     PIGGYBACK = "piggyback"
-    BATHROOM_BONUS = "bathroom_bonus"
     ANTI_SHORT_CYCLE_SINK = "anti_short_cycle_sink"
     FLOOR_PIGGYBACK = "floor_piggyback"
     FROST_GUARD = "frost_guard"
@@ -224,7 +223,7 @@ class ActiveTarget:
     t_comfort_day_c: float
     source: SetpointSource
     reason: ReasonCode
-    bathroom_bonus_allowed: bool
+    flex_margin_c: float = 0.0
     preheat_urgent: bool = False
     preheat_bundled_window: bool = False
     override_until_utc: int | None = None
@@ -462,8 +461,7 @@ class ZoneProfile:
     away_temp_c: float
     schedule_entity_id: str | None = None
     use_workday: bool = False
-    bathroom_bonus_enabled: bool = False
-    bathroom_bonus_delta_c: float = 1.5
+    flex_margin_c: float = 0.0
     guests_temp_c: float = 19.5
     preheat_rate_c_per_h: float = 0.45
     preheat_dead_time_min: int = 30
@@ -495,7 +493,7 @@ def default_zone_profiles() -> dict[ZoneKey, ZoneProfile]:
             away_temp_c=spec.default_away_c,
             schedule_entity_id=sched_id,
             use_workday=use_wd,
-            bathroom_bonus_enabled=spec.default_bathroom_bonus,
+            flex_margin_c=spec.default_flex_margin_c,
             guests_temp_c=20.0 if zk is ZoneKey.BADKAMER_BOVEN else 19.5,
         )
     return profiles
@@ -532,7 +530,6 @@ class UserPlannerOptions:
     """User-configurable planner/control options (excludes runtime SSOT entities)."""
 
     optimization_goal: OptimizationGoal = OptimizationGoal.EPEX
-    bathroom_bonus_delta_c: float = 1.5
     solo_upper_deficit_c: float = 0.6
     summer_enter_72h_c: float = 16.0
     summer_exit_72h_c: float = 14.0
@@ -551,6 +548,13 @@ class UserPlannerOptions:
     zone_profiles: Mapping[ZoneKey, ZoneProfile] = field(
         default_factory=default_zone_profiles
     )
+
+    def zone_flex_margin_c(self, zone_key: ZoneKey) -> float:
+        """Returns non-negative buffer flex margin [°C] for `zone_key`."""
+        profile = self.zone_profiles.get(zone_key)
+        if profile is not None:
+            return max(0.0, float(profile.flex_margin_c))
+        return float(ZONE_REGISTRY[zone_key].default_flex_margin_c)
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes options to JSON-safe primitives."""
@@ -716,12 +720,13 @@ class ZoneIntent:
     zone_key: ZoneKey
     kind: ValveIntentKind
     valve_open: bool
-    # HA UI target vs. effective arbiter target (e.g. bonus or preheat lift).
+    # HA UI target vs. effective arbiter target (e.g. sink or preheat lift).
     t_set_display_c: float | None
     t_set_internal_c: float | None
     reason: ReasonCode
     override_active: bool = False
     override_until_utc: int | None = None
+    flex_margin_c: float | None = None
 
     @property
     def hvac_action(self) -> HvacActionLiteral:

@@ -75,7 +75,7 @@ class ZoneSpec:
     default_away_c: float
     has_twin_model: bool = False
     guests_controlled: bool = False
-    default_bathroom_bonus: bool = False
+    default_flex_margin_c: float = 0.0
 
 
 _ZONE_SPECS: tuple[ZoneSpec, ...] = (
@@ -87,6 +87,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         17.5,
         15.5,
         has_twin_model=True,
+        default_flex_margin_c=1.5,
     ),
     ZoneSpec(
         ZoneKey.SLAAPKAMER,
@@ -95,6 +96,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         18.0,
         17.5,
         15.5,
+        default_flex_margin_c=1.0,
     ),
     ZoneSpec(
         ZoneKey.BADKAMER,
@@ -103,7 +105,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         20.5,
         19.5,
         15.5,
-        default_bathroom_bonus=True,
+        default_flex_margin_c=1.5,
     ),
     ZoneSpec(
         ZoneKey.WERKKAMER_1E,
@@ -112,6 +114,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         20.0,
         16.5,
         15.5,
+        default_flex_margin_c=0.5,
     ),
     ZoneSpec(
         ZoneKey.KAMER_1E_MIDDEN,
@@ -120,6 +123,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         18.5,
         17.5,
         15.5,
+        default_flex_margin_c=0.5,
     ),
     ZoneSpec(
         ZoneKey.KAMER_1E_ZUID,
@@ -128,6 +132,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         18.5,
         17.5,
         15.5,
+        default_flex_margin_c=0.5,
     ),
     ZoneSpec(
         ZoneKey.KANTOOR,
@@ -137,6 +142,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         16.0,
         15.5,
         has_twin_model=True,
+        default_flex_margin_c=0.5,
     ),
     ZoneSpec(
         ZoneKey.BADKAMER_BOVEN,
@@ -146,7 +152,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         15.5,
         15.5,
         guests_controlled=True,
-        default_bathroom_bonus=True,
+        default_flex_margin_c=1.5,
     ),
     ZoneSpec(
         ZoneKey.LOGEERKAMER,
@@ -156,6 +162,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
         15.5,
         15.5,
         guests_controlled=True,
+        default_flex_margin_c=0.0,
     ),
 )
 

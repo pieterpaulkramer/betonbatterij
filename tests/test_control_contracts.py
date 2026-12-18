@@ -195,7 +195,7 @@ def test_to_jsonable_sanitizes_nonfinite_enums_sets_and_dataclasses() -> None:
             t_comfort_day_c=19.5,
             source=cc.SetpointSource.SCHEDULE_ACTIVE,
             reason=cc.ReasonCode.SCHEDULE_ACTIVE,
-            bathroom_bonus_allowed=True,
+            flex_margin_c=1.5,
         ),
     }
 
@@ -241,13 +241,14 @@ def test_zone_demand_and_zone_override_sum_types() -> None:
         t_comfort_day_c=19.5,
         source=cc.SetpointSource.SCHEDULE_ACTIVE,
         reason=cc.ReasonCode.SCHEDULE_ACTIVE,
-        bathroom_bonus_allowed=False,
     )
+    assert tgt.flex_margin_c == pytest.approx(0.0)
     assert tgt.preheat_urgent is False
     assert tgt.preheat_bundled_window is False
     assert tgt.is_boost is False
     assert tgt.is_override is False
     assert tgt.override_until_utc is None
+    assert replace(tgt, flex_margin_c=1.5).flex_margin_c == pytest.approx(1.5)
 
     # `is_boost` and `is_override` are derived `@property`s, not init fields.
     tgt_field_names = {f.name for f in fields(cc.ActiveTarget)}
@@ -555,20 +556,25 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
 
 
 # ============================================================================
-# 5. Planner Options Decoding & Bathroom Bonus Propagation
+# 5. Planner Options Decoding, Flex Margins & Legacy Bathroom Migration
 # ============================================================================
 
 
-def test_decode_planner_options_bathroom_delta_clamping_and_goal_fallback() -> None:
-    """Verifies planner options decoding, bathroom bonus propagation, and clamping."""
+def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -> None:
+    """Verifies Day-1 flex margins, clamping, `zone_settings` alias, & goal fallback."""
     opt_fields = {f.name for f in fields(cc.UserPlannerOptions)}
-    for runtime_owned in (
+    for excluded in (
         "comfort_value_ct_per_c2h",
         "auto_calibrate",
         "dhw_control_strategy",
         "flow_cap_enabled",
+        "bathroom_bonus_delta_c",
     ):
-        assert runtime_owned not in opt_fields
+        assert excluded not in opt_fields
+    zp_fields = {f.name for f in fields(cc.ZoneProfile)}
+    assert "flex_margin_c" in zp_fields
+    assert "bathroom_bonus_enabled" not in zp_fields
+    assert "bathroom_bonus_delta_c" not in zp_fields
 
     defaults = state_codec.decode_planner_options(None)
     dp = defaults.zone_profiles
@@ -577,11 +583,37 @@ def test_decode_planner_options_bathroom_delta_clamping_and_goal_fallback() -> N
     assert dp[cc.ZoneKey.WK].use_workday is False
     assert dp[cc.ZoneKey.KANTOOR].use_workday is True
     assert dp[cc.ZoneKey.WERKKAMER_1E].use_workday is True
-    assert dp[cc.ZoneKey.BADKAMER].bathroom_bonus_enabled is True
-    assert dp[cc.ZoneKey.BADKAMER].bathroom_bonus_delta_c == pytest.approx(1.5)
-    assert dp[cc.ZoneKey.BADKAMER_BOVEN].bathroom_bonus_delta_c == pytest.approx(1.5)
     assert dp[cc.ZoneKey.SLAAPKAMER].has_schedule is False
     assert dp[cc.ZoneKey.WK].has_schedule is True
+
+    expected_flex_defaults: dict[cc.ZoneKey, float] = {
+        cc.ZoneKey.WK: 1.5,
+        cc.ZoneKey.SLAAPKAMER: 1.0,
+        cc.ZoneKey.BADKAMER: 1.5,
+        cc.ZoneKey.WERKKAMER_1E: 0.5,
+        cc.ZoneKey.KAMER_1E_MIDDEN: 0.5,
+        cc.ZoneKey.KAMER_1E_ZUID: 0.5,
+        cc.ZoneKey.KANTOOR: 0.5,
+        cc.ZoneKey.BADKAMER_BOVEN: 1.5,
+        cc.ZoneKey.LOGEERKAMER: 0.0,
+    }
+    assert set(expected_flex_defaults) == set(cc.CANONICAL_ZONE_KEYS)
+    for zk, expected_margin in expected_flex_defaults.items():
+        assert dp[zk].flex_margin_c == pytest.approx(expected_margin)
+        assert defaults.zone_flex_margin_c(zk) == pytest.approx(expected_margin)
+
+    # `zone_flex_margin_c` clamps negative values to 0.0 and falls back to registry.
+    sparse_opts = cc.UserPlannerOptions(
+        zone_profiles={
+            cc.ZoneKey.WK: replace(dp[cc.ZoneKey.WK], flex_margin_c=-0.8),
+            cc.ZoneKey.KANTOOR: replace(dp[cc.ZoneKey.KANTOOR], flex_margin_c=2.2),
+        }
+    )
+    assert sparse_opts.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(0.0)
+    assert sparse_opts.zone_flex_margin_c(cc.ZoneKey.KANTOOR) == pytest.approx(2.2)
+    assert sparse_opts.zone_flex_margin_c(cc.ZoneKey.BADKAMER) == pytest.approx(1.5)
+    assert sparse_opts.zone_flex_margin_c(cc.ZoneKey.LOGEERKAMER) == pytest.approx(0.0)
+
     inline_only = cc.ZoneProfile(
         zone_key=cc.ZoneKey.SLAAPKAMER,
         comfort_temp_c=19.0,
@@ -590,43 +622,56 @@ def test_decode_planner_options_bathroom_delta_clamping_and_goal_fallback() -> N
         weekly_schedule=cc.WeeklySchedule(days={0: (cc.TimeBlock(420, 480),)}),
     )
     assert inline_only.has_schedule is True
+    assert inline_only.flex_margin_c == pytest.approx(0.0)
 
-    # Global bathroom_bonus_delta_c propagates to both bathrooms; runtime keys ignored.
+    # `[0.0, 2.5]` clamping, `zone_settings` alias, and runtime-owned keys ignored.
     custom = state_codec.decode_planner_options(
         {
             "comfort_value_ct_per_c2h": 85.0,
             "auto_calibrate": False,
-            const.CONF_BATHROOM_BONUS_DELTA_C: 2.2,
             const.CONF_SUMMER_ENTER_C: 16.5,
             "t_sup_min_c": 18,  # clamped to >= 20
             "t_sup_max_c": 19,  # clamped to >= t_sup_min_c (20)
             "eeprom_daily_cap": 0,  # clamped to >= 1
             "zone_settings": {
-                "wk": {"comfort_temp_c": 20.0},
-                "badkamer": {"bathroom_bonus_enabled": False},
-                "badkamer_boven": {"bathroom_bonus_delta_c": 2.6},
+                "wk": {"comfort_temp_c": 20.0, "flex_margin_c": 4.5},  # -> 2.5
+                "slaapkamer": {
+                    "flex_margin_c": -0.7,  # -> 0.0
+                    "preheat_rate_c_per_h": -1.0,  # falls back to 0.45
+                },
+                "badkamer": {"flex_margin_c": float("nan")},  # falls back to 1.5
                 "werkkamer_1e": {
+                    "flex_margin_c": 1.2,
                     "preheat_rate_c_per_h": 0.55,
                     "preheat_dead_time_min": 45,
                 },
-                "slaapkamer": {"preheat_rate_c_per_h": -1.0},  # falls back to 0.45
+                "logeerkamer": {"flex_margin_c": 0.0},
             },
         }
     )
     zp = custom.zone_profiles
-    assert custom.bathroom_bonus_delta_c == pytest.approx(2.2)
-    assert zp[cc.ZoneKey.BADKAMER].bathroom_bonus_delta_c == pytest.approx(2.2)
-    assert zp[cc.ZoneKey.BADKAMER].bathroom_bonus_enabled is False
-    assert zp[cc.ZoneKey.BADKAMER_BOVEN].bathroom_bonus_delta_c == pytest.approx(2.6)
-    assert zp[cc.ZoneKey.WK].bathroom_bonus_delta_c == pytest.approx(1.5)
     assert zp[cc.ZoneKey.WK].comfort_temp_c == pytest.approx(20.0)
+    assert zp[cc.ZoneKey.WK].flex_margin_c == pytest.approx(2.5)
+    assert zp[cc.ZoneKey.SLAAPKAMER].flex_margin_c == pytest.approx(0.0)
+    assert zp[cc.ZoneKey.SLAAPKAMER].preheat_rate_c_per_h == pytest.approx(0.45)
+    assert zp[cc.ZoneKey.BADKAMER].flex_margin_c == pytest.approx(1.5)
+    assert zp[cc.ZoneKey.WERKKAMER_1E].flex_margin_c == pytest.approx(1.2)
     assert zp[cc.ZoneKey.WERKKAMER_1E].preheat_rate_c_per_h == pytest.approx(0.55)
     assert zp[cc.ZoneKey.WERKKAMER_1E].preheat_dead_time_min == 45
-    assert zp[cc.ZoneKey.SLAAPKAMER].preheat_rate_c_per_h == pytest.approx(0.45)
+    assert zp[cc.ZoneKey.LOGEERKAMER].flex_margin_c == pytest.approx(0.0)
     assert custom.t_sup_min_c == 20
     assert custom.t_sup_max_c == 20
     assert custom.eeprom_daily_cap == 1
     assert custom.summer_enter_72h_c == pytest.approx(16.5)
+
+    # `zone_profiles` takes precedence over legacy `zone_settings` when both present.
+    both_keys = state_codec.decode_planner_options(
+        {
+            "zone_profiles": {"wk": {"flex_margin_c": 2.2}},
+            "zone_settings": {"wk": {"flex_margin_c": 0.4}},
+        }
+    )
+    assert both_keys.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(2.2)
 
     json.dumps(custom.to_dict(), allow_nan=False)
 
@@ -641,6 +686,25 @@ def test_decode_planner_options_bathroom_delta_clamping_and_goal_fallback() -> N
             ).optimization_goal
             is expected_goal
         )
+
+
+def test_decode_planner_options_flex_margin_clamping() -> None:
+    """Verifies per-zone `flex_margin_c` clamps to `[0.0, MAX_FLEX_MARGIN_C]`."""
+    decoded = state_codec.decode_planner_options(
+        {
+            "zone_profiles": {
+                "wk": {"flex_margin_c": 4.0},
+                "badkamer": {"flex_margin_c": -0.5},
+                "slaapkamer": {"flex_margin_c": 1.8},
+            }
+        }
+    )
+    assert decoded.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(
+        cc.MAX_FLEX_MARGIN_C
+    )
+    assert decoded.zone_flex_margin_c(cc.ZoneKey.BADKAMER) == pytest.approx(0.0)
+    assert decoded.zone_flex_margin_c(cc.ZoneKey.SLAAPKAMER) == pytest.approx(1.8)
+    assert decoded.zone_flex_margin_c(cc.ZoneKey.LOGEERKAMER) == pytest.approx(0.0)
 
 
 # ============================================================================
@@ -910,8 +974,7 @@ def test_state_codec_field_parity_roundtrip() -> None:
             away_temp_c=16.0,
             schedule_entity_id="schedule.custom_wk",
             use_workday=True,
-            bathroom_bonus_enabled=True,
-            bathroom_bonus_delta_c=2.4,
+            flex_margin_c=2.4,
             guests_temp_c=20.2,
             preheat_rate_c_per_h=0.65,
             preheat_dead_time_min=45,
@@ -920,7 +983,6 @@ def test_state_codec_field_parity_roundtrip() -> None:
     }
     opts = cc.UserPlannerOptions(
         optimization_goal=cc.OptimizationGoal.KWH,
-        bathroom_bonus_delta_c=2.1,
         solo_upper_deficit_c=0.9,
         summer_enter_72h_c=17.5,
         summer_exit_72h_c=12.5,

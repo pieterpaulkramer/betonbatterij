@@ -185,6 +185,12 @@ def find_next_active_block_start_utc(
     return None
 
 
+def _is_guests_active_at(ctx: ScheduleContext, ts_utc: int) -> bool:
+    return ctx.guests_active and (
+        ctx.guests_until_utc is None or ts_utc < ctx.guests_until_utc
+    )
+
+
 def _evaluate_guests_or_schedule(
     zone_profile: ZoneProfile,
     ts_utc: int,
@@ -192,9 +198,7 @@ def _evaluate_guests_or_schedule(
     ref_today: date,
 ) -> tuple[float, float, bool]:
     day_comfort_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.comfort_temp_c))
-    guests_active_at_slot = ctx.guests_active and (
-        ctx.guests_until_utc is None or ts_utc < ctx.guests_until_utc
-    )
+    guests_active_at_slot = _is_guests_active_at(ctx, ts_utc)
     if guests_active_at_slot and zone_profile.zone_key.spec.guests_controlled:
         guests_target_c = max(
             EMERGENCY_MIN_AIR_C,
@@ -424,12 +428,13 @@ def _resolve_away_demand(
         if is_preheat_urgent or in_bundle_window
         else ReasonCode.AWAY
     )
+    zone_flex_margin_c = max(0.0, float(zone_profile.flex_margin_c))
     return ActiveTarget(
         t_set_c=away_target_c,
         t_comfort_day_c=return_comfort_c,
         source=SetpointSource.AWAY,
         reason=away_reason,
-        bathroom_bonus_allowed=False,
+        flex_margin_c=(0.0 if zone_key.spec.guests_controlled else zone_flex_margin_c),
         preheat_urgent=is_preheat_urgent,
         preheat_bundled_window=in_bundle_window,
     )
@@ -460,7 +465,7 @@ def _resolve_override_demand(
         t_comfort_day_c=effective_comfort_day_c,
         source=override_source,
         reason=override_reason,
-        bathroom_bonus_allowed=zone_profile.bathroom_bonus_enabled,
+        flex_margin_c=max(0.0, float(zone_profile.flex_margin_c)),
         override_until_utc=zone_override.expires_at_utc,
     )
 
@@ -504,12 +509,17 @@ def _resolve_inactive_schedule_demand(
         if is_preheat_urgent or in_bundle_window
         else ReasonCode.SCHEDULE_INACTIVE
     )
+    guests_active = _is_guests_active_at(ctx, eval_ts_utc)
     return ActiveTarget(
         t_set_c=inactive_target_c,
         t_comfort_day_c=day_comfort_c,
         source=SetpointSource.SCHEDULE_INACTIVE,
         reason=inactive_reason,
-        bathroom_bonus_allowed=False,
+        flex_margin_c=(
+            0.0
+            if (zone_key.spec.guests_controlled and not guests_active)
+            else max(0.0, float(zone_profile.flex_margin_c))
+        ),
         preheat_urgent=is_preheat_urgent,
         preheat_bundled_window=in_bundle_window,
     )
@@ -587,9 +597,8 @@ def resolve_zone_demand(
         )
 
     # Priority 6: Guest mode.
-    guests_active_at_slot = ctx.guests_active and (
-        ctx.guests_until_utc is None or eval_ts_utc < ctx.guests_until_utc
-    )
+    guests_active_at_slot = _is_guests_active_at(ctx, eval_ts_utc)
+    zone_flex_margin_c = max(0.0, float(zone_profile.flex_margin_c))
     if guests_active_at_slot and zone_key.spec.guests_controlled:
         guests_target_c = max(
             EMERGENCY_MIN_AIR_C,
@@ -600,7 +609,7 @@ def resolve_zone_demand(
             t_comfort_day_c=guests_target_c,
             source=SetpointSource.GUESTS,
             reason=ReasonCode.GUESTS_ACTIVE,
-            bathroom_bonus_allowed=zone_profile.bathroom_bonus_enabled,
+            flex_margin_c=zone_flex_margin_c,
         )
 
     # Priority 7: Fixed comfort or weekly schedule (+ unmodeled preheat windows).
@@ -610,9 +619,10 @@ def resolve_zone_demand(
             t_comfort_day_c=day_comfort_c,
             source=SetpointSource.FIXED_COMFORT,
             reason=ReasonCode.FIXED_COMFORT,
-            bathroom_bonus_allowed=(
-                zone_profile.bathroom_bonus_enabled
-                and not zone_key.spec.guests_controlled
+            flex_margin_c=(
+                0.0
+                if (zone_key.spec.guests_controlled and not guests_active_at_slot)
+                else zone_flex_margin_c
             ),
         )
 
@@ -629,7 +639,11 @@ def resolve_zone_demand(
             t_comfort_day_c=day_comfort_c,
             source=SetpointSource.SCHEDULE_ACTIVE,
             reason=ReasonCode.SCHEDULE_ACTIVE,
-            bathroom_bonus_allowed=zone_profile.bathroom_bonus_enabled,
+            flex_margin_c=(
+                0.0
+                if (zone_key.spec.guests_controlled and not guests_active_at_slot)
+                else zone_flex_margin_c
+            ),
         )
 
     return _resolve_inactive_schedule_demand(

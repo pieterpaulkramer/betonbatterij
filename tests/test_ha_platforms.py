@@ -332,6 +332,38 @@ async def test_climate_epex_preheating_ux_kantoor_hybrid_and_overrides() -> None
     )
     assert "office_mode" not in wk_ent.extra_state_attributes
 
+    # ANTI_SHORT_CYCLE_SINK UX: display target stays 18.0 while internal flex
+    # ceiling (19.0) is exposed as `internal_charge_target_c`.
+    base_snap = coord.data
+    assert base_snap is not None
+    assert base_snap.control_intent is not None
+    sink_snap = replace(
+        base_snap,
+        control_intent=replace(
+            base_snap.control_intent,
+            zone_intents={
+                **base_snap.control_intent.zone_intents,
+                cc.ZoneKey.SLAAPKAMER: cc.ZoneIntent(
+                    zone_key=cc.ZoneKey.SLAAPKAMER,
+                    kind=cc.ValveIntentKind.ANTI_SHORT_CYCLE_SINK,
+                    valve_open=True,
+                    t_set_display_c=18.0,
+                    t_set_internal_c=19.0,
+                    reason=cc.ReasonCode.ANTI_SHORT_CYCLE_SINK,
+                    flex_margin_c=1.0,
+                ),
+            },
+        ),
+    )
+    coord.async_set_updated_data(sink_snap)
+    sl_ent = by_zone["slaapkamer"]
+    assert sl_ent.native_target_temperature == pytest.approx(18.0)
+    assert sl_ent.hvac_action == HVACAction.HEATING
+    assert sl_ent.extra_state_attributes["internal_charge_target_c"] == pytest.approx(
+        19.0
+    )
+    coord.async_set_updated_data(base_snap)
+
     # Kantoor AC_PREHEAT with closed floor valve -> PREHEATING + office_mode
     kt_ent = by_zone["kantoor"]
     assert kt_ent.hvac_action == HVACAction.PREHEATING

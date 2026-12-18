@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from .. import (
     contracts,
     primitives,
+    zones,
 )
 from ..control_contracts import (
     DT_PLAN_S,
@@ -117,19 +118,26 @@ def compute_energy_cost_ct(
     return thermal_cost_ct + aux_cost_ct
 
 
+def warm_free_margin_c(flex_margin_c: float = MAX_AIR_OVERSHOOT_C) -> float:
+    """Returns warm-penalty free margin `min(0.3, max(0.0, flex_margin_c))`."""
+    return min(WARM_FREE_MARGIN_C, max(0.0, float(flex_margin_c)))
+
+
 def compute_comfort_costs_ct(
     t_air_c: float,
     t_set_c: float,
     t_warm_anchor_c: float,
     comfort_value_ct_per_c2h: float,
     dt_h: float = DT_PLAN_H,
+    warm_free_margin_c: float = WARM_FREE_MARGIN_C,
 ) -> tuple[float, float]:
     """Computes quadratic cold and soft-warm comfort penalties `(cold, warm)`."""
     if comfort_value_ct_per_c2h <= 0.0 or dt_h <= 0.0:
         return 0.0, 0.0
 
     cold_deficit_c = t_set_c - t_air_c
-    warm_excess_c = t_air_c - (t_warm_anchor_c + WARM_FREE_MARGIN_C)
+    effective_free_margin_c = max(0.0, warm_free_margin_c)
+    warm_excess_c = t_air_c - (t_warm_anchor_c + effective_free_margin_c)
 
     if cold_deficit_c > 0.0:
         cold_penalty_ct = (
@@ -188,9 +196,12 @@ def compute_terminal_value_ct(
     return lambda_term_ct_kwh_th * (c_floor_wh_k * 0.001) * (t_floor_end_c - t_ref_c)
 
 
-def air_ceiling_c(t_warm_anchor_c: float) -> float:
-    """Returns hard per-slot air ceiling `min(25.5, t_warm_anchor + 1.5)`."""
-    unclamped_ceiling_c = t_warm_anchor_c + MAX_AIR_OVERSHOOT_C
+def air_ceiling_c(
+    t_warm_anchor_c: float,
+    max_overshoot_c: float = MAX_AIR_OVERSHOOT_C,
+) -> float:
+    """Returns hard per-slot air ceiling `min(25.5, t_warm_anchor + max_overshoot)`."""
+    unclamped_ceiling_c = t_warm_anchor_c + max(0.0, float(max_overshoot_c))
     if unclamped_ceiling_c > T_AIR_ABS_MAX_C:
         return T_AIR_ABS_MAX_C
     return unclamped_ceiling_c
@@ -206,6 +217,7 @@ def check_guardrails_step(  # noqa: PLR0913
     slot_index: int,
     remaining_min_run_slots: int,
     max_surface_temp_c: float = 27.0,
+    max_air_overshoot_c: float = MAX_AIR_OVERSHOOT_C,
     base_t_air_c: float | None = None,
     base_t_surf_c: float | None = None,
     air_max_passive_c: float | None = None,
@@ -218,7 +230,7 @@ def check_guardrails_step(  # noqa: PLR0913
     schedules stay feasible within float/ZOH rounding while active heating is
     still barred from pushing temperatures any higher.
     """
-    hard_air_ceiling_c = air_ceiling_c(t_warm_anchor_c)
+    hard_air_ceiling_c = air_ceiling_c(t_warm_anchor_c, max_air_overshoot_c)
     pvc_violated = wp_active and (
         t_surf_c > max_surface_temp_c or t_surf_before_c > max_surface_temp_c
     )
@@ -302,6 +314,7 @@ def compute_battery_charge_telemetry(
 ) -> BatteryChargeTelemetry:
     """Computes BetonBatterij slab `SoC%` telemetry (called once after winner)."""
     planner_options = options if options is not None else UserPlannerOptions()
+    wk_flex_margin_c = planner_options.zone_flex_margin_c(zones.ZoneKey.WK)
 
     wk_snapshot = twin.get_zone_snapshot("wk")
     params = wk_snapshot.params
@@ -317,7 +330,7 @@ def compute_battery_charge_telemetry(
     )
     floor_max_air_temp_c = (
         compute_floor_equilibrium_temp_c(
-            day_comfort_temp_c + MAX_AIR_OVERSHOOT_C,
+            air_ceiling_c(day_comfort_temp_c, wk_flex_margin_c),
             params,
         )
         + BATTERY_DT_DYN_C

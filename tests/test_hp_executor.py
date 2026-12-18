@@ -3488,6 +3488,290 @@ def test_executor_harvest_restore_demand_gate_and_edge_guards() -> None:
     assert _ZK.WK not in p_pvc_cold.valve_cmds
 
 
+def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const() -> (
+    None
+):
+    """`BUFFER_HARVEST_OVERHEAT_MARGIN_C` is removed; guard uses per-zone flex."""
+    assert not hasattr(hp_guards, "BUFFER_HARVEST_OVERHEAT_MARGIN_C")
+
+    base_opts = cc.UserPlannerOptions()
+    # Configure WK flex_margin_c=0.0 (comfort 19.5) and SLAAPKAMER flex_margin_c=1.0
+    # (comfort 18.0) to verify both 0.0 and 1.0 margins across filter_safe_valves
+    # and evaluate.
+    opts = replace(
+        base_opts,
+        zone_profiles={
+            **base_opts.zone_profiles,
+            _ZK.WK: replace(base_opts.zone_profiles[_ZK.WK], flex_margin_c=0.0),
+            _ZK.SLAAPKAMER: replace(
+                base_opts.zone_profiles[_ZK.SLAAPKAMER], flex_margin_c=1.0
+            ),
+        },
+    )
+    assert opts.zone_flex_margin_c(_ZK.WK) == 0.0
+    assert opts.zone_flex_margin_c(_ZK.SLAAPKAMER) == 1.0
+
+    # 1. filter_safe_valves:
+    # - WK (flex=0.0, comfort=19.5, display=20.0 -> cap = max(19.5, 20.0) + 0.0 = 20.0)
+    #   passes at 19.95 °C and is excluded at 20.0 °C.
+    # - SLAAPKAMER (flex=1.0, comfort=18.0, display=18.5 -> cap = 18.5 + 1.0 = 19.5)
+    #   passes at 19.45 °C and is excluded at 19.5 °C.
+    # - Also check comfort > display (WK display=17.5 -> cap = max(19.5, 17.5) = 19.5).
+    it_hi_disp = _intent(
+        cv_run=False,
+        t_set_override={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 18.5},
+    )
+    tel_below = _tel(
+        buf_top_raw=30.0,
+        t_floor_wk=23.0,
+        proxies={"slaapkamer": 19.0},
+        t_air_overrides={_ZK.WK: 19.95, _ZK.SLAAPKAMER: 19.45},
+    )
+    assert hp_guards.BufferHarvestGuard.filter_safe_valves(
+        (_ZK.WK, _ZK.SLAAPKAMER), tel_below, it_hi_disp, opts
+    ) == [_ZK.WK, _ZK.SLAAPKAMER]
+
+    tel_at_cap = _tel(
+        buf_top_raw=30.0,
+        t_floor_wk=23.0,
+        proxies={"slaapkamer": 19.0},
+        t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 19.5},
+    )
+    assert (
+        hp_guards.BufferHarvestGuard.filter_safe_valves(
+            (_ZK.WK, _ZK.SLAAPKAMER), tel_at_cap, it_hi_disp, opts
+        )
+        == []
+    )
+
+    it_lo_disp = _intent(cv_run=False, t_set_override={_ZK.WK: 17.5})
+    assert hp_guards.BufferHarvestGuard.filter_safe_valves(
+        (_ZK.WK,),
+        _tel(t_air_overrides={_ZK.WK: 19.45}),
+        it_lo_disp,
+        opts,
+    ) == [_ZK.WK]
+    assert (
+        hp_guards.BufferHarvestGuard.filter_safe_valves(
+            (_ZK.WK,),
+            _tel(t_air_overrides={_ZK.WK: 19.5}),
+            it_lo_disp,
+            opts,
+        )
+        == []
+    )
+
+    # 2. BufferHarvestGuard.evaluate post-CV continuation (cv_just_stopped=True):
+    # WK with flex=0.0 harvests at 19.95 (< 20.0) and stops at 20.0;
+    # SLAAPKAMER with flex=1.0 harvests at 19.45 (< 19.5) and stops at 19.5.
+    offsets = contracts.BufferSensorOffsets(buf_top_offset_c=0.0, buf_bot_offset_c=0.0)
+    guard_ok = hp_guards.BufferHarvestGuard()
+    selected_below = guard_ok.evaluate(
+        tel_below,
+        it_hi_disp,
+        opts,
+        offsets,
+        (_ZK.WK, _ZK.SLAAPKAMER),
+        monotonic_s=100.0,
+        cv_just_stopped=True,
+    )
+    assert selected_below == [_ZK.WK, _ZK.SLAAPKAMER]
+
+    guard_cap = hp_guards.BufferHarvestGuard()
+    selected_at_cap = guard_cap.evaluate(
+        tel_at_cap,
+        it_hi_disp,
+        opts,
+        offsets,
+        (_ZK.WK, _ZK.SLAAPKAMER),
+        monotonic_s=100.0,
+        cv_just_stopped=True,
+    )
+    assert selected_at_cap == []
+
+    # Mixed tick: WK hits its 0.0 cap (20.0) and drops out while SLAAPKAMER (19.45
+    # < 18.5 + 1.0) keeps harvesting!
+    tel_mixed = _tel(
+        buf_top_raw=30.0,
+        t_floor_wk=23.0,
+        proxies={"slaapkamer": 19.0},
+        t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 19.45},
+    )
+    selected_mixed = guard_ok.evaluate(
+        tel_mixed,
+        it_hi_disp,
+        opts,
+        offsets,
+        (_ZK.WK, _ZK.SLAAPKAMER),
+        monotonic_s=160.0,
+        cv_just_stopped=False,
+    )
+    assert selected_mixed == [_ZK.SLAAPKAMER]
+
+    # 3. Guest-controlled zone (`badkamer_boven`, default flex_margin_c=1.5) gets
+    #    flex_margin_c=0.0 on ZoneIntent when guests_active=False -> post-CV buffer
+    #    harvesting caps at max(comfort=15.5, display=15.5) + 0.0 = 15.5 °C instead
+    #    of leaking +1.5 °C from UserPlannerOptions!
+    it_bb_no_guests = replace(
+        it_hi_disp,
+        zone_intents={
+            **it_hi_disp.zone_intents,
+            _ZK.BADKAMER_BOVEN: cc.ZoneIntent(
+                zone_key=_ZK.BADKAMER_BOVEN,
+                kind=_VK.OFF,
+                valve_open=False,
+                t_set_display_c=15.5,
+                t_set_internal_c=15.5,
+                reason=_RC.ON_TARGET,
+                flex_margin_c=0.0,
+            ),
+        },
+    )
+    tel_bb_warm = _tel(
+        buf_top_raw=30.0,
+        proxies={"badkamer_boven": 17.0},
+        t_air_overrides={_ZK.BADKAMER_BOVEN: 16.0},
+    )
+    assert (
+        hp_guards.BufferHarvestGuard.filter_safe_valves(
+            (_ZK.BADKAMER_BOVEN,), tel_bb_warm, it_bb_no_guests, base_opts
+        )
+        == []
+    )
+    guard_bb = hp_guards.BufferHarvestGuard()
+    assert (
+        guard_bb.evaluate(
+            tel_bb_warm,
+            it_bb_no_guests,
+            base_opts,
+            offsets,
+            (_ZK.BADKAMER_BOVEN,),
+            monotonic_s=200.0,
+            cv_just_stopped=True,
+        )
+        == []
+    )
+    # When guests_active=True (ZoneIntent.flex_margin_c=1.5, display=20.0), it harvests.
+    it_bb_guests = replace(
+        it_hi_disp,
+        zone_intents={
+            **it_hi_disp.zone_intents,
+            _ZK.BADKAMER_BOVEN: cc.ZoneIntent(
+                zone_key=_ZK.BADKAMER_BOVEN,
+                kind=_VK.OFF,
+                valve_open=False,
+                t_set_display_c=20.0,
+                t_set_internal_c=20.0,
+                reason=_RC.ON_TARGET,
+                flex_margin_c=1.5,
+            ),
+        },
+    )
+    assert hp_guards.BufferHarvestGuard.filter_safe_valves(
+        (_ZK.BADKAMER_BOVEN,),
+        _tel(buf_top_raw=30.0, t_air_overrides={_ZK.BADKAMER_BOVEN: 20.8}),
+        it_bb_guests,
+        base_opts,
+    ) == [_ZK.BADKAMER_BOVEN]
+
+
+def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> None:
+    """Active CV & Start-Kick keep `min_run_s` safe even when `flex_margin_c == 0.0`."""
+    base_opts = cc.UserPlannerOptions()
+    opts_zero = replace(
+        base_opts,
+        zone_profiles={
+            **base_opts.zone_profiles,
+            _ZK.WK: replace(base_opts.zone_profiles[_ZK.WK], flex_margin_c=0.0),
+        },
+    )
+    ex = hp_executor.HpExecutor(opts_zero)
+    it_run = _intent(cv_run=True, t_sup_c=28, open_zones=(_ZK.WK,))
+
+    # Preopen -> Start-Kick (high inlet temp triggers kick) -> CV_HEATING with WK
+    # already at 19.6 °C (>= comfort 19.5 + flex_margin_c 0.0).
+    p0 = ex.step(
+        it_run, _tel(t_in_c=27.0, t_air_overrides={_ZK.WK: 19.6}), BASE_UTC, 0.0
+    )
+    assert p0.primary_activity is _PA.WAITING_VALVES
+    p228 = ex.step(
+        it_run,
+        _tel(
+            open_valves=(_ZK.WK,),
+            f_comp=0.0,
+            t_in_c=27.0,
+            t_air_overrides={_ZK.WK: 19.6},
+        ),
+        BASE_UTC + 228,
+        228.0,
+    )
+    assert p228.primary_activity is _PA.CV_START_KICK
+    p260 = ex.step(
+        it_run,
+        _tel(
+            open_valves=(_ZK.WK,),
+            pump=True,
+            z1_mode="heat",
+            f_comp=24.0,
+            t_in_c=27.0,
+            t_air_overrides={_ZK.WK: 19.8},
+        ),
+        BASE_UTC + 260,
+        260.0,
+    )
+    assert p260.primary_activity is _PA.CV_START_KICK
+    p385 = ex.step(
+        it_run,
+        _tel(
+            open_valves=(_ZK.WK,),
+            pump=True,
+            z1_mode="heat",
+            f_comp=24.0,
+            t_in_c=27.0,
+            t_air_overrides={_ZK.WK: 20.2},
+        ),
+        BASE_UTC + 385,
+        385.0,
+    )
+    assert p385.primary_activity is _PA.CV_HEATING
+
+    # Inside min_run_s: even if cv_run_requested drops to False and t_air_wk (20.4 °C)
+    # exceeds comfort (19.5 °C) + flex_margin_c (0.0 °C), CV_EMERGENCY_OVERHEAT_MARGIN_C
+    # (1.5 °C -> 21.0 °C) keeps the compressor and wk valve active until min_run_ok!
+    it_stop = _intent(cv_run=False, t_sup_c=None, open_zones=())
+    p900 = ex.step(
+        it_stop,
+        _tel(
+            open_valves=(_ZK.WK,),
+            pump=True,
+            z1_mode="heat",
+            f_comp=24.0,
+            t_air_overrides={_ZK.WK: 20.4},
+        ),
+        BASE_UTC + 900,
+        900.0,
+    )
+    assert p900.primary_activity is _PA.CV_HEATING
+    assert p900.secondary_activity is _SA.CV_FLOW
+    assert p900.valve_cmds.get(_ZK.WK) is not False
+
+    # Once t_air_wk reaches comfort + CV_EMERGENCY_OVERHEAT_MARGIN_C (21.0 °C),
+    # the emergency safety cutoff still aborts CV even inside min_run_s.
+    p960 = ex.step(
+        it_stop,
+        _tel(
+            open_valves=(_ZK.WK,),
+            pump=True,
+            z1_mode="heat",
+            f_comp=24.0,
+            t_air_overrides={_ZK.WK: 21.0},
+        ),
+        BASE_UTC + 960,
+        960.0,
+    )
+    assert p960.primary_activity is _PA.COOLDOWN
+
+
 def test_executor_restored_harvest_preserved_across_startup_hold_intent() -> None:
     """Restored active BUFFER_HARVEST survives startup hold until real plan lands."""
     opts = cc.UserPlannerOptions()
@@ -4175,3 +4459,181 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
     assert live_leg_off.step_plan.sonoff_cmd is False
     assert live_leg_off.dhw_runtime.legionella_session_latched is True
     assert _RC.ON_TARGET in live_leg_off.step_plan.reasons
+
+
+def test_planning_pipeline_solo_cv_in_progress_decoupling() -> None:
+    """Solo upper runs never hijack `wk` via `remaining_min_run_slots` on replan."""
+    now_utc = int(datetime(2026, 1, 13, 8, 0, tzinfo=UTC).timestamp())  # Tue 09:00 CET
+    eng = engine.DigitalTwinEngine()
+    eng.zone_runtime("wk").estimator.state = contracts.ThermalState(20.4, 22.4, 0.0)
+    eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
+        20.6, 20.8, 0.0
+    )
+    twin = eng.capture_planning_snapshot()
+
+    # Expensive morning EPEX (slots 0..11) vs cheap afternoon so wk optimizer never
+    # wants to run slot 0 on its own unless forced by `remaining_min_run_slots`.
+    epex = {now_utc + k * 900: (0.35 if k < 12 else 0.04) for k in range(96)}
+    weather = tuple(
+        cc.WeatherAnchor(now_utc + h * 3600, 0.0, 2.0, 75.0, "forecast", 0.7)
+        for h in range(25)
+    )
+    cache = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=epex,
+        epex_resolution="quarter",
+        epex_fetched_utc=now_utc,
+        weather_anchors=weather,
+        weather_fetched_utc=now_utc,
+    )
+    runtime = cc.RuntimePersistenceState(
+        mode=cc.ModeState(system_mode=_MODE.SLIM),
+        dhw=cc.DhwRuntimeState(last_dhw_completed_utc=now_utc - 26 * 3600),
+        forecast_cache=cache,
+    )
+    base_opts = cc.UserPlannerOptions()
+    # Give werkkamer_1e constant daytime comfort (20.0 °C) so 17.8 °C is urgent.
+    opts = replace(
+        base_opts,
+        zone_profiles={
+            **base_opts.zone_profiles,
+            _ZK.WERKKAMER_1E: replace(
+                base_opts.zone_profiles[_ZK.WERKKAMER_1E],
+                schedule_entity_id=None,
+            ),
+        },
+    )
+    dhw_live = cc.DhwLiveState(
+        t_top_c=40.0,
+        t_bot_c=35.0,
+        t_ntc_c=38.0,
+        top_fresh=True,
+        ntc_fresh=True,
+        threeway_valve="Room",
+        heishamon_dhw_target_c=52.0,
+        sonoff_heater_on=False,
+        wp_internal_heater_on=False,
+    )
+
+    def _live_map(
+        *, wk_open: bool, w1_temp: float, v1_open: bool = True
+    ) -> dict[zones.ZoneKey, cc.ZoneLiveState]:
+        temps: dict[zones.ZoneKey, float] = {
+            _ZK.WK: 20.4,
+            _ZK.SLAAPKAMER: 18.2,
+            _ZK.BADKAMER: 20.2,
+            _ZK.WERKKAMER_1E: w1_temp,
+            _ZK.KAMER_1E_MIDDEN: 18.4,
+            _ZK.KAMER_1E_ZUID: 18.4,
+            _ZK.KANTOOR: 20.6,
+            _ZK.BADKAMER_BOVEN: 17.0,
+            _ZK.LOGEERKAMER: 17.0,
+        }
+        return {
+            zk: cc.ZoneLiveState(
+                zone_key=zk,
+                t_air_c=temps[zk],
+                sensor_stale=False,
+                manifold_offline=False,
+                valve_open=(
+                    wk_open
+                    if zk is _ZK.WK
+                    else (v1_open and zk.manifold_node_id == "verdeler_1e")
+                ),
+            )
+            for zk in zones.CANONICAL_ZONE_KEYS
+        }
+
+    # (a) Active Step-2 solo run: wk optimizer stays unplanned in slot 0 (wk valve
+    #     remains closed), while dhw_planner still respects `remaining_min_run_slots=3`
+    #     so DHW does not interrupt the running solo CV session at slot 0..2.
+    out_active = pipe.run_planning_pipeline(
+        pipe.PlanningPipelineInput(
+            now_utc=now_utc,
+            twin=twin,
+            runtime=runtime,
+            options=opts,
+            live_zones=_live_map(wk_open=False, w1_temp=17.8),
+            dhw_live=dhw_live,
+            t_out_live_c=0.0,
+            wp_cv_running_now=True,
+            remaining_min_run_slots=3,
+            was_solo_active={_ZK.WERKKAMER_1E: True},
+        )
+    )
+    assert out_active.day_plan.current_slot is not None
+    assert out_active.day_plan.current_slot.wp_active is False
+    assert out_active.arbitration.forced_wp_run is True
+    assert out_active.control_intent.zone_intents[_ZK.WK].valve_open is False
+    assert out_active.control_intent.zone_intents[_ZK.WERKKAMER_1E].valve_open is True
+    assert out_active.control_intent.dhw_run_requested is False
+    if out_active.dhw_plan.block is not None:
+        assert out_active.dhw_plan.block.start_slot >= 3
+
+    # (b) min_run_s tail: upper demand just satisfied (`was_solo_active` all False)
+    #     even with Step-3 `wk` valve open, while `previous_plan` had slot 0 unplanned.
+    #     Must NOT hijack wk into a planned CV block!
+    out_tail = pipe.run_planning_pipeline(
+        pipe.PlanningPipelineInput(
+            now_utc=now_utc,
+            twin=twin,
+            runtime=runtime,
+            options=opts,
+            live_zones=_live_map(wk_open=True, w1_temp=20.2),
+            dhw_live=dhw_live,
+            t_out_live_c=0.0,
+            wp_cv_running_now=True,
+            remaining_min_run_slots=2,
+            was_solo_active={},
+            previous_plan=out_active.day_plan,
+        )
+    )
+    assert out_tail.day_plan.current_slot is not None
+    assert out_tail.day_plan.current_slot.wp_active is False
+
+    # (c) Post-HA-restart during Step-2 solo run (`previous_plan=None`,
+    #     `was_solo_active={}`, `wk` valve closed): must NOT hijack wk!
+    out_restart = pipe.run_planning_pipeline(
+        pipe.PlanningPipelineInput(
+            now_utc=now_utc,
+            twin=twin,
+            runtime=runtime,
+            options=opts,
+            live_zones=_live_map(wk_open=False, w1_temp=20.2),
+            dhw_live=dhw_live,
+            t_out_live_c=0.0,
+            wp_cv_running_now=True,
+            remaining_min_run_slots=2,
+            was_solo_active={},
+            previous_plan=None,
+        )
+    )
+    assert out_restart.day_plan.current_slot is not None
+    assert out_restart.day_plan.current_slot.wp_active is False
+
+    # (d) Genuine planned `wk` CV run (`wk` valve open and previous slot planned):
+    #     slot 0 MUST remain locked on `wk` for `remaining_min_run_slots`.
+    prev_planned_slot = replace(
+        out_active.day_plan.slots[0], wp_active=True, t_sup_c=28
+    )
+    prev_planned = replace(
+        out_active.day_plan,
+        slots=(prev_planned_slot, *out_active.day_plan.slots[1:]),
+    )
+    out_planned = pipe.run_planning_pipeline(
+        pipe.PlanningPipelineInput(
+            now_utc=now_utc,
+            twin=twin,
+            runtime=runtime,
+            options=opts,
+            live_zones=_live_map(wk_open=True, w1_temp=20.2),
+            dhw_live=dhw_live,
+            t_out_live_c=0.0,
+            wp_cv_running_now=True,
+            remaining_min_run_slots=2,
+            was_solo_active={},
+            previous_plan=prev_planned,
+        )
+    )
+    assert out_planned.day_plan.current_slot is not None
+    assert out_planned.day_plan.current_slot.wp_active is True
+    assert out_planned.control_intent.zone_intents[_ZK.WK].valve_open is True
