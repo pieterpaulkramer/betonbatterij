@@ -323,7 +323,7 @@ def build_zone_edit_schema(
 def build_comfort_and_seasons_schema(
     current_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build schema for the `comfort_and_seasons` submenu (5 options)."""
+    """Build schema for the `comfort_and_seasons` submenu (6 options)."""
     planner_options = state_codec.decode_planner_options(current_options)
     return _fields_schema(
         planner_options,
@@ -338,7 +338,10 @@ def build_comfort_and_seasons_schema(
                     translation_key="optimization_goal",
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
-            )
+            ),
+            vol.Optional(const.CONF_JEROEN_API_KEY): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+            ),
         },
     )
 
@@ -544,9 +547,11 @@ class BetonBatterijOptionsFlow(OptionsFlow):
     async def async_step_comfort_and_seasons(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage optimization goal, solo upper-zone deficit, and Summer hysteresis."""
+        """Manage optimization goal, optional Jeroen.nl key, and Summer hysteresis."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            raw_key = user_input.get(const.CONF_JEROEN_API_KEY)
+            trimmed_key = raw_key.strip() if isinstance(raw_key, str) else ""
             updates = {
                 const.CONF_OPTIMIZATION_GOAL: str(
                     OptimizationGoal(str(user_input[const.CONF_OPTIMIZATION_GOAL]))
@@ -556,7 +561,12 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             if updates[const.CONF_SUMMER_EXIT_C] >= updates[const.CONF_SUMMER_ENTER_C]:
                 errors[const.CONF_SUMMER_EXIT_C] = "summer_exit_must_be_below_enter"
             else:
-                return self._merge_and_create_entry(updates)
+                merged = {**self._current_options(), **updates}
+                if trimmed_key:
+                    merged[const.CONF_JEROEN_API_KEY] = trimmed_key
+                else:
+                    merged.pop(const.CONF_JEROEN_API_KEY, None)
+                return self.async_create_entry(data=merged)
 
         current_options = self._current_options()
         if user_input is not None:
@@ -567,6 +577,12 @@ class BetonBatterijOptionsFlow(OptionsFlow):
                 const.CONF_OPTIMIZATION_GOAL: str(planner_options.optimization_goal),
                 **_numeric_suggested(planner_options, _COMFORT_SPECS),
             }
+            raw_existing_key = current_options.get(const.CONF_JEROEN_API_KEY)
+            existing_key = (
+                raw_existing_key.strip() if isinstance(raw_existing_key, str) else ""
+            )
+            if existing_key:
+                suggested_values[const.CONF_JEROEN_API_KEY] = existing_key
         return self.async_show_form(
             step_id="comfort_and_seasons",
             data_schema=self.add_suggested_values_to_schema(

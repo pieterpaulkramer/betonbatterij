@@ -36,9 +36,14 @@ from custom_components.betonbatterij.domain.control import (
     mhi_ac_guard,
     mode_controller,
 )
+from custom_components.betonbatterij.domain.forecast import (
+    horizon as forecast_horizon,
+)
+from custom_components.betonbatterij.domain.forecast import (
+    solar as forecast_solar,
+)
 from custom_components.betonbatterij.domain.planner import (
     dhw_planner,
-    forecast_bridge,
     kpi_tracker,
     legionella_planner,
     planning_pipeline,
@@ -189,8 +194,8 @@ def clear_sky_pv_w(ts_utc: int, cloud_cover_frac: float, local_hour: int) -> flo
     """Computes realistic PV AC output [W] from solar geometry and cloud cover."""
     if local_hour < 5 or local_hour >= 22:
         return 0.0
-    return forecast_bridge.kasten_czeplak_pv_fallback_w(
-        ts_mid_utc=ts_utc + forecast_bridge.HALF_SLOT_S,
+    return forecast_solar.kasten_czeplak_pv_fallback_w(
+        ts_mid_utc=ts_utc + time_utils.HALF_QUARTER_S,
         cloud_cover_frac=cloud_cover_frac,
         lat_deg=priors.LATITUDE_DEG,
         lon_deg=priors.LONGITUDE_DEG,
@@ -227,7 +232,7 @@ def build_scenario(
         raw_pt = point_fn(ts_k, local_dt, (ts_k - t_start) / float(SECONDS_PER_DAY))
         if 5 <= local_dt.hour < 22 and raw_pt.p_pv_w > 0.0:
             i_sol_wk, i_sol_kt, _, _ = solar_weather.project_solar_irradiance(
-                ts_utc=ts_k + forecast_bridge.HALF_SLOT_S,
+                ts_utc=ts_k + time_utils.HALF_QUARTER_S,
                 p_pv_w=raw_pt.p_pv_w,
                 p_pv_forecast_w=raw_pt.p_pv_w,
                 epex_eur_kwh=None,
@@ -520,7 +525,7 @@ def refresh_forecast_cache(
         is not None
     }
 
-    return forecast_bridge.merge_forecast_cache(
+    return forecast_horizon.merge_forecast_cache(
         existing,
         now_utc=now_utc,
         new_epex=new_epex,
@@ -1872,7 +1877,7 @@ class _ClosedLoopRunner:
             live_zones=self.plant.build_live_zones(),
             dhw_live=self.plant.build_dhw_live(),
             t_out_live_c=self.scenario.points_by_ts[
-                forecast_bridge.align_to_quarter_utc(now_utc)
+                time_utils.align_to_quarter_utc(now_utc)
             ].t_out_c,
             t_buf_top_cal_c=self.plant.t_buf_top_c,
             wp_cooling_active=False,
@@ -2305,7 +2310,7 @@ class _ClosedLoopRunner:
             now_utc = t_start + minute_idx * DT_SIM_S
             mono_s = float(minute_idx * DT_SIM_S)
             weather = self.scenario.points_by_ts[
-                forecast_bridge.align_to_quarter_utc(now_utc)
+                time_utils.align_to_quarter_utc(now_utc)
             ]
 
             if minute_hook is not None:

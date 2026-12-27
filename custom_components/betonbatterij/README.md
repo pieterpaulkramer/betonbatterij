@@ -20,7 +20,7 @@ flowchart TD
     ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports; runtime allowlist: coordinator, snapshot, status_formatting)"]
     runtime["runtime/ (10 modules: coordinator, ha_reader, ha_actuator, forecast_fetcher, watchdog, maintenance, persistence, clock, snapshot, status_formatting)"]
     telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
-    domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
+    domain["domain/ (41 modules: 7 leafs + twin/ 12 + forecast/ 4 + planner/ 10 + control/ 8)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
     ha_ui --> runtime
@@ -111,7 +111,7 @@ flowchart TD
   `betonbatterij.get_telemetry_snapshot` (`SupportsResponse.ONLY`, encoding a
   gzip+base64 columnar binary snapshot from `/config/betonbatterij.db`) and
   redacted config-entry diagnostics (`TO_REDACT` strips coordinates,
-  unique/entity IDs, and schedule IDs).
+  unique/entity IDs, schedule IDs, and optional API keys).
 
 ## 3. Local Entity Override Contract (`betonbatterij_local.json`)
 

@@ -24,6 +24,7 @@ _DOMAIN_DIR = _PKG_DIR / "domain"
 
 _DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
     "primitives": frozenset(),
+    "solar_geometry": frozenset(),
     "time_utils": frozenset(),
     "zones": frozenset(),
     "contracts": frozenset({"primitives"}),
@@ -32,7 +33,7 @@ _DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
 }
 _PRIORS_CONSTANTS_ONLY_MODULES: frozenset[str] = frozenset(
     {
-        "planner.forecast_bridge",
+        "planner.exogenous_projection",
         "planner.planning_pipeline",
         "control.execution_pipeline",
         "control.hp_executor",
@@ -225,7 +226,7 @@ def _extract_intra_domain_deps(
 def _check_subpackage_direction(
     mod_id: str, rel_label: str, all_deps: set[str]
 ) -> list[str]:
-    """Enforce the clean functional DAG across `domain/{leafs,twin,planner,control}`."""
+    """Enforce the clean DAG across `domain/{leafs,twin,forecast,planner,control}`."""
     if mod_id in _DOMAIN_LEAF_ALLOWED_DEPS:
         extra = all_deps - _DOMAIN_LEAF_ALLOWED_DEPS[mod_id]
         return (
@@ -234,20 +235,31 @@ def _check_subpackage_direction(
 
     violations: list[str] = []
     if mod_id.startswith("twin."):
-        bad = {d for d in all_deps if d.startswith(("planner.", "control."))}
+        bad = {
+            d for d in all_deps if d.startswith(("forecast.", "planner.", "control."))
+        }
         if bad:
             violations.append(
-                f"Twin {rel_label} imports planner/control: {sorted(bad)}"
+                f"Twin {rel_label} imports forecast/planner/control: {sorted(bad)}"
             )
     elif mod_id.startswith("control."):
         bad = {
             d
             for d in all_deps
-            if d.startswith("planner.")
+            if d.startswith(("forecast.", "planner."))
             or (d.startswith("twin.") and d != "twin.priors")
         }
         if bad:
             violations.append(f"Control {rel_label} imports forbidden: {sorted(bad)}")
+    elif mod_id.startswith("forecast."):
+        bad = {
+            d
+            for d in all_deps
+            if d.startswith(("twin.", "planner.", "control."))
+            or (mod_id != "forecast.horizon" and d.startswith("forecast."))
+        }
+        if bad:
+            violations.append(f"Forecast {rel_label} imports forbidden: {sorted(bad)}")
     elif mod_id.startswith("planner."):
         allowed_twin = {"twin.priors", "twin.solar_weather"}
         allowed_ctrl = (
@@ -269,7 +281,7 @@ def _check_subpackage_direction(
 def _check_planner_control_model_priors(
     tree: ast.Module, mod_id: str, rel_label: str, all_deps: set[str]
 ) -> list[str]:
-    """Ensure planner/control modules never import or reference twin model priors."""
+    """Ensure planner/control modules never import twin model priors."""
     if not mod_id.startswith(("planner.", "control.")) or "twin.priors" not in all_deps:
         return []
     if mod_id not in _PRIORS_CONSTANTS_ONLY_MODULES:
@@ -330,7 +342,7 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     actual_leafs = {m for m in known_mod_ids if "." not in m}
     assert actual_leafs == set(_DOMAIN_LEAF_ALLOWED_DEPS)
     assert all(
-        m.split(".")[0] in {"twin", "planner", "control"}
+        m.split(".")[0] in {"twin", "forecast", "planner", "control"}
         for m in known_mod_ids
         if "." in m
     )
@@ -343,10 +355,31 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     for py_file in py_files:
         mod_id = _domain_mod_id(py_file)
         rel_label = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        source_text = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source_text, filename=str(py_file))
         purity_violations.extend(
             _find_forbidden_imports(tree, rel_label, forbidden_modules)
         )
+        for node in ast.walk(tree):
+            ident: str | None = None
+            if isinstance(node, ast.Name):
+                ident = node.id
+            elif isinstance(node, ast.Attribute):
+                ident = node.attr
+            elif isinstance(node, ast.arg):
+                ident = node.arg
+            elif isinstance(node, ast.alias):
+                ident = node.name
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                ident = node.value
+            if ident is not None and (
+                "api_key" in ident.lower()
+                or ident in (const.CONF_JEROEN_API_KEY, "CONF_JEROEN_API_KEY")
+            ):
+                purity_violations.append(
+                    f"{rel_label}:{getattr(node, 'lineno', 0)} references "
+                    f"forbidden secret/API-key token {ident!r}"
+                )
         runtime_deps = _extract_intra_domain_deps(
             tree, mod_id, known_mod_ids, domain_pkg, include_type_checking=False
         )

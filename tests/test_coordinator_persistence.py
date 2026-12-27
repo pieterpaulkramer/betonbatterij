@@ -16,8 +16,9 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Event, State
 from homeassistant.util import dt as dt_util
 
-from custom_components.betonbatterij import async_setup_entry, house_config
+from custom_components.betonbatterij import async_setup_entry, const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.forecast import prices
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.runtime import coordinator, persistence, snapshot
 from tests.conftest import (
@@ -1037,7 +1038,7 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
 
 
 def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
-    """KPI EPEX reader skips flat/fallback horizon prices and reads live slots."""
+    """KPI EPEX reader uses settled EPEX slots and skips flat/fallback/forecast."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
     hass, _entry, coord = make_coordinator(
@@ -1069,10 +1070,390 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
     hass.states.set(e.epex_price_eur_kwh, "0.24")
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
 
+    # Settled EPEX slot overrides fallback sensor.
     coord.last_horizon = replace(
-        coord.last_horizon, quality=cc.ForecastQuality.FULL, has_live_epex_prices=True
+        coord.last_horizon,
+        quality=cc.ForecastQuality.FULL,
+        has_live_epex_prices=True,
+        slots=(replace(slot, price_source="epex_settled"),),
     )
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.10)
+
+    # Forecast-sourced slot is skipped so KPI accounting never mixes forecast prices.
+    coord.last_horizon = replace(
+        coord.last_horizon,
+        slots=(replace(slot, p_kaal_eur_kwh=0.05, price_source="jeroen_forecast"),),
+    )
+    assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
+    hass.states.set(e.epex_price_eur_kwh, "unavailable")
+    assert coord._read_live_epex_eur_kwh(now_utc) is None
+
+
+@pytest.mark.anyio
+async def test_price_forecast_fingerprint_reload_clear_and_snapshot_slot_counts() -> (
+    None
+):
+    """Verify fingerprint sensitivity, option-reload cache clear, and snapshot copy."""
+    now_utc = 1_770_026_400
+    base_cache = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc: 0.14},
+        epex_fetched_utc=now_utc - 600,
+        price_forecast_eur_kwh={now_utc + 900: 0.12},
+        price_forecast_fetched_utc=now_utc - 300,
+        price_forecast_rate_limit_reset_utc=None,
+    )
+    base_state = cc.RuntimePersistenceState(forecast_cache=base_cache)
+    fp_base = coordinator._persisted_runtime_fingerprint(base_state)
+
+    fp_fetched = coordinator._persisted_runtime_fingerprint(
+        replace(
+            base_state,
+            forecast_cache=replace(base_cache, price_forecast_fetched_utc=now_utc),
+        )
+    )
+    fp_reset = coordinator._persisted_runtime_fingerprint(
+        replace(
+            base_state,
+            forecast_cache=replace(
+                base_cache, price_forecast_rate_limit_reset_utc=now_utc + 43_200
+            ),
+        )
+    )
+    assert fp_fetched != fp_base
+    assert fp_reset != fp_base
+    assert fp_fetched != fp_reset
+
+    # async_reload_options updates fetcher key and clears forecast cache on removal.
+    _hass, _entry, coord = make_coordinator(
+        entry_id="jeroen_reload_entry",
+        now_utc=now_utc,
+        options={const.CONF_JEROEN_API_KEY: "dummy-jeroen-api-key"},
+    )
+    assert coord.forecast_fetcher.has_jeroen_api_key is True
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        forecast_cache=replace(
+            base_cache,
+            price_forecast_rate_limit_reset_utc=now_utc + 21_600,
+        ),
+    )
+
+    await coord.async_reload_options({})
+    assert coord.forecast_fetcher.has_jeroen_api_key is False
+    assert coord.runtime_state.forecast_cache is not None
+    assert coord.runtime_state.forecast_cache.price_forecast_eur_kwh == {}
+    assert coord.runtime_state.forecast_cache.price_forecast_fetched_utc is None
+    assert (
+        coord.runtime_state.forecast_cache.price_forecast_rate_limit_reset_utc is None
+    )
+    assert coord.runtime_state.forecast_cache.epex_prices_eur_kwh == {now_utc: 0.14}
+
+    reloaded_rt = await coord.runtime_store.async_load()
+    assert reloaded_rt.forecast_cache is not None
+    assert reloaded_rt.forecast_cache.price_forecast_eur_kwh == {}
+    assert reloaded_rt.forecast_cache.price_forecast_fetched_utc is None
+    assert reloaded_rt.forecast_cache.price_forecast_rate_limit_reset_utc is None
+
+    await coord.async_reload_options(
+        {const.CONF_JEROEN_API_KEY: "  dummy-jeroen-api-key-2  "}
+    )
+    assert coord.forecast_fetcher.has_jeroen_api_key is True
+
+    # _build_snapshot copies horizon slot-source counts from last_horizon (0 if None).
+    coord.last_horizon = None
+    snap_empty = coord._build_snapshot()
+    assert snap_empty.horizon_epex_settled_slots == 0
+    assert snap_empty.horizon_price_forecast_slots == 0
+
+    coord.last_horizon = cc.HorizonForecast(
+        t0_utc=now_utc,
+        slots=(),
+        quality=cc.ForecastQuality.FULL,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+        has_live_epex_prices=True,
+        epex_settled_slots=36,
+        price_forecast_slots=60,
+    )
+    snap_counts = coord._build_snapshot()
+    assert snap_counts.horizon_epex_settled_slots == 36
+    assert snap_counts.horizon_price_forecast_slots == 60
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserves() -> (
+    None
+):
+    """Swapping Jeroen API keys clears a persisted 429 lockout; same key keeps it."""
+    now_utc = 1_770_026_400
+    fetched_utc = now_utc - prices.PRICE_FORECAST_MIN_POLL_S - 60
+    lockout_a_utc = now_utc + 7200
+    cached_forecast = {now_utc + 900: 0.12}
+
+    _hass, entry, coord = make_coordinator(
+        entry_id="jeroen_key_swap_entry",
+        now_utc=now_utc,
+        seed_house=True,
+        options={const.CONF_JEROEN_API_KEY: "dummy-key-a"},
+    )
+    persisted_cache = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc: 0.14},
+        epex_fetched_utc=now_utc - 600,
+        price_forecast_eur_kwh=cached_forecast,
+        price_forecast_fetched_utc=fetched_utc,
+        price_forecast_rate_limit_reset_utc=lockout_a_utc,
+    )
+    await coord.runtime_store.async_save(
+        cc.RuntimePersistenceState(forecast_cache=persisted_cache)
+    )
+    await coord.async_config_entry_first_refresh()
+    cancel_debounce(coord)
+
+    # Key A is initially blocked by its persisted HTTP 429 lockout.
+    assert coord.runtime_state.forecast_cache is not None
+    assert (
+        prices.should_poll_price_forecast(
+            now_utc,
+            coord.runtime_state.forecast_cache.price_forecast_fetched_utc,
+            rate_limit_reset_utc=(
+                coord.runtime_state.forecast_cache.price_forecast_rate_limit_reset_utc
+            ),
+            has_future_slots=False,
+        )
+        is False
+    )
+
+    # Swapping Key A -> Key B clears the 429 lockout, preserves cached prices,
+    # persists the updated state, and unblocks polling immediately.
+    await coord.async_reload_options(
+        {**entry.options, const.CONF_JEROEN_API_KEY: "dummy-key-b"}
+    )
+    cancel_debounce(coord)
+    after_swap = coord.runtime_state.forecast_cache
+    assert after_swap is not None
+    assert after_swap.price_forecast_rate_limit_reset_utc is None
+    assert after_swap.price_forecast_eur_kwh == cached_forecast
+    assert after_swap.price_forecast_fetched_utc == fetched_utc
+    assert (
+        prices.should_poll_price_forecast(
+            now_utc,
+            after_swap.price_forecast_fetched_utc,
+            rate_limit_reset_utc=after_swap.price_forecast_rate_limit_reset_utc,
+            has_future_slots=False,
+        )
+        is True
+    )
+
+    reloaded_rt = await coord.runtime_store.async_load()
+    assert reloaded_rt.forecast_cache is not None
+    assert reloaded_rt.forecast_cache.price_forecast_rate_limit_reset_utc is None
+    assert reloaded_rt.forecast_cache.price_forecast_eur_kwh == cached_forecast
+
+    # Reloading options with the same Key B preserves a new 429 lockout on Key B.
+    lockout_b_utc = now_utc + 10_800
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        forecast_cache=replace(
+            after_swap, price_forecast_rate_limit_reset_utc=lockout_b_utc
+        ),
+    )
+    await coord.async_reload_options(
+        {**entry.options, const.CONF_JEROEN_API_KEY: "dummy-key-b"}
+    )
+    cancel_debounce(coord)
+    after_same = coord.runtime_state.forecast_cache
+    assert after_same is not None
+    assert after_same.price_forecast_rate_limit_reset_utc == lockout_b_utc
+    assert (
+        prices.should_poll_price_forecast(
+            now_utc,
+            after_same.price_forecast_fetched_utc,
+            rate_limit_reset_utc=after_same.price_forecast_rate_limit_reset_utc,
+            has_future_slots=False,
+        )
+        is False
+    )
+    await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale plan ticks never revive cleared/swapped Jeroen state, but keep new 429s."""
+    now_utc = 1_770_026_400
+    _hass, _entry, coord = make_coordinator(
+        entry_id="jeroen_stale_reconcile_entry",
+        now_utc=now_utc,
+        seed_house=True,
+        options={const.CONF_JEROEN_API_KEY: "dummy-key-a"},
+    )
+    await coord.async_config_entry_first_refresh()
+    cancel_debounce(coord)
+
+    # 1. Clearing the API key while forecast refresh is in flight wipes Jeroen
+    #    fields on the stale tick while retaining refreshed EPEX and weather data.
+    coord.runtime_state = replace(
+        coord.runtime_state,
+        forecast_cache=cc.ForecastCacheSnapshot(
+            epex_prices_eur_kwh={now_utc: 0.14},
+            epex_fetched_utc=now_utc - 600,
+            price_forecast_eur_kwh={now_utc + 900: 0.12},
+            price_forecast_fetched_utc=now_utc - 300,
+            price_forecast_rate_limit_reset_utc=now_utc + 7200,
+        ),
+    )
+    weather_1 = (
+        cc.WeatherAnchor(now_utc, 5.5, 2.5, 78.0, "forecast", 0.3, "partlycloudy"),
+    )
+    refreshed_1 = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc: 0.21},
+        epex_fetched_utc=now_utc,
+        price_forecast_eur_kwh={now_utc + 900: 0.12},
+        price_forecast_fetched_utc=now_utc - 300,
+        price_forecast_rate_limit_reset_utc=now_utc + 7200,
+        weather_anchors=weather_1,
+        weather_fetched_utc=now_utc,
+    )
+    fetch_entered = asyncio.Event()
+    allow_fetch_finish = asyncio.Event()
+
+    async def _gated_refresh_1(*_args: Any, **_kwargs: Any) -> cc.ForecastCacheSnapshot:
+        fetch_entered.set()
+        await allow_fetch_finish.wait()
+        return refreshed_1
+
+    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_refresh_1)
+    plan_task_1 = asyncio.create_task(
+        coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
+    )
+    try:
+        await asyncio.wait_for(fetch_entered.wait(), timeout=5.0)
+        await coord.async_reload_options({})
+        cancel_debounce(coord)
+        allow_fetch_finish.set()
+        stale_res_1 = await asyncio.wait_for(plan_task_1, timeout=5.0)
+    finally:
+        allow_fetch_finish.set()
+        if not plan_task_1.done():
+            plan_task_1.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await plan_task_1
+    cancel_debounce(coord)
+
+    assert stale_res_1 is None
+    assert coord.forecast_fetcher.has_jeroen_api_key is False
+    cache_1 = coord.runtime_state.forecast_cache
+    assert cache_1 is not None
+    assert cache_1.price_forecast_eur_kwh == {}
+    assert cache_1.price_forecast_fetched_utc is None
+    assert cache_1.price_forecast_rate_limit_reset_utc is None
+    assert cache_1.epex_prices_eur_kwh == {now_utc: 0.21}
+    assert cache_1.epex_fetched_utc == now_utc
+    assert cache_1.weather_anchors == weather_1
+    assert cache_1.weather_fetched_utc == now_utc
+
+    # 2. Swapping Key A -> Key B while executor planning is in flight prevents
+    #    _commit_plan_output from reviving Key A's 429 lockout while keeping fresh data.
+    await coord.async_reload_options({const.CONF_JEROEN_API_KEY: "dummy-key-a"})
+    cancel_debounce(coord)
+    weather_2 = (
+        cc.WeatherAnchor(now_utc + 900, 6.2, 3.0, 75.0, "forecast", 0.2, "sunny"),
+    )
+    refreshed_2 = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc + 900: 0.22},
+        epex_fetched_utc=now_utc + 900,
+        price_forecast_eur_kwh={now_utc + 1800: 0.11},
+        price_forecast_fetched_utc=now_utc - 120,
+        price_forecast_rate_limit_reset_utc=now_utc + 7200,
+        weather_anchors=weather_2,
+        weather_fetched_utc=now_utc + 900,
+    )
+    next_refreshed: list[cc.ForecastCacheSnapshot] = [refreshed_2]
+
+    async def _instant_refresh(*_args: Any, **_kwargs: Any) -> cc.ForecastCacheSnapshot:
+        return next_refreshed[0]
+
+    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _instant_refresh)
+
+    plan_entered = asyncio.Event()
+    allow_plan_finish = asyncio.Event()
+    orig_run_in_executor = coord.async_run_in_executor
+
+    async def _gated_executor(func: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await orig_run_in_executor(func, *args, **kwargs)
+        if func is planning_pipeline.run_planning_pipeline:
+            plan_entered.set()
+            await allow_plan_finish.wait()
+        return result
+
+    monkeypatch.setattr(coord, "async_run_in_executor", _gated_executor)
+
+    plan_task_2 = asyncio.create_task(
+        coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=True)
+    )
+    try:
+        await asyncio.wait_for(plan_entered.wait(), timeout=5.0)
+        await coord.async_reload_options({const.CONF_JEROEN_API_KEY: "dummy-key-b"})
+        cancel_debounce(coord)
+        allow_plan_finish.set()
+        stale_res_2 = await asyncio.wait_for(plan_task_2, timeout=5.0)
+    finally:
+        allow_plan_finish.set()
+        if not plan_task_2.done():
+            plan_task_2.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await plan_task_2
+    cancel_debounce(coord)
+
+    assert stale_res_2 is None
+    cache_2 = coord.runtime_state.forecast_cache
+    assert cache_2 is not None
+    assert cache_2.price_forecast_rate_limit_reset_utc is None
+    assert cache_2.price_forecast_eur_kwh == {now_utc + 1800: 0.11}
+    assert cache_2.price_forecast_fetched_utc == now_utc - 120
+    assert cache_2.epex_prices_eur_kwh == {now_utc + 900: 0.22}
+    assert cache_2.weather_anchors == weather_2
+
+    # 3. An unrelated UI edit (comfort value) invalidating a tick whose refresh
+    #    recorded a brand-new 429 lockout for the same Key B preserves that lockout.
+    new_lockout_utc = now_utc + 14_400
+    next_refreshed[0] = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc + 1800: 0.23},
+        epex_fetched_utc=now_utc + 1800,
+        price_forecast_eur_kwh={now_utc + 1800: 0.11},
+        price_forecast_fetched_utc=now_utc - 120,
+        price_forecast_rate_limit_reset_utc=new_lockout_utc,
+        weather_anchors=weather_2,
+        weather_fetched_utc=now_utc + 900,
+    )
+    plan_entered.clear()
+    allow_plan_finish.clear()
+
+    plan_task_3 = asyncio.create_task(
+        coord.async_run_plan_tick(now_utc=now_utc + 1800, refresh_forecasts=True)
+    )
+    try:
+        await asyncio.wait_for(plan_entered.wait(), timeout=5.0)
+        await coord.async_set_comfort_value(65.0)
+        cancel_debounce(coord)
+        allow_plan_finish.set()
+        stale_res_3 = await asyncio.wait_for(plan_task_3, timeout=5.0)
+    finally:
+        allow_plan_finish.set()
+        if not plan_task_3.done():
+            plan_task_3.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await plan_task_3
+    cancel_debounce(coord)
+
+    assert stale_res_3 is None
+    cache_3 = coord.runtime_state.forecast_cache
+    assert cache_3 is not None
+    assert cache_3.price_forecast_rate_limit_reset_utc == new_lockout_utc
+    assert cache_3.epex_prices_eur_kwh == {now_utc + 1800: 0.23}
+    await coord.async_shutdown()
 
 
 @pytest.mark.anyio

@@ -206,7 +206,12 @@ async def test_entity_inventory_frozen_ids_11_devices_and_snapshot_rendering() -
         await ent.async_added_to_hass()
         _exercise_entity(ent)
 
-    coord.async_set_updated_data(make_populated_snapshot(coord, now_utc))
+    populated = replace(
+        make_populated_snapshot(coord, now_utc),
+        horizon_epex_settled_slots=32,
+        horizon_price_forecast_slots=64,
+    )
+    coord.async_set_updated_data(populated)
     for ent in all_ents:
         ent._handle_coordinator_update()
         _exercise_entity(ent)
@@ -228,6 +233,13 @@ async def test_entity_inventory_frozen_ids_11_devices_and_snapshot_rendering() -
     )
     assert "switch.betonbatterij_actieve_sturing" in by_eid
 
+    dagplan_ent = by_eid["sensor.betonbatterij_dagplan"]
+    dagplan_attrs = status_formatting.build_dagplan_attrs(populated)
+    assert dagplan_attrs["epex_settled_slots"] == 32
+    assert dagplan_attrs["price_forecast_slots"] == 64
+    assert dagplan_ent.extra_state_attributes["epex_settled_slots"] == 32
+    assert dagplan_ent.extra_state_attributes["price_forecast_slots"] == 64
+
     # Verify Recorder hygiene & 300 s heartbeat throttling
     hb = by_eid["sensor.betonbatterij_heartbeat"]
     hb_fresh = sensor.BetonBatterijHeartbeatSensor(coord, "inv_entry")
@@ -235,7 +247,16 @@ async def test_entity_inventory_frozen_ids_11_devices_and_snapshot_rendering() -
     assert hb_fresh.evaluate_heartbeat(now_utc + 60, 1060.0) is False
     assert hb_fresh.evaluate_heartbeat(now_utc + 300, 1300.0) is True
     assert hb_fresh.native_value == datetime.fromtimestamp(now_utc + 300, tz=UTC)
-    assert "slots" in by_eid["sensor.betonbatterij_dagplan"]._unrecorded_attributes
+    assert {
+        "slots",
+        "epex_settled_slots",
+        "price_forecast_slots",
+    } <= sensor.BetonBatterijL2Sensor._unrecorded_attributes
+    assert {
+        "slots",
+        "epex_settled_slots",
+        "price_forecast_slots",
+    } <= dagplan_ent._unrecorded_attributes
     assert hb.native_value == datetime.fromtimestamp(now_utc, tz=UTC)
 
 
@@ -860,21 +881,29 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
         "unique_id",
         "entity_id",
         "schedule_entity_id",
+        const.CONF_JEROEN_API_KEY,
     }.issubset(diagnostics.TO_REDACT)
 
     now_utc = 1_770_000_000
     hass, entry, coord = make_coordinator(
         entry_id="diag_entry",
         options={
+            const.CONF_JEROEN_API_KEY: "dummy-secret-key",
             const.CONF_ZONE_PROFILES: {
                 "kantoor": {
                     "comfort_temp_c": 20.5,
                     "schedule_entity_id": "schedule.private_work_hours",
                 }
-            }
+            },
         },
     )
-    coord.async_set_updated_data(make_populated_snapshot(coord, now_utc))
+    coord.async_set_updated_data(
+        replace(
+            make_populated_snapshot(coord, now_utc),
+            horizon_epex_settled_slots=28,
+            horizon_price_forecast_slots=68,
+        )
+    )
 
     diag_pop = await diagnostics.async_get_config_entry_diagnostics(
         hass,
@@ -882,6 +911,8 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     )
     serialized = json.dumps(diag_pop, allow_nan=False)
     assert "schedule.private_work_hours" not in serialized
+    assert "dummy-secret-key" not in serialized
+    assert diag_pop["entry_options"][const.CONF_JEROEN_API_KEY] == "**REDACTED**"
     rb_diag = diag_pop["ringbuffer"]
     assert set(rb_diag.keys()) == {
         "storage_backend",
@@ -904,6 +935,8 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     assert diag_pop["layer2a"]["active_control"] is False
     assert diag_pop["layer2a"]["forecast_quality"] == "full"
     assert diag_pop["layer2a"]["day_plan_summary"]["has_live_epex_prices"] is True
+    assert diag_pop["layer2a"]["day_plan_summary"]["epex_settled_slots"] == 28
+    assert diag_pop["layer2a"]["day_plan_summary"]["price_forecast_slots"] == 68
     assert diag_pop["layer2a"]["primary_activity"] == "cv_heating"
     assert diag_pop["layer2a"]["secondary_activity"] == "cv_flow"
     assert ("fsm_" + "state") not in diag_pop["layer2a"]
@@ -984,6 +1017,11 @@ async def test_entity_and_issue_translations_coverage_and_no_stuttering() -> Non
     cs_step = en["options"]["step"]["comfort_and_seasons"]
     assert const.CONF_OPTIMIZATION_GOAL in cs_step["data"]
     assert const.CONF_OPTIMIZATION_GOAL in cs_step["data_description"]
+    assert const.CONF_JEROEN_API_KEY in cs_step["data"]
+    assert const.CONF_JEROEN_API_KEY in cs_step["data_description"]
+    cs_step_nl = nl["options"]["step"]["comfort_and_seasons"]
+    assert const.CONF_JEROEN_API_KEY in cs_step_nl["data"]
+    assert const.CONF_JEROEN_API_KEY in cs_step_nl["data_description"]
 
     expected_issue_keys = {
         "sensor_offline",

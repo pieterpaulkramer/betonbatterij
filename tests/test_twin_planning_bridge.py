@@ -2,7 +2,8 @@
 stepper, COP grid, PV geometry, `FLAG_SUMMER` filtering, and pure foundation
 leaves `time_utils`, `zones`, and `house_config.zone_valves`).
 
-Forecast exogenous projection is tested in `tests/test_forecast_bridge.py`.
+Forecast exogenous projection (`domain/forecast/horizon.py`) is tested in
+`tests/test_forecast_bridge.py`.
 Runs 100% offline in pure Python without Home Assistant, NumPy, or SciPy.
 """
 

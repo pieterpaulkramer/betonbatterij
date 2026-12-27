@@ -72,6 +72,8 @@ class CoordinatorSnapshot:
     last_dhw_completed_utc: int | None = None
     t_dhw_top_c: float | None = None
     t_dhw_bot_c: float | None = None
+    horizon_epex_settled_slots: int = 0
+    horizon_price_forecast_slots: int = 0
 
     def __post_init__(self) -> None:
         """Freeze mapping fields into immutable `MappingProxyType` views."""

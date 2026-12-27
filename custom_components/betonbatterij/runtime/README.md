@@ -35,9 +35,10 @@ ______________________________________________________________________
   `watchdog.py`, `clock.py`):** `ha_reader.py` is a pure leaf module (zero
   intra-`runtime/` imports) and the single-point `.states` reader for `runtime/`
   and root/platform modules (single-pass O(1) live telemetry reads); paired with
-  concurrent rate-limited service fetching (`energyzero`, `weather`,
-  `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP jump guarding, and
-  resolution-aware sensor staleness/Repairs detection.
+  concurrent rate-limited service fetching (`energyzero`, optional `jeroen.nl`
+  15-minute bare-EPEX forecast overlay with HTTP `403`/`429` handling and key
+  redaction, `weather`, `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP
+  jump guarding, and resolution-aware sensor staleness/Repairs detection.
 - **Orchestration & persistence (`coordinator.py`, `persistence.py`,
   `snapshot.py`, `status_formatting.py`):** Multi-rate scheduling (`1 min` /
   `5 s` drain / `5 min` / `15 min`, delegating pure 1-min intent patching and

@@ -48,11 +48,15 @@ from ..control_contracts import (
     ZoneLiveState,
     ZoneProfile,
 )
+from ..forecast import (
+    horizon,
+    weather,
+)
 from ..twin import priors
 from . import (
     block_search,
     dhw_planner,
-    forecast_bridge,
+    exogenous_projection,
     planner_objective,
     rollout_evaluator,
     schedule_projection,
@@ -362,7 +366,7 @@ def run_planning_pipeline(
     forecast_cache = inp.runtime.forecast_cache or ForecastCacheSnapshot()
 
     # 1-2. Build aligned 15-min forecast horizon (up to 144 slots) & resolve mode.
-    horizon = forecast_bridge.build_horizon_forecast(
+    horizon_forecast = horizon.build_horizon_forecast(
         forecast_cache,
         now_utc=inp.now_utc,
         optimization_goal=inp.options.optimization_goal,
@@ -384,8 +388,8 @@ def run_planning_pipeline(
         str(zone_key): (None if live_zone.sensor_stale else live_zone.t_air_c)
         for zone_key, live_zone in inp.live_zones.items()
     }
-    exog_wk, exog_kt = forecast_bridge.project_horizon_exogenous(
-        horizon,
+    exog_wk, exog_kt = exogenous_projection.project_horizon_exogenous(
+        horizon_forecast,
         inp.twin,
         current_screen_small_pos=inp.current_screen_small_pos,
         current_screen_large_pos=inp.current_screen_large_pos,
@@ -398,7 +402,7 @@ def run_planning_pipeline(
     schedule_ctx, zone_demands, wk_schedule = _resolve_schedules_and_demands(
         inp,
         mode,
-        horizon,
+        horizon_forecast,
         effective_options,
         schedules_by_entity,
     )
@@ -420,7 +424,7 @@ def run_planning_pipeline(
     )
     mode_state = inp.runtime.mode
     base_plan_request = PlanRequest(
-        horizon=horizon,
+        horizon=horizon_forecast,
         exog_wk=exog_wk,
         wk_schedule=wk_schedule,
         mode=mode,
@@ -453,7 +457,7 @@ def run_planning_pipeline(
         return block_search.plan_blocks(inp.twin, request, precompiled=compiled_context)
 
     combined_plan = dhw_planner.plan_dhw_and_cv(
-        forecast=horizon,
+        forecast=horizon_forecast,
         twin=inp.twin,
         dhw_live=inp.dhw_live,
         dhw_rt=inp.runtime.dhw,
@@ -493,12 +497,12 @@ def run_planning_pipeline(
         current_slot.t_sup_c if wp_cv_planned and current_slot is not None else None
     )
 
-    if horizon.slots:
-        outdoor_temp_now_c = float(horizon.slots[0].t_out_c)
+    if horizon_forecast.slots:
+        outdoor_temp_now_c = float(horizon_forecast.slots[0].t_out_c)
     elif primitives.is_finite_float(inp.t_out_live_c):
         outdoor_temp_now_c = float(inp.t_out_live_c)
     else:
-        outdoor_temp_now_c = forecast_bridge.FALLBACK_OUTDOOR_TEMP_C
+        outdoor_temp_now_c = weather.FALLBACK_OUTDOOR_TEMP_C
 
     mhi_override_until_utc = inp.runtime.overrides.mhi_override_until_utc
     mhi_override_active = (
@@ -515,7 +519,7 @@ def run_planning_pipeline(
         t_out_c=outdoor_temp_now_c,
         dhw_active_now=dhw_active_now,
         was_solo_active=inp.was_solo_active,
-        has_live_epex_prices=horizon.has_live_epex_prices,
+        has_live_epex_prices=horizon_forecast.has_live_epex_prices,
         office_ac_available=(inp.ac_available and not mhi_override_active),
     )
 
@@ -548,7 +552,7 @@ def run_planning_pipeline(
     )
     return PlanningPipelineOutput(
         mode=mode,
-        horizon=horizon,
+        horizon=horizon_forecast,
         zone_demands=zone_demands,
         day_plan=day_plan,
         battery_charge=battery_charge,

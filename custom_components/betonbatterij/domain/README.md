@@ -6,7 +6,7 @@ planning, and 1-minute hardware-safe control logic for **BetonBatterij
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 
-All **36 modules** in `domain/` use **only the Python standard library**
+All **41 modules** in `domain/` use **only the Python standard library**
 (`"requirements": []` in `manifest.json`). Every `__init__.py` inside `domain/`
 is intentionally empty (zero barrel imports).
 
@@ -20,31 +20,39 @@ Enforced by AST tests in
   export and snapshot wire I/O lives in `telemetry/telemetry_export.py`.
 - **Strict subpackage direction & zero cycles:**
   - **Leafs (`domain/`):** Allowed only intra-leaf dependencies (`primitives`,
-    `time_utils`, `zones` -> none; `contracts` -> `primitives`;
-    `control_contracts` -> `contracts`, `primitives`, `time_utils`, `zones`;
-    `state_codec` -> `control_contracts`, `primitives`, `zones`).
+    `solar_geometry`, `time_utils`, `zones` -> none; `contracts` ->
+    `primitives`; `control_contracts` -> `contracts`, `primitives`,
+    `time_utils`, `zones`; `state_codec` -> `control_contracts`, `primitives`,
+    `zones`).
   - **`domain/twin/` (12 modules):** May import leafs, sibling `twin/` modules,
-    and root `const.py`; never imports `planner/` or `control/`.
+    and root `const.py`; never imports `forecast/`, `planner/`, or `control/`.
+  - **`domain/forecast/` (4 modules):** `prices.py`, `weather.py`, and
+    `solar.py` import only leafs; only `horizon.py` imports sibling `forecast/`
+    modules; never imports `twin/`, `planner/`, or `control/`.
   - **`domain/control/` (8 modules):** May import leafs and sibling `control/`
     modules; only `execution_pipeline.py` and `hp_executor.py` may import
     physical constants from `twin/priors.py` (never model priors `DAY1_*` /
-    `PARAM_BOUNDS_*`); never imports `planner/`.
+    `PARAM_BOUNDS_*`); never imports `forecast/` or `planner/`.
   - **`domain/planner/` (10 modules):** May import leafs, sibling `planner/`
-    modules, and `twin/solar_weather.py`; only `forecast_bridge.py` and
-    `planning_pipeline.py` may import physical constants from `twin/priors.py`
-    (never model priors); `planning_pipeline.py` additionally orchestrates
+    modules, `forecast/`, and `twin/solar_weather.py`; only
+    `exogenous_projection.py` and `planning_pipeline.py` may import physical
+    constants from `twin/priors.py` (never model priors); only
+    `planning_pipeline.py` orchestrates
     `control/{mode_controller,zone_arbiter,hybrid_office}`.
 
 ```mermaid
 flowchart TD
     planner["domain/planner/ (10 modules)"]
+    forecast["domain/forecast/ (4 modules)"]
     control["domain/control/ (8 modules)"]
     twin["domain/twin/ (12 modules)"]
-    leafs["domain/ leafs (6 modules: primitives, time_utils, zones, contracts, control_contracts, state_codec)"]
+    leafs["domain/ leafs (7 modules: primitives, solar_geometry, time_utils, zones, contracts, control_contracts, state_codec)"]
 
+    planner --> forecast
     planner --> twin
     planner --> control
     planner --> leafs
+    forecast --> leafs
     control --> twin
     control --> leafs
     twin --> leafs
@@ -60,6 +68,9 @@ invariants** needed when reading or modifying the implementation:
 - [`domain/twin/README.md`](twin/README.md) — 3×3 ZOH/Kalman formulation,
   `PrecomputedZoneTape` fast path, epsilon-NTU hydraulics, Huber-LM MAP
   calibration, and 3-phase lock-free updates.
+- [`domain/forecast/README.md`](forecast/README.md) — 4-module forecast
+  normalization subpackage (`prices`, `weather`, `solar`, `horizon`), internal
+  DAG, EnergyZero > Jeroen.nl overlay precedence, and zero-secret boundary.
 - [`domain/planner/README.md`](planner/README.md) — 10-step planning pipeline,
   `ZoneDemand` sum-types & `t_warm_anchor_c`, objective/guardrail math,
   First-Law rollout (`allow_abort`), 2-stage search, and coupled DHW+CV.
@@ -69,7 +80,10 @@ invariants** needed when reading or modifying the implementation:
   Sink-Gate internals, `MhiAcGuard` anti-relatch, and Phase-2 Sonoff mutex.
 
 Shared leaf modules at the root of `domain/` hold only stateless primitives,
-timezone helpers, the canonical 9-zone registry (`zones.py`), immutable
+pure-math solar position/POA geometry (`solar_geometry.py`), timezone and
+15-minute UTC grid helpers (`time_utils.py`: `QUARTER_S`, `HALF_QUARTER_S`,
+`parse_ts_utc`, `align_to_quarter_utc`, `quarter_midpoint_utc`, plus EU-DST
+wall-clock conversions), the canonical 9-zone registry (`zones.py`), immutable
 twin/control contracts (`contracts.py`, `control_contracts.py`), and static JSON
 decoders (`state_codec.py`).
 

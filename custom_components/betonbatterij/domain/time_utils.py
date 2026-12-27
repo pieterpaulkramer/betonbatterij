@@ -6,11 +6,57 @@ Pure leaf module with zero intra-domain imports and zero external dependencies
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ_NAME: str = "Europe/Amsterdam"
+QUARTER_S: int = 900
+HALF_QUARTER_S: int = QUARTER_S // 2
+
+
+def _to_utc_datetime(raw_dt: datetime) -> datetime:
+    if raw_dt.tzinfo is None:
+        return raw_dt.replace(tzinfo=UTC)
+    return raw_dt.astimezone(UTC)
+
+
+def parse_ts_utc(raw_timestamp: object) -> int | None:
+    """Parses epoch seconds, `datetime`, or ISO-8601 string into UTC epoch [s]."""
+    if (
+        isinstance(raw_timestamp, (int, float))
+        and not isinstance(raw_timestamp, bool)
+        and math.isfinite(raw_timestamp)
+    ):
+        return math.floor(float(raw_timestamp))
+    if isinstance(raw_timestamp, datetime):
+        return math.floor(_to_utc_datetime(raw_timestamp).timestamp())
+    if isinstance(raw_timestamp, str):
+        text = raw_timestamp.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            parsed_dt = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None
+        return math.floor(_to_utc_datetime(parsed_dt).timestamp())
+    return None
+
+
+def align_to_quarter_utc(ts_utc: int | float) -> int:
+    """Floors a UTC epoch timestamp to its enclosing 15-minute boundary [s]."""
+    return (math.floor(ts_utc) // QUARTER_S) * QUARTER_S
+
+
+def quarter_midpoint_utc(ts_utc: int) -> int:
+    """Returns the midpoint UTC epoch [s] of a 15-minute slot starting at `ts_utc`."""
+    return ts_utc + HALF_QUARTER_S
 
 
 @lru_cache(maxsize=8)

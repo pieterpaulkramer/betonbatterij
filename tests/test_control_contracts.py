@@ -101,6 +101,9 @@ def _make_populated_runtime_state(t0: int) -> cc.RuntimePersistenceState:
             epex_prices_eur_kwh={t0: 0.0642, t0 + 900: 0.0590},
             epex_resolution="quarter",
             epex_fetched_utc=t0 - 600,
+            price_forecast_eur_kwh={t0 + 1800: 0.0725, t0 + 2700: -0.0120},
+            price_forecast_fetched_utc=t0 - 180,
+            price_forecast_rate_limit_reset_utc=t0 + 43_200,
             weather_anchors=(anchor,),
             weather_fetched_utc=t0 - 300,
             solar_wh_by_ts={t0: 300.0},
@@ -345,11 +348,21 @@ def test_weekly_schedule_decode_active_intervals_and_forecast_cache() -> None:
     encoded = json.loads(json.dumps(cc.to_jsonable(ws), allow_nan=False))
     assert state_codec.decode_weekly_schedule(encoded) == ws
 
-    # WeatherAnchor + ForecastCacheSnapshot hydration & clamping.
+    # WeatherAnchor + ForecastCacheSnapshot hydration, filtering & round-trip.
     t0 = 1_764_288_000
     cache = state_codec.decode_forecast_cache(
         {
             "epex_prices_eur_kwh": {str(t0): 0.08, str(t0 + 900): float("nan")},
+            "price_forecast_eur_kwh": {
+                str(t0 + 1800): 0.075,
+                str(t0 + 2700): -0.015,
+                str(t0 + 3600): float("nan"),
+                str(t0 + 4500): float("inf"),
+                "not_a_ts": 0.12,
+                str(t0 + 5400): True,
+            },
+            "price_forecast_fetched_utc": t0 - 120,
+            "price_forecast_rate_limit_reset_utc": str(t0 + 21_600),
             "weather_anchors": [
                 {
                     "ts_utc": t0,
@@ -374,6 +387,9 @@ def test_weekly_schedule_decode_active_intervals_and_forecast_cache() -> None:
     )
     assert cache is not None
     assert cache.epex_prices_eur_kwh == {t0: 0.08}
+    assert cache.price_forecast_eur_kwh == {t0 + 1800: 0.075, t0 + 2700: -0.015}
+    assert cache.price_forecast_fetched_utc == t0 - 120
+    assert cache.price_forecast_rate_limit_reset_utc == t0 + 21_600
     assert cache.solar_period_s == 3600
     assert cache.weather_anchors == (
         cc.WeatherAnchor(
@@ -387,6 +403,60 @@ def test_weekly_schedule_decode_active_intervals_and_forecast_cache() -> None:
         ),
     )
     assert cache.schedules_by_entity["schedule.woonkamer"] == ws
+
+    # Strict JSON round-trip of ForecastCacheSnapshot and invalid int filtering.
+    cache_json = json.loads(json.dumps(cache.to_dict(), allow_nan=False))
+    assert state_codec.decode_forecast_cache(cache_json) == cache
+    bad_meta = state_codec.decode_forecast_cache(
+        {
+            "price_forecast_fetched_utc": True,
+            "price_forecast_rate_limit_reset_utc": 12.5,
+        }
+    )
+    assert bad_meta is not None
+    assert bad_meta.price_forecast_fetched_utc is None
+    assert bad_meta.price_forecast_rate_limit_reset_utc is None
+
+    # ForecastSlot.price_source default and HorizonForecast slot-source counts.
+    default_slot = cc.ForecastSlot(
+        ts_utc=t0,
+        p_kaal_eur_kwh=0.08,
+        t_out_c=6.5,
+        v_wind_ms=2.0,
+        rh_out_pct=80.0,
+        rh_source="forecast",
+        p_pv_forecast_w=0.0,
+        solar_source="forecast_solar",
+        cloud_cover_frac=0.5,
+    )
+    assert default_slot.price_source == "epex_settled"
+    forecast_slot = replace(
+        default_slot, ts_utc=t0 + 900, price_source="jeroen_forecast"
+    )
+    assert forecast_slot.price_source == "jeroen_forecast"
+
+    default_horizon = cc.HorizonForecast(
+        t0_utc=t0,
+        slots=(default_slot,),
+        quality=cc.ForecastQuality.FULL,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+        has_live_epex_prices=True,
+    )
+    assert default_horizon.epex_settled_slots == 0
+    assert default_horizon.price_forecast_slots == 0
+    mixed_horizon = cc.HorizonForecast(
+        t0_utc=t0,
+        slots=(default_slot, forecast_slot),
+        quality=cc.ForecastQuality.FULL,
+        epex_resolution="quarter",
+        covers_tomorrow=False,
+        has_live_epex_prices=True,
+        epex_settled_slots=1,
+        price_forecast_slots=1,
+    )
+    assert mixed_horizon.epex_settled_slots == 1
+    assert mixed_horizon.price_forecast_slots == 1
 
 
 # ============================================================================
@@ -876,6 +946,9 @@ def test_state_codec_field_parity_roundtrip() -> None:
         epex_prices_eur_kwh={t0: 0.0642, t0 + 900: 0.059},
         epex_resolution="hour_expanded",
         epex_fetched_utc=t0 - 600,
+        price_forecast_eur_kwh={t0 + 1800: 0.0725, t0 + 2700: -0.015},
+        price_forecast_fetched_utc=t0 - 180,
+        price_forecast_rate_limit_reset_utc=t0 + 43_200,
         weather_anchors=(anchor,),
         weather_fetched_utc=t0 - 300,
         solar_wh_by_ts={t0: 325.0},

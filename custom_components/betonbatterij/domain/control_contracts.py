@@ -30,7 +30,7 @@ EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 compute_next_2300_local_utc = time_utils.compute_next_2300_local_utc
 to_jsonable = primitives.to_jsonable
 
-DT_PLAN_S: int = 900
+DT_PLAN_S: int = time_utils.QUARTER_S
 MAX_FLEX_MARGIN_C: float = 2.5
 HORIZON_MIN_SLOTS: int = 4
 HORIZON_NOMINAL_MIN_SLOTS: int = 48
@@ -41,6 +41,7 @@ DhwOperatingModeIntent = Literal["heat_only", "heat_dhw", "dhw_only"]
 # Direct write commands never select "Heat+DHW" (strict Room XOR Tank).
 WpOperatingModeCommand = Literal["heat_only", "dhw_only"]
 PriceResolution = Literal["quarter", "hour_expanded"]
+PriceSource = Literal["epex_settled", "jeroen_forecast", "flat_fallback"]
 RhSource = Literal["forecast", "condition_fallback", "default"]
 SolarSource = Literal["forecast_solar", "clear_sky_cloud_fallback"]
 FanModeLiteral = Literal["quiet", "low", "medium"]
@@ -419,6 +420,7 @@ class ForecastSlot:
     p_pv_forecast_w: float
     solar_source: SolarSource
     cloud_cover_frac: float
+    price_source: PriceSource = "epex_settled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,6 +430,9 @@ class ForecastCacheSnapshot:
     epex_prices_eur_kwh: Mapping[int, float] = field(default_factory=dict)
     epex_resolution: PriceResolution = "quarter"
     epex_fetched_utc: int | None = None
+    price_forecast_eur_kwh: Mapping[int, float] = field(default_factory=dict)
+    price_forecast_fetched_utc: int | None = None
+    price_forecast_rate_limit_reset_utc: int | None = None
     weather_anchors: tuple[WeatherAnchor, ...] = ()
     weather_fetched_utc: int | None = None
     solar_wh_by_ts: Mapping[int, float] = field(default_factory=dict)
@@ -451,6 +456,8 @@ class HorizonForecast:
     epex_resolution: PriceResolution
     covers_tomorrow: bool
     has_live_epex_prices: bool
+    epex_settled_slots: int = 0
+    price_forecast_slots: int = 0
 
 
 @dataclass(frozen=True, slots=True)

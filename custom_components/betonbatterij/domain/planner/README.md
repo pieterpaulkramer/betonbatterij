@@ -13,8 +13,8 @@ invariants** not described there.*
 
 ```mermaid
 flowchart LR
-    cal["nl_calendar<br/>workday & anchors"] --> fb["forecast_bridge<br/>15-min UTC HorizonForecast"]
-    fb --> mode["control/mode_controller<br/>SLIM / AFWEZIG / ZOMER"]
+    cal["nl_calendar<br/>workday & anchors"] --> fc["domain/forecast/<br/>15-min UTC HorizonForecast"]
+    fc --> mode["control/mode_controller<br/>SLIM / AFWEZIG / ZOMER"]
     mode --> sched["schedule_projection<br/>7-priority ZoneDemand & WkHorizonSchedule"]
     sched --> leg["legionella_planner<br/>Phase-1 weekly Sonoff slot"]
     leg --> dhw["dhw_planner + block_search<br/>coupled DHW & CV DayPlan"]
@@ -27,10 +27,16 @@ flowchart LR
 blocks in code; `planning_pipeline.py` is the only module in `domain/planner/`
 permitted by AST rules to import `domain/control/`.)*
 
-## 2. Forecast Normalization & Fallback Waterfall (`forecast_bridge.py`, `nl_calendar.py`)
+## 2. Forecast Normalization & Fallback Waterfall (`domain/forecast/`, `nl_calendar.py`)
 
-- **Grid alignment:** All forecasts are resampled onto a uniform 15-minute UTC
-  slot grid (`HorizonForecast`).
+- **Grid alignment & price overlay (`domain/forecast/`):** Forecast
+  normalization, settled-first EnergyZero > optional `jeroen.nl` price overlay,
+  weather interpolation, and solar POA disaggregation live in the dedicated
+  [`domain/forecast/`](../forecast/README.md) subpackage (`prices.py`,
+  `weather.py`, `solar.py`, `horizon.py`), emitting an aligned 15-minute UTC
+  `HorizonForecast` without depending on `domain/twin/`. Twin exogenous
+  projection (`project_horizon_exogenous()`) lives in
+  `domain/planner/exogenous_projection.py`.
 - **`OptimizationGoal` price substitution:** `EPEX` uses bare spot prices
   `p_kaal` (`€/kWh`); `KWH` replaces the price vector with
   `FLAT_REF_PRICE_EUR_KWH = 0.10 €/kWh` so the exact same optimizer minimizes
@@ -38,9 +44,9 @@ permitted by AST rules to import `domain/control/`.)*
 - **Weather & solar degradation (`ForecastQuality`):** Hourly weather is
   linearly interpolated and anchored to live outdoor temperature with a short
   initial decay. PV/solar forecasts are disaggregated to plane-of-array (POA)
-  irradiance via `domain/twin/solar_weather.py`; if the solar service is missing
-  or stale, `forecast_bridge` falls back to a Kasten-Czeplak cloud-cover model
-  and tracks degradation per source.
+  irradiance via the pure leaf `domain/solar_geometry.py`; if the solar service
+  is missing or stale, `domain/forecast/solar.py` falls back to a Kasten-Czeplak
+  cloud-cover model and tracks degradation per source.
 - **Dutch calendar (`nl_calendar.py`):** Pure-Python Easter/holiday calculator
   and local wall-clock afternoon anchor resolver (`13:00` / Sunday `14:00` when
   prices are flat).

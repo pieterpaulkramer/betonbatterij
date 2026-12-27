@@ -6,7 +6,13 @@ Covers:
    - Manual exit from `ZOMER` does NOT bounce back after 60 s (24h cooldown guard).
    - Direct WP cooling (`wp_cooling_active=True`) & `manual_summer_lock` emergency
      unlock at `T_air,wk < 15.0 °C`.
-2. `forecast_bridge.py` & `nl_calendar.py`:
+2. `domain/forecast/` (`prices`, `weather`, `solar`, `horizon`), `time_utils`,
+   & `nl_calendar.py`:
+   - `time_utils.parse_ts_utc` (incl. space-separated UTC), quarter alignment &
+     midpoints.
+   - `prices.parse_jeroen_price_forecast`, `should_poll_price_forecast`, and
+     settled-first `resolve_horizon_prices` / `build_horizon_forecast` overlay
+     plus closed-loop pre-14:00 CV + DHW planning into tomorrow's valley.
    - Per-source fallback semantics (`ForecastQuality.FALLBACK`,
      `has_live_epex_prices`, `FALLBACK_HORIZON_SLOTS`,
      `FLAT_REF_PRICE_EUR_KWH`, `FALLBACK_OUTDOOR_TEMP_C`) and
@@ -54,12 +60,27 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.control import mode_controller
+from custom_components.betonbatterij.domain.forecast import (
+    horizon as forecast_horizon,
+)
+from custom_components.betonbatterij.domain.forecast import (
+    prices as forecast_prices,
+)
+from custom_components.betonbatterij.domain.forecast import (
+    solar as forecast_solar,
+)
+from custom_components.betonbatterij.domain.forecast import (
+    weather as forecast_weather,
+)
 from custom_components.betonbatterij.domain.planner import (
-    forecast_bridge,
+    block_search,
+    dhw_planner,
+    exogenous_projection,
     nl_calendar,
     planner_objective,
     schedule_projection,
 )
+from custom_components.betonbatterij.domain.twin import engine as engine_mod
 from custom_components.betonbatterij.domain.twin import priors
 from tests.conftest import StubTwin
 from tests.conftest import utc_ts as _utc_epoch
@@ -72,6 +93,12 @@ from tests.conftest import utc_ts as _utc_epoch
 def _local_utc(day: datetime.date, hour: int, minute: int = 0) -> int:
     """Converts an Europe/Amsterdam local wall time to UTC epoch seconds."""
     return time_utils.local_wall_to_utc(day.year, day.month, day.day, hour, minute)
+
+
+def _quarter_grid_utc(t0_utc: int, n_slots: int) -> tuple[int, ...]:
+    """Builds a monotonic 15-minute UTC slot grid starting at `t0_utc`."""
+    aligned = time_utils.align_to_quarter_utc(t0_utc)
+    return tuple(aligned + idx * time_utils.QUARTER_S for idx in range(n_slots))
 
 
 def _make_epex_quarters(
@@ -435,15 +462,15 @@ def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. forecast_bridge.py & nl_calendar.py: Fallbacks, Solar, Cache, DST & Exog
+# 2. domain/forecast/ & nl_calendar.py: Fallbacks, Solar, Cache, DST & Exog
 # ---------------------------------------------------------------------------
 
 
 def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     """Per-source EPEX/weather fallbacks & `OptimizationGoal.KWH` semantics."""
-    assert forecast_bridge.FALLBACK_HORIZON_SLOTS == 96
-    assert forecast_bridge.FLAT_REF_PRICE_EUR_KWH == 0.10
-    assert forecast_bridge.FALLBACK_OUTDOOR_TEMP_C == 8.0
+    assert forecast_horizon.FALLBACK_HORIZON_SLOTS == 96
+    assert forecast_prices.FLAT_REF_PRICE_EUR_KWH == 0.10
+    assert forecast_weather.FALLBACK_OUTDOOR_TEMP_C == 8.0
 
     t0 = _utc_epoch(2026, 2, 10, 12, 0)  # Midday UTC
     weather_12h = tuple(
@@ -470,7 +497,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
         solar_period_s=900,
         solar_fetched_utc=t0,
     )
-    hf_no_epex = forecast_bridge.build_horizon_forecast(
+    hf_no_epex = forecast_horizon.build_horizon_forecast(
         cache_no_epex, now_utc=t0 + 217, t_out_live_c=2.0
     )
     assert hf_no_epex.t0_utc == t0
@@ -478,7 +505,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_no_epex.quality is cc.ForecastQuality.FALLBACK
     assert hf_no_epex.has_live_epex_prices is False
     assert all(
-        s.p_kaal_eur_kwh == pytest.approx(forecast_bridge.FLAT_REF_PRICE_EUR_KWH)
+        s.p_kaal_eur_kwh == pytest.approx(forecast_prices.FLAT_REF_PRICE_EUR_KWH)
         for s in hf_no_epex.slots
     )
     assert hf_no_epex.slots[0].t_out_c == pytest.approx(2.0)  # live start-anchor
@@ -487,7 +514,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_no_epex.slots[0].solar_source == "forecast_solar"
     assert hf_no_epex.slots[0].p_pv_forecast_w == pytest.approx(1000.0)
 
-    hf_3 = forecast_bridge.build_horizon_forecast(
+    hf_3 = forecast_horizon.build_horizon_forecast(
         replace(cache_no_epex, epex_prices_eur_kwh=_make_epex_quarters(t0, 3)),
         now_utc=t0,
     )
@@ -504,7 +531,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
         weather_anchors=weather_12h,
         weather_fetched_utc=t0 - 25 * 3600,
     )
-    hf_exp = forecast_bridge.build_horizon_forecast(
+    hf_exp = forecast_horizon.build_horizon_forecast(
         cache_exp, now_utc=t0, t_out_live_c=None
     )
     assert len(hf_exp.slots) == 48
@@ -512,10 +539,10 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_exp.has_live_epex_prices is True
     for k, slot in enumerate(hf_exp.slots):
         assert slot.p_kaal_eur_kwh == pytest.approx(epex_48[t0 + k * 900])
-        assert slot.t_out_c == pytest.approx(forecast_bridge.FALLBACK_OUTDOOR_TEMP_C)
+        assert slot.t_out_c == pytest.approx(forecast_weather.FALLBACK_OUTDOOR_TEMP_C)
     assert all(s.p_pv_forecast_w == 0.0 for s in hf_exp.slots)
 
-    hf_no_weather = forecast_bridge.build_horizon_forecast(
+    hf_no_weather = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(epex_prices_eur_kwh=epex_48, epex_fetched_utc=t0),
         now_utc=t0,
         t_out_live_c=4.5,
@@ -526,24 +553,24 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_no_weather.slots[0].p_kaal_eur_kwh == pytest.approx(epex_48[t0])
     assert all(s.t_out_c == pytest.approx(4.5) for s in hf_no_weather.slots)
     assert all(s.p_pv_forecast_w == 0.0 for s in hf_no_weather.slots)
-    assert forecast_bridge.kasten_czeplak_pv_fallback_w(t0, 0.0, pv_peak_kwp=0.0) == 0.0
+    assert forecast_solar.kasten_czeplak_pv_fallback_w(t0, 0.0, pv_peak_kwp=0.0) == 0.0
 
     # 3. Both EPEX & weather outage -> 96-slot FALLBACK horizon.
-    hf_both = forecast_bridge.build_horizon_forecast(
+    hf_both = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(), now_utc=t0, t_out_live_c=None
     )
-    assert len(hf_both.slots) == forecast_bridge.FALLBACK_HORIZON_SLOTS == 96
+    assert len(hf_both.slots) == forecast_horizon.FALLBACK_HORIZON_SLOTS == 96
     assert hf_both.quality is cc.ForecastQuality.FALLBACK
     assert hf_both.has_live_epex_prices is False
     assert all(s.p_kaal_eur_kwh == pytest.approx(0.10) for s in hf_both.slots)
     assert all(
-        s.t_out_c == pytest.approx(forecast_bridge.FALLBACK_OUTDOOR_TEMP_C)
+        s.t_out_c == pytest.approx(forecast_weather.FALLBACK_OUTDOOR_TEMP_C)
         for s in hf_both.slots
     )
 
     # 4. OptimizationGoal.KWH + live weather -> FULL (or SHORT_HORIZON), flat 0.10,
     #    has_live_epex_prices=False, live weather & solar preserved.
-    hf_kwh_full = forecast_bridge.build_horizon_forecast(
+    hf_kwh_full = forecast_horizon.build_horizon_forecast(
         cache_no_epex, now_utc=t0, optimization_goal=cc.OptimizationGoal.KWH
     )
     assert len(hf_kwh_full.slots) == 52
@@ -553,7 +580,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_kwh_full.slots[48].t_out_c == pytest.approx(9.0)
     assert hf_kwh_full.slots[0].p_pv_forecast_w == pytest.approx(1000.0)
 
-    hf_kwh_short = forecast_bridge.build_horizon_forecast(
+    hf_kwh_short = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(
             epex_prices_eur_kwh=epex_48,
             weather_anchors=_make_weather_anchors(t0, 4, t_out_c=6.0),
@@ -568,7 +595,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert all(s.p_kaal_eur_kwh == pytest.approx(0.10) for s in hf_kwh_short.slots)
 
     # 5. OptimizationGoal.KWH + weather outage -> 96-slot FALLBACK horizon.
-    hf_kwh_out = forecast_bridge.build_horizon_forecast(
+    hf_kwh_out = forecast_horizon.build_horizon_forecast(
         cache_exp,
         now_utc=t0,
         optimization_goal=cc.OptimizationGoal.KWH,
@@ -581,7 +608,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert all(s.t_out_c == pytest.approx(5.0) for s in hf_kwh_out.slots)
 
     # 6. Live EPEX bounds: 4 slots -> SHORT_HORIZON; 160 slots -> capped 144 FULL.
-    hf_4 = forecast_bridge.build_horizon_forecast(
+    hf_4 = forecast_horizon.build_horizon_forecast(
         replace(cache_no_epex, epex_prices_eur_kwh=_make_epex_quarters(t0, 4)),
         now_utc=t0,
     )
@@ -589,7 +616,7 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_4.quality is cc.ForecastQuality.SHORT_HORIZON
     assert hf_4.has_live_epex_prices is True
 
-    hf_full = forecast_bridge.build_horizon_forecast(
+    hf_full = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(
             epex_prices_eur_kwh=_make_epex_quarters(t0, 160),
             epex_fetched_utc=t0,
@@ -624,7 +651,7 @@ def test_forecast_bridge_solar_period_scaling_and_cloud_fallback() -> None:
         solar_period_s=900,
         solar_fetched_utc=t_sunrise,
     )
-    hf_900 = forecast_bridge.build_horizon_forecast(cache_900, now_utc=t_sunrise)
+    hf_900 = forecast_horizon.build_horizon_forecast(cache_900, now_utc=t_sunrise)
     for k in range(4):
         assert hf_900.slots[k].solar_source == "forecast_solar"
         assert hf_900.slots[k].p_pv_forecast_w == pytest.approx(1000.0, abs=1e-9)
@@ -636,7 +663,7 @@ def test_forecast_bridge_solar_period_scaling_and_cloud_fallback() -> None:
         solar_wh_by_ts={t_sunrise: 1000.0, t_sunrise + 3600: 2000.0},
         solar_period_s=3600,
     )
-    hf_3600 = forecast_bridge.build_horizon_forecast(cache_3600, now_utc=t_sunrise)
+    hf_3600 = forecast_horizon.build_horizon_forecast(cache_3600, now_utc=t_sunrise)
     p0, p1, p2, p3 = (hf_3600.slots[k].p_pv_forecast_w for k in range(4))
     assert 0.25 * (p0 + p1 + p2 + p3) == pytest.approx(1000.0, abs=1e-6)
     assert 0.0 < p0 < p1 < p2 < p3
@@ -647,14 +674,14 @@ def test_forecast_bridge_solar_period_scaling_and_cloud_fallback() -> None:
         solar_wh_by_ts={t_sunrise + i * 300: 50.0 for i in range(12)},
         solar_period_s=300,
     )
-    hf_300 = forecast_bridge.build_horizon_forecast(cache_300, now_utc=t_sunrise)
+    hf_300 = forecast_horizon.build_horizon_forecast(cache_300, now_utc=t_sunrise)
     assert hf_300.slots[0].p_pv_forecast_w == pytest.approx(600.0, abs=1e-9)
 
     # 4. Empty solar -> Kasten-Czeplak cloud fallback (c=1.0 == 0.25x clear sky).
     noon = _utc_epoch(2026, 3, 20, 12, 0)
-    p_clear = forecast_bridge.kasten_czeplak_pv_fallback_w(noon + 450, 0.0)
-    p_overcast = forecast_bridge.kasten_czeplak_pv_fallback_w(noon + 450, 1.0)
-    p_custom = forecast_bridge.kasten_czeplak_pv_fallback_w(
+    p_clear = forecast_solar.kasten_czeplak_pv_fallback_w(noon + 450, 0.0)
+    p_overcast = forecast_solar.kasten_czeplak_pv_fallback_w(noon + 450, 1.0)
+    p_custom = forecast_solar.kasten_czeplak_pv_fallback_w(
         noon + 450, 0.0, pv_peak_kwp=5.5, pv_tilt_deg=38.0, pv_azimuth_deg=180.0
     )
     assert p_clear > 1000.0
@@ -668,7 +695,7 @@ def test_forecast_bridge_timestamp_cache_merge_preserves_46h_weather() -> None:
     anchors_48h = _make_weather_anchors(t0, 48, t_out_c=6.0)
     old_ts = t0 - 7200
 
-    cache_1 = forecast_bridge.merge_forecast_cache(
+    cache_1 = forecast_horizon.merge_forecast_cache(
         None,
         now_utc=t0,
         new_epex={old_ts: 0.99, **_make_epex_quarters(t0, 12)},
@@ -685,7 +712,7 @@ def test_forecast_bridge_timestamp_cache_merge_preserves_46h_weather() -> None:
 
     # Short 4-hour weather update + EnergyZero outage (`new_epex=None`).
     short_4h = _make_weather_anchors(t0 + 3600, 4, t_out_c=9.5)
-    cache_2 = forecast_bridge.merge_forecast_cache(
+    cache_2 = forecast_horizon.merge_forecast_cache(
         cache_1,
         now_utc=t0 + 900,
         new_epex=None,
@@ -704,7 +731,7 @@ def test_forecast_bridge_timestamp_cache_merge_preserves_46h_weather() -> None:
     assert cache_2.weather_fetched_utc == t0 + 900
 
     # Changing `solar_period_s` replaces old buckets cleanly (no mixed-period bug).
-    cache_3 = forecast_bridge.merge_forecast_cache(
+    cache_3 = forecast_horizon.merge_forecast_cache(
         cache_2,
         now_utc=t0 + 1800,
         new_solar_wh={t0 + 3600: 1200.0},
@@ -720,20 +747,20 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     spr_start = _utc_epoch(2026, 3, 28, 23, 0)
     spr_end = _utc_epoch(2026, 3, 29, 22, 0)
     assert (spr_end - spr_start) // 900 == 92
-    spr_grid = forecast_bridge.build_quarter_grid_utc(spr_start, 92)
+    spr_grid = _quarter_grid_utc(spr_start, 92)
     assert len(spr_grid) == 92
     assert all(time_utils.utc_to_local_dt(ts).hour != 2 for ts in spr_grid)
 
     aut_start = _utc_epoch(2026, 10, 24, 22, 0)
     aut_end = _utc_epoch(2026, 10, 25, 23, 0)
     assert (aut_end - aut_start) // 900 == 100
-    aut_grid = forecast_bridge.build_quarter_grid_utc(aut_start, 100)
+    aut_grid = _quarter_grid_utc(aut_start, 100)
     ts_f0 = _utc_epoch(2026, 10, 25, 0, 15)  # 02:15 CEST (fold=0)
     ts_f1 = _utc_epoch(2026, 10, 25, 1, 15)  # 02:15 CET  (fold=1)
     aut_epex = {ts: 0.08 for ts in aut_grid}
     aut_epex[ts_f0] = 0.111
     aut_epex[ts_f1] = 0.222
-    hf_aut = forecast_bridge.build_horizon_forecast(
+    hf_aut = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(
             epex_prices_eur_kwh=aut_epex,
             weather_anchors=_make_weather_anchors(aut_start, 26),
@@ -749,7 +776,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     # Hourly EPEX ZOH expansion -> 96 quarters, no double-expansion on re-merge.
     t0 = _utc_epoch(2026, 2, 10, 0, 0)
     hourly_epex = {t0 + h * 3600: round(0.08 + 0.01 * h, 4) for h in range(24)}
-    c_hr = forecast_bridge.merge_forecast_cache(
+    c_hr = forecast_horizon.merge_forecast_cache(
         None,
         now_utc=t0,
         new_epex=hourly_epex,
@@ -758,7 +785,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     )
     assert c_hr.epex_resolution == "hour_expanded"
     assert len(c_hr.epex_prices_eur_kwh) == 96
-    hf_hr = forecast_bridge.build_horizon_forecast(c_hr, now_utc=t0)
+    hf_hr = forecast_horizon.build_horizon_forecast(c_hr, now_utc=t0)
     assert hf_hr.epex_resolution == "hour_expanded"
     assert hf_hr.quality is cc.ForecastQuality.FULL
     assert hf_hr.slots[5].p_kaal_eur_kwh == pytest.approx(0.09)
@@ -767,7 +794,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     day = datetime.date(2026, 2, 10)
     fetched = _local_utc(day, 12, 0)
     assert (
-        forecast_bridge.should_poll_epex(
+        forecast_prices.should_poll_epex(
             _local_utc(day, 13, 4), fetched, covers_tomorrow=False
         )
         is False
@@ -775,35 +802,35 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
     for h, m in ((13, 5), (13, 30), (14, 5), (15, 5)):
         trig = _local_utc(day, h, m)
         assert (
-            forecast_bridge.should_poll_epex(trig, fetched, covers_tomorrow=False)
+            forecast_prices.should_poll_epex(trig, fetched, covers_tomorrow=False)
             is True
         )
         fetched = trig
         assert (
-            forecast_bridge.should_poll_epex(trig + 300, fetched, covers_tomorrow=False)
+            forecast_prices.should_poll_epex(trig + 300, fetched, covers_tomorrow=False)
             is False
         )
     today_23 = _local_utc(day, 23, 0)
     tmrw_23 = _local_utc(day + datetime.timedelta(days=1), 23, 0)
-    assert forecast_bridge.epex_covers_today({today_23 - 900: 0.1}, fetched) is False
-    assert forecast_bridge.epex_covers_today({today_23: 0.1}, fetched) is True
-    assert forecast_bridge.epex_covers_tomorrow({tmrw_23 - 900: 0.1}, fetched) is False
-    assert forecast_bridge.epex_covers_tomorrow({tmrw_23: 0.1}, fetched) is True
+    assert forecast_prices.epex_covers_today({today_23 - 900: 0.1}, fetched) is False
+    assert forecast_prices.epex_covers_today({today_23: 0.1}, fetched) is True
+    assert forecast_prices.epex_covers_tomorrow({tmrw_23 - 900: 0.1}, fetched) is False
+    assert forecast_prices.epex_covers_tomorrow({tmrw_23: 0.1}, fetched) is True
     next_day = day + datetime.timedelta(days=1)
     assert (
-        forecast_bridge.should_poll_epex(
+        forecast_prices.should_poll_epex(
             _local_utc(next_day, 3, 4), fetched, covers_tomorrow=True
         )
         is False
     )
     assert (
-        forecast_bridge.should_poll_epex(
+        forecast_prices.should_poll_epex(
             _local_utc(next_day, 3, 5), fetched, covers_tomorrow=True
         )
         is True
     )
     assert (
-        forecast_bridge.should_poll_epex(
+        forecast_prices.should_poll_epex(
             _local_utc(next_day, 0, 0),
             fetched,
             covers_tomorrow=False,
@@ -812,7 +839,7 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
         is False
     )
     assert (
-        forecast_bridge.should_poll_epex(
+        forecast_prices.should_poll_epex(
             _local_utc(next_day, 0, 0),
             fetched,
             covers_tomorrow=False,
@@ -834,14 +861,16 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
 
 def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
     """Verifies wind conversions, 5-tier RH fallback & bounded ±2.5 °C anchor."""
-    assert forecast_bridge.convert_wind_speed_to_ms(36.0, "km/h") == pytest.approx(10.0)
-    assert forecast_bridge.convert_wind_speed_to_ms(10.0, "mph") == pytest.approx(
+    assert forecast_weather.convert_wind_speed_to_ms(36.0, "km/h") == pytest.approx(
+        10.0
+    )
+    assert forecast_weather.convert_wind_speed_to_ms(10.0, "mph") == pytest.approx(
         4.4704
     )
-    assert forecast_bridge.convert_wind_speed_to_ms(10.0, "kn") == pytest.approx(
+    assert forecast_weather.convert_wind_speed_to_ms(10.0, "kn") == pytest.approx(
         5.14444
     )
-    assert forecast_bridge.convert_wind_speed_to_ms(12.0, "unknown") == pytest.approx(
+    assert forecast_weather.convert_wind_speed_to_ms(12.0, "unknown") == pytest.approx(
         3.0
     )
 
@@ -857,7 +886,7 @@ def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
         "default",
     )
     anchors = [
-        forecast_bridge.parse_weather_anchor(
+        forecast_weather.parse_weather_anchor(
             {
                 "ts_utc": t0 + h * 3600,
                 "temperature": 4.0,
@@ -869,7 +898,7 @@ def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
         for h, cond in enumerate(conds)
     ]
     anchors.append(
-        forecast_bridge.parse_weather_anchor(
+        forecast_weather.parse_weather_anchor(
             {
                 "ts_utc": t0 + 6 * 3600,
                 "temperature": 4.0,
@@ -883,7 +912,7 @@ def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
     clean_anchors = tuple(a for a in anchors if a is not None)
     assert len(clean_anchors) == 7
 
-    hf = forecast_bridge.build_horizon_forecast(
+    hf = forecast_horizon.build_horizon_forecast(
         cc.ForecastCacheSnapshot(
             epex_prices_eur_kwh=_make_epex_quarters(t0, 28),
             weather_anchors=clean_anchors,
@@ -908,26 +937,28 @@ def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
 def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() -> None:
     """Verifies screen decay 7200..10800 s, leaks, cache & clip_planner_initial."""
     # Direct time-based screen decay: hold 0..7200 s, linear 7200..10800 s.
-    assert forecast_bridge.project_screen_position(0.0, 0.0, 10.0) == pytest.approx(0.0)
-    assert forecast_bridge.project_screen_position(7200.0, 0.0, 10.0) == pytest.approx(
-        0.0
-    )
-    assert forecast_bridge.project_screen_position(8100.0, 0.0, 10.0) == pytest.approx(
-        25.0
-    )
-    assert forecast_bridge.project_screen_position(9000.0, 0.0, 10.0) == pytest.approx(
-        50.0
-    )
-    assert forecast_bridge.project_screen_position(9900.0, 0.0, 10.0) == pytest.approx(
-        75.0
-    )
-    assert forecast_bridge.project_screen_position(10800.0, 0.0, 10.0) == pytest.approx(
-        100.0
-    )
+    assert exogenous_projection.project_screen_position(
+        0.0, 0.0, 10.0
+    ) == pytest.approx(0.0)
+    assert exogenous_projection.project_screen_position(
+        7200.0, 0.0, 10.0
+    ) == pytest.approx(0.0)
+    assert exogenous_projection.project_screen_position(
+        8100.0, 0.0, 10.0
+    ) == pytest.approx(25.0)
+    assert exogenous_projection.project_screen_position(
+        9000.0, 0.0, 10.0
+    ) == pytest.approx(50.0)
+    assert exogenous_projection.project_screen_position(
+        9900.0, 0.0, 10.0
+    ) == pytest.approx(75.0)
+    assert exogenous_projection.project_screen_position(
+        10800.0, 0.0, 10.0
+    ) == pytest.approx(100.0)
     # Warm season (T_out >= 16 °C): stays closed across full horizon.
-    assert forecast_bridge.project_screen_position(14400.0, 0.0, 20.0) == pytest.approx(
-        0.0
-    )
+    assert exogenous_projection.project_screen_position(
+        14400.0, 0.0, 20.0
+    ) == pytest.approx(0.0)
 
     t0 = _utc_epoch(2026, 3, 20, 9, 0)
     slots_cool = tuple(
@@ -959,7 +990,7 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
         interfloor_cache={"slaapkamer": (17.2, _utc_epoch(2026, 3, 20, 8, 0))}
     )
     cache_before = dict(twin.get_interfloor_cache())
-    ex_wk_closed, ex_kt = forecast_bridge.project_horizon_exogenous(
+    ex_wk_closed, ex_kt = exogenous_projection.project_horizon_exogenous(
         hf_cool,
         twin,
         current_screen_small_pos=0.0,
@@ -968,13 +999,13 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
         q_int_kt_now_w=200.0,
         planned_q_fh_1e_w=(1200.0, 400.0, 0.0),
     )
-    ex_wk_open, _ = forecast_bridge.project_horizon_exogenous(
+    ex_wk_open, _ = exogenous_projection.project_horizon_exogenous(
         hf_cool,
         twin,
         current_screen_small_pos=100.0,
         current_screen_large_pos=100.0,
     )
-    ex_wk_warm, _ = forecast_bridge.project_horizon_exogenous(
+    ex_wk_warm, _ = exogenous_projection.project_horizon_exogenous(
         hf_warm,
         twin,
         current_screen_small_pos=0.0,
@@ -1000,7 +1031,7 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     assert ex_kt[4].q_int_known_w < ex_kt[0].q_int_known_w
 
     # Custom twin PV geometry halves kWp -> higher inferred irradiance.
-    ex_wk_half, _ = forecast_bridge.project_horizon_exogenous(
+    ex_wk_half, _ = exogenous_projection.project_horizon_exogenous(
         hf_cool,
         StubTwin(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5),
     )
@@ -1173,7 +1204,7 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
     day = datetime.date(2026, 2, 10)
     t_2100 = _local_utc(day, 21, 0)
     t_2300 = _local_utc(day, 23, 0)
-    grid = forecast_bridge.build_quarter_grid_utc(t_2100, 16)  # 21:00..00:45
+    grid = _quarter_grid_utc(t_2100, 16)  # 21:00..00:45
     horizon = cc.HorizonForecast(
         t0_utc=t_2100,
         slots=tuple(
@@ -1252,7 +1283,7 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
     #    NOT 17.5 °C) even on flat-price/fallback horizons so morning preheat is
     #    never clipped by air_ceiling_c!
     t_0100 = _local_utc(day, 1, 0)
-    night_grid = forecast_bridge.build_quarter_grid_utc(t_0100, 32)  # 01:00..08:45
+    night_grid = _quarter_grid_utc(t_0100, 32)  # 01:00..08:45
     night_horizon = cc.HorizonForecast(
         t0_utc=t_0100,
         slots=tuple(
@@ -1293,7 +1324,7 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     day = datetime.date(2026, 2, 10)  # Workday Tuesday
     t_now = _local_utc(day, 6, 0)
     t_return = t_now + 10 * 3600  # 16:00 local
-    grid = forecast_bridge.build_quarter_grid_utc(t_now, 48)
+    grid = _quarter_grid_utc(t_now, 48)
     horizon = cc.HorizonForecast(
         t0_utc=t_now,
         slots=tuple(
@@ -1523,3 +1554,701 @@ def test_unmodeled_slow_room_bundles_9h_while_urgent_caps_at_6h() -> None:
         assert isinstance(demand, cc.ActiveTarget)
         assert demand.preheat_bundled_window is want_bundled
         assert demand.preheat_urgent is want_urgent
+
+
+# ---------------------------------------------------------------------------
+# 4. time_utils & Jeroen.nl Price Forecast Overlay + Pre-14:00 Planner Loop
+# ---------------------------------------------------------------------------
+
+
+def test_time_utils_parse_ts_utc_and_quarter_alignment() -> None:
+    """`time_utils` parses Jeroen.nl space-separated UTC, ISO & aligns quarters."""
+    assert time_utils.QUARTER_S == 900
+    assert time_utils.HALF_QUARTER_S == 450
+
+    expected_utc = _utc_epoch(2026, 12, 28, 23, 0)
+    # Jeroen.nl `datum_utc` space-separated UTC string format.
+    assert time_utils.parse_ts_utc("2026-12-28 23:00:00") == expected_utc
+    assert time_utils.parse_ts_utc("  2026-12-28 23:00:00  ") == expected_utc
+    assert time_utils.parse_ts_utc("2026-12-28T23:00:00Z") == expected_utc
+    assert time_utils.parse_ts_utc("2026-12-29T00:00:00+01:00") == expected_utc
+    assert time_utils.parse_ts_utc(str(expected_utc)) == expected_utc
+    assert time_utils.parse_ts_utc(expected_utc) == expected_utc
+    assert time_utils.parse_ts_utc(expected_utc + 0.9) == expected_utc
+    naive_utc_dt = datetime.datetime(2026, 12, 28, 23, 0, tzinfo=datetime.UTC).replace(
+        tzinfo=None
+    )
+    assert time_utils.parse_ts_utc(naive_utc_dt) == expected_utc
+    assert (
+        time_utils.parse_ts_utc(
+            datetime.datetime(2026, 12, 28, 23, 0, tzinfo=datetime.UTC)
+        )
+        == expected_utc
+    )
+
+    for bad_ts in (None, "", "   ", "not-a-timestamp", True, False, math.nan, math.inf):
+        assert time_utils.parse_ts_utc(bad_ts) is None
+
+    # Quarter floor alignment and slot midpoint.
+    assert time_utils.align_to_quarter_utc(expected_utc) == expected_utc
+    assert time_utils.align_to_quarter_utc(expected_utc + 1) == expected_utc
+    assert time_utils.align_to_quarter_utc(expected_utc + 899.9) == expected_utc
+    assert time_utils.align_to_quarter_utc(expected_utc + 900) == expected_utc + 900
+    assert time_utils.quarter_midpoint_utc(expected_utc) == expected_utc + 450
+
+
+def test_parse_jeroen_price_forecast_decimals_dst_and_validation() -> None:
+    """`parse_jeroen_price_forecast` handles Dutch decimals, DST fall-back & errors."""
+    t_f0 = _utc_epoch(2026, 10, 25, 0, 15)  # 02:15 CEST (fold=0)
+    t_f1 = _utc_epoch(2026, 10, 25, 1, 15)  # 02:15 CET  (fold=1)
+    t_neg = _utc_epoch(2026, 10, 25, 12, 0)
+    t_num = _utc_epoch(2026, 10, 25, 12, 15)
+    t_zero = _utc_epoch(2026, 10, 25, 12, 30)
+
+    raw_rows = [
+        # Out-of-order valid rows with Dutch comma decimals, negatives & numerics.
+        {"datum_utc": "2026-10-25 12:30:00", "prijs_excl_belastingen": 0},
+        {"datum_utc": "2026-10-25 01:15:00", "prijs_excl_belastingen": "0,094500"},
+        {"datum_utc": "2026-10-25 12:00:00", "prijs_excl_belastingen": "-0,042100"},
+        {"datum_utc": "2026-10-25 00:15:00", "prijs_excl_belastingen": "0,073320"},
+        {"datum_utc": "2026-10-25 12:15:00", "prijs_excl_belastingen": 0.125},
+        # Invalid rows that must be rejected cleanly.
+        {"datum_utc": "2026-10-25 13:00:00", "prijs_excl_belastingen": True},
+        {"datum_utc": "2026-10-25 13:15:00", "prijs_excl_belastingen": False},
+        {"datum_utc": "2026-10-25 13:30:00", "prijs_excl_belastingen": float("nan")},
+        {"datum_utc": "2026-10-25 13:45:00", "prijs_excl_belastingen": float("inf")},
+        {"datum_utc": "2026-10-25 14:00:00", "prijs_excl_belastingen": float("-inf")},
+        {"datum_utc": "2026-10-25 14:15:00", "prijs_excl_belastingen": "nan"},
+        {"datum_utc": "2026-10-25 14:30:00", "prijs_excl_belastingen": "not-a-number"},
+        {"datum_utc": "bad-date", "prijs_excl_belastingen": "0,100000"},
+        {"datum_utc": None, "prijs_excl_belastingen": "0,100000"},
+        {"datum_utc": "2026-10-25 14:45:00"},
+        "not-a-row-mapping",
+        123,
+        None,
+    ]
+
+    parsed = forecast_prices.parse_jeroen_price_forecast(raw_rows)
+    assert list(parsed.keys()) == [t_f0, t_f1, t_neg, t_num, t_zero]
+    assert t_f1 - t_f0 == 3600
+    assert parsed[t_f0] == pytest.approx(0.07332)
+    assert parsed[t_f1] == pytest.approx(0.0945)
+    assert parsed[t_neg] == pytest.approx(-0.0421)
+    assert parsed[t_num] == pytest.approx(0.125)
+    assert parsed[t_zero] == pytest.approx(0.0)
+
+    # Non-list / scalar / string payloads return empty dict.
+    bad_payloads: tuple[object, ...] = (None, {}, "[]", b"[]", 42, True)
+    for bad_payload in bad_payloads:
+        assert forecast_prices.parse_jeroen_price_forecast(bad_payload) == {}
+
+
+def test_should_poll_price_forecast_cadence_cooldown_and_rate_limit() -> None:
+    """`should_poll_price_forecast` enforces 2x/day anchors, 4h/18h bounds & 429."""
+    assert forecast_prices.PRICE_FORECAST_POLL_LOCAL_TIMES == ((5, 15), (13, 30))
+    assert forecast_prices.PRICE_FORECAST_MIN_POLL_S == 14_400
+    assert forecast_prices.PRICE_FORECAST_NORMAL_REFRESH_S == 64_800
+
+    day1 = datetime.date(2026, 2, 10)
+    day2 = datetime.date(2026, 2, 11)
+
+    # 1. Cold start (`fetched_utc=None`) polls immediately; once fetched, even
+    #    `has_future_slots=False` is blocked by the 4 h hard minimum cooldown.
+    t_0900 = _local_utc(day1, 9, 0)
+    assert (
+        forecast_prices.should_poll_price_forecast(t_0900, None, has_future_slots=True)
+        is True
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(t_0900, None, has_future_slots=False)
+        is True
+    )
+    for short_age_s in (
+        15 * 60,
+        3 * 3600,
+        forecast_prices.PRICE_FORECAST_MIN_POLL_S - 1,
+    ):
+        assert (
+            forecast_prices.should_poll_price_forecast(
+                t_0900,
+                t_0900 - short_age_s,
+                has_future_slots=False,
+            )
+            is False
+        )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            t_0900,
+            t_0900 - forecast_prices.PRICE_FORECAST_MIN_POLL_S,
+            has_future_slots=False,
+        )
+        is True
+    )
+
+    # 2. Exact 2x/day steady-state cadence (05:15 and 13:30 local).
+    fetched_0515 = _local_utc(day1, 5, 15)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 9, 0), fetched_0515, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 13, 29), fetched_0515, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 13, 30), fetched_0515, has_future_slots=True
+        )
+        is True
+    )
+
+    fetched_1330 = _local_utc(day1, 13, 30)
+    for check_dt in (
+        _local_utc(day1, 17, 30),
+        _local_utc(day1, 23, 45),
+        _local_utc(day2, 1, 30),  # 12h after 13:30 — MUST NOT trigger!
+        _local_utc(day2, 5, 14),
+    ):
+        assert (
+            forecast_prices.should_poll_price_forecast(
+                check_dt, fetched_1330, has_future_slots=True
+            )
+            is False
+        )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day2, 5, 15), fetched_1330, has_future_slots=True
+        )
+        is True
+    )
+
+    # 3. 4 h hard minimum cooldown blocks crossing 13:30 too soon after 10:00 fetch.
+    fetched_1000 = _local_utc(day1, 10, 0)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 13, 30), fetched_1000, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 13, 59), fetched_1000, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 14, 0), fetched_1000, has_future_slots=True
+        )
+        is True
+    )
+
+    # 4. 18 h fallback ceiling triggers before today's 05:15 anchor.
+    fetched_1030 = _local_utc(day1, 10, 30)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day2, 4, 29), fetched_1030, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day2, 4, 30), fetched_1030, has_future_slots=True
+        )
+        is True
+    )
+
+    # 5. Small backward NTP clock jitter (-300 s .. -1 s) respects the 4 h cooldown,
+    #    while large future-timestamp corruption (< -300 s) triggers an immediate poll.
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            fetched_1000 - 1, fetched_1000, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            fetched_1000 - 300, fetched_1000, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            fetched_1000 - 301, fetched_1000, has_future_slots=True
+        )
+        is True
+    )
+
+    # 6. Persisted 429 rate_limit_reset_utc blocks until reset passes.
+    reset_utc = _local_utc(day2, 0, 0)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(day1, 13, 30),
+            None,
+            rate_limit_reset_utc=reset_utc,
+            has_future_slots=False,
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            reset_utc - 1,
+            fetched_0515,
+            rate_limit_reset_utc=reset_utc,
+            has_future_slots=True,
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            reset_utc,
+            None,
+            rate_limit_reset_utc=reset_utc,
+            has_future_slots=False,
+        )
+        is True
+    )
+
+
+def test_should_poll_price_forecast_eu_dst_spring_and_fall_anchors() -> None:
+    """`should_poll_price_forecast` triggers 05:15 & 13:30 across 23h/25h EU-DST."""
+    # Spring-forward: Sunday 2026-03-29 (23h day, 02:00 CET -> 03:00 CEST).
+    spr_prev = datetime.date(2026, 3, 28)
+    spr_day = datetime.date(2026, 3, 29)
+    spr_fetched_prev = _local_utc(spr_prev, 13, 30)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 5, 14), spr_fetched_prev, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 5, 15), spr_fetched_prev, has_future_slots=True
+        )
+        is True
+    )
+
+    spr_fetched_0515 = _local_utc(spr_day, 5, 15)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 13, 29), spr_fetched_0515, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 13, 30), spr_fetched_0515, has_future_slots=True
+        )
+        is True
+    )
+
+    # 4 h cooldown measures elapsed UTC seconds across the skipped 02:00 hour:
+    # 01:00 CET -> 05:15 CEST is only 3h15m UTC (< 4 h), unlocked at 06:00 CEST.
+    spr_fetched_0100 = _local_utc(spr_day, 1, 0)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 5, 15), spr_fetched_0100, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(spr_day, 6, 0), spr_fetched_0100, has_future_slots=True
+        )
+        is True
+    )
+
+    # Fall-back: Sunday 2026-10-25 (25h day, 03:00 CEST -> 02:00 CET).
+    aut_prev = datetime.date(2026, 10, 24)
+    aut_day = datetime.date(2026, 10, 25)
+    aut_fetched_prev = _local_utc(aut_prev, 13, 30)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(aut_day, 5, 14), aut_fetched_prev, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(aut_day, 5, 15), aut_fetched_prev, has_future_slots=True
+        )
+        is True
+    )
+
+    aut_fetched_0515 = _local_utc(aut_day, 5, 15)
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(aut_day, 13, 29), aut_fetched_0515, has_future_slots=True
+        )
+        is False
+    )
+    assert (
+        forecast_prices.should_poll_price_forecast(
+            _local_utc(aut_day, 13, 30), aut_fetched_0515, has_future_slots=True
+        )
+        is True
+    )
+
+
+def test_merge_price_forecast_cache_replacement_and_pruning() -> None:
+    """Fresh forecast replaces prior forecast slots and prunes `< start_utc - 3600`."""
+    start_utc = _utc_epoch(2026, 2, 10, 12, 0)
+    prune_boundary = start_utc - forecast_prices.CACHE_PRUNE_GRACE_S
+
+    old_only_ts = start_utc + 1800
+    shared_ts = start_utc + 3600
+    old_far_ts = start_utc + 7200
+    existing = cc.ForecastCacheSnapshot(
+        price_forecast_eur_kwh={
+            prune_boundary - 900: 0.99,
+            old_only_ts: 0.25,
+            shared_ts: 0.20,
+            old_far_ts: 0.18,
+        },
+        price_forecast_fetched_utc=start_utc - 8 * 3600,
+    )
+
+    # Fresh fetch replaces old forecast completely (does not merge/retain old slots)
+    # while pruning incoming slots strictly older than `start_utc - 3600`.
+    new_only_ts = start_utc + 5400
+    replaced_prices, fetched_utc, reset_utc = (
+        forecast_prices.merge_price_forecast_cache(
+            existing,
+            start_utc=start_utc,
+            now_utc=start_utc,
+            new_price_forecast={
+                prune_boundary - 900: 0.50,
+                prune_boundary: 0.11,
+                shared_ts: 0.08,
+                new_only_ts: 0.06,
+            },
+            price_forecast_fetched_utc=start_utc,
+        )
+    )
+    assert replaced_prices == {
+        prune_boundary: pytest.approx(0.11),
+        shared_ts: pytest.approx(0.08),
+        new_only_ts: pytest.approx(0.06),
+    }
+    assert old_only_ts not in replaced_prices
+    assert old_far_ts not in replaced_prices
+    assert prune_boundary - 900 not in replaced_prices
+    assert fetched_utc == start_utc
+    assert reset_utc is None
+
+    # Unaligned start_utc aligns down to its 15-min boundary before pruning.
+    unaligned_prices, _, _ = forecast_prices.merge_price_forecast_cache(
+        existing,
+        start_utc=start_utc + 450,
+        now_utc=start_utc + 450,
+        new_price_forecast={prune_boundary: 0.11, shared_ts: 0.08},
+        price_forecast_fetched_utc=start_utc + 450,
+    )
+    assert prune_boundary in unaligned_prices
+
+    # No new fetch: existing slots >= start_utc - 3600 survive while older ones prune.
+    kept_prices, kept_fetched, kept_reset = forecast_prices.merge_price_forecast_cache(
+        existing,
+        start_utc=start_utc,
+        now_utc=start_utc,
+        new_price_forecast=None,
+    )
+    assert kept_prices == {
+        old_only_ts: pytest.approx(0.25),
+        shared_ts: pytest.approx(0.20),
+        old_far_ts: pytest.approx(0.18),
+    }
+    assert kept_fetched == existing.price_forecast_fetched_utc
+    assert kept_reset is None
+
+    # Explicit clear wipes cache and timestamps.
+    assert forecast_prices.merge_price_forecast_cache(
+        existing,
+        start_utc=start_utc,
+        now_utc=start_utc,
+        clear_price_forecast=True,
+    ) == ({}, None, None)
+
+
+def test_horizon_price_overlay_pre14_post14_expiry_kwh_and_truncation() -> None:
+    """Settled-first Jeroen.nl overlay: pre-14:00, post-14:00, expiry, KWH & weather."""
+    day = datetime.date(2026, 2, 10)
+    t0 = _local_utc(day, 10, 0)  # Pre-14:00: 56 quarters remain in today (10:00..23:45)
+    grid_160 = _quarter_grid_utc(t0, 160)
+
+    epex_today_56 = {ts: 0.25 for ts in grid_160[:56]}
+    jeroen_160 = {ts: (0.09 if idx < 56 else 0.05) for idx, ts in enumerate(grid_160)}
+    weather_40h = _make_weather_anchors(t0, 40, t_out_c=5.0)
+
+    # 1. Pre-14:00: EnergyZero today (56) + Jeroen.nl tomorrow (88) -> 144 FULL.
+    cache_pre14 = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=epex_today_56,
+        epex_resolution="quarter",
+        epex_fetched_utc=t0 - 3600,
+        price_forecast_eur_kwh=jeroen_160,
+        price_forecast_fetched_utc=t0 - 1800,
+        weather_anchors=weather_40h,
+        weather_fetched_utc=t0,
+    )
+    resolved_pre14 = forecast_prices.resolve_horizon_prices(cache_pre14, t0, now_utc=t0)
+    assert resolved_pre14.contiguous_slots == 144
+    assert resolved_pre14.covers_tomorrow is False
+    assert resolved_pre14.use_flat_epex is False
+    assert resolved_pre14.epex_is_fallback is False
+
+    hf_pre14 = forecast_horizon.build_horizon_forecast(cache_pre14, now_utc=t0)
+    assert len(hf_pre14.slots) == 144
+    assert hf_pre14.quality is cc.ForecastQuality.FULL
+    assert hf_pre14.covers_tomorrow is False
+    assert hf_pre14.has_live_epex_prices is True
+    assert hf_pre14.epex_settled_slots == 56
+    assert hf_pre14.price_forecast_slots == 88
+    for idx, slot in enumerate(hf_pre14.slots):
+        if idx < 56:
+            assert slot.price_source == "epex_settled"
+            assert slot.p_kaal_eur_kwh == pytest.approx(0.25)
+        else:
+            assert slot.price_source == "jeroen_forecast"
+            assert slot.p_kaal_eur_kwh == pytest.approx(0.05)
+
+    # 2. Post-14:00 settlement: EnergyZero publishes tomorrow and immediately overrides.
+    epex_settled_all = {
+        ts: (0.25 if idx < 56 else 0.19) for idx, ts in enumerate(grid_160)
+    }
+    cache_post14 = replace(
+        cache_pre14,
+        epex_prices_eur_kwh=epex_settled_all,
+        epex_fetched_utc=t0,
+    )
+    hf_post14 = forecast_horizon.build_horizon_forecast(cache_post14, now_utc=t0)
+    assert len(hf_post14.slots) == 144
+    assert hf_post14.covers_tomorrow is True
+    assert hf_post14.epex_settled_slots == 144
+    assert hf_post14.price_forecast_slots == 0
+    assert all(s.price_source == "epex_settled" for s in hf_post14.slots)
+    assert all(s.p_kaal_eur_kwh == pytest.approx(0.19) for s in hf_post14.slots[56:])
+
+    # 3. Expired Jeroen.nl cache (> 36 h): ignored, falls back to EnergyZero-only.
+    cache_expired = replace(
+        cache_pre14,
+        price_forecast_fetched_utc=t0
+        - forecast_prices.PRICE_FORECAST_MAX_CACHE_AGE_S
+        - 1,
+    )
+    hf_expired = forecast_horizon.build_horizon_forecast(cache_expired, now_utc=t0)
+    assert len(hf_expired.slots) == 56
+    assert hf_expired.covers_tomorrow is False
+    assert hf_expired.has_live_epex_prices is True
+    assert hf_expired.epex_settled_slots == 56
+    assert hf_expired.price_forecast_slots == 0
+    assert all(s.price_source == "epex_settled" for s in hf_expired.slots)
+
+    # 4. OptimizationGoal.KWH: ignores Jeroen.nl and EPEX -> flat 0.10 €/kWh.
+    hf_kwh = forecast_horizon.build_horizon_forecast(
+        cache_pre14,
+        now_utc=t0,
+        optimization_goal=cc.OptimizationGoal.KWH,
+    )
+    assert len(hf_kwh.slots) == 144
+    assert hf_kwh.quality is cc.ForecastQuality.FULL
+    assert hf_kwh.has_live_epex_prices is False
+    assert hf_kwh.epex_settled_slots == 0
+    assert hf_kwh.price_forecast_slots == 0
+    assert all(s.price_source == "flat_fallback" for s in hf_kwh.slots)
+    assert all(
+        s.p_kaal_eur_kwh == pytest.approx(forecast_prices.FLAT_REF_PRICE_EUR_KWH)
+        for s in hf_kwh.slots
+    )
+
+    # 5. Weather shorter than 144 slots (80 slots: 20 hourly anchors + 3 tail ZOH).
+    cache_short_weather = replace(
+        cache_pre14,
+        weather_anchors=_make_weather_anchors(t0, 20, t_out_c=5.0),
+    )
+    hf_short = forecast_horizon.build_horizon_forecast(cache_short_weather, now_utc=t0)
+    assert len(hf_short.slots) == 80
+    assert hf_short.epex_settled_slots == 56
+    assert hf_short.price_forecast_slots == 24
+    assert hf_short.epex_settled_slots + hf_short.price_forecast_slots == 80
+
+
+def test_horizon_energyzero_outage_with_fresh_jeroen_forecast_only() -> None:
+    """EnergyZero outage (0 settled slots) uses fresh Jeroen.nl forecast cleanly."""
+    day = datetime.date(2026, 2, 10)
+    t0 = _local_utc(day, 10, 0)
+    grid_144 = _quarter_grid_utc(t0, 144)
+    jeroen_144 = {
+        ts: round(0.06 + 0.001 * (idx % 12), 5) for idx, ts in enumerate(grid_144)
+    }
+
+    cache_outage = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={},
+        epex_fetched_utc=None,
+        price_forecast_eur_kwh=jeroen_144,
+        price_forecast_fetched_utc=t0 - 1800,
+        weather_anchors=_make_weather_anchors(t0, 40, t_out_c=5.0),
+        weather_fetched_utc=t0,
+    )
+    hf = forecast_horizon.build_horizon_forecast(cache_outage, now_utc=t0)
+    assert len(hf.slots) == 144
+    assert hf.quality is cc.ForecastQuality.FULL
+    assert hf.has_live_epex_prices is True
+    assert hf.epex_settled_slots == 0
+    assert hf.price_forecast_slots == len(hf.slots)
+    assert hf.covers_tomorrow is False
+    assert all(slot.price_source == "jeroen_forecast" for slot in hf.slots)
+    assert hf.slots[0].p_kaal_eur_kwh == pytest.approx(jeroen_144[t0])
+
+
+def test_closed_loop_pre14_jeroen_overlay_shifts_cv_and_dhw_to_tomorrow_valley() -> (
+    None
+):
+    """Zero-monkeypatch pre-14:00 loop: Jeroen.nl shifts CV & DHW to tomorrow valley."""
+    day = datetime.date(2026, 2, 10)  # Workday Tuesday CET
+    t0 = _local_utc(day, 10, 0)  # Pre-14:00: 56 quarters left today (10:00..23:45)
+    grid_144 = _quarter_grid_utc(t0, 144)
+
+    # Expensive EnergyZero prices today (slight dip 13:00..15:00 so EPEX-only picks it).
+    epex_today = {
+        ts: (0.27 if 12 <= idx < 20 else 0.34) for idx, ts in enumerate(grid_144[:56])
+    }
+    # Jeroen.nl forecast reveals a deep cheap valley overnight tomorrow (01:00..06:00,
+    # slots 60..80) at -0.02 €/kWh vs 0.28 €/kWh rest of tomorrow.
+    jeroen_forecast = {
+        ts: (-0.02 if 60 <= idx < 80 else (0.34 if idx < 56 else 0.28))
+        for idx, ts in enumerate(grid_144)
+    }
+    weather_40h = _make_weather_anchors(
+        t0, 40, t_out_c=8.5, rh_pct=78.0, cloud_cover_frac=0.9, condition="cloudy"
+    )
+
+    cache_with_jeroen = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh=epex_today,
+        epex_resolution="quarter",
+        epex_fetched_utc=t0 - 3600,
+        price_forecast_eur_kwh=jeroen_forecast,
+        price_forecast_fetched_utc=t0 - 1800,
+        weather_anchors=weather_40h,
+        weather_fetched_utc=t0,
+        solar_wh_by_ts={t0 + h * 3600: 0.0 for h in range(40)},
+        solar_period_s=3600,
+        solar_fetched_utc=t0,
+    )
+    cache_epex_only = replace(
+        cache_with_jeroen,
+        price_forecast_eur_kwh={},
+        price_forecast_fetched_utc=None,
+    )
+
+    # Real DigitalTwinEngine seeded at charged morning slab that can coast today.
+    eng = engine_mod.DigitalTwinEngine(params_wk=priors.DAY1_PRIORS_WK)
+    wk_est = eng.zone_runtime("wk").estimator
+    wk_est.state = contracts.ThermalState(t_air_c=19.7, t_floor_c=23.2, d_est_w=0.0)
+    wk_est.initialized = True
+    eng.hydraulics.t_floor_proxy_c["gang"] = 23.2
+    eng._refresh_cached_snapshots()
+    snap = eng.capture_planning_snapshot()
+
+    opts = cc.UserPlannerOptions()
+    mode = _make_mode(cc.SystemMode.SLIM)
+    live_wk = {zones.ZoneKey.WK: _make_live_state(zones.ZoneKey.WK, t_air_c=19.7)}
+    sched_ctx = schedule_projection.ScheduleContext(
+        now_utc=t0,
+        mode=mode,
+        options=opts,
+        live_states=live_wk,
+        schedules_by_entity=_standard_schedules(),
+    )
+    dhw_live = cc.DhwLiveState(
+        t_top_c=45.0,
+        t_bot_c=41.0,
+        t_ntc_c=43.0,
+        top_fresh=True,
+        ntc_fresh=True,
+        threeway_valve="Room",
+        sonoff_heater_on=False,
+        wp_internal_heater_on=False,
+        heishamon_dhw_target_c=52.0,
+    )
+    # Last DHW 8 h ago -> rolling 12..28 h window spans 14:00 today .. 06:00 tomorrow.
+    dhw_rt = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 8 * 3600)
+
+    def _run_pipeline(
+        cache: cc.ForecastCacheSnapshot,
+    ) -> tuple[cc.HorizonForecast, cc.DayPlan, dhw_planner.CombinedDhwCvPlan]:
+        hf = forecast_horizon.build_horizon_forecast(cache, now_utc=t0)
+        exog_wk, _ = exogenous_projection.project_horizon_exogenous(hf, snap)
+        wk_sched = schedule_projection.build_wk_horizon_schedule(sched_ctx, hf)
+        base_req = cc.PlanRequest(
+            horizon=hf,
+            exog_wk=exog_wk,
+            wk_schedule=wk_sched,
+            mode=mode,
+            comfort_value_ct_per_c2h=25.0,
+            options=opts,
+        )
+        cv_standalone = block_search.plan_blocks(snap, base_req)
+        combined = dhw_planner.plan_dhw_and_cv(
+            forecast=hf,
+            twin=snap,
+            dhw_live=dhw_live,
+            dhw_rt=dhw_rt,
+            mode=mode,
+            options=opts,
+            evaluate_cv=lambda dhw_slots: block_search.plan_blocks(
+                snap, replace(base_req, dhw_reserved_slots=dhw_slots)
+            ),
+            now_utc=t0,
+        )
+        return hf, cv_standalone, combined
+
+    hf_with, cv_with, combined_with = _run_pipeline(cache_with_jeroen)
+    hf_ez, _cv_ez, combined_ez = _run_pipeline(cache_epex_only)
+
+    assert len(hf_with.slots) == 144
+    assert hf_with.covers_tomorrow is False
+    assert hf_with.epex_settled_slots == 56
+    assert hf_with.price_forecast_slots == 88
+    assert len(hf_ez.slots) == 56
+
+    # Standalone CV (`block_search`): skips expensive today and charges in tomorrow's
+    # cheap Jeroen.nl valley (slots 60..80).
+    assert cv_with.objective.feasible is True
+    assert len(cv_with.blocks) >= 1
+    assert all(not cv_with.slots[k].wp_active for k in range(56))
+    assert any(60 <= blk.start_slot < 80 for blk in cv_with.blocks)
+
+    # Coupled DHW + CV (`dhw_planner.plan_dhw_and_cv`): BOTH schedule into tomorrow's
+    # cheap Jeroen.nl valley without overlapping (Room XOR Tank).
+    assert combined_with.dhw_plan.action == "schedule_wp"
+    assert combined_with.dhw_plan.block is not None
+    dhw_blk = combined_with.dhw_plan.block
+    assert 60 <= dhw_blk.start_slot < 80
+    assert hf_with.slots[dhw_blk.start_slot].price_source == "jeroen_forecast"
+
+    assert len(combined_with.day_plan.blocks) >= 1
+    assert all(not combined_with.day_plan.slots[k].wp_active for k in range(56))
+    assert any(60 <= blk.start_slot < 80 for blk in combined_with.day_plan.blocks)
+    for k in range(dhw_blk.start_slot, dhw_blk.end_slot):
+        assert combined_with.day_plan.slots[k].wp_active is False
+
+    # Contrast: without Jeroen.nl overlay, DHW is blinded by the pre-14:00 cutoff and
+    # schedules today at strictly higher cost.
+    assert combined_ez.dhw_plan.action == "schedule_wp"
+    assert combined_ez.dhw_plan.block is not None
+    assert combined_ez.dhw_plan.block.start_slot < 56
+    assert (
+        hf_ez.slots[combined_ez.dhw_plan.block.start_slot].price_source
+        == "epex_settled"
+    )
+    assert combined_with.dhw_plan.estimated_cost_eur is not None
+    assert combined_ez.dhw_plan.estimated_cost_eur is not None
+    assert (
+        combined_with.dhw_plan.estimated_cost_eur
+        < combined_ez.dhw_plan.estimated_cost_eur
+    )

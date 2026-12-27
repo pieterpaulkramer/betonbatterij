@@ -235,6 +235,7 @@ REPAIR_ISSUE_FORECAST_OUTAGE_24H: str = "forecast_outage_24h"
 # OptionsFlow keys (4-menu OptionsFlow in config_flow.py)
 CONF_ZONE_PROFILES: str = "zone_profiles"
 CONF_OPTIMIZATION_GOAL: str = "optimization_goal"
+CONF_JEROEN_API_KEY: str = "jeroen_api_key"
 CONF_SOLO_UPPER_DEFICIT_C: str = "solo_upper_deficit_c"
 CONF_SUMMER_ENTER_C: str = "summer_enter_72h_c"
 CONF_SUMMER_EXIT_C: str = "summer_exit_72h_c"

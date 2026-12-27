@@ -321,6 +321,11 @@ def decode_forecast_cache(
         epex_prices_eur_kwh=_decode_int_float_map(raw.get("epex_prices_eur_kwh")),
         epex_resolution=_parse_price_resolution(raw.get("epex_resolution")),
         epex_fetched_utc=_get_opt_int(raw, "epex_fetched_utc"),
+        price_forecast_eur_kwh=_decode_int_float_map(raw.get("price_forecast_eur_kwh")),
+        price_forecast_fetched_utc=_get_opt_int(raw, "price_forecast_fetched_utc"),
+        price_forecast_rate_limit_reset_utc=_get_opt_int(
+            raw, "price_forecast_rate_limit_reset_utc"
+        ),
         weather_anchors=anchors,
         weather_fetched_utc=_get_opt_int(raw, "weather_fetched_utc"),
         solar_wh_by_ts=_decode_int_float_map(raw.get("solar_wh_by_ts")),

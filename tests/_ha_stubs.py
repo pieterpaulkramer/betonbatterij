@@ -691,6 +691,25 @@ class NumberSelector(_SelectorBase):
         return num
 
 
+class TextSelectorType(StrEnum):
+    TEXT = "text"
+    PASSWORD = "password"
+
+
+class TextSelector(_SelectorBase):
+    def __call__(self, val: Any) -> Any:
+        if isinstance(val, str):
+            return val
+        raise vol.Invalid(f"Expected str, got {val!r}")
+
+
+def _async_get_clientsession(hass: Any) -> Any:
+    session = getattr(hass, "_aiohttp_session", None)
+    if session is None:
+        raise RuntimeError("No offline aiohttp session attached to FakeHass")
+    return session
+
+
 def _cv_boolean(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -1008,9 +1027,16 @@ def _install_homeassistant_stubs() -> None:
         NumberSelectorMode,
         SelectSelector,
         SelectSelectorMode,
+        TextSelector,
+        TextSelectorType,
         EntitySelectorConfig=_SelectorConfig,
         NumberSelectorConfig=_SelectorConfig,
         SelectSelectorConfig=_SelectorConfig,
+        TextSelectorConfig=_SelectorConfig,
+    )
+    _export(
+        "homeassistant.helpers.aiohttp_client",
+        async_get_clientsession=_async_get_clientsession,
     )
     _export(
         "homeassistant.helpers.config_validation",

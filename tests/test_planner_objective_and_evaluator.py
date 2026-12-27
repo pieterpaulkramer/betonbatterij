@@ -40,9 +40,12 @@ from custom_components.betonbatterij.domain import (
     zones,
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.forecast import (
+    horizon as forecast_horizon,
+)
 from custom_components.betonbatterij.domain.planner import (
     block_search,
-    forecast_bridge,
+    exogenous_projection,
     planner_objective,
     rollout_evaluator,
     schedule_projection,
@@ -137,7 +140,7 @@ def _make_request(
     bypass_hysteresis: bool = False,
     active_cv_t_sup_c: int | None = None,
 ) -> cc.PlanRequest:
-    """Builds a complete typed `PlanRequest` with real `forecast_bridge` exog."""
+    """Builds a complete typed `PlanRequest` with real `horizon` exog."""
     fslots = tuple(
         cc.ForecastSlot(
             ts_utc=t0_utc + k * cc.DT_PLAN_S,
@@ -162,7 +165,7 @@ def _make_request(
         covers_tomorrow=n_slots >= 64,
         has_live_epex_prices=has_live_epex_prices,
     )
-    exog_wk, _ = forecast_bridge.project_horizon_exogenous(horizon, twin)
+    exog_wk, _ = exogenous_projection.project_horizon_exogenous(horizon, twin)
     t_set_t = (
         tuple(float(x) for x in t_set[:n_slots])
         if isinstance(t_set, Sequence)
@@ -425,7 +428,7 @@ def test_flat_price_kwh_and_epex_fallback_anchor_warm_cost_on_daytime_target() -
     assert plan_warm.objective.feasible is True
     assert plan_warm.objective.warm_ct == pytest.approx(0.0, abs=1e-9)
 
-    # KWH & EPEX-outage price invariance via `forecast_bridge.build_horizon_forecast`:
+    # KWH & EPEX-outage price invariance via `horizon.build_horizon_forecast`:
     # opposite EPEX caches (KWH goal) and empty EPEX cache (EPEX outage) normalize
     # to flat 0.10 €/kWh with live weather and produce identical plans.
     eng_cool = _make_engine(t_air_c=18.5, t_floor_c=20.8)
@@ -447,17 +450,17 @@ def test_flat_price_kwh_and_epex_fallback_anchor_warm_cost_on_daytime_target() -
     epex_a = {t0 + k * cc.DT_PLAN_S: (-0.05 if k < 24 else 0.35) for k in range(n)}
     epex_b = {t0 + k * cc.DT_PLAN_S: (0.35 if k < 24 else -0.05) for k in range(n)}
 
-    hf_kwh_a = forecast_bridge.build_horizon_forecast(
+    hf_kwh_a = forecast_horizon.build_horizon_forecast(
         replace(base_cache, epex_prices_eur_kwh=epex_a),
         now_utc=t0,
         optimization_goal=cc.OptimizationGoal.KWH,
     )
-    hf_kwh_b = forecast_bridge.build_horizon_forecast(
+    hf_kwh_b = forecast_horizon.build_horizon_forecast(
         replace(base_cache, epex_prices_eur_kwh=epex_b),
         now_utc=t0,
         optimization_goal=cc.OptimizationGoal.KWH,
     )
-    hf_epex_fb = forecast_bridge.build_horizon_forecast(
+    hf_epex_fb = forecast_horizon.build_horizon_forecast(
         base_cache, now_utc=t0, optimization_goal=cc.OptimizationGoal.EPEX
     )
     assert len(hf_kwh_a.slots) == len(hf_kwh_b.slots) == len(hf_epex_fb.slots) == n
@@ -472,7 +475,7 @@ def test_flat_price_kwh_and_epex_fallback_anchor_warm_cost_on_daytime_target() -
     )
 
     def _plan_for(hf: cc.HorizonForecast) -> cc.DayPlan:
-        exog_wk, _ = forecast_bridge.project_horizon_exogenous(hf, eng_cool)
+        exog_wk, _ = exogenous_projection.project_horizon_exogenous(hf, eng_cool)
         return block_search.plan_blocks(
             eng_cool,
             cc.PlanRequest(
@@ -541,7 +544,7 @@ def test_flat_price_nighttime_preheat_via_schedule_projection() -> None:
         covers_tomorrow=False,
         has_live_epex_prices=False,
     )
-    exog_wk, _ = forecast_bridge.project_horizon_exogenous(horizon, eng)
+    exog_wk, _ = exogenous_projection.project_horizon_exogenous(horizon, eng)
     ctx = schedule_projection.ScheduleContext(
         now_utc=t0,
         mode=mode,

@@ -87,6 +87,7 @@
         "description": "Choose the optimization goal, solo upper-zone deficit threshold, and automatic 72-hour Summer mode hysteresis.",
         "data": {
           "optimization_goal": "Optimization goal",
+          "jeroen_api_key": "Jeroen.nl API key (optional)",
           "solo_upper_deficit_c": "Solo upper-zone deficit threshold (°C)",
           "summer_enter_72h_c": "Summer mode enter threshold (72h avg °C)",
           "summer_exit_72h_c": "Summer mode exit threshold (72h avg °C)",
@@ -94,6 +95,7 @@
         },
         "data_description": {
           "optimization_goal": "Choose whether BetonBatterij optimizes for dynamic EPEX electricity prices (lowest cost) or lowest electrical kWh consumption (highest heat-pump COP, ideal for fixed-rate tariffs).",
+          "jeroen_api_key": "Optional Jeroen.nl API key for 15-minute bare-EPEX price forecasts (period=voorspelling) to extend the planning horizon to 36 h before tomorrow's EnergyZero auction publishes. Leave empty to use EnergyZero only.",
           "solo_upper_deficit_c": "Temperature deficit before an upper zone forces a solo heat-pump run (0.2–2.0 °C).",
           "summer_enter_72h_c": "72-hour mean outdoor temperature above which Summer mode activates automatically (12.0–22.0 °C).",
           "summer_exit_72h_c": "72-hour mean outdoor temperature below which heating season resumes automatically (8.0–20.0 °C).",

@@ -19,9 +19,16 @@ from .domain.control_contracts import PrimaryActivity, SecondaryActivity
 from .domain.primitives import to_jsonable
 from .runtime.snapshot import CoordinatorSnapshot
 
-# Include `schedule_entity_id` so personal schedule entity names are redacted.
+# Redact personal schedule entity names and optional API keys.
 TO_REDACT: frozenset[str] = frozenset(
-    {"latitude", "longitude", "unique_id", "entity_id", "schedule_entity_id"}
+    {
+        "entity_id",
+        const.CONF_JEROEN_API_KEY,
+        "latitude",
+        "longitude",
+        "schedule_entity_id",
+        "unique_id",
+    }
 )
 
 
@@ -68,6 +75,8 @@ def _build_layer2a_section(
             "best_block_eff_heat_ct_kwh": day_plan.best_block_eff_heat_ct_kwh,
             "best_block_start_utc": day_plan.best_block_start_utc,
             "has_live_epex_prices": day_plan.has_live_epex_prices,
+            "epex_settled_slots": snapshot.horizon_epex_settled_slots,
+            "price_forecast_slots": snapshot.horizon_price_forecast_slots,
             "objective": day_plan.objective,
         }
     else:

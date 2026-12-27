@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import voluptuous as vol
+from homeassistant.helpers import selector
 
 from custom_components.betonbatterij import config_flow, const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
@@ -131,15 +132,24 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
         with pytest.raises(vol.Invalid):
             wk_schema(below_min)
 
-    # Single source of truth: 5-field comfort_and_seasons & no obsolete options
-    comfort_keys = _schema_keys(config_flow.build_comfort_and_seasons_schema())
+    # Single source of truth: 6-field comfort_and_seasons & no obsolete options
+    comfort_schema = config_flow.build_comfort_and_seasons_schema()
+    comfort_keys = _schema_keys(comfort_schema)
     assert comfort_keys == {
         const.CONF_OPTIMIZATION_GOAL,
+        const.CONF_JEROEN_API_KEY,
         const.CONF_SOLO_UPPER_DEFICIT_C,
         const.CONF_SUMMER_ENTER_C,
         const.CONF_SUMMER_EXIT_C,
         const.CONF_SUMMER_EXIT_WK_DEFICIT_C,
     }
+    jeroen_validator = next(
+        validator
+        for k, validator in comfort_schema.schema.items()
+        if getattr(k, "schema", k) == const.CONF_JEROEN_API_KEY
+    )
+    assert isinstance(jeroen_validator, selector.TextSelector)
+    assert jeroen_validator.config["type"] == selector.TextSelectorType.PASSWORD
     assert not hasattr(const, "CONF_BATHROOM_BONUS_DELTA_C")
     all_opt_keys = (
         _schema_keys(config_flow.build_hydraulics_options_schema())
@@ -274,6 +284,109 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
     assert coord.planner_options.dhw_guest_target_c == pytest.approx(58.0)
     assert coord.planner_options.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(2.0)
     await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_options_flow_jeroen_api_key_save_preserve_and_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify trimmed save, suggested_values & submenu preservation, and clean clear."""
+    entry = make_entry("jeroen_opt_entry", options={})
+    oflow = config_flow.BetonBatterijOptionsFlow()
+    oflow.config_entry = entry
+
+    captured_suggested: list[dict[str, Any]] = []
+    orig_add_suggested = oflow.add_suggested_values_to_schema
+
+    def _spy_suggested(schema: Any, suggested: Any) -> Any:
+        captured_suggested.append(dict(suggested or {}))
+        return orig_add_suggested(schema, suggested)
+
+    monkeypatch.setattr(oflow, "add_suggested_values_to_schema", _spy_suggested)
+
+    base_cs_input: dict[str, Any] = {
+        const.CONF_OPTIMIZATION_GOAL: "epex",
+        const.CONF_SOLO_UPPER_DEFICIT_C: 0.6,
+        const.CONF_SUMMER_ENTER_C: 16.0,
+        const.CONF_SUMMER_EXIT_C: 14.0,
+        const.CONF_SUMMER_EXIT_WK_DEFICIT_C: 0.8,
+    }
+
+    # Initial form without a configured key omits CONF_JEROEN_API_KEY from suggested.
+    initial_form = await oflow.async_step_comfort_and_seasons()
+    assert initial_form["type"] == "form"
+    assert const.CONF_JEROEN_API_KEY not in captured_suggested[-1]
+
+    # Saving trims leading/trailing whitespace on the optional API key.
+    saved = await oflow.async_step_comfort_and_seasons(
+        {
+            **base_cs_input,
+            const.CONF_JEROEN_API_KEY: "  dummy-jeroen-api-key  ",
+        }
+    )
+    assert saved["type"] == "create_entry"
+    assert saved["data"][const.CONF_JEROEN_API_KEY] == "dummy-jeroen-api-key"
+    entry.options = dict(saved["data"])
+
+    # Re-opening comfort_and_seasons populates suggested_values with the saved key.
+    reopened = await oflow.async_step_comfort_and_seasons()
+    assert reopened["type"] == "form"
+    assert captured_suggested[-1][const.CONF_JEROEN_API_KEY] == "dummy-jeroen-api-key"
+
+    # Saving another submenu (hardware_limits) preserves the stored API key.
+    hw_saved = await oflow.async_step_hardware_limits(
+        {
+            const.CONF_EEPROM_MIN_INTERVAL_S: 900,
+            const.CONF_EEPROM_DAILY_CAP: 40,
+            const.CONF_DHW_BASE_TARGET_C: 52.0,
+            const.CONF_DHW_GUEST_TARGET_C: 56.0,
+            const.CONF_LEGIONELLA_CUTOFF_C: 62.0,
+            const.CONF_WATCHDOG_FALLBACK_T_SUP_C: 27,
+        }
+    )
+    assert hw_saved["type"] == "create_entry"
+    assert hw_saved["data"][const.CONF_JEROEN_API_KEY] == "dummy-jeroen-api-key"
+    entry.options = dict(hw_saved["data"])
+
+    # Clearing via empty or whitespace-only string removes the key cleanly.
+    for blank_val in ("", "   \t  "):
+        entry.options = {
+            **entry.options,
+            const.CONF_JEROEN_API_KEY: "dummy-jeroen-api-key",
+        }
+        cleared = await oflow.async_step_comfort_and_seasons(
+            {
+                **base_cs_input,
+                const.CONF_JEROEN_API_KEY: blank_val,
+            }
+        )
+        assert cleared["type"] == "create_entry"
+        assert const.CONF_JEROEN_API_KEY not in cleared["data"]
+        entry.options = dict(cleared["data"])
+
+    # Omitting the optional key (real HA frontend behavior when cleared)
+    # validates cleanly against the schema and removes the saved API key.
+    entry.options = {
+        **entry.options,
+        const.CONF_JEROEN_API_KEY: "dummy-jeroen-api-key",
+    }
+    comfort_schema = config_flow.build_comfort_and_seasons_schema(entry.options)
+    omitted_validated = comfort_schema(dict(base_cs_input))
+    assert const.CONF_JEROEN_API_KEY not in omitted_validated
+    cleared_omitted = await oflow.async_step_comfort_and_seasons(omitted_validated)
+    assert cleared_omitted["type"] == "create_entry"
+    assert const.CONF_JEROEN_API_KEY not in cleared_omitted["data"]
+    entry.options = dict(cleared_omitted["data"])
+
+    # Explicitly passing None to the TextSelector schema raises vol.Invalid.
+    with pytest.raises(vol.Invalid):
+        config_flow.build_comfort_and_seasons_schema()(
+            {**base_cs_input, const.CONF_JEROEN_API_KEY: None}
+        )
+
+    after_clear = await oflow.async_step_comfort_and_seasons()
+    assert after_clear["type"] == "form"
+    assert const.CONF_JEROEN_API_KEY not in captured_suggested[-1]
 
 
 @pytest.mark.anyio

@@ -165,6 +165,8 @@ def _persisted_runtime_fingerprint(
     forecast_signature: tuple[Any, ...] | None = (
         (
             forecast_cache.epex_fetched_utc,
+            forecast_cache.price_forecast_fetched_utc,
+            forecast_cache.price_forecast_rate_limit_reset_utc,
             forecast_cache.weather_fetched_utc,
             forecast_cache.solar_fetched_utc,
             forecast_cache.schedules_by_entity,
@@ -197,6 +199,16 @@ def _persisted_runtime_fingerprint(
         state.execution,
         forecast_signature,
     )
+
+
+def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
+    """Return trimmed non-empty Jeroen.nl API key from config entry options."""
+    raw_key = options.get(const.CONF_JEROEN_API_KEY)
+    if isinstance(raw_key, str):
+        trimmed = raw_key.strip()
+        if trimmed:
+            return trimmed
+    return None
 
 
 def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]:
@@ -308,6 +320,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             tz_name=self.tz_name,
             lat_deg=self.engine.latitude_deg,
             lon_deg=self.engine.longitude_deg,
+            jeroen_api_key=_extract_jeroen_api_key(options),
         )
         self.actuator_adapter = ha_actuator.ActuatorAdapter(hass, self.entities)
         self.watchdog_manager = watchdog.WatchdogManager(
@@ -343,6 +356,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._pending_clear_ac_override: bool = False
         self._last_plan: planning_pipeline.PlanningPipelineOutput | None = None
         self._plan_input_version: int = 0
+        self._jeroen_key_generation: int = 0
         self._pending_bypass_hysteresis: bool = False
         self._plan_tick_waiting_for_lock: bool = False
         self._lockout_replan_for_intent: ControlIntent | None = None
@@ -475,6 +489,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             kt=self.engine.get_zone_snapshot("kantoor"),
             mode=effective_mode,
             forecast_quality=forecast_quality,
+            horizon_epex_settled_slots=(
+                self.last_horizon.epex_settled_slots
+                if self.last_horizon is not None
+                else 0
+            ),
+            horizon_price_forecast_slots=(
+                self.last_horizon.price_forecast_slots
+                if self.last_horizon is not None
+                else 0
+            ),
             fit_sensor_generation=self.fit_sensor_generation,
             auto_calibrate_enabled=self.auto_calibrate_enabled,
             ringbuffer_rows=self.telemetry_store.row_count,
@@ -974,10 +998,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             current_quarter_utc = (int(now_utc) // const.DT_PLAN_S) * const.DT_PLAN_S
             for slot in self.last_horizon.slots:
                 if slot.ts_utc == current_quarter_utc:
-                    return float(slot.p_kaal_eur_kwh)
-            first_slot = self.last_horizon.slots[0]
-            if first_slot.ts_utc <= now_utc < first_slot.ts_utc + const.DT_PLAN_S:
-                return float(first_slot.p_kaal_eur_kwh)
+                    if slot.price_source == "epex_settled":
+                        return float(slot.p_kaal_eur_kwh)
+                    break
+            else:
+                first_slot = self.last_horizon.slots[0]
+                if (
+                    first_slot.price_source == "epex_settled"
+                    and first_slot.ts_utc
+                    <= now_utc
+                    < first_slot.ts_utc + const.DT_PLAN_S
+                ):
+                    return float(first_slot.p_kaal_eur_kwh)
         live_price = ha_reader.read_float_state(
             self.hass, self.entities.epex_price_eur_kwh
         )
@@ -1400,6 +1432,35 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             return
         await self.async_run_plan_tick(now_utc=int(now.timestamp()))
 
+    def _retain_stale_forecast_cache(
+        self,
+        refreshed_cache: ForecastCacheSnapshot | None,
+        *,
+        jeroen_key_gen_snap: int,
+    ) -> None:
+        """Retain refreshed cache on a stale tick without reviving cleared keys."""
+        current_runtime = self.runtime_state
+        reconciled = refreshed_cache
+        if reconciled is not None:
+            if not self.forecast_fetcher.has_jeroen_api_key:
+                reconciled = replace(
+                    reconciled,
+                    price_forecast_eur_kwh={},
+                    price_forecast_fetched_utc=None,
+                    price_forecast_rate_limit_reset_utc=None,
+                )
+            elif (
+                self._jeroen_key_generation != jeroen_key_gen_snap
+                and reconciled.price_forecast_rate_limit_reset_utc is not None
+            ):
+                reconciled = replace(
+                    reconciled,
+                    price_forecast_rate_limit_reset_utc=None,
+                )
+        if reconciled != current_runtime.forecast_cache:
+            self.runtime_state = replace(current_runtime, forecast_cache=reconciled)
+            self._schedule_rt_save_if_dirty()
+
     def _commit_plan_output(
         self,
         plan_output: planning_pipeline.PlanningPipelineOutput,
@@ -1407,16 +1468,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         runtime_snapshot: RuntimePersistenceState,
         refreshed_cache: ForecastCacheSnapshot | None,
         version_snap: int,
+        jeroen_key_gen_snap: int,
         captured_epoch: int,
     ) -> ControlIntent | None:
         current_runtime = self.runtime_state
         if self._plan_input_version != version_snap:
             # Concurrent UI edit invalidated this plan; retain fresh cache and replan.
-            if refreshed_cache != current_runtime.forecast_cache:
-                self.runtime_state = replace(
-                    current_runtime, forecast_cache=refreshed_cache
-                )
-                self._schedule_rt_save_if_dirty()
+            self._retain_stale_forecast_cache(
+                refreshed_cache, jeroen_key_gen_snap=jeroen_key_gen_snap
+            )
             self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
             return None
 
@@ -1511,6 +1571,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         t_mono = time.monotonic()
         version_snap = self._plan_input_version
+        jeroen_key_gen_snap = self._jeroen_key_generation
         twin_snap: contracts.ThermalTwinProtocol = (
             self.engine.capture_planning_snapshot()
         )
@@ -1544,12 +1605,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if self.is_shut_down():
             return None
         if self._plan_input_version != version_snap:
-            current_runtime = self.runtime_state
-            if refreshed_cache != current_runtime.forecast_cache:
-                self.runtime_state = replace(
-                    current_runtime, forecast_cache=refreshed_cache
-                )
-                self._schedule_rt_save_if_dirty()
+            self._retain_stale_forecast_cache(
+                refreshed_cache, jeroen_key_gen_snap=jeroen_key_gen_snap
+            )
             self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
             return None
 
@@ -1609,6 +1667,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             runtime_snapshot=runtime_snapshot,
             refreshed_cache=refreshed_cache,
             version_snap=version_snap,
+            jeroen_key_gen_snap=jeroen_key_gen_snap,
             captured_epoch=captured_epoch,
         )
 
@@ -2126,16 +2185,53 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.engine.update_flow_rates(self.flow_rates_l_min)
 
     async def async_reload_options(self, options: Mapping[str, Any]) -> None:
-        """Reload flows & `UserPlannerOptions` without touching UI runtime SSOT."""
+        """Reload flows, `UserPlannerOptions`, and optional Jeroen.nl API key."""
         options_dict = dict(options) if isinstance(options, Mapping) else {}
         new_flow_rates = _extract_flow_rates_from_options(options_dict)
         new_planner_options = state_codec.decode_planner_options(options_dict)
+        new_jeroen_key = _extract_jeroen_api_key(options_dict)
         self._apply_flows(new_flow_rates)
         self.planner_options = new_planner_options
         self.hp_executor.update_options(new_planner_options)
+        key_changed = self.forecast_fetcher.set_jeroen_api_key(new_jeroen_key)
+        if key_changed:
+            self._jeroen_key_generation += 1
+        updated_price_forecast_cache = False
+        forecast_cache = self.runtime_state.forecast_cache
+        if forecast_cache is not None:
+            if new_jeroen_key is None and (
+                forecast_cache.price_forecast_eur_kwh
+                or forecast_cache.price_forecast_fetched_utc is not None
+                or forecast_cache.price_forecast_rate_limit_reset_utc is not None
+            ):
+                self.runtime_state = replace(
+                    self.runtime_state,
+                    forecast_cache=replace(
+                        forecast_cache,
+                        price_forecast_eur_kwh={},
+                        price_forecast_fetched_utc=None,
+                        price_forecast_rate_limit_reset_utc=None,
+                    ),
+                )
+                updated_price_forecast_cache = True
+            elif (
+                key_changed
+                and new_jeroen_key is not None
+                and forecast_cache.price_forecast_rate_limit_reset_utc is not None
+            ):
+                self.runtime_state = replace(
+                    self.runtime_state,
+                    forecast_cache=replace(
+                        forecast_cache,
+                        price_forecast_rate_limit_reset_utc=None,
+                    ),
+                )
+                updated_price_forecast_cache = True
         self._mark_ui_changed()
         if not self.is_shut_down():
             await self.async_flush_storage()
+            if updated_price_forecast_cache:
+                await self.async_persist_runtime_state()
 
     # --- Twin Maintenance Delegation (`maintenance.py`) & Storage / Shutdown ---
 

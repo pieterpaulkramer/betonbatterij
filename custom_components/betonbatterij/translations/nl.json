@@ -87,6 +87,7 @@
         "description": "Kies het optimalisatiedoel en stel de solo-bovenkamer drempel en automatische 72u Zomerstand-hysterese in.",
         "data": {
           "optimization_goal": "Optimalisatiedoel",
+          "jeroen_api_key": "Jeroen.nl API-sleutel (optioneel)",
           "solo_upper_deficit_c": "Solo-boven onderschrijdingsdrempel (°C)",
           "summer_enter_72h_c": "Zomerstand in-drempel (72u gem. °C)",
           "summer_exit_72h_c": "Zomerstand uit-drempel (72u gem. °C)",
@@ -94,6 +95,7 @@
         },
         "data_description": {
           "optimization_goal": "Kies of BetonBatterij optimaliseert op dynamische EPEX-stroomprijzen (laagste kosten) of op het laagste elektrische kWh-verbruik (hoogste warmtepomp-COP, ideaal bij een vast energiecontract).",
+          "jeroen_api_key": "Optionele Jeroen.nl API-sleutel voor 15-minuten kale-EPEX prijsvoorspellingen (period=voorspelling) om de planningshorizon op 36 uur te houden voordat EnergyZero morgen publiceert. Laat leeg om alleen EnergyZero te gebruiken.",
           "solo_upper_deficit_c": "Temperatuurtekort voordat een bovenkamer zelfstandig een warmtepomprun start (0,2–2,0 °C).",
           "summer_enter_72h_c": "72-uurs gemiddelde buitentemperatuur waarboven Zomerstand automatisch inschakelt (12,0–22,0 °C).",
           "summer_exit_72h_c": "72-uurs gemiddelde buitentemperatuur waaronder het stookseizoen hervat (8,0–20,0 °C).",

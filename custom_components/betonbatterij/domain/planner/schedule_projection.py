@@ -42,7 +42,7 @@ from ..control_contracts import (
     ZoneOverride,
     ZoneProfile,
 )
-from . import forecast_bridge, nl_calendar
+from . import nl_calendar
 
 EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 UNMODELED_LEAD_MIN_M: int = 30
@@ -79,7 +79,7 @@ def _ceil_to_15min(minutes: float) -> int:
 
 def _slot_evaluation_ts_utc(ts_utc: int) -> int:
     if (ts_utc % DT_PLAN_S) == 0:
-        return ts_utc + forecast_bridge.HALF_SLOT_S
+        return time_utils.quarter_midpoint_utc(ts_utc)
     return ts_utc
 
 
@@ -170,7 +170,7 @@ def find_next_active_block_start_utc(
     """Returns the UTC start of the next active 15-min slot after `ts_utc`."""
     if not profile.has_schedule or max_lookahead_slots <= 0:
         return None
-    first_candidate_utc = forecast_bridge.align_to_quarter_utc(ts_utc) + DT_PLAN_S
+    first_candidate_utc = time_utils.align_to_quarter_utc(ts_utc) + DT_PLAN_S
     for step in range(max_lookahead_slots):
         candidate_ts_utc = first_candidate_utc + step * DT_PLAN_S
         if _is_schedule_active(

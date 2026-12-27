@@ -702,6 +702,8 @@ def build_dagplan_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
         "best_block_start_local": best_start_local,
         "best_block_start_utc": best_start_utc,
         "forecast_quality": _forecast_quality_str(snapshot),
+        "epex_settled_slots": snapshot.horizon_epex_settled_slots,
+        "price_forecast_slots": snapshot.horizon_price_forecast_slots,
         "dhw_plan": dhw_plan_attrs,
         "legionella_plan": leg_plan_attrs,
         "horizon_start_utc": (

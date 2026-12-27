@@ -35,7 +35,7 @@ from ..const import (
     FLAG_Z1_OFF_HARVEST,
     OFFLINE_HA_STATES,
 )
-from ..domain.planner.forecast_bridge import convert_wind_speed_to_ms
+from ..domain.forecast.weather import convert_wind_speed_to_ms
 from ..domain.primitives import parse_finite_float
 from ..domain.twin.priors import (
     WATER_POWER_FACTOR_W_PER_LMIN_K,

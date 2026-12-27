@@ -26,7 +26,7 @@ from custom_components.betonbatterij.const import (
     TELEMETRY_DB_TABLE,
     TELEMETRY_RETENTION_DAYS,
 )
-from custom_components.betonbatterij.domain.planner.forecast_bridge import (
+from custom_components.betonbatterij.domain.forecast.weather import (
     convert_wind_speed_to_ms,
 )
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine

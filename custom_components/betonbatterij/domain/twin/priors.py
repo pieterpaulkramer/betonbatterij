@@ -13,15 +13,16 @@ from typing import NamedTuple
 from .. import (
     contracts,
     primitives,
+    solar_geometry,
 )
 
-LATITUDE_DEG: float = 51.4
-LONGITUDE_DEG: float = 5.5
+LATITUDE_DEG: float = solar_geometry.LATITUDE_DEG
+LONGITUDE_DEG: float = solar_geometry.LONGITUDE_DEG
 TIMEZONE_NAME: str = "Europe/Amsterdam"
 
-PV_PEAK_KWP: float = 5.74
-PV_TILT_DEG: float = 30.0
-PV_AZIMUTH_DEG: float = 175.0  # 180 deg = South, 175 deg = 5 deg East of South
+PV_PEAK_KWP: float = solar_geometry.PV_PEAK_KWP
+PV_TILT_DEG: float = solar_geometry.PV_TILT_DEG
+PV_AZIMUTH_DEG: float = solar_geometry.PV_AZIMUTH_DEG
 DEFAULT_SITE_GEOMETRY: contracts.SiteGeometry = contracts.SiteGeometry(
     latitude_deg=LATITUDE_DEG,
     longitude_deg=LONGITUDE_DEG,
