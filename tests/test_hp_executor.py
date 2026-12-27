@@ -183,10 +183,9 @@ def _tel(
     f_comp: float | None = 0.0,
     t_out_c: float | None = 26.0,
     t_in_c: float | None = 22.0,
-    z1_mode: str | None = "off",
+    hp_on: bool | None = False,
     z1_target: int | None = 28,
     op_mode: str | None = "Heat only",
-    wp_dhw_on: bool | None = False,
     defrost: bool = False,
     wp_heater: bool = False,
     cooling: bool = False,
@@ -234,7 +233,6 @@ def _tel(
         sonoff_heater_on=sonoff_on,
         wp_internal_heater_on=wp_heater,
         sonoff_power_w=sonoff_w,
-        wp_dhw_on=wp_dhw_on,
     )
     return cc.ExecutionTelemetry(
         ts_utc=ts_utc,
@@ -243,7 +241,7 @@ def _tel(
         wp_compressor_freq_hz=f_comp,
         wp_outlet_temp_c=t_out_c,
         wp_inlet_temp_c=t_in_c,
-        wp_z1_hvac_mode=z1_mode,
+        wp_heatpump_on=hp_on,
         wp_z1_target_temp_c=z1_target,
         wp_operating_mode=op_mode,
         wp_defrosting=defrost,
@@ -345,7 +343,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
         p_init = ex.step(
             _intent(cv_run=False),
             _tel(
-                z1_mode="heat",
+                hp_on=True,
                 f_comp=20.0,
                 pump=True,
                 open_valves=(_ZK.WK,),
@@ -362,7 +360,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
         p_init = ex.step(
             _intent(cv_run=False),
             _tel(
-                z1_mode="heat",
+                hp_on=True,
                 f_comp=20.0,
                 pump=True,
                 open_valves=(_ZK.WK,),
@@ -393,7 +391,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
     tel_def = _tel(
         heishamon_online=(origin_scenario != "safe_hold"),
         defrost=True,
-        z1_mode="heat" if origin_scenario == "cv_heating" else "off",
+        hp_on=(origin_scenario == "cv_heating"),
         pump=(origin_scenario in ("cv_heating", "buffer_harvest", "draining")),
         open_valves=(_ZK.WK,) if origin_scenario not in ("idle", "dhw") else (),
         wp_threeway_valve="Tank" if origin_scenario == "dhw" else "Room",
@@ -402,7 +400,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
     assert p_def.primary_activity is _PA.DEFROST_HOLD
     assert p_def.secondary_activity is _SA.HOLD
     assert _RC.DEFROST_ACTIVE in p_def.reasons
-    assert p_def.wp_z1_mode_cmd is None
+    assert p_def.wp_heatpump_cmd is None
     assert p_def.ec_pump_cmd is None
     assert dict(p_def.valve_cmds) == {}
 
@@ -422,7 +420,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
             u_cur + 240,
             2000.0,
             live_telemetry=_tel(
-                z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,)
+                hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,)
             ),
         )
         assert ex_re.primary_activity is _PA.DEFROST_HOLD
@@ -449,7 +447,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
         1000.0,
         live_telemetry=_tel(
             defrost=False,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=0.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -459,7 +457,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
     assert ex_def.secondary_activity is _SA.HOLD
     it_cv = _intent(cv_run=True, open_zones=(_ZK.WK,))
     tel_post = _tel(
-        defrost=False, z1_mode="heat", f_comp=20.0, pump=True, open_valves=(_ZK.WK,)
+        defrost=False, hp_on=True, f_comp=20.0, pump=True, open_valves=(_ZK.WK,)
     )
     assert (
         ex_def.step(it_cv, tel_post, BASE_UTC + 299, 1299.0).primary_activity
@@ -469,7 +467,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
     assert p_rel.primary_activity is _PA.CV_HEATING
     assert p_rel.secondary_activity is _SA.CV_FLOW
 
-    # 2. Restart with wp_currently_running=True, z1_mode="heat", pump=True, f_comp=0 Hz
+    # 2. Restart with wp_currently_running=True, hp_on=True, pump=True, f_comp=0 Hz
     # restores CV_HEATING / CV_FLOW without emitting redundant mode or pump writes.
     ex_re = hp_executor.HpExecutor()
     ex_re.restore_from_persistence(
@@ -479,21 +477,19 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
         ),
         BASE_UTC,
         1000.0,
-        live_telemetry=_tel(
-            z1_mode="heat", f_comp=0.0, pump=True, open_valves=(_ZK.WK,)
-        ),
+        live_telemetry=_tel(hp_on=True, f_comp=0.0, pump=True, open_valves=(_ZK.WK,)),
     )
     assert ex_re.primary_activity is _PA.CV_HEATING
     assert ex_re.secondary_activity is _SA.CV_FLOW
     p_next = ex_re.step(
         it_cv,
-        _tel(z1_mode="heat", f_comp=0.0, pump=True, open_valves=(_ZK.WK,)),
+        _tel(hp_on=True, f_comp=0.0, pump=True, open_valves=(_ZK.WK,)),
         BASE_UTC + 60,
         1060.0,
     )
     assert p_next.primary_activity is _PA.CV_HEATING
     assert p_next.secondary_activity is _SA.CV_FLOW
-    assert p_next.wp_z1_mode_cmd is None
+    assert p_next.wp_heatpump_cmd is None
     assert p_next.ec_pump_cmd is None
 
     # 3. Defrost during CV_START_KICK shifts kick clock forward by defrost+recovery.
@@ -502,7 +498,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
     ex_sk.step(it26, _tel(z1_target=26), BASE_UTC, 0.0)
     p_sk0 = ex_sk.step(
         it26,
-        _tel(z1_mode="off", z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
+        _tel(hp_on=False, z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
         BASE_UTC + 228,
         228.0,
     )
@@ -510,7 +506,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
 
     # Defrost from t=628 to t=928, recovery until t=1228 (total 600 s in DEFROST_HOLD).
     tel_sk_def = _tel(
-        z1_mode="heat",
+        hp_on=True,
         z1_target=30,
         t_in_c=26.5,
         f_comp=0.0,
@@ -541,7 +537,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
     assert p_timeout.primary_activity is _PA.COOLDOWN
     assert p_timeout.secondary_activity is _SA.DRAINING
     assert p_timeout.harvest_zones == ()
-    assert p_timeout.wp_z1_mode_cmd == "off"
+    assert p_timeout.wp_heatpump_cmd is False
 
     # 4. Defrost during CV_START_KICK clears partial compressor confirmation so
     # post-recovery requires a fresh 120 s hold and does not backdate run start.
@@ -550,14 +546,14 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
     assert (
         ex_sk2.step(
             it26,
-            _tel(z1_mode="off", z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
+            _tel(hp_on=False, z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
             BASE_UTC + 228,
             228.0,
         ).primary_activity
         is _PA.CV_START_KICK
     )
     tel_sk_run = _tel(
-        z1_mode="heat",
+        hp_on=True,
         z1_target=30,
         t_in_c=26.5,
         f_comp=25.0,
@@ -606,7 +602,7 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
     ex = hp_executor.HpExecutor()
     it_cv = _intent(cv_run=True, open_zones=(_ZK.WK,))
     tel_def = _tel(
-        defrost=True, z1_mode="heat", f_comp=20.0, pump=True, open_valves=(_ZK.WK,)
+        defrost=True, hp_on=True, f_comp=20.0, pump=True, open_valves=(_ZK.WK,)
     )
     p_def = ex.step(it_cv, tel_def, BASE_UTC, 1000.0)
     assert p_def.primary_activity is _PA.DEFROST_HOLD
@@ -692,26 +688,26 @@ def test_executor_cooling_passthrough_safe_hold_and_pvc_emergency_stop() -> None
     # dispatches emergency z1="off" on PVC overtemp while HeishaMon is online.
     p_sh = ex.step(
         _intent(),
-        _tel(wp_heating_mode="compensation", z1_mode="heat", t_surface_wk=27.2),
+        _tel(wp_heating_mode="compensation", hp_on=True, t_surface_wk=27.2),
         BASE_UTC + 60,
         60.0,
     )
     assert p_sh.primary_activity is _PA.SAFE_HOLD
     assert p_sh.secondary_activity is _SA.HOLD
     assert p_sh.heating_mode_mismatch is True
-    assert p_sh.wp_z1_mode_cmd == "off"
+    assert p_sh.wp_heatpump_cmd is False
     assert _RC.SAFE_HOLD in p_sh.reasons
     assert _RC.PVC_FLOOR_CAP in p_sh.reasons
 
     # HeishaMon offline enters SAFE_HOLD without emitting any commands.
     p_off = ex.step(
         _intent(),
-        _tel(heishamon_online=False, z1_mode="heat", t_surface_wk=27.2),
+        _tel(heishamon_online=False, hp_on=True, t_surface_wk=27.2),
         BASE_UTC + 90,
         90.0,
     )
     assert p_off.primary_activity is _PA.SAFE_HOLD
-    assert p_off.wp_z1_mode_cmd is None
+    assert p_off.wp_heatpump_cmd is None
 
     # Returning to online direct mode recovers cleanly to IDLE / IDLE.
     p_ok = ex.step(_intent(), _tel(), BASE_UTC + 120, 120.0)
@@ -761,9 +757,7 @@ def test_executor_restore_wp_stopped_during_downtime_enforces_cooldown() -> None
         ),
         BASE_UTC,
         1000.0,
-        live_telemetry=_tel(
-            z1_mode="off", f_comp=0.0, pump=False, open_valves=(_ZK.WK,)
-        ),
+        live_telemetry=_tel(hp_on=False, f_comp=0.0, pump=False, open_valves=(_ZK.WK,)),
     )
     assert ex.primary_activity is _PA.COOLDOWN
     assert ex.secondary_activity is _SA.IDLE
@@ -776,34 +770,34 @@ def test_executor_restore_wp_stopped_during_downtime_enforces_cooldown() -> None
     it_cv = _intent(cv_run=True, open_zones=(_ZK.WK,))
     p_blk = ex.step(
         it_cv,
-        _tel(z1_mode="off", f_comp=0.0, pump=False, open_valves=(_ZK.WK,)),
+        _tel(hp_on=False, f_comp=0.0, pump=False, open_valves=(_ZK.WK,)),
         BASE_UTC + 60,
         1060.0,
     )
     assert p_blk.primary_activity is _PA.COOLDOWN
     assert _RC.MIN_OFF_COOLDOWN in p_blk.reasons
-    assert p_blk.wp_z1_mode_cmd is None
+    assert p_blk.wp_heatpump_cmd is None
 
 
-def test_executor_unavailable_z1_or_dhw_enters_safe_hold() -> None:
-    """Unavailable Z1 or DHW state enters SAFE_HOLD while PVC emergency stop works."""
+def test_executor_unavailable_heatpump_or_op_mode_enters_safe_hold() -> None:
+    """Unavailable heatpump_on or op_mode enters SAFE_HOLD; PVC stop still works."""
     cv_intent = _intent(cv_run=True, open_zones=(_ZK.WK,))
-    for z1_mode, wp_dhw_on, t_surface, expected_z1_cmd in (
-        (None, False, 27.5, None),
-        ("off", None, 22.0, None),
-        ("heat", None, 27.5, "off"),
+    for hp_on, op_mode, t_surface, expected_hp_cmd in (
+        (None, "Heat only", 27.5, None),
+        (False, None, 22.0, None),
+        (True, None, 27.5, False),
     ):
         tel = _tel(
-            z1_mode=z1_mode,
-            wp_dhw_on=wp_dhw_on,
+            hp_on=hp_on,
+            op_mode=op_mode,
             t_surface_wk=t_surface,
             open_valves=(_ZK.WK,),
         )
         plan = hp_executor.HpExecutor().step(cv_intent, tel, BASE_UTC, 0.0)
         assert plan.primary_activity is _PA.SAFE_HOLD
         assert plan.heating_mode_mismatch is False
-        assert plan.wp_z1_mode_cmd == expected_z1_cmd
-        assert plan.wp_dhw_mode_cmd is None
+        assert plan.wp_heatpump_cmd is expected_hp_cmd
+        assert plan.wp_operating_mode_cmd is None
 
 
 # ============================================================================
@@ -822,7 +816,7 @@ def test_executor_start_kick_timeout_stepdown_guard_and_stepup() -> None:
     ex.step(it26, _tel(z1_target=26), BASE_UTC, 0.0)
     p_k = ex.step(
         it26,
-        _tel(z1_mode="off", z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
+        _tel(hp_on=False, z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
         BASE_UTC + 228,
         228.0,
     )
@@ -833,7 +827,7 @@ def test_executor_start_kick_timeout_stepdown_guard_and_stepup() -> None:
 
     # Confirm compressor >= 15 Hz for 120 s (288 -> 408 s) while outlet is still hot.
     tel30 = _tel(
-        z1_mode="heat",
+        hp_on=True,
         z1_target=30,
         t_out_c=31.0,
         f_comp=30.0,
@@ -882,14 +876,14 @@ def test_executor_start_kick_timeout_stepdown_guard_and_stepup() -> None:
         ex_to.step(it26, _tel(z1_target=26), BASE_UTC, 0.0)
         ex_to.step(
             it26,
-            _tel(z1_mode="off", z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
+            _tel(hp_on=False, z1_target=26, t_in_c=26.5, open_valves=(_ZK.WK,)),
             BASE_UTC + 228,
             228.0,
         )
         p_to = ex_to.step(
             it26,
             _tel(
-                z1_mode="heat",
+                hp_on=True,
                 z1_target=30,
                 t_in_c=26.5,
                 f_comp=0.0,
@@ -903,7 +897,7 @@ def test_executor_start_kick_timeout_stepdown_guard_and_stepup() -> None:
         )
         assert p_to.primary_activity is _PA.COOLDOWN
         assert p_to.secondary_activity is exp_secondary
-        assert p_to.wp_z1_mode_cmd == "off"
+        assert p_to.wp_heatpump_cmd is False
 
 
 def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
@@ -917,7 +911,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     it_sw = _intent(cv_run=True, t_sup_c=28, open_zones=(_ZK.SLAAPKAMER,))
     p_sw0 = ex.step(
         it_sw,
-        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
+        _tel(hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
         u_cv + 60,
         t_cv + 60.0,
     )
@@ -926,7 +920,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     p_sw227 = ex.step(
         it_sw,
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -939,7 +933,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     p_sw228 = ex.step(
         it_sw,
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -954,7 +948,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     # two consecutive 27.05 ticks -> trips stop!
     ex_pvc = hp_executor.HpExecutor(opts)
     t_pvc, u_pvc = _boot_cv(ex_pvc, open_zones=(_ZK.WK,))
-    tel_base = _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,))
+    tel_base = _tel(hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,))
     it_wk = _intent(cv_run=True, t_sup_c=28, open_zones=(_ZK.WK,))
     assert (
         ex_pvc.step(
@@ -980,7 +974,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
         u_pvc + 240,
         t_pvc + 240.0,
     )
-    assert p_pvc2.wp_z1_mode_cmd == "off"
+    assert p_pvc2.wp_heatpump_cmd is False
     assert p_pvc2.primary_activity is _PA.COOLDOWN
     assert p_pvc2.secondary_activity is _SA.DRAINING
     assert p_pvc2.harvest_zones == ()
@@ -989,7 +983,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     # Drain finishes at +5 s -> IDLE secondary, COOLDOWN primary blocks planned DHW!
     p_dr = ex_pvc.step(
         _intent(dhw_run=True),
-        _tel(z1_mode="off", pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
+        _tel(hp_on=False, pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
         u_pvc + 245,
         t_pvc + 245.0,
     )
@@ -999,27 +993,63 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
 
     p_wait = ex_pvc.step(
         _intent(dhw_run=True),
-        _tel(z1_mode="off", pump=False, buf_top_raw=20.0),
+        _tel(hp_on=False, pump=False, buf_top_raw=20.0),
         u_pvc + 700,
         t_pvc + 700.0,
     )
     assert p_wait.primary_activity is _PA.COOLDOWN
     assert _RC.MIN_OFF_COOLDOWN in p_wait.reasons
     assert p_wait.wp_operating_mode_cmd is None
-    assert p_wait.wp_dhw_mode_cmd is None
+    assert p_wait.wp_heatpump_cmd is None
 
-    # After min_off_s (1200 s from t_pvc + 240 = t_pvc + 1440): DHW starts cleanly!
+    # After min_off_s (1200 s from t_pvc + 240 = t_pvc + 1440): DHW starts cleanly
+    # in 2 steps from Rust (Heat only -> dhw_only, then hp_on=True, then force_dhw).
+    it_dhw_go = _intent(dhw_run=True, dhw_force_pulse=True, dhw_target_c=56)
     p_go = ex_pvc.step(
-        _intent(dhw_run=True, dhw_force_pulse=True, dhw_target_c=56),
-        _tel(z1_mode="off", pump=False, dhw_target=52.0, buf_top_raw=20.0),
+        it_dhw_go,
+        _tel(hp_on=False, pump=False, dhw_target=52.0, buf_top_raw=20.0),
         u_pvc + 1440,
         t_pvc + 1440.0,
     )
     assert p_go.primary_activity is _PA.DHW
-    assert p_go.wp_dhw_mode_cmd == "on"
-    assert p_go.wp_operating_mode_cmd is None
-    assert p_go.wp_force_dhw_cmd is True
+    assert p_go.wp_operating_mode_cmd == "dhw_only"
+    assert p_go.wp_heatpump_cmd is None
+    assert p_go.wp_force_dhw_cmd is False
     assert p_go.wp_dhw_target_cmd == 56
+
+    p_go2 = ex_pvc.step(
+        it_dhw_go,
+        _tel(
+            hp_on=False,
+            op_mode="DHW only",
+            pump=False,
+            dhw_target=56.0,
+            buf_top_raw=20.0,
+        ),
+        u_pvc + 1500,
+        t_pvc + 1500.0,
+    )
+    assert p_go2.primary_activity is _PA.DHW
+    assert p_go2.wp_heatpump_cmd is True
+    assert p_go2.wp_operating_mode_cmd is None
+    assert p_go2.wp_force_dhw_cmd is False
+
+    p_go3 = ex_pvc.step(
+        it_dhw_go,
+        _tel(
+            hp_on=True,
+            op_mode="DHW only",
+            pump=False,
+            dhw_target=56.0,
+            buf_top_raw=20.0,
+        ),
+        u_pvc + 1560,
+        t_pvc + 1560.0,
+    )
+    assert p_go3.primary_activity is _PA.DHW
+    assert p_go3.wp_heatpump_cmd is None
+    assert p_go3.wp_operating_mode_cmd is None
+    assert p_go3.wp_force_dhw_cmd is True
 
     # Also verify planned DHW min_off_s block while BUFFER_HARVEST is running!
     ex_bh = hp_executor.HpExecutor(opts)
@@ -1027,7 +1057,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     p_bh = ex_bh.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -1040,7 +1070,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     assert p_bh.secondary_activity is _SA.BUFFER_HARVEST
     p_bh_dhw = ex_bh.step(
         _intent(dhw_run=True),
-        _tel(z1_mode="off", pump=True, open_valves=(_ZK.WK,), buf_top_raw=30.0),
+        _tel(hp_on=False, pump=True, open_valves=(_ZK.WK,), buf_top_raw=30.0),
         u_bh_cv + 120,
         t_bh_cv + 120.0,
     )
@@ -1048,7 +1078,7 @@ def test_executor_wax_overlap_pvc_debounce_and_dhw_min_off() -> None:
     assert p_bh_dhw.secondary_activity is _SA.BUFFER_HARVEST
     assert _RC.MIN_OFF_COOLDOWN in p_bh_dhw.reasons
     assert p_bh_dhw.wp_operating_mode_cmd is None
-    assert p_bh_dhw.wp_dhw_mode_cmd is None
+    assert p_bh_dhw.wp_heatpump_cmd is None
 
 
 def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
@@ -1060,18 +1090,18 @@ def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
     # Before min_run_s (600 s): CV keeps heating even if cv_run_requested=False.
     p_hold = ex.step(
         _intent(cv_run=False),
-        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
+        _tel(hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
         u_cv + 599,
         t_cv + 599.0,
     )
     assert p_hold.primary_activity is _PA.CV_HEATING
-    assert p_hold.wp_z1_mode_cmd is None
+    assert p_hold.wp_heatpump_cmd is None
 
     # At min_run_s (600 s): CV stops cleanly into COOLDOWN + DRAINING (cold buffer).
     p_stop = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -1082,18 +1112,18 @@ def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
     )
     assert p_stop.primary_activity is _PA.COOLDOWN
     assert p_stop.secondary_activity is _SA.DRAINING
-    assert p_stop.wp_z1_mode_cmd == "off"
+    assert p_stop.wp_heatpump_cmd is False
 
     # Normal CV demand during min_off_s is blocked in COOLDOWN.
     p_blk = ex.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
-        _tel(z1_mode="off", pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
+        _tel(hp_on=False, pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
         u_cv + 605,
         t_cv + 605.0,
     )
     assert p_blk.primary_activity is _PA.COOLDOWN
     assert _RC.MIN_OFF_COOLDOWN in p_blk.reasons
-    assert p_blk.wp_z1_mode_cmd is None
+    assert p_blk.wp_heatpump_cmd is None
 
     # FROST_GUARD bypasses both min_off_s cooldown AND the 40/40 EEPROM cap!
     ex_fr = hp_executor.HpExecutor(opts)
@@ -1115,7 +1145,7 @@ def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
     p_frost = ex_fr.step(
         it_frost,
         _tel(
-            z1_mode="off",
+            hp_on=False,
             t_in_c=20.0,
             pump=False,
             open_valves=(_ZK.WK,),
@@ -1125,7 +1155,7 @@ def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
         1010.0,
     )
     assert p_frost.primary_activity is _PA.CV_HEATING
-    assert p_frost.wp_z1_mode_cmd == "heat"
+    assert p_frost.wp_heatpump_cmd is True
     assert _RC.FROST_GUARD in p_frost.reasons
 
 
@@ -1140,14 +1170,14 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     t_ur, u_ur = _boot_cv(ex_unready, open_zones=(_ZK.WK,))
     ex_unready.step(
         _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
-        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
+        _tel(hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,)),
         u_ur + 60,
         t_ur + 60.0,
     )
     p_pvc_dr = ex_unready.step(
         _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -1159,7 +1189,7 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     )
     assert p_pvc_dr.primary_activity is _PA.COOLDOWN
     assert p_pvc_dr.secondary_activity is _SA.DRAINING
-    assert p_pvc_dr.wp_z1_mode_cmd == "off"
+    assert p_pvc_dr.wp_heatpump_cmd is False
     assert p_pvc_dr.ec_pump_cmd is False
     assert dict(p_pvc_dr.valve_cmds) == {}
     assert p_pvc_dr.harvest_zones == ()
@@ -1172,7 +1202,7 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     p_pvc_hv = ex_hv.step(
         _intent(cv_run=True, open_zones=(_ZK.WK, _ZK.SLAAPKAMER)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -1184,7 +1214,7 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     )
     assert p_pvc_hv.primary_activity is _PA.COOLDOWN
     assert p_pvc_hv.secondary_activity is _SA.BUFFER_HARVEST
-    assert p_pvc_hv.wp_z1_mode_cmd == "off"
+    assert p_pvc_hv.wp_heatpump_cmd is False
     assert p_pvc_hv.valve_cmds.get(_ZK.WK) is False
     assert _ZK.SLAAPKAMER not in p_pvc_hv.valve_cmds
     assert _RC.PVC_FLOOR_CAP in p_pvc_hv.reasons
@@ -1194,14 +1224,14 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     t_k, u_k = _boot_cv(ex_keep, open_zones=(_ZK.SLAAPKAMER,))
     ex_keep.step(
         _intent(cv_run=True, open_zones=(_ZK.SLAAPKAMER, _ZK.WK)),
-        _tel(z1_mode="heat", f_comp=25.0, pump=True, open_valves=(_ZK.SLAAPKAMER,)),
+        _tel(hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.SLAAPKAMER,)),
         u_k + 60,
         t_k + 60.0,
     )
     p_sw = ex_keep.step(
         _intent(cv_run=True, open_zones=(_ZK.BADKAMER,)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.SLAAPKAMER, _ZK.WK),
@@ -1216,12 +1246,10 @@ def test_executor_pvc_trip_overlap_safety_and_drain_2s_retry() -> None:
     # 3. Drain retry delay: 2.0 s once elapsed >= 5.0 s, forces close at 10.0 s!
     ex_dr = hp_executor.HpExecutor(opts)
     t_d, u_d = _boot_cv(ex_dr, open_zones=(_ZK.WK,))
-    tel_pump_on = _tel(
-        z1_mode="off", pump=True, open_valves=(_ZK.WK,), buf_top_raw=20.0
-    )
+    tel_pump_on = _tel(hp_on=False, pump=True, open_valves=(_ZK.WK,), buf_top_raw=20.0)
     p_dr0 = ex_dr.step(
         _intent(cv_run=False),
-        replace(tel_pump_on, wp_z1_hvac_mode="heat", wp_compressor_freq_hz=20.0),
+        replace(tel_pump_on, wp_heatpump_on=True, wp_compressor_freq_hz=20.0),
         u_d + 60,
         t_d + 60.0,
     )
@@ -1282,13 +1310,13 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     ex_blk.step(_intent(cv_run=True, open_zones=(_ZK.WK,)), _tel(), BASE_UTC, 1000.0)
     p_blk = ex_blk.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
-        _tel(open_valves=(_ZK.WK,), z1_mode="off", t_in_c=20.0),
+        _tel(open_valves=(_ZK.WK,), hp_on=False, t_in_c=20.0),
         BASE_UTC + 228,
         1228.0,
     )
     assert p_blk.eeprom_cap_hit is True
     assert p_blk.eeprom_warning is True
-    assert p_blk.wp_z1_mode_cmd is None
+    assert p_blk.wp_heatpump_cmd is None
 
     # 3. CV stop (z1="off") & PVC emergency stop bypass the 40/40 cap!
     ex_stop = hp_executor.HpExecutor(opts)
@@ -1304,7 +1332,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     p_pvc = ex_stop.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -1313,27 +1341,25 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
         BASE_UTC + 60,
         1060.0,
     )
-    assert p_pvc.wp_z1_mode_cmd == "off"
+    assert p_pvc.wp_heatpump_cmd is False
     assert p_pvc.secondary_activity is _SA.DRAINING
 
-    # 4. DHW stop (wp_dhw_mode_cmd="off") bypasses the 40/40 cap without heat_only!
+    # 4. DHW stop (wp_heatpump_cmd=False) bypasses the 40/40 cap without heat_only!
     ex_dhw = hp_executor.HpExecutor(opts)
     ex_dhw.restore_from_persistence(
         cc.ExecutionPersistenceState(eeprom_write_timestamps_24h=full_log),
         BASE_UTC,
         1000.0,
-        live_telemetry=_tel(
-            wp_threeway_valve="Tank", op_mode="DHW only", wp_dhw_on=True
-        ),
+        live_telemetry=_tel(wp_threeway_valve="Tank", op_mode="DHW only", hp_on=True),
     )
     assert ex_dhw.primary_activity is _PA.DHW
     p_dhw_off = ex_dhw.step(
         _intent(dhw_run=False),
-        _tel(wp_threeway_valve="Room", op_mode="DHW only", wp_dhw_on=True),
+        _tel(wp_threeway_valve="Room", op_mode="DHW only", hp_on=True),
         BASE_UTC + 60,
         1060.0,
     )
-    assert p_dhw_off.wp_dhw_mode_cmd == "off"
+    assert p_dhw_off.wp_heatpump_cmd is False
     assert p_dhw_off.wp_operating_mode_cmd is None
     assert p_dhw_off.primary_activity is _PA.IDLE
     assert p_dhw_off.eeprom_writes_24h == 41
@@ -1360,7 +1386,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     p_max = ex_max.step(
         it_cv,
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=True,
             open_valves=(_ZK.WK,),
             buf_top_raw=32.0,
@@ -1369,7 +1395,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
         BASE_UTC + 1,
         1001.0,
     )
-    assert p_max.wp_z1_mode_cmd is None
+    assert p_max.wp_heatpump_cmd is None
     assert p_max.secondary_activity is _SA.DRAINING
     assert p_max.harvest_zones == ()
     assert p_max.ec_pump_cmd is False
@@ -1391,7 +1417,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
         ),
     )
     tel_low = _tel(
-        z1_mode="off",
+        hp_on=False,
         pump=True,
         open_valves=(_ZK.WK,),
         buf_top_raw=24.0,
@@ -1426,7 +1452,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     p_none = ex_none.step(
         it_cv,
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=True,
             open_valves=(_ZK.WK,),
             buf_top_raw=None,
@@ -1459,7 +1485,7 @@ def test_executor_eeprom_cap_prevents_waiting_valves_oscillation_allows_harvest(
     for offset_s in range(0, 361, 60):
         p = ex.step(
             it_cv,
-            _tel(z1_mode="off", buf_top_raw=22.0, open_valves=()),
+            _tel(hp_on=False, buf_top_raw=22.0, open_valves=()),
             BASE_UTC + offset_s,
             1000.0 + float(offset_s),
         )
@@ -1467,11 +1493,11 @@ def test_executor_eeprom_cap_prevents_waiting_valves_oscillation_allows_harvest(
         assert p.primary_activity is _PA.IDLE
         assert p.secondary_activity is _SA.IDLE
         assert dict(p.valve_cmds) == {}
-        assert p.wp_z1_mode_cmd is None
+        assert p.wp_heatpump_cmd is None
 
     # Warm buffer + demanding zone still allows cold buffer harvesting under cap.
     tel_warm_closed = _tel(
-        z1_mode="off",
+        hp_on=False,
         buf_top_raw=30.0,
         t_floor_wk=23.0,
         open_valves=(),
@@ -1482,7 +1508,7 @@ def test_executor_eeprom_cap_prevents_waiting_valves_oscillation_allows_harvest(
     assert p_pre.secondary_activity is _SA.PREOPENING
     assert p_pre.harvest_zones == (_ZK.WK,)
     assert dict(p_pre.valve_cmds) == {_ZK.WK: True}
-    assert p_pre.wp_z1_mode_cmd is None
+    assert p_pre.wp_heatpump_cmd is None
 
     p_harv = ex.step(
         it_cv,
@@ -1497,7 +1523,7 @@ def test_executor_eeprom_cap_prevents_waiting_valves_oscillation_allows_harvest(
     assert p_harv.secondary_activity is _SA.BUFFER_HARVEST
     assert p_harv.harvest_zones == (_ZK.WK,)
     assert p_harv.ec_pump_cmd is True
-    assert p_harv.wp_z1_mode_cmd is None
+    assert p_harv.wp_heatpump_cmd is None
 
 
 def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> None:
@@ -1518,7 +1544,7 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     )
     assert p_def.primary_activity is _PA.IDLE
     assert p_def.wp_operating_mode_cmd is None
-    assert p_def.wp_dhw_mode_cmd is None
+    assert p_def.wp_heatpump_cmd is None
 
     # Live sonoff_heater_on=True also blocks planned DHW start.
     p_son = ex.step(
@@ -1529,15 +1555,13 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     )
     assert p_son.primary_activity is _PA.IDLE
     assert p_son.wp_operating_mode_cmd is None
-    assert p_son.wp_dhw_mode_cmd is None
+    assert p_son.wp_heatpump_cmd is None
 
-    # op_mode=None in IDLE does not write heat_only or dhw_mode (0 EEPROM writes).
-    p_none = ex.step(
-        _intent(), _tel(z1_mode="off", op_mode=None), BASE_UTC + 120, 120.0
-    )
-    assert p_none.primary_activity is _PA.IDLE
+    # op_mode=None enters SAFE_HOLD without emitting any writes (0 EEPROM writes).
+    p_none = ex.step(_intent(), _tel(hp_on=False, op_mode=None), BASE_UTC + 120, 120.0)
+    assert p_none.primary_activity is _PA.SAFE_HOLD
     assert p_none.wp_operating_mode_cmd is None
-    assert p_none.wp_dhw_mode_cmd is None
+    assert p_none.wp_heatpump_cmd is None
     assert p_none.eeprom_writes_24h == 0
 
     # Pending DHW target write: writes when 3-way valve is Room and target differs,
@@ -1557,7 +1581,7 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     )
     assert p_tgt_tank.wp_dhw_target_cmd is None
 
-    # Same-tick cooldown expiry -> DHW from IDLE uses 1 EEPROM write (water_heater on).
+    # Same-tick cooldown expiry -> DHW from Rust writes dhw_only first (1 write).
     opts = cc.UserPlannerOptions(min_off_s=1200)
     ex1 = hp_executor.HpExecutor(opts)
     ex1.restore_from_persistence(
@@ -1567,17 +1591,17 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     )
     p1 = ex1.step(
         _intent(dhw_run=True, dhw_force_pulse=True),
-        _tel(z1_mode="off", op_mode="Heat only", wp_threeway_valve="Room"),
+        _tel(hp_on=False, op_mode="Heat only", wp_threeway_valve="Room"),
         BASE_UTC,
         1260.0,
     )
     assert p1.primary_activity is _PA.DHW
-    assert p1.wp_dhw_mode_cmd == "on"
-    assert p1.wp_operating_mode_cmd is None
-    assert p1.wp_force_dhw_cmd is True
+    assert p1.wp_operating_mode_cmd == "dhw_only"
+    assert p1.wp_heatpump_cmd is None
+    assert p1.wp_force_dhw_cmd is False
     assert p1.eeprom_writes_24h == 1
 
-    # Already in "Heat+Tank" -> 0 op_mode/dhw_mode writes, only 1 z1_mode="off" write.
+    # Already running in "Heat+Tank" -> single dhw_only write, hp_on unchanged.
     ex2 = hp_executor.HpExecutor(opts)
     ex2.restore_from_persistence(
         cc.ExecutionPersistenceState(run_stopped_utc=BASE_UTC - 1260),
@@ -1587,21 +1611,19 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     p2 = ex2.step(
         _intent(dhw_run=True),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             op_mode="Heat+Tank",
-            wp_dhw_on=True,
             wp_threeway_valve="Room",
         ),
         BASE_UTC,
         1260.0,
     )
     assert p2.primary_activity is _PA.DHW
-    assert p2.wp_operating_mode_cmd is None
-    assert p2.wp_dhw_mode_cmd is None
-    assert p2.wp_z1_mode_cmd == "off"
+    assert p2.wp_operating_mode_cmd == "dhw_only"
+    assert p2.wp_heatpump_cmd is None
     assert p2.eeprom_writes_24h == 1
 
-    # External Tank activation during COOLDOWN enters DHW immediately (<= 1 write).
+    # External Tank activation during COOLDOWN (dhw_run=False) enters DHW with 0 writes.
     ex3 = hp_executor.HpExecutor(opts)
     ex3.restore_from_persistence(
         cc.ExecutionPersistenceState(run_stopped_utc=BASE_UTC - 300),
@@ -1611,19 +1633,17 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     p3 = ex3.step(
         _intent(dhw_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             op_mode="heattank",
-            wp_dhw_on=True,
             wp_threeway_valve="Tank",
         ),
         BASE_UTC,
         300.0,
     )
     assert p3.primary_activity is _PA.DHW
-    assert p3.wp_z1_mode_cmd == "off"
-    assert p3.wp_dhw_mode_cmd is None
+    assert p3.wp_heatpump_cmd is None
     assert p3.wp_operating_mode_cmd is None
-    assert p3.eeprom_writes_24h == 1
+    assert p3.eeprom_writes_24h == 0
 
 
 def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None:
@@ -1634,7 +1654,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
     dhw_rt = cc.DhwRuntimeState()
     stale_intent = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
 
-    # Tick 0: enters DHW from IDLE while 3-way valve is still Room; dhw_seen_tank=False.
+    # Tick 0: enters DHW from Rust while 3-way valve is still Room; dhw_seen_tank=False.
     r0 = execution_pipeline.step_domain_execution(
         ex,
         mhi,
@@ -1646,9 +1666,9 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         0.0,
     )
     assert r0.step_plan.primary_activity is _PA.DHW
-    assert r0.step_plan.wp_dhw_mode_cmd == "on"
-    assert r0.step_plan.wp_operating_mode_cmd is None
-    assert r0.step_plan.wp_force_dhw_cmd is True
+    assert r0.step_plan.wp_operating_mode_cmd == "dhw_only"
+    assert r0.step_plan.wp_heatpump_cmd is None
+    assert r0.step_plan.wp_force_dhw_cmd is False
 
     # Tick 1 (+60 s): 3-way valve moves to Tank -> dhw_seen_tank latches True.
     r1 = execution_pipeline.step_domain_execution(
@@ -1660,7 +1680,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
             ts_utc=BASE_UTC + 60,
             wp_threeway_valve="Tank",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=35.0,
         ),
         opts,
@@ -1668,7 +1688,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         60.0,
     )
     assert r1.step_plan.primary_activity is _PA.DHW
-    assert r1.step_plan.wp_dhw_mode_cmd is None
+    assert r1.step_plan.wp_heatpump_cmd is None
     assert r1.step_plan.wp_operating_mode_cmd is None
     assert r1.dhw_runtime.last_dhw_completed_utc is None
 
@@ -1682,7 +1702,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
             ts_utc=BASE_UTC + 120,
             wp_threeway_valve="Room",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=0.0,
             dhw_top=52.0,
             dhw_ntc=51.5,
@@ -1692,9 +1712,8 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         120.0,
     )
     assert r2.step_plan.primary_activity is _PA.COOLDOWN
-    assert r2.step_plan.wp_dhw_mode_cmd == "off"
+    assert r2.step_plan.wp_heatpump_cmd is False
     assert r2.step_plan.wp_operating_mode_cmd is None
-    assert r2.step_plan.wp_z1_mode_cmd is None
     assert r2.dhw_runtime.last_dhw_completed_utc == BASE_UTC + 120
 
     # Tick 3 (+180 s, same stale intent): dormant DHW only stays in COOLDOWN (0 writes).
@@ -1709,7 +1728,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         180.0,
     )
     assert r3.step_plan.primary_activity is _PA.COOLDOWN
-    assert r3.step_plan.wp_dhw_mode_cmd is None
+    assert r3.step_plan.wp_heatpump_cmd is None
     assert r3.step_plan.wp_operating_mode_cmd is None
 
     # Tick 4 (+1320 s, cooldown expired, STILL same generated_utc): stays IDLE!
@@ -1724,7 +1743,7 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         1320.0,
     )
     assert r4.step_plan.primary_activity is _PA.IDLE
-    assert r4.step_plan.wp_dhw_mode_cmd is None
+    assert r4.step_plan.wp_heatpump_cmd is None
     assert r4.step_plan.wp_operating_mode_cmd is None
     assert r4.step_plan.wp_force_dhw_cmd is False
 
@@ -1741,8 +1760,9 @@ def test_executor_dhw_1min_exit_via_dhw_seen_tank_and_no_stale_reentry() -> None
         1380.0,
     )
     assert r5.step_plan.primary_activity is _PA.DHW
-    assert r5.step_plan.wp_dhw_mode_cmd == "on"
+    assert r5.step_plan.wp_heatpump_cmd is True
     assert r5.step_plan.wp_operating_mode_cmd is None
+    assert r5.step_plan.wp_force_dhw_cmd is False
 
 
 def test_executor_dhw_completion_latches_compressor_freq_on_completion_tick() -> None:
@@ -1757,7 +1777,7 @@ def test_executor_dhw_completion_latches_compressor_freq_on_completion_tick() ->
         _tel(
             wp_threeway_valve="Tank",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=0.0,
             open_valves=(_ZK.WK,),
         ),
@@ -1773,7 +1793,7 @@ def test_executor_dhw_completion_latches_compressor_freq_on_completion_tick() ->
         _tel(
             wp_threeway_valve="Room",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=22.0,
             open_valves=(_ZK.WK,),
         ),
@@ -1782,16 +1802,15 @@ def test_executor_dhw_completion_latches_compressor_freq_on_completion_tick() ->
     )
     assert ex.dhw_just_completed is True
     assert p1.primary_activity is _PA.COOLDOWN
-    assert p1.wp_dhw_mode_cmd == "off"
+    assert p1.wp_heatpump_cmd is False
     assert p1.wp_operating_mode_cmd is None
-    assert p1.wp_z1_mode_cmd is None
     assert ex.export_persistence().run_stopped_utc == BASE_UTC + 240
 
     # Next tick within min_off_s blocks CV start even with WK already preopened.
     p2 = ex.step(
         _intent(ts_utc=BASE_UTC + 300, cv_run=True, open_zones=(_ZK.WK,)),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             wp_threeway_valve="Room",
             op_mode="DHW only",
             f_comp=0.0,
@@ -1802,9 +1821,8 @@ def test_executor_dhw_completion_latches_compressor_freq_on_completion_tick() ->
     )
     assert p2.primary_activity is _PA.COOLDOWN
     assert _RC.MIN_OFF_COOLDOWN in p2.reasons
-    assert p2.wp_dhw_mode_cmd is None
     assert p2.wp_operating_mode_cmd is None
-    assert p2.wp_z1_mode_cmd is None
+    assert p2.wp_heatpump_cmd is None
     assert p2.wp_z1_target_cmd is None
 
 
@@ -1825,7 +1843,8 @@ def test_pipeline_dhw_exit_without_seen_tank_no_false_completion() -> None:
         0.0,
     )
     assert r0.step_plan.primary_activity is _PA.DHW
-    assert r0.step_plan.wp_dhw_mode_cmd == "on"
+    assert r0.step_plan.wp_operating_mode_cmd == "dhw_only"
+    assert r0.step_plan.wp_heatpump_cmd is None
 
     r1 = execution_pipeline.step_domain_execution(
         ex,
@@ -1836,14 +1855,14 @@ def test_pipeline_dhw_exit_without_seen_tank_no_false_completion() -> None:
             ts_utc=BASE_UTC + 60,
             wp_threeway_valve="Room",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
         ),
         opts,
         BASE_UTC + 60,
         60.0,
     )
     assert r1.step_plan.primary_activity is _PA.IDLE
-    assert r1.step_plan.wp_dhw_mode_cmd == "off"
+    assert r1.step_plan.wp_heatpump_cmd is False
     assert r1.step_plan.wp_operating_mode_cmd is None
     assert r1.dhw_runtime.last_dhw_completed_utc is None
 
@@ -1920,7 +1939,7 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         1000.0,
         live_telemetry=_tel(
             ts_utc=BASE_UTC,
-            z1_mode="heat",
+            hp_on=True,
             z1_target=28,
             f_comp=25.0,
             pump=True,
@@ -1932,7 +1951,7 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         _intent(ts_utc=BASE_UTC + 60, dhw_run=True, dhw_force_pulse=True),
         _tel(
             ts_utc=BASE_UTC + 60,
-            z1_mode="heat",
+            hp_on=True,
             z1_target=28,
             f_comp=25.0,
             pump=True,
@@ -1945,38 +1964,55 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
     )
     assert p_cap.primary_activity is not _PA.DHW
     assert p_cap.wp_operating_mode_cmd is None
-    assert p_cap.wp_dhw_mode_cmd is None
+    assert p_cap.wp_heatpump_cmd is False
     assert p_cap.wp_force_dhw_cmd is False
+    assert p_cap.eeprom_blocked_demand is True
 
-    # 2. DHW force pulse throttles at 300 s and retries while 3-way stays Room.
+    # 2. DHW force pulse fires only once live hp_on=True & dhw_only, throttles 300 s.
     ex2 = hp_executor.HpExecutor(cc.UserPlannerOptions(min_run_s=600, min_off_s=1200))
     it_dhw = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
     p1 = ex2.step(it_dhw, _tel(ts_utc=BASE_UTC, op_mode="Heat only"), BASE_UTC, 100.0)
     assert p1.primary_activity is _PA.DHW
-    assert p1.wp_dhw_mode_cmd == "on"
-    assert p1.wp_operating_mode_cmd is None
-    assert p1.wp_force_dhw_cmd is True
+    assert p1.wp_operating_mode_cmd == "dhw_only"
+    assert p1.wp_heatpump_cmd is None
+    assert p1.wp_force_dhw_cmd is False
     p2 = ex2.step(
         it_dhw,
-        _tel(ts_utc=BASE_UTC + 60, op_mode="DHW only", wp_dhw_on=True),
+        _tel(ts_utc=BASE_UTC + 60, op_mode="DHW only", hp_on=False),
         BASE_UTC + 60,
         160.0,
     )
-    assert p2.wp_dhw_mode_cmd is None
+    assert p2.wp_heatpump_cmd is True
     assert p2.wp_operating_mode_cmd is None
     assert p2.wp_force_dhw_cmd is False
     p3 = ex2.step(
         it_dhw,
-        _tel(ts_utc=BASE_UTC + 300, op_mode="DHW only", wp_dhw_on=True),
-        BASE_UTC + 300,
-        400.0,
+        _tel(ts_utc=BASE_UTC + 120, op_mode="DHW only", hp_on=True),
+        BASE_UTC + 120,
+        220.0,
     )
-    assert p3.wp_dhw_mode_cmd is None
+    assert p3.wp_heatpump_cmd is None
     assert p3.wp_operating_mode_cmd is None
     assert p3.wp_force_dhw_cmd is True
+    p4 = ex2.step(
+        it_dhw,
+        _tel(ts_utc=BASE_UTC + 180, op_mode="DHW only", hp_on=True),
+        BASE_UTC + 180,
+        280.0,
+    )
+    assert p4.wp_force_dhw_cmd is False
+    p5 = ex2.step(
+        it_dhw,
+        _tel(ts_utc=BASE_UTC + 420, op_mode="DHW only", hp_on=True),
+        BASE_UTC + 420,
+        520.0,
+    )
+    assert p5.wp_heatpump_cmd is None
+    assert p5.wp_operating_mode_cmd is None
+    assert p5.wp_force_dhw_cmd is True
 
     # 3. CV -> planned DHW takeover (single dhw_only write) cancelled early
-    # still enforces min_off_s and exits via water_heater turn_off (no heat_only).
+    # still enforces min_off_s and exits via wp_heatpump_cmd=False (no heat_only).
     ex3 = hp_executor.HpExecutor(cc.UserPlannerOptions(min_run_s=600, min_off_s=1200))
     ex3.restore_from_persistence(
         cc.ExecutionPersistenceState(
@@ -1986,7 +2022,7 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         1000.0,
         live_telemetry=_tel(
             ts_utc=BASE_UTC,
-            z1_mode="heat",
+            hp_on=True,
             z1_target=28,
             f_comp=25.0,
             pump=True,
@@ -1997,7 +2033,7 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         _intent(ts_utc=BASE_UTC + 60, dhw_run=True),
         _tel(
             ts_utc=BASE_UTC + 60,
-            z1_mode="heat",
+            hp_on=True,
             z1_target=28,
             f_comp=25.0,
             pump=True,
@@ -2010,17 +2046,15 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
     )
     assert p_take.primary_activity is _PA.DHW
     assert p_take.wp_operating_mode_cmd == "dhw_only"
-    assert p_take.wp_dhw_mode_cmd is None
-    assert p_take.wp_z1_mode_cmd is None
+    assert p_take.wp_heatpump_cmd is None
     p_cancel = ex3.step(
         _intent(ts_utc=BASE_UTC + 120, cv_run=True, t_sup_c=28, open_zones=(_ZK.WK,)),
         _tel(
             ts_utc=BASE_UTC + 120,
-            z1_mode="off",
+            hp_on=True,
             f_comp=0.0,
             pump=False,
             op_mode="DHW only",
-            wp_dhw_on=True,
             wp_threeway_valve="Room",
             open_valves=(_ZK.WK,),
         ),
@@ -2028,39 +2062,47 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         1120.0,
     )
     assert p_cancel.primary_activity is _PA.COOLDOWN
-    assert p_cancel.wp_dhw_mode_cmd == "off"
+    assert p_cancel.wp_heatpump_cmd is False
     assert p_cancel.wp_operating_mode_cmd is None
-    assert p_cancel.wp_z1_mode_cmd is None
 
 
 def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
-    """DHW uses single-write start, clean `turn_off` exit, and 0-write dormant idle."""
+    """DHW uses 2-register start, clean `hp_on=False` exit, and 0-write dormant idle."""
     options = cc.UserPlannerOptions(min_run_s=60, min_off_s=1200)
     dhw_intent = _intent(ts_utc=BASE_UTC, dhw_run=True)
     idle_intent = _intent(ts_utc=BASE_UTC)
 
-    # IDLE -> DHW uses `water_heater.turn_on`; dormant `DHW only` emits 0 writes.
-    p_start = hp_executor.HpExecutor(options).step(
-        dhw_intent, _tel(op_mode="Heat only"), BASE_UTC, 0.0
+    # Rust (hp_on=False, Heat only) -> DHW: tick 1 dhw_only, tick 2 hp_on=True.
+    ex_rust = hp_executor.HpExecutor(options)
+    p_start1 = ex_rust.step(dhw_intent, _tel(op_mode="Heat only"), BASE_UTC, 0.0)
+    assert p_start1.primary_activity is _PA.DHW
+    assert p_start1.wp_operating_mode_cmd == "dhw_only"
+    assert p_start1.wp_heatpump_cmd is None
+    p_start2 = ex_rust.step(
+        dhw_intent,
+        _tel(ts_utc=BASE_UTC + 60, op_mode="DHW only", hp_on=False),
+        BASE_UTC + 60,
+        60.0,
     )
-    assert p_start.primary_activity is _PA.DHW
-    assert p_start.wp_dhw_mode_cmd == "on"
-    assert p_start.wp_operating_mode_cmd is None
+    assert p_start2.primary_activity is _PA.DHW
+    assert p_start2.wp_heatpump_cmd is True
+    assert p_start2.wp_operating_mode_cmd is None
 
+    # Dormant `DHW only` in IDLE emits 0 writes.
     p_dormant = hp_executor.HpExecutor(options).step(
-        idle_intent, _tel(op_mode="DHW only", wp_dhw_on=False), BASE_UTC, 0.0
+        idle_intent, _tel(op_mode="DHW only", hp_on=False), BASE_UTC, 0.0
     )
     assert p_dormant.primary_activity is _PA.IDLE
-    assert p_dormant.wp_dhw_mode_cmd is None
+    assert p_dormant.wp_heatpump_cmd is None
     assert p_dormant.wp_operating_mode_cmd is None
     assert p_dormant.eeprom_writes_24h == 0
 
-    # External `Heat+DHW` strips `z1="off"`; active CV -> DHW emits single `dhw_only`.
+    # External `Heat+DHW` with dhw_run=True switches to `dhw_only`; active CV -> DHW
+    # emits single `dhw_only`.
     p_strip = hp_executor.HpExecutor(options).step(
-        idle_intent,
+        dhw_intent,
         _tel(
-            z1_mode="heat",
-            wp_dhw_on=True,
+            hp_on=True,
             op_mode="Heat+DHW",
             wp_threeway_valve="Tank",
             f_comp=30.0,
@@ -2069,7 +2111,8 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
         0.0,
     )
     assert p_strip.primary_activity is _PA.DHW
-    assert p_strip.wp_z1_mode_cmd == "off"
+    assert p_strip.wp_operating_mode_cmd == "dhw_only"
+    assert p_strip.wp_heatpump_cmd is None
 
     ex_cv = hp_executor.HpExecutor(options)
     t_cv, u_cv = _boot_cv(ex_cv, open_zones=(_ZK.WK,))
@@ -2077,7 +2120,7 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
         _intent(ts_utc=u_cv + 60, dhw_run=True),
         _tel(
             ts_utc=u_cv + 60,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -2087,16 +2130,16 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
     )
     assert p_handover.primary_activity is _PA.DHW
     assert p_handover.wp_operating_mode_cmd == "dhw_only"
-    assert p_handover.wp_z1_mode_cmd is None
+    assert p_handover.wp_heatpump_cmd is None
 
-    # DHW exit emits `turn_off` and waits 1 tick before CV `heat_only` -> `z1="heat"`.
+    # DHW exit emits `hp_on=False`, waits 1 tick before CV `heat_only` -> `hp_on=True`.
     ex_done = hp_executor.HpExecutor(options)
     ex_done.step(dhw_intent, _tel(buf_top_raw=20.0), BASE_UTC, 0.0)
     ex_done.step(
         dhw_intent,
         _tel(
             ts_utc=BASE_UTC + 60,
-            wp_dhw_on=True,
+            hp_on=True,
             op_mode="DHW only",
             wp_threeway_valve="Tank",
             f_comp=35.0,
@@ -2115,7 +2158,7 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
         frost_cv,
         _tel(
             ts_utc=BASE_UTC + 120,
-            wp_dhw_on=True,
+            hp_on=True,
             op_mode="DHW only",
             t_air_overrides={_ZK.WK: 13.0},
             buf_top_raw=20.0,
@@ -2123,16 +2166,15 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
         BASE_UTC + 120,
         120.0,
     )
-    assert p_exit.wp_dhw_mode_cmd == "off"
+    assert p_exit.wp_heatpump_cmd is False
     assert p_exit.wp_operating_mode_cmd is None
-    assert p_exit.wp_z1_mode_cmd is None
     assert ex_done.dhw_just_completed is True
 
     p_norm = ex_done.step(
         frost_cv,
         _tel(
             ts_utc=BASE_UTC + 180,
-            wp_dhw_on=False,
+            hp_on=False,
             op_mode="DHW only",
             t_air_overrides={_ZK.WK: 13.0},
             buf_top_raw=20.0,
@@ -2142,7 +2184,7 @@ def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
     )
     assert p_norm.primary_activity is _PA.WAITING_VALVES
     assert p_norm.wp_operating_mode_cmd == "heat_only"
-    assert p_norm.wp_z1_mode_cmd is None
+    assert p_norm.wp_heatpump_cmd is None
 
 
 def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
@@ -2151,7 +2193,7 @@ def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
     ex = hp_executor.HpExecutor()
     ex.step(dhw_intent, _tel(buf_top_raw=20.0), BASE_UTC, 0.0)
 
-    waiting_tel = _tel(wp_dhw_on=True, op_mode="DHW only", buf_top_raw=20.0)
+    waiting_tel = _tel(hp_on=True, op_mode="DHW only", buf_top_raw=20.0)
     assert (
         ex.step(
             dhw_intent,
@@ -2175,7 +2217,7 @@ def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
         dhw_intent, replace(waiting_tel, ts_utc=BASE_UTC + 900), BASE_UTC + 900, 900.0
     )
     assert p_timeout.primary_activity is _PA.IDLE
-    assert p_timeout.wp_dhw_mode_cmd == "off"
+    assert p_timeout.wp_heatpump_cmd is False
     assert ex.dhw_just_completed is False
 
     fresh_intent = _intent(ts_utc=BASE_UTC + 900, dhw_run=True, dhw_force_pulse=False)
@@ -2196,7 +2238,53 @@ def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
         2700.0,
     )
     assert p_retry.primary_activity is _PA.DHW
-    assert p_retry.wp_dhw_mode_cmd == "on"
+    assert p_retry.wp_heatpump_cmd is True
+    assert p_retry.wp_operating_mode_cmd is None
+
+
+def test_executor_dhw_dormant_single_write_and_force_gate() -> None:
+    """Dormant `DHW only` emits 1 `hp_on` write; `force_dhw` waits for live `hp_on`."""
+    ex = hp_executor.HpExecutor()
+    dhw_intent = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
+
+    # Tick 0: dormant (hp_on=False, TOP4="DHW only") -> exact 1 write (hp_on=True).
+    p0 = ex.step(
+        dhw_intent,
+        _tel(ts_utc=BASE_UTC, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
+        BASE_UTC,
+        0.0,
+    )
+    assert p0.primary_activity is _PA.DHW
+    assert p0.wp_heatpump_cmd is True
+    assert p0.wp_operating_mode_cmd is None
+    assert p0.wp_force_dhw_cmd is False
+    assert p0.eeprom_writes_24h == 1
+
+    # Tick 1 (+60 s): hp_on still False -> retries hp_on=True, still NO force pulse.
+    p1 = ex.step(
+        dhw_intent,
+        _tel(ts_utc=BASE_UTC + 60, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
+        BASE_UTC + 60,
+        60.0,
+    )
+    assert p1.primary_activity is _PA.DHW
+    assert p1.wp_heatpump_cmd is True
+    assert p1.wp_operating_mode_cmd is None
+    assert p1.wp_force_dhw_cmd is False
+    assert p1.eeprom_writes_24h == 2
+
+    # Tick 2 (+120 s): live hp_on=True & TOP4="DHW only" -> force_dhw fires!
+    p2 = ex.step(
+        dhw_intent,
+        _tel(ts_utc=BASE_UTC + 120, hp_on=True, op_mode="DHW only", buf_top_raw=20.0),
+        BASE_UTC + 120,
+        120.0,
+    )
+    assert p2.primary_activity is _PA.DHW
+    assert p2.wp_heatpump_cmd is None
+    assert p2.wp_operating_mode_cmd is None
+    assert p2.wp_force_dhw_cmd is True
+    assert p2.eeprom_writes_24h == 2
 
 
 def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> None:
@@ -2224,7 +2312,7 @@ def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> 
     )
     assert p_normalize.primary_activity is _PA.WAITING_VALVES
     assert p_normalize.wp_operating_mode_cmd == "heat_only"
-    assert p_normalize.wp_z1_mode_cmd is None
+    assert p_normalize.wp_heatpump_cmd is None
 
     p_heat = ex.step(
         cv_intent,
@@ -2234,7 +2322,7 @@ def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> 
     )
     assert p_heat.primary_activity is _PA.CV_HEATING
     assert p_heat.wp_operating_mode_cmd is None
-    assert p_heat.wp_z1_mode_cmd == "heat"
+    assert p_heat.wp_heatpump_cmd is True
 
 
 def test_executor_eeprom_blocked_demand_signal() -> None:
@@ -2525,7 +2613,7 @@ def test_executor_per_zone_floor_ref_and_warmer_floor_dropout() -> None:
     p_both = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -2545,7 +2633,7 @@ def test_executor_per_zone_floor_ref_and_warmer_floor_dropout() -> None:
     # Buffer cools to raw 25.5 -> cal 25.0 (<= 25.5 for WK, > 21.0 for SLAAPKAMER):
     # per-zone 60 s debounce holds WK at t+0 and t+30, and recovers cleanly on rebound!
     tel_dip = _tel(
-        z1_mode="off",
+        hp_on=False,
         pump=True,
         open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
         buf_top_raw=25.5,
@@ -2616,7 +2704,7 @@ def test_executor_per_zone_floor_ref_and_warmer_floor_dropout() -> None:
     p_still = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=True,
             open_valves=(_ZK.SLAAPKAMER,),
             buf_top_raw=21.6,
@@ -2632,7 +2720,7 @@ def test_executor_per_zone_floor_ref_and_warmer_floor_dropout() -> None:
 
     # Buffer hits raw 21.5 -> cal 21.0 (<= 21.0): holds 60 s debounce, then stops!
     tel_end = _tel(
-        z1_mode="off",
+        hp_on=False,
         pump=True,
         open_valves=(_ZK.SLAAPKAMER,),
         buf_top_raw=21.5,
@@ -2667,7 +2755,7 @@ def test_executor_per_zone_floor_ref_and_warmer_floor_dropout() -> None:
     p_post = ex_closed.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -2697,7 +2785,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
     p_s = ex_cd.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -2710,7 +2798,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
     assert p_s.secondary_activity is _SA.DRAINING
     p_dr = ex_cd.step(
         _intent(cv_run=False),
-        _tel(z1_mode="off", pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
+        _tel(hp_on=False, pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
         u_cv + 65,
         t_cv + 65.0,
     )
@@ -2719,7 +2807,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
 
     # While still inside min_off COOLDOWN, warm buffer + demanding slaapkamer starts!
     tel_cd_warm = _tel(
-        z1_mode="off",
+        hp_on=False,
         pump=False,
         buf_top_raw=24.0,
         proxies={"slaapkamer": 19.5},
@@ -2759,8 +2847,8 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
     p0 = ex_dhw.step(it_dhw, tel_dhw_warm, BASE_UTC, 0.0)
     assert p0.primary_activity is _PA.DHW
     assert p0.secondary_activity is _SA.PREOPENING
-    assert p0.wp_dhw_mode_cmd == "on"
-    assert p0.wp_operating_mode_cmd is None
+    assert p0.wp_operating_mode_cmd == "dhw_only"
+    assert p0.wp_heatpump_cmd is None
     assert dict(p0.valve_cmds) == {_ZK.SLAAPKAMER: True}
     assert p0.harvest_zones == (_ZK.SLAAPKAMER,)
 
@@ -2768,7 +2856,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
     tel_dhw_tank = _tel(
         wp_threeway_valve="Tank",
         op_mode="DHW only",
-        wp_dhw_on=True,
+        hp_on=True,
         f_comp=35.0,
         pump=False,
         open_valves=(_ZK.SLAAPKAMER,),
@@ -2794,7 +2882,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
     assert p_drain.harvest_zones == ()
     assert p_drain.ec_pump_cmd is False
     assert p_drain.wp_operating_mode_cmd is None
-    assert p_drain.wp_dhw_mode_cmd is None
+    assert p_drain.wp_heatpump_cmd is None
 
     # +5 s later: drain finishes -> secondary IDLE (closes slaapkamer) while DHW runs!
     p_idle = ex_dhw.step(
@@ -2817,7 +2905,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
         live_telemetry=_tel(
             wp_threeway_valve="Tank",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=35.0,
             pump=True,
             open_valves=(_ZK.SLAAPKAMER,),
@@ -2831,7 +2919,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
         _tel(
             wp_threeway_valve="Tank",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=35.0,
             pump=True,
             open_valves=(_ZK.SLAAPKAMER,),
@@ -2851,7 +2939,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
         _tel(
             wp_threeway_valve="Room",
             op_mode="DHW only",
-            wp_dhw_on=True,
+            hp_on=True,
             f_comp=0.0,
             pump=True,
             open_valves=(_ZK.SLAAPKAMER,),
@@ -2863,7 +2951,7 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
         1120.0,
     )
     assert p_room.primary_activity is _PA.COOLDOWN
-    assert p_room.wp_dhw_mode_cmd == "off"
+    assert p_room.wp_heatpump_cmd is False
     assert p_room.wp_operating_mode_cmd is None
     assert p_room.secondary_activity is _SA.BUFFER_HARVEST
     assert p_room.harvest_zones == (_ZK.SLAAPKAMER,)
@@ -3003,7 +3091,7 @@ def test_executor_harvest_anti_oscillation_schmitt_cooldown_hysteresis_and_max()
     ex_clr.step(
         it,
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -3014,7 +3102,7 @@ def test_executor_harvest_anti_oscillation_schmitt_cooldown_hysteresis_and_max()
     )
     ex_clr.step(
         it,
-        _tel(z1_mode="off", pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
+        _tel(hp_on=False, pump=False, open_valves=(_ZK.WK,), buf_top_raw=20.0),
         u_cv + 65,
         t_cv + 65.0,
     )
@@ -3118,7 +3206,7 @@ def test_executor_pvc_overtemp_during_cv_drains_wk_then_harvests_upper_room() ->
     p_trip = ex.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -3133,7 +3221,7 @@ def test_executor_pvc_overtemp_during_cv_drains_wk_then_harvests_upper_room() ->
     assert p_trip.primary_activity is _PA.COOLDOWN
     assert p_trip.secondary_activity is _SA.DRAINING
     assert p_trip.harvest_zones == ()
-    assert p_trip.wp_z1_mode_cmd == "off"
+    assert p_trip.wp_heatpump_cmd is False
     assert p_trip.ec_pump_cmd is False
     assert dict(p_trip.valve_cmds) == {}
     assert p_trip.follow_up_delay_s == pytest.approx(5.0)
@@ -3147,7 +3235,7 @@ def test_executor_pvc_overtemp_during_cv_drains_wk_then_harvests_upper_room() ->
     p_pre = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=False,
             open_valves=(_ZK.WK,),
             t_surface_wk=27.2,
@@ -3168,7 +3256,7 @@ def test_executor_pvc_overtemp_during_cv_drains_wk_then_harvests_upper_room() ->
     p_hv = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=False,
             open_valves=(_ZK.SLAAPKAMER,),
             t_surface_wk=27.2,
@@ -3196,7 +3284,7 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
     p_pvc = ex.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=25.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -3222,7 +3310,7 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
     p_drained = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=False,
             open_valves=(_ZK.WK,),
             t_surface_wk=27.2,
@@ -3246,7 +3334,7 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
     p_cold = ex.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             pump=False,
             open_valves=(),
             t_surface_wk=27.2,
@@ -3275,7 +3363,7 @@ def test_executor_pvc_trip_during_active_buffer_harvest() -> None:
     p_hv_l = ex_lone.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -3291,7 +3379,7 @@ def test_executor_pvc_trip_during_active_buffer_harvest() -> None:
     p_trip_l = ex_lone.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             f_comp=0.0,
             pump=True,
             open_valves=(_ZK.WK,),
@@ -3317,7 +3405,7 @@ def test_executor_pvc_trip_during_active_buffer_harvest() -> None:
     p_hv_d = ex_dual.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -3334,7 +3422,7 @@ def test_executor_pvc_trip_during_active_buffer_harvest() -> None:
     p_trip_d = ex_dual.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="off",
+            hp_on=False,
             f_comp=0.0,
             pump=True,
             open_valves=(_ZK.WK, _ZK.SLAAPKAMER),
@@ -3452,7 +3540,7 @@ def test_executor_harvest_restore_demand_gate_and_edge_guards() -> None:
         p_ov = ex_ov.step(
             _intent(cv_run=False, t_set_override={_ZK.WK: 20.0}),
             _tel(
-                z1_mode="heat",
+                hp_on=True,
                 f_comp=20.0,
                 pump=True,
                 open_valves=(_ZK.WK,),
@@ -3711,7 +3799,7 @@ def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> No
         _tel(
             open_valves=(_ZK.WK,),
             pump=True,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=24.0,
             t_in_c=27.0,
             t_air_overrides={_ZK.WK: 19.8},
@@ -3725,7 +3813,7 @@ def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> No
         _tel(
             open_valves=(_ZK.WK,),
             pump=True,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=24.0,
             t_in_c=27.0,
             t_air_overrides={_ZK.WK: 20.2},
@@ -3744,7 +3832,7 @@ def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> No
         _tel(
             open_valves=(_ZK.WK,),
             pump=True,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=24.0,
             t_air_overrides={_ZK.WK: 20.4},
         ),
@@ -3762,7 +3850,7 @@ def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> No
         _tel(
             open_valves=(_ZK.WK,),
             pump=True,
-            z1_mode="heat",
+            hp_on=True,
             f_comp=24.0,
             t_air_overrides={_ZK.WK: 21.0},
         ),
@@ -3902,7 +3990,7 @@ def test_executor_buffer_harvest_min_start_temp_and_effective_air_ref() -> None:
     plan_post = ex_post.step(
         _intent(cv_run=False),
         _tel(
-            z1_mode="heat",
+            hp_on=True,
             f_comp=20.0,
             pump=True,
             open_valves=(_ZK.KANTOOR,),
@@ -4387,7 +4475,7 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
     ex = hp_executor.HpExecutor(opts)
     mhi = mhi_mod.MhiAcGuard()
     dhw_rt = runtime.dhw
-    tel0 = _tel(ts_utc=now_utc, z1_mode="off", pump=False)
+    tel0 = _tel(ts_utc=now_utc, hp_on=False, pump=False)
 
     # Live execution: tick 0 opens wk valve -> tick +228 s starts pump & WP!
     ex0 = execution_pipeline.step_domain_execution(
@@ -4402,14 +4490,14 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
         mhi,
         ex0.dhw_runtime,
         out.control_intent,
-        _tel(ts_utc=now_utc + 228, z1_mode="off", pump=False, open_valves=(_ZK.WK,)),
+        _tel(ts_utc=now_utc + 228, hp_on=False, pump=False, open_valves=(_ZK.WK,)),
         opts,
         now_utc + 228,
         228.0,
     )
     assert ex228.step_plan.primary_activity in (_PA.CV_HEATING, _PA.CV_START_KICK)
     assert ex228.step_plan.secondary_activity is _SA.CV_FLOW
-    assert ex228.step_plan.wp_z1_mode_cmd == "heat"
+    assert ex228.step_plan.wp_heatpump_cmd is True
     assert ex228.step_plan.ec_pump_cmd is True
 
     # Live Sonoff legionella run through planning_pipeline: ON below cutoff,

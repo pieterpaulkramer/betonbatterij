@@ -633,6 +633,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     #    immediately so planning sees remaining_min_run_slots==4 and 1m honors min_run.
     await coord.async_set_active_control(enabled=False)
     cancel_debounce(coord)
+    hass.states.set(e.wp_heatpump_state_switch, "on", last_reported=ts_dt)
     hass.states.set(e.wp_z1_climate, "heat", {"temperature": 29.0}, last_reported=ts_dt)
     hass.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
     hass.states.set(e.pump_secondary_switch, "on", last_reported=ts_dt)
@@ -673,13 +674,14 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     assert step_next is not None
     assert step_next.primary_activity is cc.PrimaryActivity.CV_HEATING
     assert step_next.secondary_activity is cc.SecondaryActivity.CV_FLOW
-    assert step_next.wp_z1_mode_cmd is None
+    assert step_next.wp_heatpump_cmd is None
     await coord.async_shutdown()
 
     # 5. Boot setup with active_control=True and live heating WP reconciles CV_HEATING.
     hass2, _e2, coord2 = make_coordinator(
         entry_id="boot_export_entry", now_utc=now_utc, seed_house=True
     )
+    hass2.states.set(e.wp_heatpump_state_switch, "on", last_reported=ts_dt)
     hass2.states.set(
         e.wp_z1_climate, "heat", {"temperature": 29.0}, last_reported=ts_dt
     )
@@ -841,8 +843,18 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
         for dom, srv, data, _ in hass.services.calls
     )
     assert not any(
-        dom == "water_heater" and srv == "turn_off"
-        for dom, srv, _, _ in hass.services.calls
+        (
+            dom == "switch"
+            and srv == "turn_off"
+            and data.get("entity_id") == e.wp_heatpump_state_switch
+        )
+        or (
+            dom == "select"
+            and srv == "select_option"
+            and data.get("entity_id") == e.wp_operating_mode
+        )
+        or (dom == "water_heater" and srv == "turn_off")
+        for dom, srv, data, _ in hass.services.calls
     )
     hass.states.set(e.wp_water_heater, "off", {"temperature": 52.0})
     await coord.async_run_execution_tick(now_utc=now_utc + 240, mono_now=1240.0)
@@ -1206,6 +1218,7 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
     seed_house_states(hass, t_boot + 60, wk_temp="18.0")
     hass.states.set(entities.valve_bg, "on", last_reported=ts_dt)
     hass.states.set(entities.pump_secondary_switch, "on", last_reported=ts_dt)
+    hass.states.set(entities.wp_heatpump_state_switch, "on", last_reported=ts_dt)
     hass.states.set(entities.wp_compressor_freq, "25.0", last_reported=ts_dt)
     hass.states.set(
         entities.wp_z1_climate, "heat", {"temperature": 29.0}, last_reported=ts_dt
@@ -1288,15 +1301,15 @@ async def test_runtime_lockout_auto_recovery_schedules_single_debounced_replan(
 
 
 @pytest.mark.anyio
-async def test_wp_dhw_mode_cmd_triggers_immediate_critical_runtime_save(
+async def test_wp_heatpump_cmd_triggers_immediate_critical_runtime_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`wp_dhw_mode_cmd` counts as an EEPROM write and persists immediately."""
+    """`wp_heatpump_cmd` counts as an EEPROM write and persists immediately."""
     now_utc = 1_770_026_400
     entities = house_config.HOUSE_ENTITIES
     timers = _capture_call_later(monkeypatch)
     hass, _entry, coord = make_coordinator(
-        entry_id="dhw_mode_save_entry", now_utc=now_utc, seed_house=True
+        entry_id="hp_cmd_save_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
     await coord.async_set_active_control(enabled=True)
@@ -1304,10 +1317,15 @@ async def test_wp_dhw_mode_cmd_triggers_immediate_critical_runtime_save(
     timers.clear()
     coord.last_control_intent = make_control_intent(now_utc)
 
-    hass.states.set(entities.wp_water_heater, "heat_pump", {"temperature": 52.0})
+    hass.states.set(entities.wp_heatpump_state_switch, "on")
+    hass.states.set(
+        entities.wp_operating_mode,
+        "DHW only",
+        {"options": ["Heat only", "Heat+DHW", "DHW only", "Cool only"]},
+    )
     step = await coord.async_run_execution_tick(now_utc=now_utc + 60, mono_now=1060.0)
     assert step is not None
-    assert step.wp_dhw_mode_cmd == "off"
+    assert step.wp_heatpump_cmd is False
     assert not any(delay == pytest.approx(30.0) for delay, _ in timers)
     assert coord.runtime_store.is_dirty is False
     reloaded = await coord.runtime_store.async_load()

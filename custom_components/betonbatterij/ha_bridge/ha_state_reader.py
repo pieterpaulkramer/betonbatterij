@@ -311,6 +311,7 @@ def read_live_bundle(
     valves = read_valve_states(hass, entities)
 
     wp_heating_mode_raw = read_str_state(hass, entities.wp_heating_mode)
+    wp_heatpump_on = read_bool_state(hass, entities.wp_heatpump_state_switch)
     wp_z1_mode_raw = read_str_state(hass, entities.wp_z1_climate)
     wp_operating_mode = read_str_state(hass, entities.wp_operating_mode)
     wp_z1_mode = wp_z1_mode_raw.lower() if wp_z1_mode_raw is not None else None
@@ -327,12 +328,6 @@ def read_live_bundle(
 
     # Strictly None when offline/unavailable — never fabricates a default target.
     dhw_target_c = read_attr_float(hass, entities.wp_water_heater, "temperature")
-    wp_water_heater_state = read_str_state(hass, entities.wp_water_heater)
-    wp_dhw_on: bool | None = (
-        None
-        if wp_water_heater_state is None
-        else wp_water_heater_state.strip().lower() != "off"
-    )
     wp_internal_heater_on = read_bool_state(hass, entities.wp_internal_heater) is True
     t_dhw_top_c = read_float_state(hass, entities.dhw_top_temp)
     t_dhw_bot_c = read_float_state(hass, entities.dhw_bot_temp)
@@ -402,7 +397,6 @@ def read_live_bundle(
         sonoff_heater_on=sonoff_on,
         wp_internal_heater_on=wp_internal_heater_on,
         sonoff_power_w=sonoff_power_w,
-        wp_dhw_on=wp_dhw_on,
     )
     wp_heating_mode = (
         wp_heating_mode_raw.lower() if wp_heating_mode_raw is not None else None
@@ -420,7 +414,7 @@ def read_live_bundle(
         wp_compressor_freq_hz=read_float_state(hass, entities.wp_compressor_freq),
         wp_outlet_temp_c=read_float_state(hass, entities.wp_outlet_temp),
         wp_inlet_temp_c=read_float_state(hass, entities.wp_inlet_temp),
-        wp_z1_hvac_mode=wp_z1_mode,
+        wp_heatpump_on=wp_heatpump_on,
         wp_z1_target_temp_c=wp_z1_target_temp_c,
         wp_operating_mode=wp_operating_mode,
         wp_defrosting=read_bool_state(hass, entities.wp_defrosting) is True,

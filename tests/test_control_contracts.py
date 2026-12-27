@@ -1133,6 +1133,10 @@ def test_version_parity_house_config_compat_and_safety_invariants(
     assert entities.sonoff_dhw_heater_switch == "switch.sww_extern_element"
     assert entities.sonoff_dhw_power_w == "sensor.sww_extern_element_vermogen"
     assert entities.dhw_top_temp == "sensor.sww_boiler_boven_temperatuur"
+    assert (
+        entities.wp_heatpump_state_switch
+        == "switch.panasonic_heat_pump_main_heatpump_state"
+    )
     assert rooms["werkkamer_1e"].resolution_c == pytest.approx(0.1)
 
     for bad_payload in (
@@ -1145,13 +1149,13 @@ def test_version_parity_house_config_compat_and_safety_invariants(
         with pytest.raises(ValueError, match=r"Expected .* got "):
             house_config.load_house_config(bad_file)
 
-    # Freeze-protection invariant: heatpump_state must NEVER exist on config/actuators.
+    # Direct 2-register Panasonic/HeishaMon contract invariants.
     entity_fields = {f.name for f in fields(house_config.HouseEntityConfig)}
-    desired_fields = {f.name for f in fields(cc.DesiredActuatorState)}
     step_fields = {f.name for f in fields(cc.ActuatorStepPlan)}
-    assert all(
-        "heatpump_state" not in n for n in entity_fields | desired_fields | step_fields
-    )
+    assert "wp_heatpump_state_switch" in entity_fields
+    assert "wp_heatpump_cmd" in step_fields
+    assert "wp_z1_mode_cmd" not in step_fields
+    assert "wp_dhw_mode_cmd" not in step_fields
     assert all(not n.startswith("schedule_") for n in entity_fields)
 
 

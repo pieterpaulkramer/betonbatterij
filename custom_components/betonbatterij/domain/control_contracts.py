@@ -38,6 +38,8 @@ HORIZON_MAX_SLOTS: int = 144
 
 # Heat-pump operating modes ("Heat only" / "Heat+DHW" / "DHW only").
 DhwOperatingModeIntent = Literal["heat_only", "heat_dhw", "dhw_only"]
+# Direct write commands never select "Heat+DHW" (strict Room XOR Tank).
+WpOperatingModeCommand = Literal["heat_only", "dhw_only"]
 PriceResolution = Literal["quarter", "hour_expanded"]
 RhSource = Literal["forecast", "condition_fallback", "default"]
 SolarSource = Literal["forecast_solar", "clear_sky_cloud_fallback"]
@@ -676,7 +678,6 @@ class DhwLiveState:
     sonoff_heater_on: bool | None
     wp_internal_heater_on: bool
     sonoff_power_w: float | None = None
-    wp_dhw_on: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,7 +797,7 @@ class ExecutionTelemetry:
     wp_compressor_freq_hz: float | None
     wp_outlet_temp_c: float | None
     wp_inlet_temp_c: float | None
-    wp_z1_hvac_mode: str | None
+    wp_heatpump_on: bool | None
     wp_z1_target_temp_c: int | None
     wp_operating_mode: str | None
     wp_defrosting: bool
@@ -847,10 +848,9 @@ class ActuatorStepPlan:
     desired: DesiredActuatorState
     # `None` on any `*_cmd` field means no-op (skip service dispatch);
     # `valve_cmds` is a sparse diff map of zones that must change state.
-    wp_z1_mode_cmd: Literal["heat", "off"] | None = None
+    wp_heatpump_cmd: bool | None = None
     wp_z1_target_cmd: int | None = None
-    wp_operating_mode_cmd: DhwOperatingModeIntent | None = None
-    wp_dhw_mode_cmd: Literal["on", "off"] | None = None
+    wp_operating_mode_cmd: WpOperatingModeCommand | None = None
     wp_force_dhw_cmd: bool = False
     wp_dhw_target_cmd: int | None = None
     ec_pump_cmd: bool | None = None

@@ -47,9 +47,12 @@ flowchart TD
 - **Single-point actuator exclusivity:** Only `ha_bridge/actuators.py` is
   allowed to invoke heating, valve, EC-pump, DHW operating-mode, split-AC, or
   Sonoff service calls, gated behind `active_control=True` and four physical
-  failure barriers. The heat pump's main power switch (`heatpump_state`) is
-  architecturally unreachable so built-in freeze protection remains intact. See
-  [`ha_bridge/README.md`](ha_bridge/README.md).
+  failure barriers. Panasonic/HeishaMon on/off and mode are driven directly via
+  the two orthogonal registers `wp_heatpump_state_switch` (soft-standby,
+  live-verified to keep Bi-bloc `anti_freeze_mode` enabled) and
+  `wp_operating_mode` (`Heat only` / `DHW only`, never `Heat+DHW`), while Z1
+  `climate` and DHW `water_heater` are used only for `set_temperature` and state
+  reads. See [`ha_bridge/README.md`](ha_bridge/README.md).
 - **Translation parity & privacy:** `strings.json` equals `translations/en.json`
   byte-for-byte with full key parity against `translations/nl.json`, and tracked
   `.py`/`.json`/`.md` files are scanned for PII, hardware IDs, LAN IPs, and

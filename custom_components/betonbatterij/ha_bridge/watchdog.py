@@ -324,6 +324,7 @@ class WatchdogManager:
             self.entities.wp_outlet_temp,
             self.entities.wp_threeway_valve,
             self.entities.wp_z1_climate,
+            self.entities.wp_heatpump_state_switch,
         )
         if not any(
             self._is_entity_offline(entity_id) for entity_id in critical_entities

@@ -1,9 +1,10 @@
 """Narrow Home Assistant actuator adapter with single-point `active_control` gate.
 
 Only module permitted to invoke HA heating, valve, EC-pump, DHW operating-mode,
-split-AC, or Sonoff immersion-element services. Built-in heat-pump freeze
-protection (main power switch) is architecturally unreachable. Enforces hard
-step-dependency barriers and per-bucket failure feedback for execution rollback.
+split-AC, or Sonoff immersion-element services. Drives Panasonic/HeishaMon
+on/off and operating mode directly via `wp_heatpump_state_switch` (soft-standby)
+and `wp_operating_mode` (`Heat only` / `DHW only`), enforcing hard
+step-dependency barriers and per-bucket failure reporting.
 """
 
 from __future__ import annotations
@@ -19,10 +20,11 @@ from homeassistant.core import HomeAssistant
 from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
     ActuatorStepPlan,
-    DhwOperatingModeIntent,
     ExecutionTelemetry,
     ManifoldNodeId,
     MhiAcCommand,
+    PrimaryActivity,
+    WpOperatingModeCommand,
     ZoneKey,
 )
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
@@ -32,25 +34,14 @@ from .row_utils import OFFLINE_HA_STATES
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
 _ACTUATOR_APPLY_BUDGET_S: float = 20.0
-_OP_MODE_MATCH: Mapping[DhwOperatingModeIntent, tuple[tuple[str, ...], str]] = {
+_OP_MODE_MATCH: Mapping[WpOperatingModeCommand, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
-    "heat_dhw": (
-        (
-            "heat+dhw",
-            "heatdhw",
-            "heatplusdhw",
-            "heatanddhw",
-            "heat+tank",
-            "heattank",
-        ),
-        "Heat+DHW",
-    ),
     "dhw_only": (("dhw", "dhwonly", "tank", "tankonly"), "DHW only"),
 }
 _ServiceCall = tuple[str, str, dict[str, Any]]
 _STEP_BUCKET_ORDER: tuple[str, ...] = (
     "sonoff_off",
-    "z1_off",
+    "hp_off",
     "pump_off",
     "valves_open",
     "pump_on",
@@ -224,14 +215,6 @@ class ActuatorAdapter:
         plan: ActuatorStepPlan,
     ) -> None:
         entities = self.entities
-        if plan.wp_dhw_mode_cmd == "on":
-            steps["dhw_start"].append(
-                ("water_heater", "turn_on", {"entity_id": entities.wp_water_heater})
-            )
-        elif plan.wp_dhw_mode_cmd == "off":
-            steps["dhw_safe"].append(
-                ("water_heater", "turn_off", {"entity_id": entities.wp_water_heater})
-            )
         if plan.wp_operating_mode_cmd is not None:
             match_targets, default_option = _OP_MODE_MATCH[plan.wp_operating_mode_cmd]
             resolved_option = self._resolve_option(
@@ -243,11 +226,19 @@ class ActuatorAdapter:
                 {"entity_id": entities.wp_operating_mode, "option": resolved_option},
             )
             target_step = (
-                "dhw_start"
-                if plan.wp_operating_mode_cmd in ("heat_dhw", "dhw_only")
-                else "dhw_safe"
+                "dhw_start" if plan.wp_operating_mode_cmd == "dhw_only" else "dhw_safe"
             )
             steps[target_step].append(service_call)
+        if plan.wp_heatpump_cmd is True:
+            hp_on_call: _ServiceCall = (
+                "switch",
+                "turn_on",
+                {"entity_id": entities.wp_heatpump_state_switch},
+            )
+            if plan.primary_activity is PrimaryActivity.DHW:
+                steps["dhw_start"].append(hp_on_call)
+            else:
+                steps["z1_heat"].append(hp_on_call)
         if plan.wp_force_dhw_cmd:
             steps["dhw_start"].append(
                 ("switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch})
@@ -261,14 +252,6 @@ class ActuatorAdapter:
                         "entity_id": entities.wp_water_heater,
                         "temperature": int(plan.wp_dhw_target_cmd),
                     },
-                )
-            )
-        if plan.wp_z1_mode_cmd == "heat":
-            steps["z1_heat"].append(
-                (
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": entities.wp_z1_climate, "hvac_mode": "heat"},
                 )
             )
         if plan.wp_z1_target_cmd is not None:
@@ -306,12 +289,12 @@ class ActuatorAdapter:
                     {"entity_id": entities.sonoff_dhw_heater_switch},
                 )
             )
-        if plan.wp_z1_mode_cmd == "off":
-            steps["z1_off"].append(
+        if plan.wp_heatpump_cmd is False:
+            steps["hp_off"].append(
                 (
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": entities.wp_z1_climate, "hvac_mode": "off"},
+                    "switch",
+                    "turn_off",
+                    {"entity_id": entities.wp_heatpump_state_switch},
                 )
             )
         if plan.ec_pump_cmd is False:
@@ -438,13 +421,13 @@ class ActuatorAdapter:
           (prevents deadheading the secondary pump).
         - Barrier 3 (`valves_open` -> `pump_on`): blocks starting the EC pump if
           opening valves failed and no online valve is already open (deadhead).
-        - Barrier 4 (`dhw_safe` -> `z1_heat`, `sonoff_on`): blocks starting Z1
-          space heating (prevents unintended `Heat+DHW`) and energizing the
-          Sonoff element (Phase-2 mutex) if disabling WP DHW or normalizing
-          operating mode (`water_heater.turn_off` / `heat_only`) failed.
-          `dhw_target` (`water_heater.set_temperature`) runs in its own
-          non-blocking bucket right after `dhw_safe` so a failed target write
-          never blocks `z1_heat` or `sonoff_on`.
+        - Barrier 4 (`dhw_safe` -> `z1_heat`, `dhw_safe`/`hp_off` -> `sonoff_on`):
+          blocks starting CV heating (prevents unintended `DHW only` / `Heat+DHW`)
+          if normalizing operating mode (`heat_only`) failed, and blocks
+          energizing the Sonoff element (Phase-2 mutex) if either `dhw_safe` or
+          `hp_off` failed. `dhw_target` (`water_heater.set_temperature`) runs in
+          its own non-blocking bucket right after `dhw_safe` so a failed target
+          write never blocks `z1_heat` or `sonoff_on`.
         """
         if not active_control:
             return frozenset()  # Single-point gate: strictly 0 HA service calls!
@@ -453,12 +436,12 @@ class ActuatorAdapter:
         failed_steps: set[str] = set()
         self._apply_deadline_mono = time.monotonic() + _ACTUATOR_APPLY_BUDGET_S
         try:
-            # Step 1: Safety shutdowns (Sonoff mutex -> z1 off -> EC pump off).
+            # Step 1: Safety shutdowns (Sonoff mutex -> HP off -> EC pump off).
             sonoff_off_failed = await self._dispatch_step(
                 "sonoff_off", steps, failed_steps, completed_steps=completed_steps
             )
-            await self._dispatch_step(
-                "z1_off", steps, failed_steps, completed_steps=completed_steps
+            hp_off_failed = await self._dispatch_step(
+                "hp_off", steps, failed_steps, completed_steps=completed_steps
             )
             pump_off_failed = await self._dispatch_step(
                 "pump_off", steps, failed_steps, completed_steps=completed_steps
@@ -569,7 +552,7 @@ class ActuatorAdapter:
                 blocked_reason=close_blocked_reason,
             )
 
-            # Step 8: Sonoff ON behind Barrier 4 (WP DHW safe-mode mutex).
+            # Step 8: Sonoff ON behind Barrier 4 (WP DHW safe-mode / HP-off mutex).
             await self._dispatch_step(
                 "sonoff_on",
                 steps,
@@ -577,8 +560,8 @@ class ActuatorAdapter:
                 completed_steps=completed_steps,
                 blocked_reason=(
                     "Barrier 4 aborted Sonoff start: "
-                    "WP DHW safe-mode switch failed (mutex)"
-                    if dhw_safe_failed
+                    "WP DHW safe-mode switch or heat-pump stop failed (mutex)"
+                    if dhw_safe_failed or hp_off_failed
                     else None
                 ),
             )

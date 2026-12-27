@@ -240,7 +240,12 @@ async def _setup_live_coord(
     if cv_running:
         ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
         e = house_config.HOUSE_ENTITIES
-        for entity_id in (e.valve_bg, *extra_open_valves, e.pump_secondary_switch):
+        for entity_id in (
+            e.valve_bg,
+            *extra_open_valves,
+            e.pump_secondary_switch,
+            e.wp_heatpump_state_switch,
+        ):
             hass.states.set(entity_id, "on", last_reported=ts_dt)
         hass.states.set(
             e.wp_z1_climate, "heat", {"temperature": 26.0}, last_reported=ts_dt

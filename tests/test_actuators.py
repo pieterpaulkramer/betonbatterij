@@ -35,7 +35,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
 
     tel = make_telemetry(
         ts_utc=now_utc,
-        wp_z1_hvac_mode="off",
+        wp_heatpump_on=False,
         wp_operating_mode="Heat only",
         sonoff_heater_on=True,
         ec_pump_on=False,
@@ -44,7 +44,8 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
         primary_activity=cc.PrimaryActivity.DHW,
         secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(sonoff_heater_on=False),
-        wp_operating_mode_cmd="heat_dhw",
+        wp_heatpump_cmd=True,
+        wp_operating_mode_cmd="dhw_only",
         wp_force_dhw_cmd=True,
         wp_dhw_target_cmd=56,
         sonoff_cmd=False,
@@ -60,7 +61,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     )
     assert hass.services.calls == []
 
-    # Live DHW dispatch: Sonoff off -> operating_mode_state -> force_dhw -> target
+    # Live DHW dispatch: Sonoff off -> op_mode -> heatpump_state -> force_dhw -> target
     assert (
         await adapter.async_apply(plan_dhw, live_telemetry=tel, active_control=True)
         == frozenset()
@@ -71,13 +72,11 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     assert call_keys == [
         ("switch", "turn_off", e.sonoff_dhw_heater_switch),
         ("select", "select_option", e.wp_operating_mode),
+        ("switch", "turn_on", e.wp_heatpump_state_switch),
         ("switch", "turn_on", e.wp_force_dhw_switch),
         ("water_heater", "set_temperature", e.wp_water_heater),
     ]
-    assert hass.services.calls[1][2]["option"] == "Heat+DHW"
-    assert all(
-        "heatpump_state" not in str(data) for _, _, data, _ in hass.services.calls
-    )
+    assert hass.services.calls[1][2]["option"] == "DHW only"
 
     # DHW safe (`Heat only`) dispatches BEFORE Sonoff ON
     hass.services.calls.clear()
@@ -91,7 +90,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     assert (
         await adapter.async_apply(
             plan_leg,
-            live_telemetry=make_telemetry(wp_operating_mode="Heat+DHW"),
+            live_telemetry=make_telemetry(wp_operating_mode="DHW only"),
             active_control=True,
         )
         == frozenset()
@@ -129,7 +128,8 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
             secondary_activity=cc.SecondaryActivity.IDLE,
             desired=make_desired(),
             sonoff_cmd=False,
-            wp_operating_mode_cmd="heat_dhw",
+            wp_heatpump_cmd=True,
+            wp_operating_mode_cmd="dhw_only",
             wp_force_dhw_cmd=True,
         ),
         live_telemetry=make_telemetry(sonoff_heater_on=True),
@@ -285,7 +285,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
             wp_operating_mode_cmd="heat_only",
             sonoff_cmd=True,
         ),
-        live_telemetry=make_telemetry(wp_operating_mode="Heat+DHW"),
+        live_telemetry=make_telemetry(wp_operating_mode="DHW only"),
         active_control=True,
     )
     assert failed4 == frozenset({"dhw_safe", "sonoff_on"})
@@ -295,11 +295,11 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("alias_label", ["Heat+Tank", "HeatTank"])
-async def test_actuator_adapter_operating_mode_heattank_aliases(
+@pytest.mark.parametrize("alias_label", ["DHW", "Tank", "Tank only"])
+async def test_actuator_adapter_operating_mode_dhw_aliases(
     alias_label: str,
 ) -> None:
-    """HeishaMon `Heat+Tank` / `HeatTank` operating-mode aliases resolve cleanly."""
+    """HeishaMon `DHW` / `Tank` / `Tank only` operating-mode aliases resolve cleanly."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
     hass = FakeHass()
@@ -307,14 +307,14 @@ async def test_actuator_adapter_operating_mode_heattank_aliases(
     hass.states.set(
         e.wp_operating_mode,
         "Heat",
-        {"options": ["Heat", alias_label, "Tank"]},
+        {"options": ["Heat", alias_label]},
     )
     adapter = actuators.ActuatorAdapter(hass, e)
     plan = cc.ActuatorStepPlan(
         primary_activity=cc.PrimaryActivity.DHW,
         secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(),
-        wp_operating_mode_cmd="heat_dhw",
+        wp_operating_mode_cmd="dhw_only",
     )
     failed = await adapter.async_apply(
         plan,
@@ -384,6 +384,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
 
     monkeypatch.setattr(hass.services, "async_call", _slow_call)
     e = house_config.HOUSE_ENTITIES
+    hass.states.set(e.wp_heatpump_state_switch, "on")
     hass.states.set(e.wp_z1_climate, "heat", {"temperature": 28.0})
 
     adapter = actuators.ActuatorAdapter(hass, entities=e)
@@ -391,7 +392,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
         primary_activity=cc.PrimaryActivity.CV_HEATING,
         secondary_activity=cc.SecondaryActivity.CV_FLOW,
         desired=make_desired(wp_z1_target_c=29, ec_pump_on=True),
-        wp_z1_mode_cmd="heat",
+        wp_heatpump_cmd=True,
         wp_z1_target_cmd=29,
         ec_pump_cmd=True,
         valve_cmds=dict.fromkeys(cc.CANONICAL_ZONE_KEYS, True),
@@ -400,7 +401,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
         ts_utc=1_770_026_400,
         wp_compressor_freq_hz=20.0,
         wp_outlet_temp_c=28.0,
-        wp_z1_hvac_mode="heat",
+        wp_heatpump_on=True,
         wp_z1_target_temp_c=28,
         t_buf_top_raw_c=28.0,
         t_buf_bot_raw_c=26.0,
@@ -478,8 +479,12 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
     hass.services.fail_predicate = lambda dom, _srv, data: (
         HomeAssistantError("HeishaMon MQTT offline")
         if (
-            (dom == "water_heater" and data.get("entity_id") == e.wp_water_heater)
-            or (dom == "switch" and data.get("entity_id") == e.wp_force_dhw_switch)
+            (dom == "select" and data.get("entity_id") == e.wp_operating_mode)
+            or (
+                dom == "switch"
+                and data.get("entity_id")
+                in (e.wp_heatpump_state_switch, e.wp_force_dhw_switch)
+            )
         )
         else None
     )
@@ -491,20 +496,57 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
         now_utc=now_utc + 420, mono_now=2300.0
     )
     assert step_retry is not None
-    assert step_retry.wp_dhw_mode_cmd == "on"
-    assert step_retry.wp_operating_mode_cmd is None
-    assert step_retry.wp_force_dhw_cmd is True
-    retry_keys = [
-        (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
-    ]
-    assert retry_keys.index(("water_heater", "turn_on", e.wp_water_heater)) < (
-        retry_keys.index(("switch", "turn_on", e.wp_force_dhw_switch))
+    assert step_retry.wp_operating_mode_cmd == "dhw_only"
+    assert step_retry.wp_heatpump_cmd is None
+    assert step_retry.wp_force_dhw_cmd is False
+    assert any(
+        dom == "select"
+        and srv == "select_option"
+        and data.get("entity_id") == e.wp_operating_mode
+        and data.get("option") == "DHW only"
+        for dom, srv, data, _ in hass.services.calls
+    )
+
+    # Once `DHW only` is confirmed in telemetry, next tick turns on heatpump_state.
+    hass.states.set(
+        e.wp_operating_mode,
+        "DHW only",
+        {"options": ["Heat only", "Heat+DHW", "DHW only", "Cool only"]},
+    )
+    hass.services.calls.clear()
+    step_hp_on = await coord.async_run_execution_tick(
+        now_utc=now_utc + 480, mono_now=2360.0
+    )
+    assert step_hp_on is not None
+    assert step_hp_on.wp_operating_mode_cmd is None
+    assert step_hp_on.wp_heatpump_cmd is True
+    assert any(
+        dom == "switch"
+        and srv == "turn_on"
+        and data.get("entity_id") == e.wp_heatpump_state_switch
+        for dom, srv, data, _ in hass.services.calls
+    )
+
+    # Once `heatpump_state` is confirmed ON, next tick emits the Force DHW pulse.
+    hass.states.set(e.wp_heatpump_state_switch, "on")
+    hass.services.calls.clear()
+    step_force = await coord.async_run_execution_tick(
+        now_utc=now_utc + 540, mono_now=2420.0
+    )
+    assert step_force is not None
+    assert step_force.wp_force_dhw_cmd is True
+    assert any(
+        dom == "switch"
+        and srv == "turn_on"
+        and data.get("entity_id") == e.wp_force_dhw_switch
+        for dom, srv, data, _ in hass.services.calls
     )
     await coord.async_shutdown()
 
 
 async def _apply_step(
     *,
+    primary_activity: cc.PrimaryActivity = cc.PrimaryActivity.IDLE,
     tel: cc.ExecutionTelemetry | None = None,
     fail_on: tuple[str, str, str] | None = None,
     **plan_kw: Any,
@@ -521,7 +563,7 @@ async def _apply_step(
             else None
         )
     plan = cc.ActuatorStepPlan(
-        primary_activity=cc.PrimaryActivity.IDLE,
+        primary_activity=primary_activity,
         secondary_activity=cc.SecondaryActivity.IDLE,
         desired=make_desired(),
         **plan_kw,
@@ -536,66 +578,87 @@ async def _apply_step(
 
 
 @pytest.mark.anyio
-async def test_wp_dhw_mode_barriers_and_nonblocking_dhw_target() -> None:
-    """`wp_dhw_mode_cmd` respects Barriers 1 & 4 while `dhw_target` is non-blocking."""
+async def test_wp_heatpump_cmd_barriers_and_nonblocking_dhw_target() -> None:
+    """`wp_heatpump_cmd` respects Barriers 1 & 4; `dhw_target` is non-blocking."""
     entities = house_config.HOUSE_ENTITIES
 
-    # Barrier 1: failed Sonoff turn-off blocks `water_heater.turn_on`.
+    # Barrier 1: failed Sonoff turn-off blocks `wp_heatpump_state_switch` turn_on
+    # for DHW (`PrimaryActivity.DHW`).
     failed_b1, calls_b1 = await _apply_step(
-        tel=make_telemetry(sonoff_heater_on=True, wp_dhw_on=False),
+        primary_activity=cc.PrimaryActivity.DHW,
+        tel=make_telemetry(sonoff_heater_on=True, wp_heatpump_on=False),
         fail_on=("switch", "turn_off", entities.sonoff_dhw_heater_switch),
         sonoff_cmd=False,
-        wp_dhw_mode_cmd="on",
+        wp_operating_mode_cmd="dhw_only",
+        wp_heatpump_cmd=True,
         wp_force_dhw_cmd=True,
     )
     assert failed_b1 == frozenset({"sonoff_off", "dhw_start"})
     assert calls_b1 == [("switch", "turn_off", entities.sonoff_dhw_heater_switch)]
 
-    # Barrier 4: failed `water_heater.turn_off` blocks `z1_heat` and `sonoff_on`.
-    failed_b4, calls_b4 = await _apply_step(
-        tel=make_telemetry(wp_operating_mode="DHW only", wp_dhw_on=True),
-        fail_on=("water_heater", "turn_off", entities.wp_water_heater),
-        wp_dhw_mode_cmd="off",
+    # Barrier 4a: failed `select_option(heat_only)` (`dhw_safe`) blocks
+    # `switch.turn_on(wp_heatpump_state_switch)` for CV (`z1_heat`) and `sonoff_on`.
+    failed_b4_cv, calls_b4_cv = await _apply_step(
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        tel=make_telemetry(wp_operating_mode="DHW only", wp_heatpump_on=False),
+        fail_on=("select", "select_option", entities.wp_operating_mode),
         wp_operating_mode_cmd="heat_only",
-        wp_z1_mode_cmd="heat",
+        wp_heatpump_cmd=True,
         sonoff_cmd=True,
     )
-    assert failed_b4 == frozenset({"dhw_safe", "z1_heat", "sonoff_on"})
-    assert calls_b4 == [("water_heater", "turn_off", entities.wp_water_heater)]
+    assert failed_b4_cv == frozenset({"dhw_safe", "z1_heat", "sonoff_on"})
+    assert calls_b4_cv == [("select", "select_option", entities.wp_operating_mode)]
+
+    # Barrier 4b: failed `hp_off` (`switch.turn_off(wp_heatpump_state_switch)`)
+    # blocks `sonoff_on` (Phase-2 fuse mutex).
+    failed_b4_hp, calls_b4_hp = await _apply_step(
+        primary_activity=cc.PrimaryActivity.IDLE,
+        tel=make_telemetry(wp_operating_mode="DHW only", wp_heatpump_on=True),
+        fail_on=("switch", "turn_off", entities.wp_heatpump_state_switch),
+        wp_heatpump_cmd=False,
+        wp_operating_mode_cmd="heat_only",
+        sonoff_cmd=True,
+    )
+    assert failed_b4_hp == frozenset({"hp_off", "sonoff_on"})
+    assert calls_b4_hp == [
+        ("switch", "turn_off", entities.wp_heatpump_state_switch),
+        ("select", "select_option", entities.wp_operating_mode),
+    ]
 
     # `dhw_target` runs in its own non-blocking bucket.
     failed_target, calls_target = await _apply_step(
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
         fail_on=("water_heater", "set_temperature", entities.wp_water_heater),
         wp_dhw_target_cmd=56,
-        wp_z1_mode_cmd="heat",
+        wp_heatpump_cmd=True,
         sonoff_cmd=True,
     )
     assert failed_target == frozenset({"dhw_target"})
     assert calls_target == [
         ("water_heater", "set_temperature", entities.wp_water_heater),
-        ("climate", "set_hvac_mode", entities.wp_z1_climate),
+        ("switch", "turn_on", entities.wp_heatpump_state_switch),
         ("switch", "turn_on", entities.sonoff_dhw_heater_switch),
     ]
 
 
 @pytest.mark.parametrize(
-    ("raw_state", "expected_wp_dhw_on"),
+    ("raw_state", "expected_wp_heatpump_on"),
     [
         ("off", False),
-        ("heat_pump", True),
+        ("on", True),
         ("unavailable", None),
     ],
 )
-def test_ha_state_reader_reads_wp_water_heater_into_wp_dhw_on(
-    raw_state: str, *, expected_wp_dhw_on: bool | None
+def test_ha_state_reader_reads_wp_heatpump_state_switch_into_wp_heatpump_on(
+    raw_state: str, *, expected_wp_heatpump_on: bool | None
 ) -> None:
-    """`read_live_bundle` maps `wp_water_heater` state into `DhwLiveState.wp_dhw_on`."""
+    """`read_live_bundle` maps `wp_heatpump_state_switch` into `wp_heatpump_on`."""
     now_utc = 1_770_026_400
     entities = house_config.HOUSE_ENTITIES
     hass = FakeHass()
     seed_house_states(hass, now_utc, entities=entities)
-    hass.states.set(entities.wp_water_heater, raw_state, {"temperature": 52.0})
+    hass.states.set(entities.wp_heatpump_state_switch, raw_state)
     bundle = ha_state_reader.read_live_bundle(
         hass, entities, house_config.ROOM_SENSORS, None, now_utc=now_utc
     )
-    assert bundle.dhw_live.wp_dhw_on is expected_wp_dhw_on
+    assert bundle.telemetry.wp_heatpump_on is expected_wp_heatpump_on

@@ -1182,10 +1182,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         has_eeprom_write = step_plan.wp_force_dhw_cmd or any(
             cmd is not None
             for cmd in (
-                step_plan.wp_z1_mode_cmd,
+                step_plan.wp_heatpump_cmd,
                 step_plan.wp_z1_target_cmd,
                 step_plan.wp_operating_mode_cmd,
-                step_plan.wp_dhw_mode_cmd,
                 step_plan.wp_dhw_target_cmd,
             )
         )

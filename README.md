@@ -1,16 +1,17 @@
 # BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling (Home Assistant)
 
-**BetonBatterij `v0.3.8`** is een zelflerende Digital Twin en
+**BetonBatterij `v0.3.9`** is een zelflerende Digital Twin en
 EPEX/kWh-verwarmingsregelaar voor multizone vloerverwarming en warmtapwater in
 Home Assistant (**minimum HA `2026.11.0`**). De volledige integratie draait op
 100% pure Python standaardbibliotheek (`"requirements": []`, geen `numpy` of
 `scipy`) en is ontworpen voor een **Raspberry Pi 4**.
 
 - **Warmtepomp (Direct-mode):** Panasonic Aquarea 9 kW T-CAP (`WH-SXC09H3E5` /
-  `WH-UX09HE5`) via **HeishaMon** op directe aanvoertemperatuur (`[24, 34] °C`),
-  met Start-Kick (`ceil(inlet + 3,5)`), Safe Step-Down (`1 °C / 5 min`), rollend
-  24-uurs EEPROM-schrijfbudget en architecturaal onbereikbare hoofdschakelaar
-  zodat ingebouwde vorstbeveiliging altijd actief blijft.
+  `WH-UX09HE5`) via **HeishaMon** met directe 2-register sturing
+  (`heatpump_state` soft-standby met actieve Bi-bloc vorstbeveiliging +
+  `operating_mode_state` op `Heat only` / `DHW only`, nooit `Heat+DHW`), directe
+  aanvoertemperatuur (`[24, 34] °C`), Start-Kick (`ceil(inlet + 3,5)`), Safe
+  Step-Down (`1 °C / 5 min`) en een rollend 24-uurs EEPROM-schrijfbudget.
 - **Hydrauliek & Vaten:** 200 L parallel CV-buffervat (`Tiki Buffer 200`) met
   drukgeregelde EC-huispomp en automatische buffer-harvesting, plus een 300 L
   SWW-boiler (`OSO Delta Geocoil 300`) met 1-Wire sensoren en een extern 2,8 kW
@@ -110,7 +111,7 @@ ______________________________________________________________________
 
 | Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                          |
 | :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.8`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                               |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.9`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                               |
 | [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                                    |
 | [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (17 modules): coordinator, `execution_helpers`, maintenance, 7-lock hiërarchie, 90d SQLite-telemetrie (`telemetry_db.py`), backfill, forecast-fetcher en barrières. |
 | [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                    |

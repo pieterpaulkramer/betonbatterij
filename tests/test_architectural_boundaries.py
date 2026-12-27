@@ -455,8 +455,8 @@ def test_single_point_actuator_exclusivity() -> None:
     assert violations == []
 
 
-def test_heatpump_state_unreachable_and_active_control_failsafe() -> None:
-    """`heatpump_state` is unreachable in code & active switch fails safe."""
+def test_direct_heishamon_control_and_active_control_failsafe() -> None:
+    """Direct 2-register HeishaMon control (no Z1/WH on/off) & failsafe switch."""
     assert not issubclass(switch_mod.BetonBatterijControlSwitch, RestoreEntity)
     assert control_contracts.RuntimePersistenceState().active_control is False
     active_desc = next(
@@ -468,48 +468,63 @@ def test_heatpump_state_unreachable_and_active_control_failsafe() -> None:
         active_desc,
     )
     assert active_sw.is_on is False
-
-    checked_files = (
-        "domain/control_contracts.py",
-        "domain/control/hp_executor.py",
-        "domain/control/hp_guards.py",
-        "domain/control/sonoff_guard.py",
-        "domain/control/mhi_ac_guard.py",
-        "domain/control/execution_pipeline.py",
-        "domain/planner/planning_pipeline.py",
-        "ha_bridge/actuators.py",
-        "ha_bridge/coordinator.py",
-        "ha_bridge/execution_helpers.py",
-        "house_config.py",
+    assert (
+        house_config.HOUSE_ENTITIES.wp_heatpump_state_switch
+        == "switch.panasonic_heat_pump_main_heatpump_state"
     )
-    forbidden_sub = "heatpump_" + "state"
-    violations: list[str] = []
-    for rel in checked_files:
-        path = _PKG_DIR / rel
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        doc_ids = {
-            id(n.body[0].value)
-            for n in ast.walk(tree)
-            if isinstance(
-                n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-            )
-            and n.body
-            and isinstance(n.body[0], ast.Expr)
-            and isinstance(n.body[0].value, ast.Constant)
-            and isinstance(n.body[0].value.value, str)
+
+    def _str_literals(expr: ast.AST | None) -> set[str]:
+        if expr is None:
+            return set()
+        return {
+            n.value
+            for n in ast.walk(expr)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
         }
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and forbidden_sub in node.id.lower():
-                violations.append(f"{rel}:{node.lineno} Name '{node.id}'")
-            elif isinstance(node, ast.Attribute) and forbidden_sub in node.attr.lower():
-                violations.append(f"{rel}:{node.lineno} Attribute '{node.attr}'")
-            elif (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and id(node) not in doc_ids
-                and forbidden_sub in node.value.lower()
+
+    actuators_path = _PKG_DIR / "ha_bridge" / "actuators.py"
+    tree = ast.parse(
+        actuators_path.read_text(encoding="utf-8"), filename=str(actuators_path)
+    )
+    service_specs: list[tuple[int, ast.AST | None, ast.AST | None, ast.AST | None]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Tuple) and len(node.elts) >= 2:
+            payload = node.elts[2] if len(node.elts) >= 3 else None
+            service_specs.append((node.lineno, node.elts[0], node.elts[1], payload))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("async_call", "_async_call")
+        ):
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            dom_arg = node.args[0] if len(node.args) >= 1 else kw.get("domain")
+            svc_arg = node.args[1] if len(node.args) >= 2 else kw.get("service")
+            pay_arg = (
+                node.args[2]
+                if len(node.args) >= 3
+                else kw.get("service_data") or kw.get("payload")
+            )
+            service_specs.append((node.lineno, dom_arg, svc_arg, pay_arg))
+
+    violations: list[str] = []
+    for lineno, dom_node, svc_node, payload_node in service_specs:
+        dom_lits = _str_literals(dom_node)
+        svc_lits = _str_literals(svc_node)
+        if "water_heater" in dom_lits and svc_lits != {"set_temperature"}:
+            violations.append(
+                f"ha_bridge/actuators.py:{lineno} forbidden water_heater "
+                f"service {sorted(svc_lits)}"
+            )
+        if "climate" in dom_lits and "set_hvac_mode" in svc_lits:
+            payload_src = ast.unparse(payload_node) if payload_node is not None else ""
+            if (
+                "ac_kantoor_climate" not in payload_src
+                and "ac_entity_id" not in payload_src
             ):
-                violations.append(f"{rel}:{node.lineno} forbidden string constant")
+                violations.append(
+                    f"ha_bridge/actuators.py:{lineno} forbidden non-AC "
+                    "climate.set_hvac_mode"
+                )
 
     assert violations == []
 

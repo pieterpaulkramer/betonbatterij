@@ -80,7 +80,6 @@ def _idle_dhw_live(
         heishamon_dhw_target_c=52.0,
         sonoff_heater_on=False,
         wp_internal_heater_on=False,
-        wp_dhw_on=False,
     )
 
 
@@ -693,7 +692,7 @@ def test_explicit_clear_releases_live_mhi_ir_override() -> None:
         wp_compressor_freq_hz=0.0,
         wp_outlet_temp_c=23.0,
         wp_inlet_temp_c=22.5,
-        wp_z1_hvac_mode="off",
+        wp_heatpump_on=False,
         wp_z1_target_temp_c=27,
         wp_operating_mode="Heat only",
         wp_defrosting=False,

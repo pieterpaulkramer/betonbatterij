@@ -289,6 +289,17 @@ def test_watchdog_frozen_sensor_latch_recovery_and_missing_entity_offline() -> N
     r5 = wd.check_1m(now_utc + 7700, 8700.0)
     assert r5.heishamon_online is False
 
+    # Restore outlet temp, then verify missing `wp_heatpump_state_switch` also
+    # triggers `heishamon_online is False` after the 180 s grace window.
+    hass.states.set(e.wp_outlet_temp, "28.0")
+    r6 = wd.check_1m(now_utc + 7760, 8760.0)
+    assert r6.heishamon_online is True
+    hass.states.set(e.wp_heatpump_state_switch, "unavailable")
+    r7 = wd.check_1m(now_utc + 7820, 8820.0)
+    assert r7.heishamon_online is True  # Inside 180 s grace
+    r8 = wd.check_1m(now_utc + 8020, 9020.0)
+    assert r8.heishamon_online is False
+
 
 def test_watchdog_seasonal_thresholds_monotonic_clock_cleanup_and_five_repairs() -> (
     None

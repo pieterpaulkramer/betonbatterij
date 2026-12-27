@@ -647,6 +647,7 @@ def seed_house_states(
     hass.states.set(entities.presence_boolean, "on", last_reported=ts_dt)
     hass.states.set(entities.pump_secondary_switch, "off", last_reported=ts_dt)
     hass.states.set(entities.wp_heating_mode, "direct", last_reported=ts_dt)
+    hass.states.set(entities.wp_heatpump_state_switch, "off", last_reported=ts_dt)
     hass.states.set(entities.wp_threeway_valve, "Room", last_reported=ts_dt)
     hass.states.set(
         entities.wp_z1_climate, "off", {"temperature": 27.0}, last_reported=ts_dt
@@ -749,7 +750,6 @@ def make_telemetry(
         "dhw_ntc_fresh": "ntc_fresh",
         "sonoff_heater_on": "sonoff_heater_on",
         "sonoff_power_w": "sonoff_power_w",
-        "wp_dhw_on": "wp_dhw_on",
     }
     dhw_fields: dict[str, Any] = {
         "t_top_c": 48.0,
@@ -762,7 +762,6 @@ def make_telemetry(
         "sonoff_heater_on": False,
         "wp_internal_heater_on": False,
         "sonoff_power_w": 0.0,
-        "wp_dhw_on": False,
     }
     remaining = dict(overrides)
     explicit_dhw = remaining.pop("dhw", None)
@@ -781,7 +780,7 @@ def make_telemetry(
         "wp_compressor_freq_hz": 0.0,
         "wp_outlet_temp_c": 27.0,
         "wp_inlet_temp_c": 25.0,
-        "wp_z1_hvac_mode": "off",
+        "wp_heatpump_on": False,
         "wp_z1_target_temp_c": 27,
         "wp_operating_mode": "Heat only",
         "wp_defrosting": False,

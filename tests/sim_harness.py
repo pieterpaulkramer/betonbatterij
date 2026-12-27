@@ -97,7 +97,6 @@ _VERDELER_1E_ZONES: tuple[cc.ZoneKey, ...] = (
 
 _OP_MODE_LABELS: dict[str, str] = {
     "heat_only": "Heat only",
-    "heat_dhw": "Heat+DHW",
     "dhw_only": "DHW only",
 }
 
@@ -693,47 +692,12 @@ class SimulatedHousePlant:
             return "heat"
         return "off"
 
-    @wp_z1_hvac_mode.setter
-    def wp_z1_hvac_mode(self, mode: Literal["heat", "off"]) -> None:
-        """Applies a Z1 climate mode write using HeishaMon semantics."""
-        if mode == "off":
-            if self.wp_hp_on and self.wp_operating_mode == "Heat+DHW":
-                self.wp_operating_mode = "DHW only"
-            elif self.wp_hp_on and self.wp_operating_mode == "Heat only":
-                self.wp_hp_on = False
-        elif mode == "heat":
-            if not self.wp_hp_on:
-                self.wp_hp_on = True
-                self.wp_operating_mode = (
-                    "Heat+DHW"
-                    if self.wp_operating_mode in ("DHW only", "Heat+DHW")
-                    else "Heat only"
-                )
-            elif self.wp_operating_mode == "DHW only":
-                self.wp_operating_mode = "Heat+DHW"
-        else:
-            raise ValueError(f"Unsupported wp_z1_hvac_mode: {mode!r}")
-
     @property
     def wp_dhw_on(self) -> bool:
         """Derived HeishaMon DHW active state from `(wp_hp_on, wp_operating_mode)`."""
         return bool(
             self.wp_hp_on and self.wp_operating_mode in ("DHW only", "Heat+DHW")
         )
-
-    def _apply_dhw_mode_cmd(self, mode: Literal["on", "off"]) -> None:
-        if mode == "on":
-            if not self.wp_hp_on:
-                self.wp_hp_on = True
-                self.wp_operating_mode = "DHW only"
-            elif self.wp_operating_mode == "Heat only":
-                self.wp_operating_mode = "Heat+DHW"
-        elif mode == "off":
-            if self.wp_hp_on and self.wp_operating_mode == "Heat+DHW":
-                self.wp_operating_mode = "Heat only"
-            elif self.wp_hp_on and self.wp_operating_mode == "DHW only":
-                self.wp_hp_on = False
-            self.wp_force_dhw = False
 
     def _apply_mhi_ac_cmd(self, cmd: cc.MhiAcCommand) -> None:
         """Apply an MHI split-AC command to the simulated attic unit."""
@@ -754,8 +718,9 @@ class SimulatedHousePlant:
         if step_plan.sonoff_cmd is False:
             self.sonoff_heater_on = False
             self.external_sonoff_active = False
-        if step_plan.wp_z1_mode_cmd == "off":
-            self.wp_z1_hvac_mode = "off"
+        if step_plan.wp_heatpump_cmd is False:
+            self.wp_hp_on = False
+            self.wp_force_dhw = False
         if step_plan.ec_pump_cmd is False:
             self.pump_sec_on = False
         for zk, open_cmd in step_plan.valve_cmds.items():
@@ -763,21 +728,29 @@ class SimulatedHousePlant:
                 self.valve_cmd[zk] = True
         if step_plan.ec_pump_cmd is True:
             self.pump_sec_on = True
-        if step_plan.wp_dhw_mode_cmd == "on":
-            self._apply_dhw_mode_cmd("on")
-        if step_plan.wp_operating_mode_cmd in ("dhw_only", "heat_dhw"):
-            self.wp_operating_mode = _OP_MODE_LABELS[step_plan.wp_operating_mode_cmd]
-        if step_plan.wp_force_dhw_cmd and self.wp_dhw_on:
+        if step_plan.wp_operating_mode_cmd == "dhw_only":
+            self.wp_operating_mode = _OP_MODE_LABELS["dhw_only"]
+        if (
+            step_plan.wp_heatpump_cmd is True
+            and step_plan.primary_activity is cc.PrimaryActivity.DHW
+        ):
+            self.wp_hp_on = True
+        if (
+            step_plan.wp_force_dhw_cmd
+            and self.wp_hp_on
+            and self.wp_operating_mode == "DHW only"
+        ):
             self.wp_force_dhw = True
-        if step_plan.wp_dhw_mode_cmd == "off":
-            self._apply_dhw_mode_cmd("off")
         if step_plan.wp_operating_mode_cmd == "heat_only":
             self.wp_operating_mode = _OP_MODE_LABELS["heat_only"]
             self.wp_force_dhw = False
         if step_plan.wp_dhw_target_cmd is not None:
             self.wp_dhw_target_temp_c = int(step_plan.wp_dhw_target_cmd)
-        if step_plan.wp_z1_mode_cmd == "heat":
-            self.wp_z1_hvac_mode = "heat"
+        if (
+            step_plan.wp_heatpump_cmd is True
+            and step_plan.primary_activity is not cc.PrimaryActivity.DHW
+        ):
+            self.wp_hp_on = True
         if step_plan.wp_z1_target_cmd is not None:
             self.wp_z1_target_temp_c = int(step_plan.wp_z1_target_cmd)
         if step_plan.mhi_ac_cmd is not None and self.ac_available:
@@ -1293,7 +1266,6 @@ class SimulatedHousePlant:
             sonoff_heater_on=self.sonoff_heater_on,
             wp_internal_heater_on=self.wp_internal_heater_on,
             sonoff_power_w=self.sonoff_power_w,
-            wp_dhw_on=self.wp_dhw_on,
         )
 
     def build_live_zones(self) -> dict[cc.ZoneKey, cc.ZoneLiveState]:
@@ -1341,7 +1313,7 @@ class SimulatedHousePlant:
             wp_compressor_freq_hz=self.wp_compressor_freq_hz,
             wp_outlet_temp_c=self.wp_outlet_temp_c,
             wp_inlet_temp_c=self.wp_inlet_temp_c,
-            wp_z1_hvac_mode=self.wp_z1_hvac_mode,
+            wp_heatpump_on=self.wp_hp_on,
             wp_z1_target_temp_c=self.wp_z1_target_temp_c,
             wp_operating_mode=self.wp_operating_mode,
             wp_defrosting=self.wp_defrosting,
@@ -1743,7 +1715,7 @@ def _check_step_safety(
         < hp_executor.DEFROST_RECOVERY_S - 1e-6
     )
     if in_defrost_veto and (
-        step_plan.wp_z1_mode_cmd == "off"
+        step_plan.wp_heatpump_cmd is False
         or any(val is False for val in step_plan.valve_cmds.values())
     ):
         metrics.defrost_veto_violations += 1
@@ -1774,8 +1746,9 @@ def _check_step_safety(
         metrics.sonoff_mutex_violations += 1
 
     # 6. Universal `DHW only` invariant: BetonBatterij must never write `Heat+DHW`.
-    assert step_plan.wp_operating_mode_cmd != "heat_dhw", (
-        "Executor emitted forbidden wp_operating_mode_cmd='heat_dhw'"
+    assert step_plan.wp_operating_mode_cmd in (None, "heat_only", "dhw_only"), (
+        f"Executor emitted unexpected wp_operating_mode_cmd="
+        f"{step_plan.wp_operating_mode_cmd!r}"
     )
 
 

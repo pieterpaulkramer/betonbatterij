@@ -77,6 +77,7 @@ def _build_baseline_states(
         e.presence_boolean: ("on", {"friendly_name": "Aanwezig (Test)"}),
         e.workday_sensor: ("on", {"friendly_name": "Werkdag"}),
         e.wp_heating_mode: ("direct", {"friendly_name": "WP Verwarmingsmodus"}),
+        e.wp_heatpump_state_switch: ("off", {"friendly_name": "WP Aan/Uit"}),
         e.wp_z1_climate: (
             "off",
             {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
@@ -288,6 +289,10 @@ def _apply_scenario_overrides(
     """Mutate baseline `states` in place with scenario-specific overrides."""
     e = entities
     if scenario == "cv_heating":
+        states[e.wp_heatpump_state_switch] = (
+            "on",
+            states[e.wp_heatpump_state_switch][1],
+        )
         states[e.wp_z1_climate] = (
             "heat",
             {"friendly_name": "WP Z1 Verwarming", "temperature": 28.0},
@@ -316,6 +321,10 @@ def _apply_scenario_overrides(
             )
 
     elif scenario == "dhw_tank":
+        states[e.wp_heatpump_state_switch] = (
+            "on",
+            states[e.wp_heatpump_state_switch][1],
+        )
         # Deliberately keep wp_z1_climate='heat' to verify that BetonBatterij
         # detects DHW via threeway_valve=='Tank' (not z1_temp).
         states[e.wp_z1_climate] = (
@@ -339,6 +348,10 @@ def _apply_scenario_overrides(
         states[e.p1_power_consumed_kw] = (2.65, states[e.p1_power_consumed_kw][1])
 
     elif scenario == "defrost":
+        states[e.wp_heatpump_state_switch] = (
+            "on",
+            states[e.wp_heatpump_state_switch][1],
+        )
         states[e.wp_z1_climate] = (
             "heat",
             {"friendly_name": "WP Z1 Verwarming", "temperature": 27.0},
@@ -420,6 +433,10 @@ def _apply_scenario_overrides(
                 "wind_speed": 7.2,
                 "wind_speed_unit": "km/h",
             },
+        )
+        states[e.wp_heatpump_state_switch] = (
+            "on",
+            states[e.wp_heatpump_state_switch][1],
         )
         states[e.wp_operating_mode] = ("Cool", states[e.wp_operating_mode][1])
         states[e.wp_z1_cooling_climate] = (

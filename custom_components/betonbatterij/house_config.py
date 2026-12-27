@@ -60,13 +60,15 @@ class HouseEntityConfig:
     """Home Assistant entity IDs consumed by BetonBatterij.
 
     Note:
-        - `wp_heatpump_state_switch` is intentionally absent so the heat pump's
-          built-in freeze protection can never be disabled by BetonBatterij.
+        - `wp_heatpump_state_switch` maps directly to Panasonic `SetHeatpump`
+          (soft-standby; live-verified on 1 Dec 2026 to keep `anti_freeze_mode`
+          enabled on the Bi-bloc indoor unit).
         - Per-zone `schedule.*` entity IDs live in `ConfigEntry.options`
           (OptionsFlow), not in `HouseEntityConfig`.
     """
 
     presence_boolean: str = "input_boolean.aanwezig"
+    wp_heatpump_state_switch: str = "switch.panasonic_heat_pump_main_heatpump_state"
     wp_z1_climate: str = "climate.panasonic_heat_pump_main_z1_temp"
     wp_z1_cooling_climate: str = "climate.panasonic_heat_pump_main_z1_temp_cooling"
     wp_operating_mode: str = "select.panasonic_heat_pump_main_operating_mode_state"

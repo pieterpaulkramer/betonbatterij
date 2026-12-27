@@ -33,10 +33,9 @@ The 8 modules in `domain/control/` serve two distinct cadences:
 `ha_bridge/actuators.py`:
 
 - **`None` means "do not write / no-op"** (zero HA service call) on every
-  optional command field (`wp_z1_mode_cmd`, `wp_z1_target_cmd`,
-  `wp_operating_mode_cmd`, `wp_dhw_mode_cmd`, `wp_dhw_target_cmd`,
-  `ec_pump_cmd`, `sonoff_cmd`, `mhi_ac_cmd`); **`wp_force_dhw_cmd`** is a `bool`
-  where `False` is a no-op.
+  optional command field (`wp_heatpump_cmd`, `wp_z1_target_cmd`,
+  `wp_operating_mode_cmd`, `wp_dhw_target_cmd`, `ec_pump_cmd`, `sonoff_cmd`,
+  `mhi_ac_cmd`); **`wp_force_dhw_cmd`** is a `bool` where `False` is a no-op.
 - **`valve_cmds` is a sparse diff map:** only valves whose state must change
   appear in the dict.
 - **`follow_up_delay_s`:** When non-`None` (e.g. `<= 5 s`, then `2 s` retries
@@ -78,7 +77,7 @@ flowchart TD
     in["ControlIntent + ExecutionTelemetry"] --> l1{"Layer 1: Global Safety Vetoes"}
     l1 -->|"Defrost / 300 s recovery"| v1["DEFROST_HOLD + HOLD"]
     l1 -->|"WP cooling active"| v2["COOLING_PASSTHROUGH + HOLD"]
-    l1 -->|"HeishaMon offline or non-direct"| v3["SAFE_HOLD + HOLD (PVC: Z1 off)"]
+    l1 -->|"HeishaMon offline or non-direct"| v3["SAFE_HOLD + HOLD (PVC: HP off)"]
     l1 -->|"Clear"| l2a["Layer 2A: Primary Heat-Pump Reconciler (DHW / CV / Cooldown / Idle)"]
     l2a --> l2b["Layer 2B: Secondary Delivery Reconciler (CV Flow / 200 L Buffer Harvest / Summer Exercise / Idle)"]
     l2b --> l3["Layer 3: Universal Hydraulic Sequencer (228 s preopen / 228 s hot-swap / 5 s-10 s drain)"]
@@ -97,61 +96,61 @@ flowchart TD
      `Cool` mode is active, clears CV, DHW, exercise, drain, and active harvest
      state so native cooling runs unimpeded.
    - **Safe Hold (`PrimaryActivity.SAFE_HOLD`):** Triggered on HeishaMon outage,
-     unavailable Z1/DHW state (`wp_z1_hvac_mode is None` or
-     `wp_dhw_on is None`), or `wp_heating_mode != "direct"` (in
+     unavailable heat-pump or operating-mode state (`wp_heatpump_on is None` or
+     `wp_operating_mode is None`), or `wp_heating_mode != "direct"` (in
      compensation-curve mode, Z1 writes shift the curve `-5..+5` instead of
      setting `°C`). Refuses routine writes, **except** when HeishaMon is online,
-     `wp_z1_hvac_mode` is known, and `wk` trips the PVC surface cap
+     `wp_heatpump_on` is known, and `wk` trips the PVC surface cap
      (`>= max_surface_temp_c + 0.1 °C` immediately or `> max_surface_temp_c` for
      2 consecutive ticks), in which case it issues an emergency
-     `z1_hvac_mode="off"` stop (`is_stop_or_safety=True`).
+     `wp_heatpump_cmd=False` stop (`is_stop_or_safety=True`).
 1. **Layer 2A — Primary Heat-Pump Reconciler (`_reconcile_primary`):** Drives
-   the primary circuit directly from intent and telemetry, emitting
-   `PrimaryActivity`:
+   the primary circuit directly from intent and telemetry via the two orthogonal
+   Panasonic/HeishaMon registers (`wp_heatpump_state_switch` soft-standby,
+   keeping Bi-bloc `anti_freeze_mode` enabled, and `wp_operating_mode`
+   `Heat only` / `DHW only`; `climate` and `water_heater` are used only for
+   `set_temperature` and state reads), emitting `PrimaryActivity`:
    - **DHW (`DHW`):** Enforces universal `DHW only` (`Room XOR Tank` inside the
-     heat pump itself; BetonBatterij never writes `heat_dhw`). Starts planned
+     heat pump itself; BetonBatterij never writes `Heat+DHW`). Starts planned
      DHW (respecting Phase-2 Sonoff mutex `defer_planned_dhw`, CV `min_run_s`,
-     and `min_off_s`) via a single write: `wp_dhw_mode_cmd="on"`
-     (`water_heater.turn_on`) from idle, or `wp_operating_mode_cmd="dhw_only"`
-     directly from running CV (zero compressor blip, no `z1="off"`). Strips
-     `Heat` from externally activated `Heat+DHW` via `wp_z1_mode_cmd="off"`.
-     Dispatches `wp_force_dhw_cmd` immediately when
+     and `min_off_s`) in two ordered steps: first
+     `wp_operating_mode_cmd="dhw_only"`, then `wp_heatpump_cmd=True` once
+     `TOP4 == "DHW only"` is confirmed. Dispatches `wp_force_dhw_cmd` only once
+     live `wp_heatpump_on is True` and `TOP4 == "DHW only"` — immediately when
      `ControlIntent.dhw_force_pulse=True`, or automatically as a fallback after
-     `300 s` (`DHW_FORCE_PULSE_INTERVAL_S`) waiting on `"Room"` with DHW
-     hardware ON (`wp_dhw_on=True`, retried every `300 s`). Exits DHW via
-     `wp_dhw_mode_cmd="off"` (`water_heater.turn_off`, avoiding post-DHW Z1
-     heating spikes) when the 3-way valve returns to `"Room"` after seeing
-     `"Tank"` (stamping `_dhw_completed_intent_utc` and `dhw_just_completed`),
-     when intent cancels, or after `900 s` (`DHW_START_TIMEOUT_S`) without
-     seeing `"Tank"` (stamping `_dhw_completed_intent_utc` and an `1800 s`
-     `DHW_RETRY_BACKOFF_S` retry backoff without false completion). Whenever
-     `wp_dhw_mode_cmd="off"` is emitted on a tick, `HpExecutor` never emits
-     `heat_only` or `z1="heat"` on that same tick and waits 1 tick for
-     `wp_dhw_on=False` confirmation before starting CV.
+     `300 s` (`DHW_FORCE_PULSE_INTERVAL_S`) waiting on `"Room"` (retried every
+     `300 s`). Exits DHW via `wp_heatpump_cmd=False` when the 3-way valve
+     returns to `"Room"` after seeing `"Tank"` (stamping
+     `_dhw_completed_intent_utc` and `dhw_just_completed`), when intent cancels,
+     or after `900 s` (`DHW_START_TIMEOUT_S`) without seeing `"Tank"` (stamping
+     `_dhw_completed_intent_utc` and `1800 s` `DHW_RETRY_BACKOFF_S` without
+     false completion). Whenever `wp_heatpump_cmd=False` is emitted on a tick,
+     `HpExecutor` does not start CV on that same tick.
    - **CV Start-Kick & Safe Step-Down (`WAITING_VALVES` / `CV_START_KICK` /
      `CV_HEATING`):** Enforces `min_off_s` (bypassed by frost guard) and waits
      until at least one requested online valve is open `>= 228 s`
-     (`WAITING_VALVES`). Whenever dormant `dhw_only` / `heat_dhw` must be
-     normalized to `wp_operating_mode_cmd="heat_only"`, `WAITING_VALVES` (even
-     when valves are already preopened `>= 228 s`) and active CV retries
-     (`_step_start_kick`, `_step_active_cv`) emit **only** `heat_only` and wait
-     1 tick for MQTT `Heat only` confirmation before emitting `z1="heat"` (never
-     combining both on the same tick). In `ha_bridge/actuators.py`, ordered
-     heat-pump buckets (`dhw_start`, `dhw_safe`, `z1_heat`) dispatch fail-fast
-     on the first failed call, and `dhw_safe` contains exclusively
-     `water_heater.turn_off` and `select_option("Heat only")` behind a hard
-     `dhw_safe -> z1_heat` (and `sonoff_on`) barrier preventing unintended
-     `Heat+DHW`, while `wp_dhw_target_cmd` dispatches right after in its own
-     non-blocking `dhw_target` bucket. On warm-inlet starts (`f_comp < 15 Hz`
-     and `T_inlet > target - 3.0 °C`), **Start-Kick** lifts Z1 to
-     `min(t_max, max(t_min, t_goal, ceil(T_inlet + 3.5)))` until
+     (`WAITING_VALVES`). Whenever `TOP4` is not `"Heat only"`, `WAITING_VALVES`
+     (even when valves are already preopened `>= 228 s`) and active CV retries
+     (`_step_start_kick`, `_step_active_cv`) emit
+     `wp_operating_mode_cmd="heat_only"` and wait 1 tick for MQTT `Heat only`
+     confirmation before emitting `wp_heatpump_cmd=True` (never combining mode
+     switch and heat-pump start on the same tick). In `ha_bridge/actuators.py`,
+     ordered heat-pump buckets (`dhw_start`, `dhw_safe`, `z1_heat`) dispatch
+     fail-fast on the first failed call, `hp_off` turns off
+     `wp_heatpump_state_switch`, and `dhw_safe` contains
+     `select_option("Heat only")` behind Barrier 4 (`dhw_safe -> z1_heat`
+     preventing unintended `DHW only` / `Heat+DHW`, and `dhw_safe` or `hp_off`
+     -> `sonoff_on`), while `wp_dhw_target_cmd` dispatches right after in its
+     own non-blocking `dhw_target` bucket. On warm-inlet starts
+     (`f_comp < 15 Hz` and `T_inlet > target - 3.0 °C`), **Start-Kick** lifts Z1
+     to `min(t_max, max(t_min, t_goal, ceil(T_inlet + 3.5)))` until
      `f_comp >= 15 Hz` holds for `120 s` (`900 s` timeout). During `CV_HEATING`,
      **Safe Step-Down** reduces Z1 by `1 °C` at most every `300 s` only when
      `T_outlet <= applied + 0.50 °C`.
-   - **Cooldown / Idle (`COOLDOWN` / `IDLE`):** Sets Z1 `off` and disables any
-     active DHW hardware via `wp_dhw_mode_cmd="off"`, while leaving dormant
-     `TOP4="DHW only"` (`z1="off"`, `wp_dhw_on=False`) untouched to avoid
-     unnecessary EEPROM writes; reports `COOLDOWN` until `min_off_s` expires.
+   - **Cooldown / Idle (`COOLDOWN` / `IDLE`):** Sets `wp_heatpump_cmd=False`
+     (soft-standby), leaving the dormant operating mode (`TOP4`) untouched to
+     avoid unnecessary EEPROM writes; reports `COOLDOWN` until `min_off_s`
+     expires.
 1. **Layer 2B — Secondary Delivery Reconciler (`_reconcile_secondary`,
    `BufferHarvestGuard`):**
    - **CV Flow:** Whenever Layer 2A wants CV valves (`WAITING_VALVES`,
@@ -213,13 +212,14 @@ flowchart TD
 - **Self-healing reconciliation & EEPROM cap (`EepromBudget`,
   `DHW_FORCE_PULSE_INTERVAL_S`, `eeprom_blocked_demand`):** Because `HpExecutor`
   reconciles directly against live telemetry every 1 minute, transient HA
-  valve/pump/Z1/DHW service failures self-heal on the next tick without
-  transactional rollback state. `wp_force_dhw_cmd` uses a `300 s`
-  (`DHW_FORCE_PULSE_INTERVAL_S`) auto-fallback and retry throttle while DHW
-  hardware is active (`wp_dhw_on=True`) and the 3-way valve remains `"Room"`.
-  Routine EEPROM writes are capped at `eeprom_daily_cap` per rolling 24 h;
-  safety and shutoff commands bypass the cap, and `eeprom_blocked_demand=True`
-  signals when the cap blocks a requested CV or planned DHW start from idle.
+  valve/pump/HP/DHW service failures self-heal on the next tick without
+  transactional rollback state. `wp_force_dhw_cmd` is only sent once live
+  `wp_heatpump_on is True` and `TOP4 == "DHW only"`, using a `300 s`
+  (`DHW_FORCE_PULSE_INTERVAL_S`) auto-fallback and retry throttle while the
+  3-way valve remains `"Room"`. Routine EEPROM writes are capped at
+  `eeprom_daily_cap` per rolling 24 h; safety and shutoff commands bypass the
+  cap, and `eeprom_blocked_demand=True` signals when the cap blocks a requested
+  CV or planned DHW start from idle.
 - **Conservative `±60 s` NTP restart anchors (`hp_guards.py`):** Persisted
   timestamps are UTC epochs, while runtime guards use `time.monotonic()`. On
   restart, minimum-duration guards (`min_run`, `min_off`, defrost recovery,
