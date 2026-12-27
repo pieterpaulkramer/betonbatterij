@@ -72,10 +72,15 @@ __all__ = [
     "HATelemetryStore",
     "TelemetryDatabase",
     "TelemetryStats",
+    "TelemetryStorageError",
 ]
 
 
-class _DatabaseCorruptError(Exception):
+class TelemetryStorageError(Exception):
+    """Raised when the SQLite telemetry backend fails an operation."""
+
+
+class _DatabaseCorruptError(TelemetryStorageError):
     """Internal marker for failed `PRAGMA quick_check` integrity checks."""
 
 
@@ -359,22 +364,28 @@ class TelemetryDatabase:
 
     def initialize(self) -> tuple[TelemetryStats, dict[str, float | int] | None]:
         """Validate/create schema, evolve missing columns, and read startup stats."""
-        with self._lock:
-            return self._initialize_locked()
+        try:
+            with self._lock:
+                return self._initialize_locked()
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
 
     def append_row(self, row: Mapping[str, float | int | None]) -> TelemetryStats:
         """Upsert one 5-minute row (`INSERT OR REPLACE`) and refresh cached stats."""
         params = _row_to_params(row)
         if params is None:
             return self._stats
-        with self._lock:
-            self._ensure_initialized_locked()
-            with self._open_write_conn() as conn:
-                with conn:
-                    conn.execute(_INSERT_REPLACE_SQL, params)
-                stats = self._read_stats(conn)
-            self._stats = stats
-            return stats
+        try:
+            with self._lock:
+                self._ensure_initialized_locked()
+                with self._open_write_conn() as conn:
+                    with conn:
+                        conn.execute(_INSERT_REPLACE_SQL, params)
+                    stats = self._read_stats(conn)
+                self._stats = stats
+                return stats
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
 
     def append_rows(
         self,
@@ -387,15 +398,18 @@ class TelemetryDatabase:
         if not param_rows:
             return 0
 
-        with self._lock:
-            self._ensure_initialized_locked()
-            with self._open_write_conn() as conn:
-                before_changes = conn.total_changes
-                with conn:
-                    conn.executemany(_INSERT_REPLACE_SQL, param_rows)
-                affected = conn.total_changes - before_changes
-                self._stats = self._read_stats(conn)
-            return max(0, int(affected))
+        try:
+            with self._lock:
+                self._ensure_initialized_locked()
+                with self._open_write_conn() as conn:
+                    before_changes = conn.total_changes
+                    with conn:
+                        conn.executemany(_INSERT_REPLACE_SQL, param_rows)
+                    affected = conn.total_changes - before_changes
+                    self._stats = self._read_stats(conn)
+                return max(0, int(affected))
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
 
     def get_columns(
         self,
@@ -428,8 +442,11 @@ class TelemetryDatabase:
         )
         params.append(int(max_rows))
 
-        with self._open_read_conn() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        try:
+            with self._open_read_conn() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
 
         if not rows:
             return _empty_columns()
@@ -449,19 +466,24 @@ class TelemetryDatabase:
         """Delete rows older than `retention_days` before the newest stored row."""
         if retention_days <= 0:
             raise ValueError("retention_days must be positive")
-        with self._lock:
-            self._ensure_initialized_locked()
-            with self._open_write_conn() as conn:
-                stats = self._read_stats(conn)
-                cutoff_ts_utc = stats.latest_ts_utc - retention_days * _SECONDS_PER_DAY
-                if stats.latest_ts_utc <= 0 or cutoff_ts_utc <= 0:
-                    self._stats = stats
-                    return 0
-                with conn:
-                    cur = conn.execute(_DELETE_OLDER_SQL, (int(cutoff_ts_utc),))
-                    deleted = max(0, int(cur.rowcount or 0))
-                self._stats = self._read_stats(conn)
-                return deleted
+        try:
+            with self._lock:
+                self._ensure_initialized_locked()
+                with self._open_write_conn() as conn:
+                    stats = self._read_stats(conn)
+                    cutoff_ts_utc = (
+                        stats.latest_ts_utc - retention_days * _SECONDS_PER_DAY
+                    )
+                    if stats.latest_ts_utc <= 0 or cutoff_ts_utc <= 0:
+                        self._stats = stats
+                        return 0
+                    with conn:
+                        cur = conn.execute(_DELETE_OLDER_SQL, (int(cutoff_ts_utc),))
+                        deleted = max(0, int(cur.rowcount or 0))
+                    self._stats = self._read_stats(conn)
+                    return deleted
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
 
 
 class HATelemetryStore:

@@ -38,27 +38,26 @@ from custom_components.betonbatterij.const import (
 )
 from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge import (
-    backfill,
-    maintenance,
+from custom_components.betonbatterij.ha_bridge import maintenance
+from custom_components.betonbatterij.house_config import (
+    HOUSE_ENTITIES,
+    ROOM_SENSORS,
+    RoomSensorConfig,
 )
-from custom_components.betonbatterij.ha_bridge.accumulator_core import (
+from custom_components.betonbatterij.telemetry import backfill
+from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowCloseResult,
 )
-from custom_components.betonbatterij.ha_bridge.backfill import (
+from custom_components.betonbatterij.telemetry.backfill import (
     HistoricalStateEvent,
     RecorderBackfillData,
     _build_lts_row_at,
     _LtsSeriesLookup,
     reconstruct_backfill_rows,
 )
-from custom_components.betonbatterij.ha_bridge.telemetry_db import (
+from custom_components.betonbatterij.telemetry.telemetry_db import (
     TelemetryDatabase,
-)
-from custom_components.betonbatterij.house_config import (
-    HOUSE_ENTITIES,
-    ROOM_SENSORS,
-    RoomSensorConfig,
+    TelemetryStorageError,
 )
 from tests.conftest import (
     FakeHass,
@@ -1175,7 +1174,7 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
         nonlocal append_attempts
         append_attempts += 1
         if append_attempts == 1:
-            raise sqlite3.OperationalError("database is locked")
+            raise TelemetryStorageError("database is locked")
         return await orig_append_row(row)
 
     monkeypatch.setattr(coord, "_async_apply_closed_window", _spy_apply_window)
@@ -1196,7 +1195,7 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     assert coord.telemetry_store.latest_ts_utc == t2
     assert coord.telemetry_store.row_count == 2
 
-    # 1b. Startup gap bridging (bridged=True) tolerates transient OperationalError.
+    # 1b. Startup gap bridging (bridged=True) tolerates transient TelemetryStorageError.
     monkeypatch.setattr(dt_util, "utcnow", lambda: datetime.fromtimestamp(t2, tz=UTC))
     hass_b = FakeHass(tmp_path=tmp_path / "boot", use_thread_executor=True)
     _, _, coord_b = make_coordinator(
@@ -1205,7 +1204,7 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     await coord_b.telemetry_store.async_append_row(make_ringbuffer_row(t2 - 600, idx=0))
 
     async def _always_locked_append(_row: Mapping[str, float | int | None]) -> Any:
-        raise sqlite3.OperationalError("database is locked")
+        raise TelemetryStorageError("database is locked")
 
     monkeypatch.setattr(
         coord_b.telemetry_store, "async_append_row", _always_locked_append
@@ -1220,9 +1219,9 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     assert "Failed persisting 5m telemetry row" in caplog.text
     await coord_b.async_shutdown()
 
-    # 2. Transient OperationalError during 6h prune logs WARNING & still runs 14d eval.
+    # 2. Transient TelemetryStorageError during 6h prune logs WARNING & runs 14d eval.
     async def _fail_prune(_retention_days: int = TELEMETRY_RETENTION_DAYS) -> int:
-        raise sqlite3.OperationalError("database is locked")
+        raise TelemetryStorageError("database is locked")
 
     eval_flushes: list[bool] = []
 

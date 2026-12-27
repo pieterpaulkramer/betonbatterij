@@ -32,8 +32,9 @@ ______________________________________________________________________
 
 ## Architectuur in Vogelvlucht
 
-BetonBatterij combineert een zuiver-Python fysicakern (`domain/`) met een
-asynchrone Home Assistant-brug (`ha_bridge/`) en een volledige UI-laag:
+BetonBatterij combineert een zuiver-Python fysicakern (`domain/`), een
+zelfstandige 5-minuten telemetrie- en SQLite-laag (`telemetry/`) en een
+asynchrone Home Assistant-brug (`ha_bridge/`) onder een volledige UI-laag:
 
 1. **Thermische Digital Twin (`domain/twin/`):** Exacte 3×3 ZOH Kalman-filter
    voor woonkamer (`wk`) en zolderkantoor (`kantoor`), 10-groeps epsilon-NTU
@@ -109,16 +110,17 @@ ______________________________________________________________________
 
 ## Opbouw van deze Repository
 
-| Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                          |
-| :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.9`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                               |
-| [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                                    |
-| [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (17 modules): coordinator, `execution_helpers`, maintenance, 7-lock hiërarchie, 90d SQLite-telemetrie (`telemetry_db.py`), backfill, forecast-fetcher en barrières. |
-| [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                    |
-| [`tests/`](tests/)                                                                                  | Offline `pytest`-unit- en simulatiesuite plus architectuur-/PII-bewakers (`test_architectural_boundaries.py`) en Docker E2E (`tests/e2e/`).                                            |
-| [`local_ha_test/`](local_ha_test/README.md)                                                         | Lokale Docker Home Assistant Core testomgeving (`docker-compose.yml`, virtueel huis en productie-DB import).                                                                           |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)                                              | CI: Ruff format/lint, Mypy (hele repo), `mdformat --check`, offline unit tests (Python 3.12 & 3.13), Hassfest, HACS en Docker HA E2E.                                                  |
-| [`.github/workflows/release.yml`](.github/workflows/release.yml)                                    | Automatische git-tag (`v<version>`) en GitHub Release na een geslaagde `CI`-run op `main` bij een nieuwe `"version"` in `manifest.json`.                                               |
+| Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                                                           |
+| :-------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.9`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                                                                |
+| [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                                                                     |
+| [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (11 modules): coordinator, `clock`, `execution_helpers`, `ha_state_reader`, persistentie, watchdog, maintenance, forecast-fetcher en 4 uitvoerbarrières.                                             |
+| [`custom_components/betonbatterij/telemetry/`](custom_components/betonbatterij/telemetry/README.md) | Zelfstandige telemetrie- en opslaglaag (6 modules): 5-minuten accumulatie (`accumulator*`, `row_utils`), Recorder/LTS-backfill, 90d SQLite (`telemetry_db.py` met `TelemetryStorageError`) en CSV/JSON/snapshot-export. |
+| [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                                                     |
+| [`tests/`](tests/)                                                                                  | Offline `pytest`-unit- en simulatiesuite plus architectuur-/PII-bewakers (`test_architectural_boundaries.py`) en Docker E2E (`tests/e2e/`).                                                                             |
+| [`local_ha_test/`](local_ha_test/README.md)                                                         | Lokale Docker Home Assistant Core testomgeving (`docker-compose.yml`, virtueel huis en productie-DB import).                                                                                                            |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)                                              | CI: Ruff format/lint, Mypy (hele repo), `mdformat --check`, offline unit tests (Python 3.12 & 3.13), Hassfest, HACS en Docker HA E2E.                                                                                   |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml)                                    | Automatische git-tag (`v<version>`) en GitHub Release na een geslaagde `CI`-run op `main` bij een nieuwe `"version"` in `manifest.json`.                                                                                |
 
 ______________________________________________________________________
 
@@ -137,7 +139,7 @@ Assistant):
 python -m ruff format --check custom_components tests local_ha_test/scripts
 python -m ruff check custom_components tests local_ha_test/scripts
 python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
-python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/ha_bridge/README.md
+python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/ha_bridge/README.md custom_components/betonbatterij/telemetry/README.md
 python -m pytest -q
 ```
 

@@ -13,11 +13,11 @@ is intentionally empty (zero barrel imports).
 Enforced by AST tests in
 [`tests/test_architectural_boundaries.py`](../../../tests/test_architectural_boundaries.py):
 
-- **Zero forbidden imports:** No `homeassistant`, `ha_bridge`, `house_config`,
-  `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`, `subprocess`,
-  `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` anywhere in `domain/` (including
-  function bodies and `TYPE_CHECKING` blocks). All disk export and snapshot wire
-  I/O lives in `ha_bridge/telemetry_export.py`.
+- **Zero forbidden imports:** No `homeassistant`, `ha_bridge`, `telemetry`,
+  `house_config`, `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`,
+  `subprocess`, `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` anywhere in
+  `domain/` (including function bodies and `TYPE_CHECKING` blocks). All disk
+  export and snapshot wire I/O lives in `telemetry/telemetry_export.py`.
 - **Strict subpackage direction & zero cycles:**
   - **Leafs (`domain/`):** Allowed only intra-leaf dependencies (`primitives`,
     `time_utils`, `zones` -> none; `contracts` -> `primitives`;

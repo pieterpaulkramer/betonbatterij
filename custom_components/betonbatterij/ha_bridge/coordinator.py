@@ -15,7 +15,6 @@ import asyncio
 import contextlib
 import functools
 import logging
-import sqlite3
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
@@ -93,9 +92,9 @@ from ..domain.planner import (
 )
 from ..domain.twin import cop_model, priors, solar_weather
 from ..domain.twin import engine as twin_engine
+from ..telemetry import accumulator, accumulator_core, row_utils
+from ..telemetry.telemetry_db import TelemetryStorageError
 from . import (
-    accumulator,
-    accumulator_core,
     actuators,
     clock,
     execution_helpers,
@@ -103,13 +102,33 @@ from . import (
     ha_state_reader,
     maintenance,
     persistence,
-    row_utils,
     status_formatting,
     watchdog,
 )
 from .snapshot import CoordinatorSnapshot
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _extract_flow_rates_from_options(
+    options: Mapping[str, object] | None,
+) -> dict[str, float]:
+    """Read and clamp the 10 manifold rotameter flow rates from an options mapping."""
+    flows: dict[str, float] = {}
+    opts = options or {}
+    for group in const.ALL_HYDRAULIC_GROUPS:
+        opt_key = const.FLOW_OPTION_KEYS[group]
+        raw = opts.get(opt_key, const.DEFAULT_FLOW_RATES_L_MIN[group])
+        val = primitives.parse_finite_float(raw)
+        if val is None:
+            flows[group] = const.DEFAULT_FLOW_RATES_L_MIN[group]
+        else:
+            flows[group] = max(
+                const.FLOW_RATE_MIN_L_MIN, min(const.FLOW_RATE_MAX_L_MIN, val)
+            )
+    return flows
+
+
 _PRESENCE_SYNC_SUPPRESS_S: float = 3.0
 _PLAN_DEBOUNCE_DEFAULT_S: float = 2.0
 _SHUTDOWN_TASK_TIMEOUT_S: float = 10.0
@@ -256,7 +275,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._backfill_task: asyncio.Task[Any] | None = None
         self._last_now_utc: int | None = None
         options = entry.options or {}
-        self.flow_rates_l_min = row_utils.extract_flow_rates_from_options(options)
+        self.flow_rates_l_min = _extract_flow_rates_from_options(options)
 
         ha_config = hass.config
         raw_lat = primitives.parse_finite_float(ha_config.latitude)
@@ -1656,7 +1675,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.last_raw_row = raw_row
             try:
                 await self.telemetry_store.async_append_row(raw_row)
-            except sqlite3.Error as err:
+            except TelemetryStorageError as err:
                 _LOGGER.warning(
                     "Failed persisting 5m telemetry row (ts=%d) to SQLite: %s",
                     int(raw_row.get("ts_utc", 0) or 0),
@@ -2129,7 +2148,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_reload_options(self, options: Mapping[str, Any]) -> None:
         """Reload flows & `UserPlannerOptions` without touching UI runtime SSOT."""
         options_dict = dict(options) if isinstance(options, Mapping) else {}
-        new_flow_rates = row_utils.extract_flow_rates_from_options(options_dict)
+        new_flow_rates = _extract_flow_rates_from_options(options_dict)
         new_planner_options = state_codec.decode_planner_options(options_dict)
         self._apply_flows(new_flow_rates)
         self.planner_options = new_planner_options
@@ -2145,7 +2164,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             return
         try:
             await self.telemetry_store.async_prune_old_rows()
-        except sqlite3.Error as err:
+        except TelemetryStorageError as err:
             _LOGGER.warning(
                 "Failed pruning old SQLite telemetry rows during 6h maintenance: %s",
                 err,

@@ -33,6 +33,7 @@ from ..const import (
     FLAG_VALID_KT,
     FLAG_VALID_WK,
     FLAG_Z1_OFF_HARVEST,
+    OFFLINE_HA_STATES,
 )
 from ..domain.planner.forecast_bridge import convert_wind_speed_to_ms
 from ..domain.primitives import parse_finite_float
@@ -47,7 +48,7 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .row_utils import OFFLINE_HA_STATES, make_empty_raw_row, parse_threeway_valve
+from .row_utils import make_empty_raw_row, parse_threeway_valve
 
 ZHA_STALE_THRESHOLD_S: float = 7200.0
 

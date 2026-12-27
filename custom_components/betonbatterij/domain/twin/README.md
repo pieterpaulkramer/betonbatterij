@@ -93,7 +93,7 @@ cannot allocate objects or re-run hydraulics per residual evaluation:
   windows calibrate `buf_top_offset_c` and `buf_bot_offset_c`. Telemetry rows
   always store **raw** buffer temperatures; offsets are applied strictly
   **once** inside `hydraulics.py` / `preprocessing.py` (whereas `t_bg_ret_c` is
-  pre-offset at ingestion in `ha_bridge/accumulator_core.py`).
+  pre-offset at ingestion in `telemetry/accumulator_core.py`).
 - **Telescoped calorimetric scaling (`gamma_cal`):** Compares primary heat
   delivery against secondary manifold sum over 30-minute windows to adjust
   calorimetric scale within `[0.75, 1.25]`.

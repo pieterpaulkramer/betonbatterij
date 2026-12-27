@@ -41,7 +41,7 @@ from custom_components.betonbatterij.domain.twin import (
     solar_weather,
     zoh_kalman,
 )
-from custom_components.betonbatterij.ha_bridge import telemetry_export
+from custom_components.betonbatterij.telemetry import telemetry_export
 
 
 def _generate_synthetic_columns(

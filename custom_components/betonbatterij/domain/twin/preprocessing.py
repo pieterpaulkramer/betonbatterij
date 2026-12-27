@@ -12,7 +12,7 @@ hindcast evaluation, COP calibration, and batch parameter identification:
   `compute_step_q_fh_w`, `step_q_fh_for_params`).
 
 Does not own Kalman filter recursion (`zoh_kalman.py`, `kalman_tape.py`),
-hindcast scoring (`evaluation.py`), or file/JSON I/O (`ha_bridge/telemetry_export.py`).
+hindcast scoring (`evaluation.py`), or file/JSON I/O (`telemetry/telemetry_export.py`).
 
 Units: timestamps in UTC seconds, temperatures in °C, thermal/electrical powers
 in W, wind speeds in m/s, irradiance in W/m².

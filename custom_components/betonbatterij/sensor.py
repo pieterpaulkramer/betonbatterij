@@ -10,8 +10,8 @@ sensor paths share a single `DeadbandThrottle` helper.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, is_dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -35,7 +35,7 @@ from . import BetonBatterijConfigEntry, const
 from .domain import contracts, primitives
 from .domain.twin import priors
 from .entity import BetonBatterijEntity, epoch_to_utc_datetime
-from .ha_bridge import row_utils, status_formatting
+from .ha_bridge import status_formatting
 from .ha_bridge.snapshot import CoordinatorSnapshot
 from .ha_bridge.status_formatting import round_finite
 
@@ -49,6 +49,17 @@ HEARTBEAT_THROTTLE_S: float = 300.0
 def _round_to_precision(value: float, precision: int) -> int | float:
     """Round a finite float to `precision` decimals (or `int` when `<= 0`)."""
     return round(value) if precision <= 0 else round(value, precision)
+
+
+def _to_plain_dict(obj: object) -> dict[str, Any]:
+    """Convert a dataclass or mapping into an `orjson`-safe plain `dict`."""
+    if obj is None:
+        return {}
+    if (is_dataclass(obj) and not isinstance(obj, type)) or isinstance(obj, Mapping):
+        sanitized = primitives.to_jsonable(obj)
+        if isinstance(sanitized, dict):
+            return sanitized
+    return {}
 
 
 class DeadbandThrottle:
@@ -370,7 +381,7 @@ class BetonBatterijZoneFitSensor(BetonBatterijEntity, SensorEntity):
             return
         self._last_fit_gen = fit_generation
 
-        fit_summary = row_utils.to_plain_dict(
+        fit_summary = _to_plain_dict(
             self.coordinator.engine.get_zone_fit_summary(self._zone)
         )
         attributes: dict[str, Any] = {
@@ -458,8 +469,8 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
         if force or gen_changed:
             engine = self.coordinator.engine
             self._cached_cop_params = engine.cop_params
-            self._cached_cop_diag = row_utils.to_plain_dict(engine.cop_diagnostics)
-            self._cached_buf_offsets = row_utils.to_plain_dict(engine.buffer_offsets)
+            self._cached_cop_diag = _to_plain_dict(engine.cop_diagnostics)
+            self._cached_buf_offsets = _to_plain_dict(engine.buffer_offsets)
             self._last_fit_gen = fit_generation
 
         live_cop = round(self._compute_live_expected_cop(), 2)

@@ -34,14 +34,20 @@ from ..domain.contracts import (
 )
 from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine, Replay48hResult
 from ..domain.twin.evaluation import SPINUP_48H_STEPS
-from .backfill import async_fetch_recorder_backfill_data, reconstruct_backfill_rows
+from ..telemetry.backfill import (
+    async_fetch_recorder_backfill_data,
+    reconstruct_backfill_rows,
+)
+from ..telemetry.row_utils import apply_engine_outputs_to_row
+from ..telemetry.telemetry_export import (
+    encode_telemetry_snapshot,
+    export_engine_diagnostics,
+)
 from .persistence import capture_engine_snapshot
-from .row_utils import apply_engine_outputs_to_row
-from .telemetry_export import encode_telemetry_snapshot, export_engine_diagnostics
 
 if TYPE_CHECKING:
+    from ..telemetry.telemetry_db import TelemetryDatabase
     from .coordinator import BetonBatterijCoordinator
-    from .telemetry_db import TelemetryDatabase
 
 _LOGGER = logging.getLogger(__name__)
 _DAYS_LOOKBACK_EXTRA_STEPS: int = 12

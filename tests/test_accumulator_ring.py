@@ -30,8 +30,14 @@ from custom_components.betonbatterij.domain.planner.forecast_bridge import (
     convert_wind_speed_to_ms,
 )
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge import telemetry_db as telemetry_db_mod
-from custom_components.betonbatterij.ha_bridge.accumulator_core import (
+from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
+from custom_components.betonbatterij.house_config import (
+    HOUSE_ENTITIES,
+    ROOM_SENSORS,
+    HouseEntityConfig,
+)
+from custom_components.betonbatterij.telemetry import telemetry_db as telemetry_db_mod
+from custom_components.betonbatterij.telemetry.accumulator_core import (
     HydraulicPowerAccumulator,
     StepSignalAccumulator,
     WaxValveTracker,
@@ -40,16 +46,11 @@ from custom_components.betonbatterij.ha_bridge.accumulator_core import (
     is_wp_floor_cooling_active,
     is_wp_summer_mode,
 )
-from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
-from custom_components.betonbatterij.ha_bridge.telemetry_db import (
+from custom_components.betonbatterij.telemetry.telemetry_db import (
     HATelemetryStore,
     TelemetryDatabase,
     TelemetryStats,
-)
-from custom_components.betonbatterij.house_config import (
-    HOUSE_ENTITIES,
-    ROOM_SENSORS,
-    HouseEntityConfig,
+    TelemetryStorageError,
 )
 from tests.conftest import FakeHass, make_ringbuffer_row
 
@@ -835,7 +836,7 @@ async def test_ha_telemetry_store_async_lifecycle_off_loop(tmp_path: Path) -> No
 def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`SQLITE_BUSY` / `SQLITE_READONLY` raise OperationalError without quarantine."""
+    """`SQLITE_BUSY` / `SQLITE_READONLY` raise TelemetryStorageError, no quarantine."""
     db_path = tmp_path / TELEMETRY_DB_FILENAME
     seed_ts = 1_769_000_300
     db = TelemetryDatabase(db_path)
@@ -851,8 +852,26 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
         lock_conn.execute("PRAGMA journal_mode = DELETE")
         lock_conn.execute("BEGIN EXCLUSIVE")
         db_locked = TelemetryDatabase(db_path)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(TelemetryStorageError) as exc_busy:
             db_locked.initialize()
+        assert isinstance(exc_busy.value.__cause__, sqlite3.OperationalError)
+
+        # Public write/read/prune boundaries all wrap sqlite3.Error consistently.
+        with pytest.raises(TelemetryStorageError) as exc_append:
+            db.append_row(make_ringbuffer_row(seed_ts + DT_STEP_S, idx=2))
+        assert isinstance(exc_append.value.__cause__, sqlite3.OperationalError)
+
+        with pytest.raises(TelemetryStorageError) as exc_bulk:
+            db.append_rows([make_ringbuffer_row(seed_ts + DT_STEP_S, idx=2)])
+        assert isinstance(exc_bulk.value.__cause__, sqlite3.OperationalError)
+
+        with pytest.raises(TelemetryStorageError) as exc_read:
+            db.get_columns(10)
+        assert isinstance(exc_read.value.__cause__, sqlite3.OperationalError)
+
+        with pytest.raises(TelemetryStorageError) as exc_prune:
+            db.prune_old_rows(TELEMETRY_RETENTION_DAYS)
+        assert isinstance(exc_prune.value.__cause__, sqlite3.OperationalError)
     finally:
         with contextlib.suppress(sqlite3.Error):
             lock_conn.execute("ROLLBACK")
@@ -860,7 +879,7 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
 
     assert list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}*.corrupt.*")) == []
 
-    # 2. SQLITE_READONLY -> OperationalError propagates, no quarantine.
+    # 2. SQLITE_READONLY -> TelemetryStorageError propagates, no quarantine.
     class _ReadOnlyError(sqlite3.OperationalError):
         sqlite_errorcode = sqlite3.SQLITE_READONLY
 
@@ -870,8 +889,9 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
         raise _ReadOnlyError("attempt to write a readonly database")
 
     monkeypatch.setattr(db_ro, "_init_schema_locked", _raise_readonly)
-    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+    with pytest.raises(TelemetryStorageError, match="readonly") as exc_ro:
         db_ro.initialize()
+    assert isinstance(exc_ro.value.__cause__, sqlite3.OperationalError)
 
     assert list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}*.corrupt.*")) == []
 
@@ -959,6 +979,27 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
     assert db_path2.read_bytes() == corrupt_bytes
     assert wal_path2.read_bytes() == b"locked-wal-bytes"
     assert list(fail_dir.glob("*.corrupt.*")) == []
+
+
+def test_telemetry_db_repeated_quick_check_failure_raises_storage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Second quick_check failure after quarantine surfaces as TelemetryStorageError."""
+    db_path = tmp_path / TELEMETRY_DB_FILENAME
+    db_path.write_bytes(b"corrupt-db-bytes")
+    db = TelemetryDatabase(db_path)
+    calls = 0
+
+    def _always_corrupt() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+        nonlocal calls
+        calls += 1
+        raise telemetry_db_mod._DatabaseCorruptError("repeated quick_check failure")
+
+    monkeypatch.setattr(db, "_init_schema_locked", _always_corrupt)
+    with pytest.raises(TelemetryStorageError, match="repeated quick_check failure"):
+        db.initialize()
+    assert calls == 2
+    assert len(list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))) == 1
 
 
 def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(

@@ -1,34 +1,26 @@
-"""Shared RingBuffer row construction, output merging, and JSON helpers.
+"""Shared RingBuffer row construction, output merging, and valve parsing.
 
 Pure Python module with zero `homeassistant.*` imports so both offline tests
-and runtime Home Assistant platforms share identical row schemas, JSON
-sanitization, and rotameter flow-rate clamping.
+and runtime Home Assistant modules share identical 60-column row schemas and
+3-way valve normalization.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import is_dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from ..const import (
-    ALL_HYDRAULIC_GROUPS,
-    DEFAULT_FLOW_RATES_L_MIN,
     FLAG_OPEN_WIN_KT,
     FLAG_OPEN_WIN_WK,
-    FLOW_OPTION_KEYS,
-    FLOW_RATE_MAX_L_MIN,
-    FLOW_RATE_MIN_L_MIN,
+    OFFLINE_HA_STATES,
     RINGBUFFER_FLOAT_COLS,
     RINGBUFFER_INT_COLS,
 )
-from ..domain.primitives import to_jsonable
 
 if TYPE_CHECKING:
     from ..domain.contracts import ThermalTwinProtocol
-
-OFFLINE_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
 
 
 def parse_threeway_valve(raw_state: str | None) -> Literal["Room", "Tank", "unknown"]:
@@ -43,24 +35,6 @@ def parse_threeway_valve(raw_state: str | None) -> Literal["Room", "Tank", "unkn
     if "room" in norm or "heat" in norm or norm == "0":
         return "Room"
     return "unknown"
-
-
-def to_plain_dict(obj: object) -> dict[str, Any]:
-    """Convert a dataclass or mapping into an `orjson`-safe plain `dict`.
-
-    Args:
-        obj: Dataclass instance, mapping, or `None`.
-
-    Returns:
-        Sanitized dictionary, or `{}` if `obj` is `None` or not dict-like.
-    """
-    if obj is None:
-        return {}
-    if (is_dataclass(obj) and not isinstance(obj, type)) or isinstance(obj, Mapping):
-        sanitized = to_jsonable(obj)
-        if isinstance(sanitized, dict):
-            return sanitized
-    return {}
 
 
 def make_empty_raw_row(ts_utc: int, flags: int = 0) -> dict[str, float | int]:
@@ -121,32 +95,3 @@ def apply_engine_outputs_to_row(
     if win_kt:
         flags |= FLAG_OPEN_WIN_KT
     raw_row["flags"] = flags
-
-
-def extract_flow_rates_from_options(
-    options: Mapping[str, object] | None,
-) -> dict[str, float]:
-    """Read and clamp the 10 manifold rotameter flow rates from an options mapping.
-
-    Args:
-        options: Home Assistant `ConfigEntry.options` mapping (or `None`).
-
-    Returns:
-        Dictionary mapping every group in `ALL_HYDRAULIC_GROUPS` to a finite
-        flow rate clamped to `[FLOW_RATE_MIN_L_MIN, FLOW_RATE_MAX_L_MIN]`.
-    """
-    flows: dict[str, float] = {}
-    opts = options or {}
-    for group in ALL_HYDRAULIC_GROUPS:
-        opt_key = FLOW_OPTION_KEYS[group]
-        raw = opts.get(opt_key, DEFAULT_FLOW_RATES_L_MIN[group])
-        try:
-            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-                raise TypeError("Non-numeric flow rate is invalid")
-            val = float(raw)
-            if not math.isfinite(val):
-                raise ValueError("Non-finite flow rate")
-            flows[group] = max(FLOW_RATE_MIN_L_MIN, min(FLOW_RATE_MAX_L_MIN, val))
-        except (TypeError, ValueError):
-            flows[group] = DEFAULT_FLOW_RATES_L_MIN[group]
-    return flows

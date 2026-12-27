@@ -20,7 +20,6 @@ from ..house_config import (
 from .accumulator_core import (
     WindowAccumulatorCore,
     WindowCloseResult,
-    collect_watched_entity_ids,
 )
 
 if TYPE_CHECKING:
@@ -28,7 +27,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "HAWindowAccumulator",
-    "collect_watched_entity_ids",
 ]
 
 

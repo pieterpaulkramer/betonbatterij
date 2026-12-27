@@ -13,20 +13,24 @@ boundaries verified by AST tests in
 
 ## 1. Layered Architecture & Dependency Rules
 
-BetonBatterij is structured as a strict acyclic DAG across four layers:
+BetonBatterij is structured as a strict acyclic DAG across five layers:
 
 ```mermaid
 flowchart TD
-    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py)"]
-    bridge["ha_bridge/ (17 modules: coordinator, execution_helpers, maintenance, accumulator, telemetry_db, actuators)"]
+    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports)"]
+    bridge["ha_bridge/ (11 modules: coordinator, clock, execution_helpers, ha_state_reader, persistence, watchdog, maintenance, forecast_fetcher, actuators, snapshot, status_formatting)"]
+    telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
     domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
     ha_ui --> bridge
     ha_ui --> domain
     ha_ui --> root_cfg
+    bridge --> telemetry
     bridge --> domain
     bridge --> root_cfg
+    telemetry --> domain
+    telemetry --> root_cfg
     domain --> root_cfg
 ```
 
@@ -35,11 +39,18 @@ flowchart TD
 
 ### AST-Enforced Invariants (`tests/test_architectural_boundaries.py`)
 
-- **Pure `domain/`:** Zero `homeassistant.*`, `ha_bridge`, `house_config`,
-  `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`, `subprocess`,
-  `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` imports anywhere in `domain/`,
-  zero barrel imports in any `domain/**/__init__.py`, and a strictly acyclic
-  DAG. See [`domain/README.md`](domain/README.md).
+- **Pure `domain/`:** Zero `homeassistant.*`, `ha_bridge`, `telemetry`,
+  `house_config`, `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`,
+  `subprocess`, `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` imports anywhere in
+  `domain/`, zero barrel imports in any `domain/**/__init__.py`, and a strictly
+  acyclic DAG. See [`domain/README.md`](domain/README.md).
+- **One-way `telemetry/` & single-point `sqlite3`:** Zero barrel imports in
+  `telemetry/__init__.py` and `ha_bridge/__init__.py`, zero `ha_bridge` imports
+  from `telemetry/` (even under `TYPE_CHECKING`), zero `telemetry` imports from
+  top-level `custom_components/betonbatterij/*.py` modules, acyclic
+  intra-package `telemetry/` DAG, and `sqlite3` is imported exclusively inside
+  `telemetry/telemetry_db.py` (wrapped behind `TelemetryStorageError`). See
+  [`telemetry/README.md`](telemetry/README.md).
 - **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
   zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
   definitions, and local JSON override loading; all physical building constants

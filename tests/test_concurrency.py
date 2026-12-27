@@ -42,8 +42,8 @@ from custom_components.betonbatterij.ha_bridge import (
 from custom_components.betonbatterij.ha_bridge import (
     maintenance,
     persistence,
-    telemetry_export,
 )
+from custom_components.betonbatterij.telemetry import telemetry_export
 from tests.conftest import (
     FakeHass,
     cancel_debounce,

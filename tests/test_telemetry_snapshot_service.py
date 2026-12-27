@@ -26,7 +26,8 @@ from custom_components.betonbatterij.domain.twin import (
     priors,
 )
 from custom_components.betonbatterij.ha_bridge import coordinator as coord_mod
-from custom_components.betonbatterij.ha_bridge import maintenance, telemetry_export
+from custom_components.betonbatterij.ha_bridge import maintenance
+from custom_components.betonbatterij.telemetry import telemetry_export
 from tests.conftest import FakeHass, make_entry
 
 

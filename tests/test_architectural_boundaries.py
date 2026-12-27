@@ -292,6 +292,7 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     forbidden_modules = {
         "homeassistant",
         "ha_bridge",
+        "telemetry",
         "house_config",
         "numpy",
         "scipy",
@@ -367,6 +368,86 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     hc_path = _PKG_DIR / "house_config.py"
     hc_tree = ast.parse(hc_path.read_text(encoding="utf-8"), filename=str(hc_path))
     assert _find_forbidden_imports(hc_tree, "house_config.py", {"domain"}) == []
+
+
+def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
+    """AST guards: telemetry/ layer direction, zero barrels, acyclic DAG & sqlite3."""
+    telemetry_dir = _PKG_DIR / "telemetry"
+    ha_bridge_dir = _PKG_DIR / "ha_bridge"
+
+    # 1. Zero barrel imports in telemetry/__init__.py and ha_bridge/__init__.py.
+    barrel_violations: list[str] = []
+    for init_path in (telemetry_dir / "__init__.py", ha_bridge_dir / "__init__.py"):
+        assert init_path.is_file()
+        init_tree = ast.parse(
+            init_path.read_text(encoding="utf-8"), filename=str(init_path)
+        )
+        for node in ast.walk(init_tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                rel = init_path.relative_to(_PKG_DIR).as_posix()
+                barrel_violations.append(f"{rel}:{node.lineno} has barrel import")
+    assert barrel_violations == []
+
+    # 2. One-way telemetry/ layer (zero ha_bridge imports) + acyclic intra-package DAG.
+    telemetry_py = sorted(
+        p
+        for p in telemetry_dir.rglob("*.py")
+        if "__pycache__" not in p.parts and p.name != "__init__.py"
+    )
+    assert telemetry_py
+    known_telemetry_ids = {
+        ".".join(p.relative_to(telemetry_dir).with_suffix("").parts)
+        for p in telemetry_py
+    }
+    telemetry_pkg = "custom_components.betonbatterij.telemetry"
+    telemetry_graph: dict[str, set[str]] = {}
+    direction_violations: list[str] = []
+
+    for py_file in telemetry_py:
+        mod_id = ".".join(py_file.relative_to(telemetry_dir).with_suffix("").parts)
+        rel_label = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        direction_violations.extend(
+            _find_forbidden_imports(tree, rel_label, {"ha_bridge"})
+        )
+        runtime_deps = _extract_intra_domain_deps(
+            tree,
+            mod_id,
+            known_telemetry_ids,
+            telemetry_pkg,
+            include_type_checking=False,
+        )
+        runtime_deps.discard(mod_id)
+        telemetry_graph[mod_id] = runtime_deps
+
+    assert direction_violations == []
+    assert _find_import_cycles(telemetry_graph) == []
+
+    # 3. No ha_ui -> telemetry imports in top-level integration/platform modules.
+    root_telemetry_violations: list[str] = []
+    for py_file in sorted(_PKG_DIR.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        root_telemetry_violations.extend(
+            _find_forbidden_imports(tree, py_file.name, {"telemetry"})
+        )
+    assert root_telemetry_violations == []
+
+    # 4. Single-point sqlite3 exclusivity: only telemetry/telemetry_db.py may import it.
+    sqlite_violations: list[str] = []
+    telemetry_db_imports_sqlite = False
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        sqlite_hits = _find_forbidden_imports(tree, rel, {"sqlite3"})
+        if rel == "telemetry/telemetry_db.py":
+            telemetry_db_imports_sqlite = bool(sqlite_hits)
+        else:
+            sqlite_violations.extend(sqlite_hits)
+
+    assert telemetry_db_imports_sqlite is True
+    assert sqlite_violations == []
 
 
 def _ast_const_str(node: ast.AST | None) -> str | None:

@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.ha_bridge import telemetry_export
+from custom_components.betonbatterij.telemetry import telemetry_export
 from local_ha_test.scripts import ha_client, mock_house
 from tests.e2e import conftest
 

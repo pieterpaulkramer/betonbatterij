@@ -7,7 +7,7 @@ tracking (`LiveHindcastTracker`), and `ZoneEvaluationReport` dictionary
 serialization (`zone_eval_report_to_dict`, `zone_eval_report_from_dict`).
 
 Does not own RingBuffer ETL (`preprocessing.py`), unrolled calibration tapes
-(`kalman_tape.py`), or CSV/JSON file export (`ha_bridge/telemetry_export.py`).
+(`kalman_tape.py`), or CSV/JSON file export (`telemetry/telemetry_export.py`).
 
 Units: temperatures in °C, thermal powers in W, errors/RMSE in °C, skill score
 in %, time in s (or 5-minute steps).

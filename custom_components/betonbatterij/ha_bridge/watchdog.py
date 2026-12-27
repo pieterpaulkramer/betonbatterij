@@ -20,6 +20,7 @@ from homeassistant.helpers.issue_registry import IssueSeverity
 
 from ..const import (
     DOMAIN,
+    OFFLINE_HA_STATES,
     REPAIR_ISSUE_EEPROM_DAILY_CAP,
     REPAIR_ISSUE_FORECAST_OUTAGE_24H,
     REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX,
@@ -41,7 +42,6 @@ from ..house_config import (
     RoomSensorConfig,
 )
 from .ha_state_reader import get_state, parse_state_float, state_timestamp_utc
-from .row_utils import OFFLINE_HA_STATES
 
 _LOGGER = logging.getLogger(__name__)
 _STATUS_OFFLINE_STATES: frozenset[str] = OFFLINE_HA_STATES | {"off"}

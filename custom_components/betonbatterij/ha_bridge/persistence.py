@@ -33,7 +33,7 @@ from ..const import (
 from ..domain import state_codec
 from ..domain.control_contracts import RuntimePersistenceState
 from ..domain.primitives import to_jsonable
-from .telemetry_db import HATelemetryStore, TelemetryStats
+from ..telemetry.telemetry_db import HATelemetryStore, TelemetryStats
 
 if TYPE_CHECKING:
     from ..domain.twin.engine import DigitalTwinEngine

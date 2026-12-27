@@ -18,7 +18,7 @@ from custom_components.betonbatterij.domain.twin.priors import (
     LATITUDE_DEG,
     LONGITUDE_DEG,
 )
-from custom_components.betonbatterij.ha_bridge.accumulator_core import (
+from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowAccumulatorCore,
 )
 from tests.conftest import FakeHass, make_coordinator, make_entry

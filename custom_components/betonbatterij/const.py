@@ -26,6 +26,8 @@ PLATFORMS: tuple[str, ...] = (
     "binary_sensor",
 )
 
+OFFLINE_HA_STATES: frozenset[str] = frozenset({"unavailable", "unknown", "none", ""})
+
 DT_STEP_S: int = 300
 STEPS_PER_DAY: int = 288
 MAX_RESTART_BRIDGE_GAP_S: float = 10_800.0  # 3.0 h max restart gap bridge
