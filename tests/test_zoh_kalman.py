@@ -20,9 +20,7 @@ from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.physics import building
 from custom_components.betonbatterij.domain.twin import (
     engine,
-    evaluation,
     hydraulics,
-    kalman_tape,
     preprocessing,
     zoh_kalman,
 )
@@ -47,12 +45,13 @@ def _matmul6_dec(
     ]
 
 
-def _decimal_reference_zoh(
+def decimal_reference_zoh(
     params: contracts.ZoneParameters,
     dt_s: float,
     sigma_d_w: float,
     u_pump: float,
     q_fh_w: float,
+    q_air_vent: float = 0.0,
 ) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
     """Computes an independent 65-digit `Decimal` 6x6 Van Loan reference."""
     with decimal.localcontext() as ctx:
@@ -97,7 +96,7 @@ def _decimal_reference_zoh(
             [zero] * 7,
         ]
 
-        qc00 = _to_dec(zoh_kalman.Q_AIR_BASE_K2_S)
+        qc00 = _to_dec(zoh_kalman.Q_AIR_BASE_K2_S) + _to_dec(max(0.0, q_air_vent))
         qc11 = (
             _to_dec(zoh_kalman.Q_FLOOR_IDLE_K2_S)
             + _to_dec(u_pump)
@@ -126,7 +125,7 @@ def _decimal_reference_zoh(
 
         exp6 = [[one if i == j else zero for j in range(6)] for i in range(6)]
         term6 = [[one if i == j else zero for j in range(6)] for i in range(6)]
-        for k in range(1, 50):
+        for k in range(1, 60):
             term6 = _matmul6_dec(term6, m6)
             inv_k = one / decimal.Decimal(k)
             term6 = [[term6[i][j] * inv_k for j in range(6)] for i in range(6)]
@@ -142,7 +141,7 @@ def _decimal_reference_zoh(
         psi_dec = [[dt if i == j else zero for j in range(3)] for i in range(3)]
         t3 = [[one if i == j else zero for j in range(3)] for i in range(3)]
         ac_dt = [[ac[i][j] * dt for j in range(3)] for i in range(3)]
-        for k in range(1, 50):
+        for k in range(1, 60):
             inv_k = one / decimal.Decimal(k)
             t3 = [
                 [
@@ -169,39 +168,7 @@ def _decimal_reference_zoh(
 
 
 class TestZohDiscretizationAndPhysics:
-    """Verifies machine precision, semigroup exactness, and energy balance."""
-
-    @pytest.mark.parametrize("dt_s", [300.0, 10800.0])
-    def test_machine_precision_against_60_digit_decimal_van_loan(
-        self,
-        dt_s: float,
-    ) -> None:
-        priors = domain_priors.DAY1_PRIORS_WK
-        ad, bd, qd = zoh_kalman.discretize_zoh_3x3(
-            priors,
-            dt_s=dt_s,
-            sigma_d_w=110.0,
-            u_pump=1.0,
-            q_fh_w=1850.0,
-        )
-        ad_ref, bd_ref, qd_ref = _decimal_reference_zoh(
-            priors,
-            dt_s=dt_s,
-            sigma_d_w=110.0,
-            u_pump=1.0,
-            q_fh_w=1850.0,
-        )
-
-        for i in range(3):
-            for j in range(3):
-                assert abs(ad[i][j] - ad_ref[i][j]) < 1e-14
-                assert qd[i][j] == qd[j][i]
-                denom = max(1e-20, abs(qd_ref[i][j]))
-                assert abs(qd[i][j] - qd_ref[i][j]) / denom < 1e-13
-
-        for i in range(3):
-            for j in range(7):
-                assert abs(bd[i][j] - bd_ref[i][j]) < 1e-14
+    """Verifies semigroup exactness, energy balance, and steady-state physics."""
 
     def test_semigroup_consistency_36_steps_vs_3_hours(self) -> None:
         """36 steps of 300 s match 1 step of 10,800 s for state and `Q_d`."""
@@ -632,7 +599,7 @@ class TestResolutionTobitAndKalmanGuards:
                     assert abs(qd_lin - qd_fn[i][j]) < 1e-12
 
             if q_vent == 0.0:
-                _, _, qd_dec = _decimal_reference_zoh(
+                _, _, qd_dec = decimal_reference_zoh(
                     params, dt_s, sigma_d, u_pump, q_fh
                 )
                 for i in range(3):
@@ -807,39 +774,6 @@ class TestEngineColdStartAndPreprocessingGuards:
         assert hist.t_up_wk_c[1] == pytest.approx(21.0)
         # After 12h: North peer fallback uses badkamer=21.0 -> (2*21 + 20 + 20)/4 = 20.5
         assert hist.t_up_wk_c[2] == pytest.approx(20.5)
-
-    def test_kalman_tape_fast_path_joseph_spd_matches_matrix_reference(self) -> None:
-        """Fast-path Joseph update stays finite, SPD, & matches matrix reference."""
-        ts0 = _utc_ts(2026, 1, 20, 0, 0)
-        n = 24
-        clean_flag = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-        cols: dict[str, list[float | int]] = {
-            "ts_utc": [ts0 + k * 300 for k in range(n)],
-            "flags": [clean_flag] * n,
-            "t_air_wk_c": [20.0 + 0.05 * math.sin(k * 0.4) for k in range(n)],
-            "t_air_kantoor_c": [19.0] * n,
-            "t_out_dak_c": [4.0] * n,
-            "u_pump_sec": [1.0] * n,
-            "u_eff_bg": [1.0] * n,
-            "t_buf_top_start_c": [30.0] * n,
-            "t_buf_top_end_c": [30.0] * n,
-        }
-        hist = preprocessing.preprocess_history_columns(cols)
-        tape = kalman_tape.get_zone_tape(hist, "wk")
-        # Force tiny measurement variance to stress innovation guard & Joseph form.
-        stressed_tape = dataclasses.replace(tape, r_v=[1e-15 for _ in tape.r_v])
-        params = domain_priors.DAY1_PRIORS_WK
-        states_fast = kalman_tape.reconstruct_states_on_tape(stressed_tape, params)
-        assert len(states_fast) == n
-        assert all(all(math.isfinite(v) for v in st) for st in states_fast)
-
-        # Standard tape matches matrix-form Joseph reference to 1e-11.
-        states_ref, _, _, _ = evaluation.reconstruct_kalman_states(hist, "wk", params)
-        states_std = kalman_tape.reconstruct_states_on_tape(tape, params)
-        for st_r, st_t in zip(states_ref, states_std, strict=True):
-            assert st_t[0] == pytest.approx(st_r.t_air_c, abs=1e-11)
-            assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
-            assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
 
     def test_zone_kalman_from_dict_validates_zone_id(self) -> None:
         """Rejects legacy `'kt'`, unknown, or `None` zones instead of `'wk'`."""

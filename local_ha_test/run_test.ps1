@@ -100,7 +100,7 @@ switch ($Action) {
         $env:HA_BASE_URL = $Url
         $env:HA_COMPOSE_SERVICE = $service
         $marker = if ($Full) { "e2e or e2e_full" } else { "e2e" }
-        & python -m pytest -m $marker -v
+        & python -m pytest tests/e2e -m $marker -v
         exit $LASTEXITCODE
     }
 
@@ -109,7 +109,7 @@ switch ($Action) {
         $rc = 0
         try {
             Remove-Item Env:HA_SKIP_HASSFEST -ErrorAction SilentlyContinue
-            & python -m pytest -m hassfest -v
+            & python -m pytest tests/e2e -m hassfest -v
             $rc = $LASTEXITCODE
         } finally {
             if ($null -ne $prevSkip) {

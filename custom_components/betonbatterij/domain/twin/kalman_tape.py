@@ -30,6 +30,7 @@ from custom_components.betonbatterij import const
 
 from .. import (
     contracts,
+    primitives,
     time_utils,
 )
 from ..physics import (
@@ -362,7 +363,7 @@ def build_zone_tape(
         y_obs=[0.0] * n,
         cold_cap_active=[False] * n,
         t_surf_meas=t_surf_meas,
-        has_surf_meas=is_wk and any(v is not None for v in t_surf_meas),
+        has_surf_meas=is_wk and any(primitives.is_finite_float(v) for v in t_surf_meas),
         gamma_cal=list(hist.gamma_cal) if len(hist.gamma_cal) == n else [1.0] * n,
     )
     _populate_exog_and_ac_fields(hist, tape, is_wk=is_wk)
@@ -657,10 +658,10 @@ def _apply_surface_meas_update(
     surf_gamma: float,
 ) -> None:
     """Applies optional PVC floor surface temperature Joseph update in-place."""
-    if ys_opt is None:
+    if not primitives.is_finite_float(ys_opt):
         return
     h_surf = (1.0 - surf_gamma, surf_gamma, 0.0)
-    e_surf = ys_opt - (h_surf[0] * st.x0 + h_surf[1] * st.x1)
+    e_surf = float(ys_opt) - (h_surf[0] * st.x0 + h_surf[1] * st.x1)
     x_u, p_u = zoh_kalman.joseph_scalar_update(
         (st.x0, st.x1, st.x2),
         [[st.p00, st.p01, st.p02], [st.p01, st.p11, st.p12], [st.p02, st.p12, st.p22]],

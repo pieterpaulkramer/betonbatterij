@@ -86,7 +86,7 @@ jobs:
         env:
           # Dedicated `hassfest` job above already runs Hassfest in parallel.
           HA_SKIP_HASSFEST: "1"
-        run: python -m pytest -m e2e -v
+        run: python -m pytest tests/e2e -m e2e -v
       - name: Dump Home Assistant logs on failure
         if: failure()
         run: docker compose -f local_ha_test/docker-compose.yml logs --tail=200 homeassistant

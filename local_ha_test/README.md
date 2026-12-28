@@ -56,16 +56,16 @@ ______________________________________________________________________
 Dezelfde `docker-compose.yml` en `tests/e2e/test_ha_docker.py` draaien zowel
 lokaal als in CI:
 
-| Aspect                    | Lokaal op Docker Desktop                                                                                                                                                                                                               | GitHub Actions CI (`e2e-docker-ha`)                                                                                                                                            |
-| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Runner / OS**           | Windows (`run_test.ps1` / `pytest`), macOS of Linux                                                                                                                                                                                    | `ubuntu-latest` ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))                                                                                                    |
-| **Container-levensduur**  | **Persistent** — `.storage/`, SQLite-DB en `.ha_auth.json` blijven bewaard tussen runs (`run_test.ps1 reset` voor een schone start)                                                                                                    | **Ephemeral** — elke push, PR en maandag-cron (`04:00 UTC`) start een schone container en ruimt die na afloop op (`docker compose down`)                                       |
-| **Bind-mount permissies** | Docker Desktop regelt toegang automatisch                                                                                                                                                                                              | Linux-runner maakt vooraf `local_ha_test/share/betonbatterij_export` aan met `chmod -R 0777 local_ha_test/share`                                                               |
-| **Testsets**              | `python -m pytest -m hassfest -v` (~10–15 s), `python -m pytest -m e2e -v` (smoke incl. Hassfest) of `python -m pytest -m "e2e or e2e_full" -v` (incl. 5m UTC-tick, `betonbatterij_local.json` en `/config/betonbatterij.db`-herstart) | `python -m pytest -m e2e -v` met `HA_SKIP_HASSFEST=1` (Hassfest draait parallel in de eigen `hassfest`-job); `e2e_full` draait niet in CI wegens de 5-minuten klokwachttijd    |
-| **Hassfest-validatie**    | Draait mee in `-m e2e` en los via `-m hassfest` (`ghcr.io/home-assistant/hassfest:latest`, `network_mode: none`); faalt hard op `[ERROR]` én `[WARNING]`                                                                               | Parallelle CI-job `hassfest` (`home-assistant/actions/hassfest@master`)                                                                                                        |
-| **HA Core image**         | Standaard `stable`, optioneel vast te pinnen via `local_ha_test/.env` (`HA_IMAGE=...`)                                                                                                                                                 | Altijd `ghcr.io/home-assistant/home-assistant:stable`                                                                                                                          |
-| **EnergyZero live test**  | Gebruikt de ingebouwde HA Core `energyzero`-integratie (geen API-key). Skipt netjes als de host offline is (`HA_REQUIRE_ENERGYZERO_E2E=1` voor hard falen, `HA_SKIP_ENERGYZERO_E2E=1` om over te slaan)                                | Draait standaard mee; faalt hard als `energyzero` geladen is maar BetonBatterij geen geldige EPEX-prijzen ophaalt of warnings logt; skipt netjes bij onbereikbare upstream API |
-| **Cold-boot race test**   | Herstart de container via `docker compose restart` met `betonbatterij` + `energyzero` in `.storage` en verifieert dat planning wacht op `EVENT_HOMEASSISTANT_STARTED` zonder `"is not loaded"`-warnings                                | Identiek (`docker compose -f local_ha_test/docker-compose.yml restart homeassistant`)                                                                                          |
+| Aspect                    | Lokaal op Docker Desktop                                                                                                                                                                                                                                             | GitHub Actions CI (`e2e-docker-ha`)                                                                                                                                                   |
+| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Runner / OS**           | Windows (`run_test.ps1` / `pytest`), macOS of Linux                                                                                                                                                                                                                  | `ubuntu-latest` ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))                                                                                                           |
+| **Container-levensduur**  | **Persistent** — `.storage/`, SQLite-DB en `.ha_auth.json` blijven bewaard tussen runs (`run_test.ps1 reset` voor een schone start)                                                                                                                                  | **Ephemeral** — elke push, PR en maandag-cron (`04:00 UTC`) start een schone container en ruimt die na afloop op (`docker compose down`)                                              |
+| **Bind-mount permissies** | Docker Desktop regelt toegang automatisch                                                                                                                                                                                                                            | Linux-runner maakt vooraf `local_ha_test/share/betonbatterij_export` aan met `chmod -R 0777 local_ha_test/share`                                                                      |
+| **Testsets**              | `python -m pytest tests/e2e -m hassfest -v` (~10–15 s), `python -m pytest tests/e2e -m e2e -v` (smoke incl. Hassfest) of `python -m pytest tests/e2e -m "e2e or e2e_full" -v` (incl. 5m UTC-tick, `betonbatterij_local.json` en `/config/betonbatterij.db`-herstart) | `python -m pytest tests/e2e -m e2e -v` met `HA_SKIP_HASSFEST=1` (Hassfest draait parallel in de eigen `hassfest`-job); `e2e_full` draait niet in CI wegens de 5-minuten klokwachttijd |
+| **Hassfest-validatie**    | Draait mee in `-m e2e` en los via `-m hassfest` (`ghcr.io/home-assistant/hassfest:latest`, `network_mode: none`); faalt hard op `[ERROR]` én `[WARNING]`                                                                                                             | Parallelle CI-job `hassfest` (`home-assistant/actions/hassfest@master`)                                                                                                               |
+| **HA Core image**         | Standaard `stable`, optioneel vast te pinnen via `local_ha_test/.env` (`HA_IMAGE=...`)                                                                                                                                                                               | Altijd `ghcr.io/home-assistant/home-assistant:stable`                                                                                                                                 |
+| **EnergyZero live test**  | Gebruikt de ingebouwde HA Core `energyzero`-integratie (geen API-key). Skipt netjes als de host offline is (`HA_REQUIRE_ENERGYZERO_E2E=1` voor hard falen, `HA_SKIP_ENERGYZERO_E2E=1` om over te slaan)                                                              | Draait standaard mee; faalt hard als `energyzero` geladen is maar BetonBatterij geen geldige EPEX-prijzen ophaalt of warnings logt; skipt netjes bij onbereikbare upstream API        |
+| **Cold-boot race test**   | Herstart de container via `docker compose restart` met `betonbatterij` + `energyzero` in `.storage` en verifieert dat planning wacht op `EVENT_HOMEASSISTANT_STARTED` zonder `"is not loaded"`-warnings                                                              | Identiek (`docker compose -f local_ha_test/docker-compose.yml restart homeassistant`)                                                                                                 |
 
 ### Omgevingsvariabelen voor `pytest -m e2e`
 
@@ -90,14 +90,14 @@ PowerShell-wrapper:
 
 ```bash
 # Alleen Hassfest-validatie (geen draaiende HA-container nodig)
-python -m pytest -m hassfest -v
+python -m pytest tests/e2e -m hassfest -v
 
 # HA-container starten + E2E smoke-suite (incl. Hassfest)
 docker compose -f local_ha_test/docker-compose.yml up -d homeassistant
-python -m pytest -m e2e -v
+python -m pytest tests/e2e -m e2e -v
 
 # Volledige E2E-suite (incl. echte 5-minuten UTC-tick & SQLite-telemetrie-herstart)
-python -m pytest -m "e2e or e2e_full" -v
+python -m pytest tests/e2e -m "e2e or e2e_full" -v
 ```
 
 Of in één PowerShell-commando vanaf de projectroot:
@@ -144,9 +144,9 @@ ______________________________________________________________________
 | Commando                                               | Doel                                                                                              |
 | :----------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
 | `.\local_ha_test\run_test.ps1 start`                   | Start de Docker HA container (`-Rpi4` voor 2 CPU / 2 GB RAM op poort `8124`)                      |
-| `.\local_ha_test\run_test.ps1 test`                    | Start HA (indien nodig) en draai `python -m pytest -m e2e -v`                                     |
-| `.\local_ha_test\run_test.ps1 test -Full`              | Draai `python -m pytest -m "e2e or e2e_full" -v` (~5 min)                                         |
-| `.\local_ha_test\run_test.ps1 hassfest`                | Draai alleen `python -m pytest -m hassfest -v` (~10–15 s)                                         |
+| `.\local_ha_test\run_test.ps1 test`                    | Start HA (indien nodig) en draai `python -m pytest tests/e2e -m e2e -v`                           |
+| `.\local_ha_test\run_test.ps1 test -Full`              | Draai `python -m pytest tests/e2e -m "e2e or e2e_full" -v` (~5 min)                               |
+| `.\local_ha_test\run_test.ps1 hassfest`                | Draai alleen `python -m pytest tests/e2e -m hassfest -v` (~10–15 s)                               |
 | `.\local_ha_test\run_test.ps1 seed -Scenario dhw_tank` | Injecteer een specifiek scenario uit `mock_house.py`                                              |
 | `.\local_ha_test\run_test.ps1 simulate -Seconds 600`   | Laat kamers en buffer live fluctueren in de HA UI                                                 |
 | `.\local_ha_test\run_test.ps1 logs -Follow`            | Volg `docker logs` live (incl. debug-logging)                                                     |
@@ -195,6 +195,6 @@ python local_ha_test\scripts\import_prod_snapshot.py C:\pad\naar\home-assistant_
   `HA_IMAGE=ghcr.io/home-assistant/home-assistant:2026.11.0`.
 - **Hassfest offline (`--profile lint`):**
   `docker compose -f local_ha_test/docker-compose.yml --profile lint run --rm -T hassfest`
-  (of `python -m pytest -m hassfest -v`).
+  (of `python -m pytest tests/e2e -m hassfest -v`).
 - **RPi 4-simulatie (`--profile rpi4`, 2 CPU / 2 GB RAM op poort `8124`):**
   `.\local_ha_test\run_test.ps1 start -Rpi4 -Url http://127.0.0.1:8124`.

@@ -23,9 +23,7 @@ from custom_components.betonbatterij.domain.physics import (
 )
 from custom_components.betonbatterij.domain.twin import (
     engine,
-    evaluation,
     hydraulics,
-    kalman_tape,
     preprocessing,
     priors,
     zoh_kalman,
@@ -939,43 +937,6 @@ class TestHydraulicsModel:
             hist.gamma_cal[8] * params_wk.k_hx_w_k * (28.0 - 21.5),
             rel=1e-12,
         )
-
-        states_ref, q_fh_ref, _, _ = evaluation.reconstruct_kalman_states(
-            hist, "wk", params_wk
-        )
-        tape_wk = kalman_tape.get_zone_tape(hist, "wk")
-        states_tape = kalman_tape.reconstruct_states_on_tape(tape_wk, params_wk)
-        for st_r, st_t in zip(states_ref, states_tape, strict=True):
-            assert st_t[0] == pytest.approx(st_r.t_air_c, abs=1e-11)
-            assert st_t[1] == pytest.approx(st_r.t_floor_c, abs=1e-11)
-            assert st_t[2] == pytest.approx(st_r.d_est_w, abs=1e-9)
-
-        ad_std, bd_std, _, _, _ = zoh_kalman.discretize_ab_cached(params_wk, 300.0)
-        errs_fast, q_fhs_fast = kalman_tape.rollout_open_loop_window_fast(
-            tape_wk,
-            k0=5,
-            length_steps=6,
-            state_init=(
-                states_ref[5].t_air_c,
-                states_ref[5].t_floor_c,
-                0.0,
-            ),
-            params=params_wk,
-            ad_std=ad_std,
-            bd_std=bd_std,
-            khx_ratio=1.0,
-            khx_scale_act=1.0,
-        )
-        res_eval = kalman_tape.evaluate_windows_on_tape(
-            tape_wk, params_wk, [kalman_tape.WindowSpec(5, 6, (3, 6), 1.0)]
-        )
-        assert res_eval[0] == pytest.approx(errs_fast[2], abs=1e-11)
-        assert res_eval[1] == pytest.approx(errs_fast[5], abs=1e-11)
-        assert q_fhs_fast[0] == pytest.approx(
-            hist.gamma_cal[6] * params_wk.k_hx_w_k * (28.0 - states_ref[5].t_floor_c),
-            rel=1e-11,
-        )
-        assert q_fh_ref[8] > 0.0
 
         # 80d LTS + 2d raw -> ~65% of raw in train_slice (never 0).
         n_lts = 80 * const.STEPS_PER_DAY

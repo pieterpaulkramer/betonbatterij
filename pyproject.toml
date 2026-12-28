@@ -1,6 +1,6 @@
 [project]
 name = "betonbatterij"
-version = "0.3.11"
+version = "0.3.12"
 description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 
@@ -15,6 +15,8 @@ dev = [
     "mdformat-gfm==1.0.0",
     "flake8-async==26.8.1",
     "blockbuster==1.5.29",
+    "numpy==2.5.5",
+    "scipy==1.18.1",
 ]
 
 [tool.pytest.ini_options]
