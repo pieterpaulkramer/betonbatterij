@@ -16,6 +16,11 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.physics import (
+    building,
+    solar_geometry,
+    solar_weather,
+)
 from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
@@ -23,7 +28,6 @@ from custom_components.betonbatterij.domain.twin import (
     kalman_tape,
     preprocessing,
     priors,
-    solar_weather,
     zoh_kalman,
 )
 from tests.conftest import utc_ts as _utc_ts
@@ -38,10 +42,10 @@ class TestSolarGeometryAndProjection:
         ts_jun_noon = _utc_ts(2026, 6, 21, 11, 39)
         ts_midnight = _utc_ts(2026, 12, 21, 0, 0)
 
-        el_dec, az_dec = solar_weather.solar_position(ts_dec_noon)
-        el_mar, az_mar = solar_weather.solar_position(ts_mar_noon)
-        el_jun, az_jun = solar_weather.solar_position(ts_jun_noon)
-        el_mid, _ = solar_weather.solar_position(ts_midnight)
+        el_dec, az_dec = solar_geometry.solar_position(ts_dec_noon)
+        el_mar, az_mar = solar_geometry.solar_position(ts_mar_noon)
+        el_jun, az_jun = solar_geometry.solar_position(ts_jun_noon)
+        el_mid, _ = solar_geometry.solar_position(ts_midnight)
 
         assert 14.5 < el_dec < 16.0
         assert 38.0 < el_mar < 39.5
@@ -53,26 +57,26 @@ class TestSolarGeometryAndProjection:
         assert 177.0 < az_jun < 183.0
 
         # Morning is East (~90°); afternoon is West (~270°).
-        _, az_morn = solar_weather.solar_position(_utc_ts(2026, 3, 20, 6, 0))
-        _, az_even = solar_weather.solar_position(_utc_ts(2026, 3, 20, 17, 30))
+        _, az_morn = solar_geometry.solar_position(_utc_ts(2026, 3, 20, 6, 0))
+        _, az_even = solar_geometry.solar_position(_utc_ts(2026, 3, 20, 17, 30))
         assert 80.0 < az_morn < 105.0
         assert 255.0 < az_even < 280.0
 
     def test_fresnel_iam_properties(self) -> None:
-        assert solar_weather.fresnel_iam(-0.2) == 0.0
-        assert solar_weather.fresnel_iam(0.0) == 0.0
-        assert solar_weather.fresnel_iam(1.0, glazing_panes=1) == pytest.approx(1.0)
-        assert solar_weather.fresnel_iam(1.0, glazing_panes=2) == pytest.approx(1.0)
+        assert solar_geometry.fresnel_iam(-0.2) == 0.0
+        assert solar_geometry.fresnel_iam(0.0) == 0.0
+        assert solar_geometry.fresnel_iam(1.0, glazing_panes=1) == pytest.approx(1.0)
+        assert solar_geometry.fresnel_iam(1.0, glazing_panes=2) == pytest.approx(1.0)
 
         grid = [0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
-        vals_2 = [solar_weather.fresnel_iam(c, glazing_panes=2) for c in grid]
+        vals_2 = [solar_geometry.fresnel_iam(c, glazing_panes=2) for c in grid]
         for low, high in itertools.pairwise(vals_2):
             assert low < high
 
         # HR++ 2-pane has stronger oblique reflection loss than 1-pane PV glass.
-        assert solar_weather.fresnel_iam(
+        assert solar_geometry.fresnel_iam(
             0.4, glazing_panes=2
-        ) < solar_weather.fresnel_iam(0.4, glazing_panes=1)
+        ) < solar_geometry.fresnel_iam(0.4, glazing_panes=1)
 
     def test_seasonal_clear_sky_vertical_to_roof_ratios(self) -> None:
         """Winter low sun boosts 90° South glazing relative to 30° PV roof."""
@@ -90,7 +94,7 @@ class TestSolarGeometryAndProjection:
             ts_jun, p_pv_w=5100.0
         )
 
-        kwp = priors.PV_PEAK_KWP
+        kwp = building.PV_PEAK_KWP
         r_dec = i_wk_dec / (2600.0 / kwp)
         r_mar = i_wk_mar / (4600.0 / kwp)
         r_jun = i_wk_jun / (5100.0 / kwp)
@@ -117,13 +121,13 @@ class TestSolarGeometryAndProjection:
         i_wk, _, _, _ = solar_weather.project_solar_irradiance(
             ts_dec, p_pv_w=p_pv_cloudy
         )
-        i_dak = p_pv_cloudy / priors.PV_PEAK_KWP
+        i_dak = p_pv_cloudy / building.PV_PEAK_KWP
         assert (i_wk / i_dak) == pytest.approx(0.54, abs=0.01)
 
     def test_sun_behind_south_facade_gives_zero_direct_beam(self) -> None:
         """On June mornings (`|az - 175°| > 90°`), direct beam on `wk` is 0."""
         ts_jun_morn = _utc_ts(2026, 6, 21, 5, 30)
-        elev, az = solar_weather.solar_position(ts_jun_morn)
+        elev, az = solar_geometry.solar_position(ts_jun_morn)
         assert elev > 10.0
         assert abs(az - 175.0) > 90.0
 
@@ -199,7 +203,7 @@ class TestOutdoorInterfloorAndInternalLoads:
 
     def test_summer_morning_sun_guard_and_fallbacks(self) -> None:
         ts_jun_early = _utc_ts(2026, 6, 21, 5, 15)
-        elev, az = solar_weather.solar_position(ts_jun_early)
+        elev, az = solar_geometry.solar_position(ts_jun_early)
         assert 0.0 < elev < 18.0
         assert az < 130.0
 
@@ -461,13 +465,13 @@ class TestOutdoorInterfloorAndInternalLoads:
             20.0,
             24.0,
             priors.DAY1_PRIORS_WK.r_fh_k_kw,
-            priors.AREA_WK_M2,
+            building.AREA_WK_M2,
         )
         t_surf_kt = zoh_kalman.estimate_surface_temp(
             20.0,
             24.0,
             priors.DAY1_PRIORS_KT.r_fh_k_kw,
-            priors.AREA_KT_M2,
+            building.AREA_KT_M2,
         )
         assert 22.4 < t_surf_wk < 23.2
         assert t_surf_wk < t_surf_kt < 23.8
@@ -603,13 +607,13 @@ class TestHydraulicsModel:
             )
         )
         assert res_def.gamma_cal == pytest.approx(1.0)
-        q_bg_expected = priors.WATER_POWER_FACTOR_W_PER_LMIN_K * 7.0 * 3.0
+        q_bg_expected = building.WATER_POWER_FACTOR_W_PER_LMIN_K * 7.0 * 3.0
         assert res_def.q_fh_wk_w == pytest.approx(q_bg_expected * (5.0 / 7.0))
         assert res_def.q_fh_by_group_w["gang"] == pytest.approx(
             q_bg_expected * (2.0 / 7.0)
         )
         assert res_def.q_leak_1e_to_wk_w == pytest.approx(
-            priors.BETA_DOWN_1E_LEAK
+            building.BETA_DOWN_1E_LEAK
             * (
                 res_def.q_fh_by_group_w["slaapkamer"]
                 + res_def.q_fh_by_group_w["kamer_1e_zuid"]
@@ -633,7 +637,7 @@ class TestHydraulicsModel:
         k_doubled_flow = hydraulics.scale_k_hx_eps_ntu(k_old, 5.0, 10.0)
         # Doubling flow increases K_hx physically by ~10..35%, never 2.0x (490)
         assert k_old * 1.10 < k_doubled_flow < k_old * 1.35
-        assert k_doubled_flow < 0.75 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+        assert k_doubled_flow < 0.75 * 10.0 * building.WATER_POWER_FACTOR_W_PER_LMIN_K
         # Round-trip reversibility
         assert hydraulics.scale_k_hx_eps_ntu(
             k_doubled_flow, 10.0, 5.0
@@ -1069,9 +1073,9 @@ class TestHydraulicsModel:
         hist_double_kwp = preprocessing.preprocess_history_columns(
             cols_pv,
             pv_geometry=contracts.PvGeometry(
-                peak_kwp=priors.PV_PEAK_KWP * 2.0,
-                tilt_deg=priors.PV_TILT_DEG,
-                azimuth_deg=priors.PV_AZIMUTH_DEG,
+                peak_kwp=building.PV_PEAK_KWP * 2.0,
+                tilt_deg=building.PV_TILT_DEG,
+                azimuth_deg=building.PV_AZIMUTH_DEG,
             ),
         )
         assert hist_default.i_sol_wk_wm2[1] > 0.0

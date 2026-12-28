@@ -17,10 +17,10 @@ BetonBatterij is structured as a strict acyclic DAG across five layers:
 
 ```mermaid
 flowchart TD
-    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports; runtime allowlist: coordinator, snapshot, status_formatting)"]
+    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry & 0 domain/twin imports; runtime allowlist: coordinator, snapshot, status_formatting)"]
     runtime["runtime/ (10 modules: coordinator, ha_reader, ha_actuator, forecast_fetcher, watchdog, maintenance, persistence, clock, snapshot, status_formatting)"]
     telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
-    domain["domain/ (41 modules: 7 leafs + twin/ 12 + forecast/ 4 + planner/ 10 + control/ 8)"]
+    domain["domain/ (41 modules: 6 leafs + physics/ 3 + forecast/ 4 + control/ 8 + planner/ 9 + twin/ 11)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
     ha_ui --> runtime
@@ -34,23 +34,26 @@ flowchart TD
     domain --> root_cfg
 ```
 
-*(Note: within `domain/`, only `domain/twin/` modules import `const.py`;
-`house_config.py` is pure Python stdlib with zero `domain/` imports.)*
+*(Note: within `domain/`, only `domain/physics/solar_weather.py` and
+`domain/twin/` modules import `const.py`; `house_config.py` is pure Python
+stdlib with zero `domain/` imports.)*
 
 ### AST-Enforced Invariants (`tests/test_architectural_boundaries.py`)
 
-- **Pure `domain/`:** Zero `homeassistant.*`, `runtime`, `telemetry`,
-  `house_config`, `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`,
-  `subprocess`, `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` imports anywhere in
-  `domain/`, zero barrel imports in any `domain/**/__init__.py`, and a strictly
-  acyclic DAG. See [`domain/README.md`](domain/README.md).
+- **Pure `domain/` & package-wide stdlib purity:** Zero `numpy` or `scipy`
+  imports anywhere across `custom_components/betonbatterij/`. Zero
+  `homeassistant.*`, `runtime`, `telemetry`, `house_config`, `aiohttp`,
+  `requests`, `urllib`, `socket`, `subprocess`, `pathlib`, `os`, `csv`, `gzip`,
+  or `sqlite3` imports anywhere in `domain/`, zero barrel imports in any
+  `domain/**/__init__.py`, and a strictly acyclic DAG. See
+  [`domain/README.md`](domain/README.md).
 - **One-way `telemetry/` & single-point `sqlite3`:** Zero barrel imports in
   `telemetry/__init__.py` and `runtime/__init__.py`, zero `runtime` imports from
-  `telemetry/` (even under `TYPE_CHECKING`), zero `telemetry` imports from
-  top-level `custom_components/betonbatterij/*.py` modules, acyclic
-  intra-package `telemetry/` DAG, and `sqlite3` is imported exclusively inside
-  `telemetry/telemetry_db.py` (wrapped behind `TelemetryStorageError`). See
-  [`telemetry/README.md`](telemetry/README.md).
+  `telemetry/` (even under `TYPE_CHECKING`), zero `telemetry` and zero
+  `domain/twin` imports from top-level `custom_components/betonbatterij/*.py`
+  modules, acyclic intra-package `telemetry/` DAG, and `sqlite3` is imported
+  exclusively inside `telemetry/telemetry_db.py` (wrapped behind
+  `TelemetryStorageError`). See [`telemetry/README.md`](telemetry/README.md).
 - **Acyclic `runtime/` DAG, pure leaf `ha_reader.py`, & root/platform
   allowlist:** Intra-package imports inside `runtime/` (10 modules) form a
   strictly acyclic DAG, `runtime/ha_reader.py` is a pure leaf with zero
@@ -62,8 +65,9 @@ flowchart TD
   [`runtime/README.md`](runtime/README.md).
 - **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
   zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
-  definitions, and local JSON override loading; all physical building constants
-  live in `domain/twin/priors.py`.
+  definitions, and local JSON override loading; fixed physical building
+  constants live in `domain/physics/building.py`, while Bayesian Day-1 priors
+  and calibration bounds live in `domain/twin/priors.py`.
 - **Symmetrical HA I/O gates (`runtime/ha_reader.py` &
   `runtime/ha_actuator.py`):**
   - **Single-point `.states` reader (`runtime/ha_reader.py`):** Only

@@ -14,11 +14,11 @@ from homeassistant.helpers import selector
 
 from custom_components.betonbatterij import config_flow, const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.domain.twin.priors import (
+from custom_components.betonbatterij.domain.physics.building import (
     LATITUDE_DEG,
     LONGITUDE_DEG,
 )
+from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowAccumulatorCore,
 )

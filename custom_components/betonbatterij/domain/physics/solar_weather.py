@@ -1,14 +1,14 @@
-"""Solar geometry, glazing optics, outdoor selection, and zone load models.
+"""PV-to-facade/roof irradiance projection, outdoor selection, and zone loads.
 
-Owns pure-Python NOAA solar position geometry, multi-pane Fresnel incidence
-angle modifier (IAM), PV-to-facade/roof irradiance projection with exterior
-screen attenuation and negative-EPEX curtailment detection, sun-guarded outdoor
-temperature selection, soft 1st-floor interfloor boundaries, and attic-office
-internal/split-AC thermal power modeling (`compute_ac_heating_power_w`,
-`compute_internal_and_ac_loads_kt`).
+Owns stateless exogenous and physical load models: PV-to-facade/roof irradiance
+projection with exterior screen attenuation and negative-EPEX curtailment
+detection, sun-guarded outdoor temperature selection, soft 1st-floor interfloor
+boundaries, and attic-office internal/split-AC thermal power modeling
+(`compute_ac_heating_power_w`, `compute_internal_and_ac_loads_kt`).
 
-Does not own timezone conversions (`preprocessing.py`), PVC floor surface
-temperature estimation (`zoh_kalman.py`), or RingBuffer ETL (`preprocessing.py`).
+Does not own NOAA solar geometry (`solar_geometry.py`), timezone conversions
+(`twin/preprocessing.py`), PVC floor surface temperature estimation
+(`twin/zoh_kalman.py`), or RingBuffer ETL (`twin/preprocessing.py`).
 
 Units: angles in degrees, irradiance in W/m², temperatures in °C, thermal and
 electrical powers in W, time in s.
@@ -23,22 +23,7 @@ from typing import Any
 from custom_components.betonbatterij import const
 
 from .. import contracts, primitives
-from ..solar_geometry import (
-    angular_diff_deg as _angular_diff_deg,
-)
-from ..solar_geometry import (
-    clear_sky_poa_components as _clear_sky_poa_components,
-)
-from ..solar_geometry import (
-    clear_sky_poa_wm2 as clear_sky_poa_wm2,
-)
-from ..solar_geometry import (
-    fresnel_iam as fresnel_iam,
-)
-from ..solar_geometry import (
-    solar_position as solar_position,
-)
-from . import priors
+from . import building, solar_geometry
 
 INTERFLOOR_HOLD_MAX_S: int = 43_200  # 12 h soft hold for 1st-floor ZHA sensors.
 DESK_ON_THRESHOLD_W: float = 35.0
@@ -83,7 +68,7 @@ def project_solar_irradiance(
     screen_large_pos: float = 100.0,
     *,
     pv_stale: bool = False,
-    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
 ) -> tuple[float, float, float, bool]:
     """Projects roof PV output onto living-room glazing and attic roof planes.
 
@@ -103,7 +88,7 @@ def project_solar_irradiance(
         screen_large_pos: Large exterior screen opening (`0..100`, `100 = open`).
         pv_stale: True when PV telemetry has been stale for more than 20 min.
         site_geometry: Site latitude/longitude and optional PV panel geometry
-            (defaults to `priors.DEFAULT_SITE_GEOMETRY`).
+            (defaults to `building.DEFAULT_SITE_GEOMETRY`).
 
     Returns:
         A tuple `(i_sol_wk_wm2, i_sol_kt_wm2, tau_screen_wk, pv_fallback_used)`,
@@ -123,7 +108,8 @@ def project_solar_irradiance(
         else max(0.0, min(100.0, float(screen_large_pos)))
     )
     open_frac = (
-        priors.SCREEN_SMALL_WEIGHT * pos_small + priors.SCREEN_LARGE_WEIGHT * pos_large
+        building.SCREEN_SMALL_WEIGHT * pos_small
+        + building.SCREEN_LARGE_WEIGHT * pos_large
     ) / 100.0
 
     # Closed screens transmit 10% of direct beam and 45% of diffuse daylight.
@@ -155,7 +141,7 @@ def project_solar_irradiance(
     if p_eff_w <= 0.0:
         return 0.0, 0.0, eta_scr_dir, pv_fallback_used
 
-    elev_deg, az_deg = solar_position(
+    elev_deg, az_deg = solar_geometry.solar_position(
         ts_utc,
         lat_deg=site_geometry.latitude_deg,
         lon_deg=site_geometry.longitude_deg,
@@ -170,18 +156,18 @@ def project_solar_irradiance(
     eff_pv_kwp = (
         float(pv_peak_kwp)
         if primitives.is_finite_float(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
-        else priors.PV_PEAK_KWP
+        else building.PV_PEAK_KWP
     )
     eff_pv_tilt_deg = (
         float(pv_tilt_deg)
         if primitives.is_finite_float(pv_tilt_deg) and 0.0 <= float(pv_tilt_deg) <= 90.0
-        else priors.PV_TILT_DEG
+        else building.PV_TILT_DEG
     )
     eff_pv_az_deg = (
         float(pv_azimuth_deg)
         if primitives.is_finite_float(pv_azimuth_deg)
         and 0.0 <= float(pv_azimuth_deg) <= 360.0
-        else priors.PV_AZIMUTH_DEG
+        else building.PV_AZIMUTH_DEG
     )
 
     i_dak_wm2 = p_eff_w / eff_pv_kwp
@@ -191,19 +177,21 @@ def project_solar_irradiance(
     cos_alpha = math.cos(alpha_rad)
     beta_pv_rad = math.radians(eff_pv_tilt_deg)
 
-    i_poa_clear, dni_clear, cos_dak_pos = _clear_sky_poa_components(
+    i_poa_clear, dni_clear, cos_dak_pos = solar_geometry.clear_sky_poa_components(
         elev_deg, az_deg, eff_pv_tilt_deg, eff_pv_az_deg
     )
     i_dak_clear = max(25.0, i_poa_clear)
 
-    d_az_wk_deg = _angular_diff_deg(az_deg, priors.WINDOW_WK_AZIMUTH_DEG)
+    d_az_wk_deg = solar_geometry.angular_diff_deg(
+        az_deg, building.WINDOW_WK_AZIMUTH_DEG
+    )
     if abs(d_az_wk_deg) >= 90.0:
         cos_wk_pos = 0.0
     else:
         cos_wk_pos = max(0.0, cos_alpha * math.cos(math.radians(d_az_wk_deg)))
 
-    beta_kt_rad = math.radians(priors.ROOF_KT_TILT_DEG)
-    d_az_kt_deg = _angular_diff_deg(az_deg, priors.PV_AZIMUTH_DEG)
+    beta_kt_rad = math.radians(building.ROOF_KT_TILT_DEG)
+    d_az_kt_deg = solar_geometry.angular_diff_deg(az_deg, building.PV_AZIMUTH_DEG)
     cos_d_az_kt = math.cos(math.radians(d_az_kt_deg))
     cos_kt_pos = max(
         0.0,
@@ -229,16 +217,16 @@ def project_solar_irradiance(
     denom_dak = max(0.15, cos_dak_pos)
 
     if cos_wk_pos > 0.0 and i_dir_dak > 0.0:
-        iam_hrpp = fresnel_iam(cos_wk_pos, glazing_panes=2)
-        iam_pv = max(0.05, fresnel_iam(cos_dak_pos, glazing_panes=1))
+        iam_hrpp = solar_geometry.fresnel_iam(cos_wk_pos, glazing_panes=2)
+        iam_pv = max(0.05, solar_geometry.fresnel_iam(cos_dak_pos, glazing_panes=1))
         geom_wk = w_hor * (cos_wk_pos / denom_dak) * (iam_hrpp / iam_pv)
     else:
         geom_wk = 0.0
 
-    if eff_pv_tilt_deg == priors.PV_TILT_DEG:
+    if eff_pv_tilt_deg == building.PV_TILT_DEG:
         wk_diff_factor = 0.54
     else:
-        ref_svf = 1.0 + math.cos(math.radians(priors.PV_TILT_DEG))
+        ref_svf = 1.0 + math.cos(math.radians(building.PV_TILT_DEG))
         wk_diff_factor = 0.54 * ref_svf / max(1e-6, 1.0 + math.cos(beta_pv_rad))
 
     i_wk_dir_open = geom_wk * i_dir_dak
@@ -262,8 +250,8 @@ def select_outdoor_temp(
     t_weather_c: float | None,
     t_hm_ema_c: float | None,
     hm_bias_c: float = 0.0,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
 ) -> float:
     """Selects outdoor air temperature with summer sun-guard and fallbacks.
 
@@ -294,7 +282,9 @@ def select_outdoor_temp(
         else:
             clamp_ref = None
         if clamp_ref is not None and t_dak > clamp_ref:
-            elev_deg, az_deg = solar_position(ts_utc, lat_deg=lat_deg, lon_deg=lon_deg)
+            elev_deg, az_deg = solar_geometry.solar_position(
+                ts_utc, lat_deg=lat_deg, lon_deg=lon_deg
+            )
             if 0.0 < elev_deg < 18.0 and az_deg < 130.0:
                 return clamp_ref
         return t_dak

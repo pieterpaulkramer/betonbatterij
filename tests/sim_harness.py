@@ -42,6 +42,10 @@ from custom_components.betonbatterij.domain.forecast import (
 from custom_components.betonbatterij.domain.forecast import (
     solar as forecast_solar,
 )
+from custom_components.betonbatterij.domain.physics import (
+    building,
+    solar_weather,
+)
 from custom_components.betonbatterij.domain.planner import (
     dhw_planner,
     kpi_tracker,
@@ -53,7 +57,6 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     hydraulics,
     priors,
-    solar_weather,
     zoh_kalman,
 )
 
@@ -139,7 +142,7 @@ _UPPER_ROOM_SPECS: tuple[
         h_int_z,
         priors.UNMODELED_GROUP_THERMAL_PROPS[str(zk)][0],
         1000.0 / priors.UNMODELED_GROUP_THERMAL_PROPS[str(zk)][1],
-        1.0 - priors.BETA_DOWN_1E_LEAK if zk in _LEAKY_1E_ZONES else 1.0,
+        1.0 - building.BETA_DOWN_1E_LEAK if zk in _LEAKY_1E_ZONES else 1.0,
         zk in _SOLAR_UPPER_ZONES,
     )
     for zk, (c_air_z, h_out_z, h_int_z) in _UPPER_ROOM_PHYSICS.items()
@@ -197,8 +200,8 @@ def clear_sky_pv_w(ts_utc: int, cloud_cover_frac: float, local_hour: int) -> flo
     return forecast_solar.kasten_czeplak_pv_fallback_w(
         ts_mid_utc=ts_utc + time_utils.HALF_QUARTER_S,
         cloud_cover_frac=cloud_cover_frac,
-        lat_deg=priors.LATITUDE_DEG,
-        lon_deg=priors.LONGITUDE_DEG,
+        lat_deg=building.LATITUDE_DEG,
+        lon_deg=building.LONGITUDE_DEG,
     )
 
 
@@ -239,7 +242,7 @@ def build_scenario(
                 screen_small_pos=100.0,
                 screen_large_pos=100.0,
                 pv_stale=False,
-                site_geometry=priors.DEFAULT_SITE_GEOMETRY,
+                site_geometry=building.DEFAULT_SITE_GEOMETRY,
             )
             pt = dataclasses.replace(
                 raw_pt, i_sol_wk_wm2=i_sol_wk, i_sol_kt_wm2=i_sol_kt
@@ -770,7 +773,7 @@ class SimulatedHousePlant:
         self, dt_s: float
     ) -> tuple[dict[str, float], dict[str, float], float, float, float, float]:
         """Advances wax-valve ramps and computes secondary manifold conductance."""
-        ramp = dt_s / priors.WAX_VALVE_OPEN_TIME_S
+        ramp = dt_s / building.WAX_VALVE_OPEN_TIME_S
         for zk in cc.CANONICAL_ZONE_KEYS:
             if self.valve_cmd[zk]:
                 self.valve_pos[zk] = min(1.0, self.valve_pos[zk] + ramp)
@@ -933,7 +936,7 @@ class SimulatedHousePlant:
             t_out, float(self.wp_z1_target_temp_c)
         )
         t_out_at_min = self.wp_inlet_temp_c + q_min / (
-            priors.WATER_POWER_FACTOR_W_PER_LMIN_K * 15.0
+            building.WATER_POWER_FACTOR_W_PER_LMIN_K * 15.0
         )
         if t_out_at_min >= float(self.wp_z1_target_temp_c) + 2.0:
             self.wp_compressor_freq_hz = 0.0
@@ -947,7 +950,7 @@ class SimulatedHousePlant:
         frac = (q_raw - q_min) / max(1.0, 9000.0 - q_min)
         self.v_prim_l_min = 15.0 + 11.0 * frac
         q_outlet_cap = (
-            priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+            building.WATER_POWER_FACTOR_W_PER_LMIN_K
             * self.v_prim_l_min
             * max(0.0, float(self.wp_z1_target_temp_c) + 1.0 - self.wp_inlet_temp_c)
         )
@@ -957,7 +960,7 @@ class SimulatedHousePlant:
         self.wp_compressor_freq_hz = 20.0 + 35.0 * frac_eff
         self.comp_off_elapsed_s = 0.0
         est_outlet = self.wp_inlet_temp_c + q_prim_room_w / (
-            priors.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min
+            building.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min
         )
         cop_cv = cop_model.predict_cop_cv(self.cop_params, t_out, est_outlet, rh_out)
         p_el_wp_w = q_prim_room_w / max(1.0, cop_cv)
@@ -989,7 +992,7 @@ class SimulatedHousePlant:
             and q_prim_room_w > 0.0
         ):
             dt_prim_est = q_prim_room_w / (
-                priors.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min
+                building.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min
             )
             alpha_mix = (
                 min(1.0, self.v_prim_l_min / v_sec_l_min)
@@ -1019,7 +1022,7 @@ class SimulatedHousePlant:
             half_dt = (
                 0.5
                 * q_prim_room_w
-                / (priors.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min)
+                / (building.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min)
             )
             self.t_buf_top_c = self.t_buf_mean_c + half_dt
             self.t_buf_bot_c = self.t_buf_mean_c - half_dt
@@ -1091,7 +1094,7 @@ class SimulatedHousePlant:
         """Propagates `wk`, `kantoor`, `gang`, and all 7 upper-floor zones."""
         t_out = weather.t_out_c
         t_up_wk = sum(self.upper_air_c[z] for z in _VERDELER_1E_ZONES) / 5.0
-        q_leak_1e = priors.BETA_DOWN_1E_LEAK * (
+        q_leak_1e = building.BETA_DOWN_1E_LEAK * (
             q_fh_group["slaapkamer"]
             + q_fh_group["werkkamer_1e"]
             + q_fh_group["kamer_1e_zuid"]
@@ -1104,8 +1107,10 @@ class SimulatedHousePlant:
                 t_out_c=t_out,
                 v_wind_ms=weather.v_wind_ms,
                 i_sol_wm2=weather.i_sol_wk_wm2,
-                t_down_c=priors.T_GROUND_MEAN_C,
-                q_int_known_w=priors.BASELOAD_WK_W + q_leak_1e + self.extra_q_int_wk_w,
+                t_down_c=building.T_GROUND_MEAN_C,
+                q_int_known_w=(
+                    building.BASELOAD_WK_W + q_leak_1e + self.extra_q_int_wk_w
+                ),
                 t_up_c=t_up_wk,
             ),
             q_fh_w=q_fh_group["wk"],

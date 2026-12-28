@@ -36,12 +36,12 @@ from ..const import (
     OFFLINE_HA_STATES,
 )
 from ..domain.forecast.weather import convert_wind_speed_to_ms
-from ..domain.primitives import parse_finite_float
-from ..domain.twin.priors import (
+from ..domain.physics.building import (
     WATER_POWER_FACTOR_W_PER_LMIN_K,
     WAX_VALVE_CLOSE_TIME_S,
     WAX_VALVE_OPEN_TIME_S,
 )
+from ..domain.primitives import parse_finite_float
 from ..house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,

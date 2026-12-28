@@ -28,6 +28,7 @@ from .. import (
     primitives,
     time_utils,
 )
+from ..physics import building
 from . import (
     kalman_tape,
     preprocessing,
@@ -719,7 +720,7 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
     flow_rates_l_min: Mapping[str, float] | None = None,
     k_hx_by_group: Mapping[str, float] | None = None,
     *,
-    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     ref_d_pair: tuple[Sequence[float], Sequence[float] | None] | None = None,
     history_cache: preprocessing.HistoryCache | None = None,

@@ -29,13 +29,16 @@ from .. import (
     contracts,
     primitives,
 )
+from ..physics import (
+    building,
+    solar_weather,
+)
 from . import (
     cop_model,
     evaluation,
     hydraulics,
     preprocessing,
     priors,
-    solar_weather,
     zoh_kalman,
     zone_calibration,
 )
@@ -436,7 +439,7 @@ def _evaluate_both_zones_14d(
     flow_rates_l_min: Mapping[str, float],
     k_hx_by_group: Mapping[str, float],
     *,
-    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     history_cache: preprocessing.HistoryCache | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
@@ -480,8 +483,8 @@ def _fit_cop_with_mode(
     columns: Mapping[str, Sequence[float | int]],
     current_cop: contracts.CopParameters,
     mode: Literal["manual", "auto_weekly"],
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
     eval_columns: Mapping[str, Sequence[float | int]] | None = None,
 ) -> tuple[contracts.CopParameters, dict[str, Any]]:
     """Fits `CopParameters` and applies `0.80 / 0.20` damping in `auto_weekly`."""
@@ -1037,11 +1040,11 @@ class TwinPlanningSnapshot(_ThermalTwinBase):
     k_hx_by_group_w_k: Mapping[str, float]
     t_floor_proxy_c: Mapping[str, float]
     interfloor_cache: Mapping[str, tuple[float, int]]
-    lat_deg: float = priors.LATITUDE_DEG
-    lon_deg: float = priors.LONGITUDE_DEG
-    pv_peak_kwp: float = priors.PV_PEAK_KWP
-    pv_tilt_deg: float = priors.PV_TILT_DEG
-    pv_azimuth_deg: float = priors.PV_AZIMUTH_DEG
+    lat_deg: float = building.LATITUDE_DEG
+    lon_deg: float = building.LONGITUDE_DEG
+    pv_peak_kwp: float = building.PV_PEAK_KWP
+    pv_tilt_deg: float = building.PV_TILT_DEG
+    pv_azimuth_deg: float = building.PV_AZIMUTH_DEG
 
     def __post_init__(self) -> None:
         """Freezes defensive copies of all mapping fields into read-only views."""
@@ -1100,31 +1103,31 @@ class DigitalTwinEngine(_ThermalTwinBase):
             if latitude_deg is not None
             and math.isfinite(latitude_deg)
             and float(latitude_deg) != 0.0
-            else priors.LATITUDE_DEG
+            else building.LATITUDE_DEG
         )
         self.longitude_deg: float = (
             float(longitude_deg)
             if longitude_deg is not None
             and math.isfinite(longitude_deg)
             and float(longitude_deg) != 0.0
-            else priors.LONGITUDE_DEG
+            else building.LONGITUDE_DEG
         )
         self.pv_peak_kwp: float = (
             float(pv_peak_kwp)
             if primitives.is_finite_float(pv_peak_kwp) and float(pv_peak_kwp) > 0.0
-            else priors.PV_PEAK_KWP
+            else building.PV_PEAK_KWP
         )
         self.pv_tilt_deg: float = (
             float(pv_tilt_deg)
             if primitives.is_finite_float(pv_tilt_deg)
             and 0.0 <= float(pv_tilt_deg) <= 90.0
-            else priors.PV_TILT_DEG
+            else building.PV_TILT_DEG
         )
         self.pv_azimuth_deg: float = (
             float(pv_azimuth_deg)
             if primitives.is_finite_float(pv_azimuth_deg)
             and 0.0 <= float(pv_azimuth_deg) <= 360.0
-            else priors.PV_AZIMUTH_DEG
+            else building.PV_AZIMUTH_DEG
         )
         self._flow_rates_l_min: dict[str, float] = dict(const.DEFAULT_FLOW_RATES_L_MIN)
         if flow_rates_l_min:
@@ -1472,7 +1475,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             last_valid_cache=self._interfloor_cache,
             ts_utc=ts_utc,
         )
-        t_dn_wk = priors.T_GROUND_MEAN_C
+        t_dn_wk = building.T_GROUND_MEAN_C
         t_top_cal = parsed.t_buf_top_end_c + self._buffer_offsets.buf_top_offset_c
 
         # Build ex_base_wk before hydraulics.step so cold-start can initialize
@@ -1482,7 +1485,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             v_wind_ms=parsed.v_wind_ms,
             i_sol_wm2=i_sol_wk,
             t_down_c=t_dn_wk,
-            q_int_known_w=priors.BASELOAD_WK_W,
+            q_int_known_w=building.BASELOAD_WK_W,
             t_up_c=t_up_wk,
         )
         exog_kt = contracts.ExogenousStepInput(
@@ -1541,7 +1544,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         )
         exog_wk = dataclasses.replace(
             ex_base_wk,
-            q_int_known_w=priors.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w),
+            q_int_known_w=building.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w),
         )
 
         state_wk, t_hind_wk = self._advance_zone_online(

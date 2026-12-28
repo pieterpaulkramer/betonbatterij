@@ -17,6 +17,7 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.physics import building
 from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
@@ -543,7 +544,7 @@ class TestResolutionTobitAndKalmanGuards:
             t_cur.t_air_c,
             t_cur.t_floor_c,
             priors.r_fh_k_kw,
-            domain_priors.AREA_WK_M2,
+            building.AREA_WK_M2,
         )
         est_night.step(
             ts_night + 67 * 300,
@@ -698,8 +699,8 @@ class TestEngineColdStartAndPreprocessingGuards:
                 t_out_c=2.0,
                 v_wind_ms=2.0,
                 i_sol_wm2=0.0,
-                t_down_c=domain_priors.T_GROUND_MEAN_C,
-                q_int_known_w=domain_priors.BASELOAD_WK_W,
+                t_down_c=building.T_GROUND_MEAN_C,
+                q_int_known_w=building.BASELOAD_WK_W,
                 t_up_c=18.0,
             ),
             q_fh_w=0.0,

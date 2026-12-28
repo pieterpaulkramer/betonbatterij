@@ -6,12 +6,17 @@ manual/weekly calibration, rollback, CSV/snapshot export) live in local
 optimizations, hydraulic/calorimetric mechanics, and anti-overfitting
 calibration pipeline** not described there.*
 
-## 1. Data & Estimation Pipeline
+## 1. Data & Estimation Pipeline (11 Modules)
+
+`domain/twin/` contains **11 modules** and depends strictly on
+[`domain/physics/`](../physics/README.md) (`building.py`, `solar_weather.py`),
+`domain/` leaf modules, and root `const.py` (never `forecast/`, `planner/`, or
+`control/`).
 
 ```mermaid
 flowchart LR
     raw["60-col telemetry rows"] --> prep["preprocessing.py<br/>ETL, HistoryCache, Q_fh SSOT"]
-    prep --> sol["solar_weather.py<br/>NOAA POA, IAM, interfloor"]
+    prep --> sol["physics/solar_weather.py<br/>NOAA POA, IAM, interfloor"]
     prep --> hyd["hydraulics.py<br/>epsilon-NTU, buffer offsets, gamma_cal"]
     sol --> kf["zoh_kalman.py<br/>online 3x3 ZOH + Tobit/Joseph KF"]
     hyd --> kf
@@ -153,10 +158,11 @@ cannot allocate objects or re-run hydraulics per residual evaluation:
 - **Thread-safe planner handoff:** `build_planning_snapshot()` returns an
   immutable `TwinPlanningSnapshot` + `CompiledHorizonStepper` so
   `domain/planner/` never touches mutable `DigitalTwinEngine` state.
-- **Building priors & live evaluation:** `priors.py` holds building geometry,
-  physical water/buffer constants, Day-1 priors, and parameter box bounds;
-  `evaluation.py` also maintains a rolling 6-hour FIFO `LiveHindcastTracker` for
-  online error monitoring.
+- **Bayesian priors & live evaluation:** `priors.py` holds Bayesian Day-1
+  thermal/COP/hydraulic priors, buffer sensor offset priors, and calibration box
+  bounds (fixed physical building, glazing, water, and valve constants live in
+  `domain/physics/building.py`); `evaluation.py` also maintains a rolling 6-hour
+  FIFO `LiveHindcastTracker` for online error monitoring.
 
 ## 7. Glossary
 

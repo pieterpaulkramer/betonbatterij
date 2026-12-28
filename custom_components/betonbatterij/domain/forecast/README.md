@@ -21,8 +21,8 @@ assembly (`"requirements": []`, zero `homeassistant.*`, `aiohttp`, `numpy`,
   (`±2.5 °C` clamp), and `24 h` cache expiry.
 - **`solar.py`:** Energy-conserving clear-sky POA disaggregation of
   multi-quarter (e.g. hourly) `Wh` buckets onto 15-minute UTC power slots via
-  the pure leaf `domain/solar_geometry.py`, Kasten-Czeplak cloud-cover PV
-  synthesis (`P_peak * I_clear * (1 - 0.75 * c^3.4)`), and solar cache merging.
+  `domain/physics/solar_geometry.py`, Kasten-Czeplak cloud-cover PV synthesis
+  (`P_peak * I_clear * (1 - 0.75 * c^3.4)`), and solar cache merging.
 - **`horizon.py`:** Public facade assembling aligned 15-minute UTC
   `HorizonForecast` objects (tracking per-slot `price_source`,
   `epex_settled_slots`, `price_forecast_slots`, and `ForecastQuality`) and
@@ -35,8 +35,12 @@ Enforced by AST rules in
 [`tests/test_architectural_boundaries.py`](../../../../tests/test_architectural_boundaries.py):
 
 - `prices.py`, `weather.py`, and `solar.py` are mutually isolated siblings (they
-  never import each other) and depend only on `domain/` leaf modules
-  (`primitives`, `solar_geometry`, `time_utils`, `control_contracts`).
+  never import each other). `prices.py` and `weather.py` depend only on
+  `domain/` leaf modules (`primitives`, `time_utils`, `control_contracts`);
+  `solar.py` and `horizon.py` additionally import
+  `domain/physics/solar_geometry.py` (strictly no other `domain/physics/` module
+  is allowed anywhere in `domain/forecast/`, keeping `forecast/` decoupled from
+  building, weather-load, and HVAC/COP physics).
 - `horizon.py` is the only module in `domain/forecast/` that imports its three
   sibling modules. No module in `domain/forecast/` imports `domain/twin/`,
   `domain/planner/`, or `domain/control/`.
@@ -47,12 +51,15 @@ flowchart TD
     prices["forecast/prices.py"]
     weather["forecast/weather.py"]
     solar["forecast/solar.py"]
-    leafs["domain/ leafs (primitives, solar_geometry, time_utils, control_contracts)"]
+    sg["physics/solar_geometry.py"]
+    leafs["domain/ leafs (primitives, time_utils, control_contracts)"]
 
     horizon --> prices
     horizon --> weather
     horizon --> solar
+    horizon --> sg
     horizon --> leafs
+    solar --> sg
     solar --> leafs
     prices --> leafs
     weather --> leafs

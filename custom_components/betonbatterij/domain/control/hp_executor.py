@@ -45,7 +45,7 @@ from ..control_contracts import (
     ValveIntentKind,
     WpOperatingModeCommand,
 )
-from ..twin import priors
+from ..physics import building
 from . import hp_guards
 from .hp_guards import (
     TEMP_EPS_C,
@@ -55,8 +55,9 @@ from .hp_guards import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_DEFAULT_BUFFER_OFFSETS: contracts.BufferSensorOffsets = contracts.BufferSensorOffsets()
 
-VALVE_PREOPEN_S: float = priors.WAX_VALVE_OPEN_TIME_S
+VALVE_PREOPEN_S: float = building.WAX_VALVE_OPEN_TIME_S
 PUMP_STOP_DRAIN_S: float = 5.0
 PUMP_STOP_DRAIN_MAX_WAIT_S: float = 10.0
 PUMP_STOP_DRAIN_RETRY_S: float = 2.0
@@ -468,7 +469,7 @@ class HpExecutor:
         now_utc: int,
         monotonic_s: float,
         *,
-        buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+        buffer_offsets: contracts.BufferSensorOffsets = _DEFAULT_BUFFER_OFFSETS,
         defer_planned_dhw: bool = False,
     ) -> ActuatorStepPlan:
         """Executes one deterministic 1-minute tick and emits a step plan."""

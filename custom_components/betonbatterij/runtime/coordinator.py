@@ -84,12 +84,13 @@ from ..domain.control_contracts import (
     compute_next_2300_local_utc,
     default_zone_profiles,
 )
+from ..domain.physics import building, solar_weather
 from ..domain.planner import (
     dhw_planner,
     kpi_tracker,
     planning_pipeline,
 )
-from ..domain.twin import cop_model, priors, solar_weather
+from ..domain.twin import cop_model
 from ..domain.twin import engine as twin_engine
 from ..telemetry import accumulator, accumulator_core, row_utils
 from ..telemetry.telemetry_db import TelemetryStorageError
@@ -285,7 +286,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.tz_name: str = (
             raw_tz.strip()
             if isinstance(raw_tz, str) and raw_tz.strip()
-            else priors.TIMEZONE_NAME
+            else building.TIMEZONE_NAME
         )
         self.engine = twin_engine.DigitalTwinEngine(
             flow_rates_l_min=self.flow_rates_l_min,

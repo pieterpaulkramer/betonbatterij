@@ -52,7 +52,7 @@ from ..forecast import (
     horizon,
     weather,
 )
-from ..twin import priors
+from ..physics import building
 from . import (
     block_search,
     dhw_planner,
@@ -108,8 +108,8 @@ class PlanningPipelineInput:
     previous_plan: DayPlan | None = None
     previous_dhw_plan: DhwPlan | None = None
     bypass_hysteresis: bool = False
-    lat_deg: float = priors.LATITUDE_DEG
-    lon_deg: float = priors.LONGITUDE_DEG
+    lat_deg: float = building.LATITUDE_DEG
+    lon_deg: float = building.LONGITUDE_DEG
     ac_available: bool = True
     tz_name: str = time_utils.DEFAULT_TZ_NAME
 

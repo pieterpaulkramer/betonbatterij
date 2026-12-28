@@ -71,6 +71,7 @@ from custom_components.betonbatterij.domain.forecast import (
 from custom_components.betonbatterij.domain.forecast import (
     weather as forecast_weather,
 )
+from custom_components.betonbatterij.domain.physics import building
 from custom_components.betonbatterij.domain.planner import (
     block_search,
     dhw_planner,
@@ -1033,7 +1034,7 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
     # Custom twin PV geometry halves kWp -> higher inferred irradiance.
     ex_wk_half, _ = exogenous_projection.project_horizon_exogenous(
         hf_cool,
-        StubTwin(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5),
+        StubTwin(pv_peak_kwp=building.PV_PEAK_KWP * 0.5),
     )
     assert ex_wk_half[0].i_sol_wm2 > 1.5 * ex_wk_open[0].i_sol_wm2
 

@@ -22,9 +22,14 @@ flowchart LR
     off --> kpi["kpi_tracker + ControlIntent"]
 ```
 
-*(Note: `run_planning_pipeline()` groups the logical 10 stages into 6 inline
-blocks in code; `planning_pipeline.py` is the only module in `domain/planner/`
-permitted by AST rules to import `domain/control/`.)*
+*(Note: `domain/planner/` contains 9 modules with **zero `domain/twin/`
+imports** — shared physical constants and solar/weather projection come from
+`domain/physics/` (`building.py`, `solar_weather.py`), while live twin state and
+COP queries arrive via immutable `TwinPlanningSnapshot`, `ThermalTwinProtocol`,
+and `CompiledHorizonStepper` contracts. `run_planning_pipeline()` groups the
+logical 10 stages into 6 inline blocks in code, and `planning_pipeline.py` is
+the only module in `domain/planner/` permitted by AST rules to import
+`domain/control/`.)*
 
 ## 2. Forecast Normalization & Fallback Waterfall (`domain/forecast/`)
 
@@ -33,9 +38,10 @@ permitted by AST rules to import `domain/control/`.)*
   weather interpolation, and solar POA disaggregation live in the dedicated
   [`domain/forecast/`](../forecast/README.md) subpackage (`prices.py`,
   `weather.py`, `solar.py`, `horizon.py`), emitting an aligned 15-minute UTC
-  `HorizonForecast` without depending on `domain/twin/`. Twin exogenous
+  `HorizonForecast` without depending on `domain/twin/`. Exogenous horizon
   projection (`project_horizon_exogenous()`) lives in
-  `domain/planner/exogenous_projection.py`.
+  `domain/planner/exogenous_projection.py` and calls `domain/physics/`
+  (`building.py`, `solar_weather.py`) with zero `domain/twin/` imports.
 - **`OptimizationGoal` price substitution:** `EPEX` uses bare spot prices
   `p_kaal` (`€/kWh`); `KWH` replaces the price vector with
   `FLAT_REF_PRICE_EUR_KWH = 0.10 €/kWh` so the exact same optimizer minimizes
@@ -43,8 +49,8 @@ permitted by AST rules to import `domain/control/`.)*
 - **Weather & solar degradation (`ForecastQuality`):** Hourly weather is
   linearly interpolated and anchored to live outdoor temperature with a short
   initial decay. PV/solar forecasts are disaggregated to plane-of-array (POA)
-  irradiance via the pure leaf `domain/solar_geometry.py`; if the solar service
-  is missing or stale, `domain/forecast/solar.py` falls back to a Kasten-Czeplak
+  irradiance via `domain/physics/solar_geometry.py`; if the solar service is
+  missing or stale, `domain/forecast/solar.py` falls back to a Kasten-Czeplak
   cloud-cover model and tracks degradation per source.
 - **Workdays & wall-clock anchors:** `schedule_projection.py` uses Home
   Assistant's `binary_sensor.workday_sensor` for today (passed via

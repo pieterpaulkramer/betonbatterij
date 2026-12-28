@@ -21,6 +21,7 @@ from .. import (
     primitives,
     time_utils,
 )
+from ..physics import building
 from . import (
     evaluation,
     kalman_tape,
@@ -678,7 +679,7 @@ class SeasonalEpisodeBank:
         flow_rates_l_min: Mapping[str, float] | None = None,
         k_hx_by_group: Mapping[str, float] | None = None,
         *,
-        site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+        site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
         buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
         history_cache: preprocessing.HistoryCache | None = None,
     ) -> int:

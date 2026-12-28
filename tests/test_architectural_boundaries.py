@@ -17,38 +17,19 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij import switch as switch_mod
 from custom_components.betonbatterij.domain import control_contracts
-from custom_components.betonbatterij.domain.twin import priors
+from custom_components.betonbatterij.domain.physics import building
 
 _PKG_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
 _DOMAIN_DIR = _PKG_DIR / "domain"
 
 _DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
     "primitives": frozenset(),
-    "solar_geometry": frozenset(),
     "time_utils": frozenset(),
     "zones": frozenset(),
     "contracts": frozenset({"primitives"}),
     "control_contracts": frozenset({"contracts", "primitives", "time_utils", "zones"}),
     "state_codec": frozenset({"control_contracts", "primitives", "zones"}),
 }
-_PRIORS_CONSTANTS_ONLY_MODULES: frozenset[str] = frozenset(
-    {
-        "planner.exogenous_projection",
-        "planner.planning_pipeline",
-        "control.execution_pipeline",
-        "control.hp_executor",
-    }
-)
-_FORBIDDEN_MODEL_PRIOR_ATTRS: frozenset[str] = frozenset(
-    {
-        "DAY1_PRIORS_WK",
-        "DAY1_PRIORS_KT",
-        "DAY1_COP_PARAMS",
-        "DAY1_K_HX_BY_GROUP_W_K",
-        "PARAM_BOUNDS_WK",
-        "PARAM_BOUNDS_KT",
-    }
-)
 _PLANNING_PIPELINE_ALLOWED_CONTROL: frozenset[str] = frozenset(
     {"control.mode_controller", "control.zone_arbiter", "control.hybrid_office"}
 )
@@ -146,6 +127,11 @@ def _domain_mod_id(py_file: Path) -> str:
     return ".".join(parts) if parts else "__init__"
 
 
+_DOMAIN_SUBPACKAGES: frozenset[str] = frozenset(
+    {"physics", "twin", "forecast", "planner", "control"}
+)
+
+
 def _resolve_import_from_base(
     node: ast.ImportFrom, cur_pkg_parts: list[str], domain_pkg: str
 ) -> str | None:
@@ -155,12 +141,18 @@ def _resolve_import_from_base(
         if node.module and node.module.startswith(f"{domain_pkg}."):
             return node.module[len(domain_pkg) + 1 :]
         return None
+    full_cur = [*domain_pkg.split("."), *cur_pkg_parts]
     up = node.level - 1
-    if up > len(cur_pkg_parts):
+    if up > len(full_cur):
         return None
-    prefix = cur_pkg_parts[: len(cur_pkg_parts) - up]
+    prefix = full_cur[: len(full_cur) - up]
     mod_parts = node.module.split(".") if node.module else []
-    return ".".join([*prefix, *mod_parts])
+    resolved_full = ".".join([*prefix, *mod_parts])
+    if resolved_full == domain_pkg:
+        return ""
+    if resolved_full.startswith(f"{domain_pkg}."):
+        return resolved_full[len(domain_pkg) + 1 :]
+    return None
 
 
 def _is_type_checking_guard(node: ast.If) -> bool:
@@ -208,8 +200,6 @@ def _extract_intra_domain_deps(
         if isinstance(node, ast.ImportFrom):
             base_rel = _resolve_import_from_base(node, cur_pkg_parts, domain_pkg)
             if base_rel is not None:
-                if base_rel:
-                    _record(base_rel)
                 for alias in node.names:
                     _record(f"{base_rel}.{alias.name}" if base_rel else alias.name)
         elif isinstance(node, ast.Import):
@@ -223,10 +213,15 @@ def _extract_intra_domain_deps(
     return deps
 
 
+def _in_subpkg(dep: str, prefixes: tuple[str, ...]) -> bool:
+    """Return True if `dep` is one of `prefixes` or a submodule inside one."""
+    return any(dep == p or dep.startswith(f"{p}.") for p in prefixes)
+
+
 def _check_subpackage_direction(
     mod_id: str, rel_label: str, all_deps: set[str]
 ) -> list[str]:
-    """Enforce the clean DAG across `domain/{leafs,twin,forecast,planner,control}`."""
+    """Enforce DAG across `domain/{leafs,physics,twin,forecast,planner,control}`."""
     if mod_id in _DOMAIN_LEAF_ALLOWED_DEPS:
         extra = all_deps - _DOMAIN_LEAF_ALLOWED_DEPS[mod_id]
         return (
@@ -234,34 +229,43 @@ def _check_subpackage_direction(
         )
 
     violations: list[str] = []
-    if mod_id.startswith("twin."):
+    if mod_id == "physics.solar_geometry":
+        if all_deps:
+            violations.append(
+                f"Physics leaf {rel_label} imports unexpected: {sorted(all_deps)}"
+            )
+    elif mod_id.startswith("physics."):
         bad = {
-            d for d in all_deps if d.startswith(("forecast.", "planner.", "control."))
+            d
+            for d in all_deps
+            if _in_subpkg(d, ("twin", "forecast", "planner", "control"))
         }
+        if bad:
+            violations.append(
+                f"Physics {rel_label} imports twin/forecast/planner/control: "
+                f"{sorted(bad)}"
+            )
+    elif mod_id.startswith("twin."):
+        bad = {d for d in all_deps if _in_subpkg(d, ("forecast", "planner", "control"))}
         if bad:
             violations.append(
                 f"Twin {rel_label} imports forecast/planner/control: {sorted(bad)}"
             )
     elif mod_id.startswith("control."):
-        bad = {
-            d
-            for d in all_deps
-            if d.startswith(("forecast.", "planner."))
-            or (d.startswith("twin.") and d != "twin.priors")
-        }
+        bad = {d for d in all_deps if _in_subpkg(d, ("twin", "forecast", "planner"))}
         if bad:
             violations.append(f"Control {rel_label} imports forbidden: {sorted(bad)}")
     elif mod_id.startswith("forecast."):
         bad = {
             d
             for d in all_deps
-            if d.startswith(("twin.", "planner.", "control."))
-            or (mod_id != "forecast.horizon" and d.startswith("forecast."))
+            if _in_subpkg(d, ("twin", "planner", "control"))
+            or (_in_subpkg(d, ("physics",)) and d != "physics.solar_geometry")
+            or (mod_id != "forecast.horizon" and _in_subpkg(d, ("forecast",)))
         }
         if bad:
             violations.append(f"Forecast {rel_label} imports forbidden: {sorted(bad)}")
     elif mod_id.startswith("planner."):
-        allowed_twin = {"twin.priors", "twin.solar_weather"}
         allowed_ctrl = (
             _PLANNING_PIPELINE_ALLOWED_CONTROL
             if mod_id == "planner.planning_pipeline"
@@ -270,32 +274,12 @@ def _check_subpackage_direction(
         bad = {
             d
             for d in all_deps
-            if (d.startswith("twin.") and d not in allowed_twin)
-            or (d.startswith("control.") and d not in allowed_ctrl)
+            if _in_subpkg(d, ("twin",))
+            or (_in_subpkg(d, ("control",)) and d not in allowed_ctrl)
         }
         if bad:
             violations.append(f"Planner {rel_label} imports forbidden: {sorted(bad)}")
     return violations
-
-
-def _check_planner_control_model_priors(
-    tree: ast.Module, mod_id: str, rel_label: str, all_deps: set[str]
-) -> list[str]:
-    """Ensure planner/control modules never import twin model priors."""
-    if not mod_id.startswith(("planner.", "control.")) or "twin.priors" not in all_deps:
-        return []
-    if mod_id not in _PRIORS_CONSTANTS_ONLY_MODULES:
-        return [f"{rel_label} imports forbidden 'twin.priors'"]
-    return [
-        f"{rel_label}:{node.lineno} references model prior "
-        f"'{node.attr if isinstance(node, ast.Attribute) else node.id}'"
-        for node in ast.walk(tree)
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr in _FORBIDDEN_MODEL_PRIOR_ATTRS
-        )
-        or (isinstance(node, ast.Name) and node.id in _FORBIDDEN_MODEL_PRIOR_ATTRS)
-    ]
 
 
 def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
@@ -342,12 +326,42 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     actual_leafs = {m for m in known_mod_ids if "." not in m}
     assert actual_leafs == set(_DOMAIN_LEAF_ALLOWED_DEPS)
     assert all(
-        m.split(".")[0] in {"twin", "forecast", "planner", "control"}
-        for m in known_mod_ids
-        if "." in m
+        m.split(".")[0] in _DOMAIN_SUBPACKAGES for m in known_mod_ids if "." in m
     )
 
     domain_pkg = "custom_components.betonbatterij.domain"
+    direction_known_ids = known_mod_ids | _DOMAIN_SUBPACKAGES
+    # Self-check: subpackage-level and climbing relative imports cannot bypass guards.
+    for mod_id, snippet in (
+        ("planner.planning_pipeline", "from .. import twin\n"),
+        ("control.hp_executor", "from ..twin import *\n"),
+        ("control.hp_executor", f"import {domain_pkg}.twin\n"),
+        ("planner.planning_pipeline", f"from {domain_pkg} import twin\n"),
+        ("control.hp_executor", "from ...domain.twin import engine\n"),
+        ("primitives", "from ..domain.twin import engine\n"),
+        ("forecast.horizon", "from .. import physics\n"),
+    ):
+        probe_deps = _extract_intra_domain_deps(
+            ast.parse(snippet),
+            mod_id,
+            direction_known_ids,
+            domain_pkg,
+            include_type_checking=True,
+        )
+        assert _check_subpackage_direction(mod_id, f"probe:{mod_id}", probe_deps)
+    allowed_probe = _extract_intra_domain_deps(
+        ast.parse("from ..physics import solar_geometry\n"),
+        "forecast.horizon",
+        direction_known_ids,
+        domain_pkg,
+        include_type_checking=True,
+    )
+    assert (
+        _check_subpackage_direction(
+            "forecast.horizon", "probe:forecast.horizon", allowed_probe
+        )
+        == []
+    )
     graph: dict[str, set[str]] = {}
     purity_violations: list[str] = []
     direction_violations: list[str] = []
@@ -387,14 +401,11 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
         graph[mod_id] = runtime_deps
 
         all_deps = _extract_intra_domain_deps(
-            tree, mod_id, known_mod_ids, domain_pkg, include_type_checking=True
+            tree, mod_id, direction_known_ids, domain_pkg, include_type_checking=True
         )
         all_deps.discard(mod_id)
         direction_violations.extend(
             _check_subpackage_direction(mod_id, rel_label, all_deps)
-        )
-        direction_violations.extend(
-            _check_planner_control_model_priors(tree, mod_id, rel_label, all_deps)
         )
 
     assert purity_violations == []
@@ -538,7 +549,7 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
     assert _find_import_cycles(runtime_graph) == []
     assert ha_reader_intra_deps == set()
 
-    # 4. Top-level integration/platform modules: zero telemetry/ imports and
+    # 4. Top-level integration/platform modules: zero telemetry/ or twin/ imports and
     # strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
     assert _extract_root_runtime_submodules(
         ast.parse(
@@ -548,23 +559,24 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
         ),
         runtime_pkg,
     ) == [(1, "<package>"), (2, "<package>"), (3, "<package>")]
-    root_telemetry_violations: list[str] = []
+    root_layer_violations: list[str] = []
     root_runtime_violations: list[str] = []
     for py_file in sorted(_PKG_DIR.glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        root_telemetry_violations.extend(
-            _find_forbidden_imports(tree, py_file.name, {"telemetry"})
+        root_layer_violations.extend(
+            _find_forbidden_imports(tree, py_file.name, {"telemetry", "twin"})
         )
         for lineno, submod in _extract_root_runtime_submodules(tree, runtime_pkg):
             if submod not in _ROOT_ALLOWED_RUNTIME_MODULES:
                 root_runtime_violations.append(
                     f"{py_file.name}:{lineno} imports disallowed runtime.{submod}"
                 )
-    assert root_telemetry_violations == []
+    assert root_layer_violations == []
     assert root_runtime_violations == []
 
-    # 5. Single-point sqlite3 exclusivity: only telemetry/telemetry_db.py may import it.
+    # 5. Single-point sqlite3 exclusivity & package-wide zero numpy/scipy ban.
     sqlite_violations: list[str] = []
+    numpy_scipy_violations: list[str] = []
     telemetry_db_imports_sqlite = False
     for py_file in sorted(_PKG_DIR.rglob("*.py")):
         if "__pycache__" in py_file.parts:
@@ -576,9 +588,13 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
             telemetry_db_imports_sqlite = bool(sqlite_hits)
         else:
             sqlite_violations.extend(sqlite_hits)
+        numpy_scipy_violations.extend(
+            _find_forbidden_imports(tree, rel, {"numpy", "scipy"})
+        )
 
     assert telemetry_db_imports_sqlite is True
     assert sqlite_violations == []
+    assert numpy_scipy_violations == []
 
     # 6. Pure-domain closed-loop simulator: zero runtime/telemetry/HA imports.
     tests_dir = Path(__file__).resolve().parent
@@ -935,8 +951,8 @@ def test_tracked_pii_and_hardware_id_scanner() -> None:
         house_config.HOUSE_ENTITIES.dhw_top_temp
         == "sensor.sww_boiler_boven_temperatuur"
     )
-    assert pytest.approx(51.4) == priors.LATITUDE_DEG
-    assert pytest.approx(5.5) == priors.LONGITUDE_DEG
+    assert pytest.approx(51.4) == building.LATITUDE_DEG
+    assert pytest.approx(5.5) == building.LONGITUDE_DEG
 
 
 def test_ast_typing_and_import_hygiene_guards() -> None:

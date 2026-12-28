@@ -31,10 +31,13 @@ from .. import (
     primitives,
     time_utils,
 )
+from ..physics import (
+    building,
+    solar_weather,
+)
 from . import (
     preprocessing,
     priors,
-    solar_weather,
 )
 
 MIN_CV_RUN_STEPS: int = 12  # >= 60 min steady CV run (incl. 15 min startup).
@@ -231,8 +234,8 @@ def predict_live_expected_cop_from_row(
     raw_row: Mapping[str, Any],
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     *,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
 ) -> float:
     """Computes authoritative live expected CV-COP from a raw telemetry row.
 
@@ -591,7 +594,7 @@ def _estimate_stop_flank_bias(
 
 def calibrate_p1_power_bias(
     columns: Mapping[str, Sequence[float | int]],
-    tz_name: str = priors.TIMEZONE_NAME,
+    tz_name: str = building.TIMEZONE_NAME,
 ) -> float | None:
     """Estimates `delta_p_wp_bias_w` from clean nocturnal (`00:30-06:00`) flanks.
 
@@ -655,8 +658,8 @@ def _step_outdoor_temp(
     columns: Mapping[str, Sequence[float | int]],
     idx: int,
     ts_i: int,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
 ) -> float:
     """Resolves outdoor temperature at row `idx`."""
     direct = _optional_float_at(columns, "t_out_c", idx)
@@ -685,7 +688,7 @@ def _step_primary_th_w(
     t_out_val = _optional_float_at(columns, "t_wp_out_c", idx)
     t_in_val = _optional_float_at(columns, "t_wp_in_c", idx)
     if v_val is not None and t_out_val is not None and t_in_val is not None:
-        return priors.WATER_POWER_FACTOR_W_PER_LMIN_K * v_val * (t_out_val - t_in_val)
+        return building.WATER_POWER_FACTOR_W_PER_LMIN_K * v_val * (t_out_val - t_in_val)
     return 0.0
 
 
@@ -901,8 +904,8 @@ def _extract_single_dhw_run(
 def _extract_cop_runs(
     columns: Mapping[str, Sequence[float | int]],
     bias_ref_params: contracts.CopParameters,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
 ) -> tuple[list[_CvRunSample], list[_DhwRunSample]]:
     """Extracts qualifying CV (`>= 60 min`) and DHW (`<= 50.5 °C`) runs."""
     f_comp = columns.get("f_comp_hz", ())
@@ -1140,8 +1143,8 @@ def _fit_dhw_carnot_huber(
 def fit_cop_parameters(
     columns: Mapping[str, Sequence[float | int]],
     current_params: contracts.CopParameters,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
     eval_columns: Mapping[str, Sequence[float | int]] | None = None,
 ) -> tuple[
     contracts.CopParameters,

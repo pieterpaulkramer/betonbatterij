@@ -31,8 +31,8 @@ from ..domain.control_contracts import (
     ZoneLiveState,
     ZoneOverride,
 )
-from ..domain.twin import (
-    priors,
+from ..domain.physics import (
+    building,
     solar_weather,
 )
 from ..house_config import HouseEntityConfig, RoomSensorConfig
@@ -243,8 +243,8 @@ def _read_t_out_live_c(
     last_raw_row: Mapping[str, float | int] | None,
     *,
     now_utc: int,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
 ) -> float | None:
     t_dak_c = read_float_state(hass, entities.outdoor_temp_dak)
     t_weather_c = _read_attr_float(hass, entities.weather_entity, "temperature")
@@ -450,12 +450,12 @@ def read_live_bundle(  # noqa: PLR0913
         primitives.parse_finite_float(twin_snapshot.latitude_deg)
         if twin_snapshot is not None
         else None
-    ) or priors.LATITUDE_DEG
+    ) or building.LATITUDE_DEG
     lon_deg = (
         primitives.parse_finite_float(twin_snapshot.longitude_deg)
         if twin_snapshot is not None
         else None
-    ) or priors.LONGITUDE_DEG
+    ) or building.LONGITUDE_DEG
 
     return LiveTelemetryBundle(
         telemetry=telemetry,

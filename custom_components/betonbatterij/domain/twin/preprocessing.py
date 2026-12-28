@@ -31,10 +31,13 @@ from .. import (
     contracts,
     primitives,
 )
+from ..physics import (
+    building,
+    solar_weather,
+)
 from . import (
     hydraulics,
     priors,
-    solar_weather,
 )
 
 if TYPE_CHECKING:
@@ -817,7 +820,7 @@ def _run_hydraulics_pass(
     f_flow_wk: list[float] = [0.0] * n
     f_flow_kt: list[float] = [0.0] * n
     gamma_cal: list[float] = [1.0] * n
-    q_int_wk_w: list[float] = [priors.BASELOAD_WK_W] * n
+    q_int_wk_w: list[float] = [building.BASELOAD_WK_W] * n
     t_up_wk_c: list[float] = [18.0] * n if compute_interfloor else []
     t_down_kt_c: list[float] = [18.0] * n if compute_interfloor else []
     interfloor_cache: dict[str, tuple[float, int]] = {}
@@ -830,7 +833,7 @@ def _run_hydraulics_pass(
     h_fh_wk = 1000.0 / priors.DAY1_PRIORS_WK.r_fh_k_kw
     c_kt_j = 3600.0 * priors.DAY1_PRIORS_KT.c_floor_wh_k
     h_fh_kt = 1000.0 / priors.DAY1_PRIORS_KT.r_fh_k_kw
-    baseload_wk = priors.BASELOAD_WK_W
+    baseload_wk = building.BASELOAD_WK_W
 
     room_temps: dict[str, float | None] = {
         "wk": 19.5,
@@ -1211,8 +1214,8 @@ def preprocess_history_columns(
     flow_rates_l_min: Mapping[str, float] | None = None,
     k_hx_by_group: Mapping[str, float] | None = None,
     eta_ac_ref: float | None = None,
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     *,
     pv_geometry: contracts.PvGeometry | None = None,
@@ -1231,7 +1234,7 @@ def preprocess_history_columns(
         pv_geometry
         if pv_geometry is not None
         else contracts.PvGeometry(
-            priors.PV_PEAK_KWP, priors.PV_TILT_DEG, priors.PV_AZIMUTH_DEG
+            building.PV_PEAK_KWP, building.PV_TILT_DEG, building.PV_AZIMUTH_DEG
         )
     )
 
@@ -1292,7 +1295,7 @@ def preprocess_history_columns(
         tau_screen_wk=ws.tau_screen_wk,
         pv_fallback=ws.pv_fallback,
         t_up_wk_c=hyd_pass.t_up_wk_c,
-        t_down_wk_c=[priors.T_GROUND_MEAN_C] * n,
+        t_down_wk_c=[building.T_GROUND_MEAN_C] * n,
         t_down_kt_c=hyd_pass.t_down_kt_c,
         q_int_wk_w=hyd_pass.q_int_wk_w,
         q_int_kt_w=office.q_int_kt_w,
@@ -1458,7 +1461,7 @@ class HistoryCache:
         columns: Mapping[str, Sequence[float | int]],
         *,
         flow_rates_l_min: Mapping[str, float] | None = None,
-        site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+        site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     ) -> None:
         self._columns = columns
         self._n_total = len(columns.get("ts_utc", ()))

@@ -47,6 +47,9 @@ from custom_components.betonbatterij.domain import (  # noqa: E402
 from custom_components.betonbatterij.domain import (  # noqa: E402
     control_contracts as cc,
 )
+from custom_components.betonbatterij.domain.physics import (  # noqa: E402
+    building,
+)
 from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     cop_model,
     priors,
@@ -480,7 +483,7 @@ class StubTwin:
         cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS,
         *,
         fixed_cop_dhw: float | None = None,
-        pv_peak_kwp: float = priors.PV_PEAK_KWP,
+        pv_peak_kwp: float = building.PV_PEAK_KWP,
         interfloor_cache: Mapping[str, tuple[float, int]] | None = None,
     ) -> None:
         self._cop_params = cop_params
@@ -504,11 +507,11 @@ class StubTwin:
 
     @property
     def latitude_deg(self) -> float:
-        return priors.LATITUDE_DEG
+        return building.LATITUDE_DEG
 
     @property
     def longitude_deg(self) -> float:
-        return priors.LONGITUDE_DEG
+        return building.LONGITUDE_DEG
 
     @property
     def pv_peak_kwp(self) -> float:
@@ -516,11 +519,11 @@ class StubTwin:
 
     @property
     def pv_tilt_deg(self) -> float:
-        return priors.PV_TILT_DEG
+        return building.PV_TILT_DEG
 
     @property
     def pv_azimuth_deg(self) -> float:
-        return priors.PV_AZIMUTH_DEG
+        return building.PV_AZIMUTH_DEG
 
     def get_interfloor_cache(self) -> Mapping[str, tuple[float, int]]:
         return dict(self._interfloor_cache)

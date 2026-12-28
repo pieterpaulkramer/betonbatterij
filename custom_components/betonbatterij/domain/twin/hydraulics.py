@@ -26,6 +26,7 @@ from .. import (
     contracts,
     primitives,
 )
+from ..physics import building
 from . import priors
 
 GAMMA_CAL_MIN: float = 0.75
@@ -80,7 +81,7 @@ def _build_proxy_specs() -> tuple[_ProxySpec, ...]:
         tau_s = (props.c_floor_wh_k * 3600.0) / h_fh_w_k
         alpha_300 = math.exp(-300.0 / tau_s)
         upward_share = (
-            1.0 - priors.BETA_DOWN_1E_LEAK if g in _LEAKING_1E_GROUPS else 1.0
+            1.0 - building.BETA_DOWN_1E_LEAK if g in _LEAKING_1E_GROUPS else 1.0
         )
         specs.append(
             _ProxySpec(
@@ -120,8 +121,8 @@ def scale_k_hx_eps_ntu(
         or abs(flow_new_l_min - flow_old_l_min) < 1e-6
     ):
         return float(k_hx_old)
-    c_old = flow_old_l_min * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
-    c_new = flow_new_l_min * priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+    c_old = flow_old_l_min * building.WATER_POWER_FACTOR_W_PER_LMIN_K
+    c_new = flow_new_l_min * building.WATER_POWER_FACTOR_W_PER_LMIN_K
     eps_old = min(0.95, max(1e-4, k_hx_old / max(1e-3, c_old)))
     ua_pipe = -c_old * math.log(1.0 - eps_old)
     return c_new * (1.0 - math.exp(-ua_pipe / max(1e-3, c_new)))
@@ -380,7 +381,7 @@ def _resolve_regime2_supply_temp(
         return t_sup
 
     alpha_mix = max(0.0, min(1.0, eff_v_prim / v_sec_l_min))
-    c_sec_w_k = priors.WATER_POWER_FACTOR_W_PER_LMIN_K * v_sec_l_min
+    c_sec_w_k = building.WATER_POWER_FACTOR_W_PER_LMIN_K * v_sec_l_min
     sum_uk = 0.0
     sum_uk_tfl = 0.0
     for g, u_val in weights.items():
@@ -834,7 +835,7 @@ class HydraulicModel:
         )
         if len(self._cal_window) == TELESCOPE_STEPS:
             e_prim_j = sum(item.e_prim_j for item in self._cal_window)
-            d_e_buf_telescoped_j = priors.C_BUF_J_K * (
+            d_e_buf_telescoped_j = building.C_BUF_J_K * (
                 self._cal_window[-1].t_buf_mean_end_c
                 - self._cal_window[0].t_buf_mean_start_c
             )
@@ -871,7 +872,7 @@ class HydraulicModel:
         v_bg = v_wk + v_gang
         if v_bg > 1e-6:
             q_bg_total_w = (
-                priors.WATER_POWER_FACTOR_W_PER_LMIN_K
+                building.WATER_POWER_FACTOR_W_PER_LMIN_K
                 * v_bg
                 * (float(t_bg_sup_c) - t_bg_ret_cal)
             )
@@ -970,7 +971,7 @@ class HydraulicModel:
             (float(step_input.t_buf_top_end_c) + top_off)
             + (float(step_input.t_buf_bot_end_c) + bot_off)
         )
-        d_e_buf_w = priors.C_BUF_J_K * (t_buf_mean_end - t_buf_mean_start) / step_s
+        d_e_buf_w = building.C_BUF_J_K * (t_buf_mean_end - t_buf_mean_start) / step_s
         p_prim_clean = (
             0.0
             if not primitives.is_finite_float(step_input.p_prim_th_w)
@@ -1028,7 +1029,7 @@ class HydraulicModel:
         )
 
         # Downward thermal leak from active 1st-floor loops above living room.
-        q_leak_1e_to_wk_w = priors.BETA_DOWN_1E_LEAK * (
+        q_leak_1e_to_wk_w = building.BETA_DOWN_1E_LEAK * (
             q_fh_by_group_w["slaapkamer"]
             + q_fh_by_group_w["kamer_1e_zuid"]
             + q_fh_by_group_w["werkkamer_1e"]

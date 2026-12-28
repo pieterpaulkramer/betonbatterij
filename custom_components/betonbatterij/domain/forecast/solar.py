@@ -14,7 +14,6 @@ from typing import Any
 
 from .. import (
     primitives,
-    solar_geometry,
     time_utils,
 )
 from ..control_contracts import (
@@ -22,6 +21,7 @@ from ..control_contracts import (
     ForecastCacheSnapshot,
     SolarSource,
 )
+from ..physics import solar_geometry
 
 _DEFAULT_CLOUD_COVER_FRAC: float = 0.50
 

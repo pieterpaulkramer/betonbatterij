@@ -31,6 +31,7 @@ from ..domain import (
     contracts,
     primitives,
 )
+from ..domain.physics import building
 from ..domain.twin import (
     preprocessing,
     priors,
@@ -103,8 +104,8 @@ def export_csv_and_report(
     export_dir: str | pathlib.Path,
     columns: Mapping[str, Sequence[float | int]],
     fit_report: Mapping[str, Any],
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
     *,
     pv_geometry: contracts.PvGeometry | None = None,
 ) -> tuple[str, str]:

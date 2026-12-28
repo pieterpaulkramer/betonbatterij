@@ -32,10 +32,12 @@ from .. import (
     contracts,
     time_utils,
 )
+from ..physics import (
+    building,
+    solar_weather,
+)
 from . import (
     preprocessing,
-    priors,
-    solar_weather,
     zoh_kalman,
 )
 
@@ -157,7 +159,7 @@ def _populate_exog_and_ac_fields(
     q_pump_span = zoh_kalman.Q_FLOOR_PUMP_K2_S - q_idle
     harvest_mask = const.FLAG_DHW_TANK | const.FLAG_Z1_OFF_HARVEST
     ac_mode_heat_int = int(const.AC_MODE_HEAT)
-    tz_name = priors.TIMEZONE_NAME
+    tz_name = building.TIMEZONE_NAME
     last_hr_key = -1
     cached_hr_base = 0
 

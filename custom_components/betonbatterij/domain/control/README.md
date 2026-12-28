@@ -7,7 +7,10 @@ invariants** not described there.*
 
 ## 1. Two Call Contexts & Strict Execution Ordering
 
-The 8 modules in `domain/control/` serve two distinct cadences:
+The 8 modules in `domain/control/` have **zero `domain/twin/` imports** (fixed
+physical constants come from `domain/physics/building.py` and default buffer
+sensor offsets from `contracts.BufferSensorOffsets()`), and serve two distinct
+cadences:
 
 1. **Planning-time arbitration** (called by
    `domain/planner/planning_pipeline.py` every 15 min): `mode_controller` (also

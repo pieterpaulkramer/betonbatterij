@@ -24,6 +24,10 @@ from .. import (
     contracts,
     primitives,
 )
+from ..physics import (
+    building,
+    solar_weather,
+)
 from . import (
     episode_bank as episode_bank_mod,
 )
@@ -34,7 +38,6 @@ from . import (
     kalman_tape,
     preprocessing,
     priors,
-    solar_weather,
 )
 
 FISHER_GATE_REL_THRESHOLD: float = 0.05  # Min Fisher info vs Day-1 precision
@@ -240,7 +243,7 @@ def _collect_steady_khx_steps(
         )
         t_mean_s = 0.5 * (top_s + bot_s)
         t_mean_e = 0.5 * (top_e + bot_e)
-        q_cal = hist.p_prim_th_w[k] - priors.C_BUF_J_K * (t_mean_e - t_mean_s) / max(
+        q_cal = hist.p_prim_th_w[k] - building.C_BUF_J_K * (t_mean_e - t_mean_s) / max(
             60.0, hist.dt_s[k]
         )
         if not math.isfinite(q_cal) or q_cal <= 400.0:
@@ -384,7 +387,7 @@ def calibrate_k_hx_robust(
     flow_rates_l_min: Mapping[str, float],
     current_k_hx: Mapping[str, float],
     *,
-    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     history_cache: preprocessing.HistoryCache | None = None,
 ) -> dict[str, float]:
@@ -447,7 +450,7 @@ def calibrate_k_hx_robust(
         # Cap by physical heat-exchanger effectiveness (epsilon <= 0.85).
         cap_g = min(
             1.65 * scaled_day1_g,
-            0.85 * flows[group_name] * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
+            0.85 * flows[group_name] * building.WATER_POWER_FACTOR_W_PER_LMIN_K,
         )
         return max(1.0, min(cap_g, max(0.4 * scaled_day1_g, raw_val)))
 
@@ -480,8 +483,8 @@ def calibrate_k_hx_robust(
 
 def check_seasonal_calibration_gate(
     columns: Mapping[str, Sequence[float | int]],
-    lat_deg: float = priors.LATITUDE_DEG,
-    lon_deg: float = priors.LONGITUDE_DEG,
+    lat_deg: float = building.LATITUDE_DEG,
+    lon_deg: float = building.LONGITUDE_DEG,
     *,
     inhibit_reason: str | None = None,
 ) -> tuple[bool, str]:
@@ -1109,7 +1112,7 @@ def calibrate_zone(  # noqa: PLR0913
     flow_rates_l_min: Mapping[str, float] | None = None,
     k_hx_by_group: Mapping[str, float] | None = None,
     *,
-    site_geometry: contracts.SiteGeometry = priors.DEFAULT_SITE_GEOMETRY,
+    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     baseline: CalibrationBaseline | None = None,
     history_cache: preprocessing.HistoryCache | None = None,

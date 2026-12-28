@@ -1,9 +1,11 @@
 """Pure-Python NOAA solar position geometry, Fresnel IAM, and clear-sky POA.
 
-Shared zero-dependency leaf module used by both `domain/twin/solar_weather.py`
-and `domain/forecast/solar.py` so `domain/forecast/` stays completely decoupled
-from `domain/twin/`. Pure Python stdlib (`math`, `functools`) with zero
-intra-domain imports and zero external dependencies (`"requirements": []`).
+Shared zero-dependency physics module used by `domain/physics/solar_weather.py`,
+`domain/physics/building.py`, `domain/forecast/solar.py`, and
+`domain/forecast/horizon.py` so `domain/forecast/` stays completely decoupled
+from building/HVAC physics and `domain/twin/`. Pure Python stdlib (`math`,
+`functools`) with zero intra-domain imports and zero external dependencies
+(`"requirements": []`).
 
 Units: angles in degrees, irradiance in W/m², PV peak power in kWp, time in s.
 """
@@ -212,8 +214,8 @@ def clear_sky_poa_wm2(
 ) -> float:
     """Computes analytical clear-sky plane-of-array irradiance [W/m²].
 
-    Single pure-physics implementation shared by twin irradiance projection
-    and forecast PV disaggregation (Kasten-Young air mass, Meinel DNI, and
+    Single pure-physics implementation shared by irradiance projection and
+    forecast PV disaggregation (Kasten-Young air mass, Meinel DNI, and
     isotropic sky-view-factor diffuse term).
 
     Args:

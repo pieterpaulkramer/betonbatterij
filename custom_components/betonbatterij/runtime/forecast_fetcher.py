@@ -43,7 +43,7 @@ from ..domain.control_contracts import (
     WeeklySchedule,
 )
 from ..domain.forecast import horizon, prices, weather
-from ..domain.twin import priors
+from ..domain.physics import building
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
 from .ha_reader import get_state, read_bool_state
 
@@ -368,7 +368,7 @@ class ForecastFetcher:
         elif isinstance(config_tz, str) and config_tz.strip():
             self.tz_name = config_tz.strip()
         else:
-            self.tz_name = priors.TIMEZONE_NAME
+            self.tz_name = building.TIMEZONE_NAME
 
         config_lat = primitives.parse_finite_float(ha_config.latitude)
         config_lon = primitives.parse_finite_float(ha_config.longitude)
@@ -377,14 +377,14 @@ class ForecastFetcher:
         elif config_lat is not None:
             self.lat_deg = config_lat
         else:
-            self.lat_deg = priors.LATITUDE_DEG
+            self.lat_deg = building.LATITUDE_DEG
 
         if lon_deg is not None:
             self.lon_deg: float = float(lon_deg)
         elif config_lon is not None:
             self.lon_deg = config_lon
         else:
-            self.lon_deg = priors.LONGITUDE_DEG
+            self.lon_deg = building.LONGITUDE_DEG
 
         self._last_solar_poll_mono: float | None = None
         self._last_weather_poll_mono: float | None = None

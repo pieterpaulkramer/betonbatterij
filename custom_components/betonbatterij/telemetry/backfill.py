@@ -29,7 +29,7 @@ from ..const import (
     FLAG_VALID_WK,
     RINGBUFFER_DAYS,
 )
-from ..domain.twin.priors import WATER_POWER_FACTOR_W_PER_LMIN_K
+from ..domain.physics.building import WATER_POWER_FACTOR_W_PER_LMIN_K
 from ..house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,

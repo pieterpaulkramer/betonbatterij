@@ -31,7 +31,7 @@ from .. import (
     primitives,
     time_utils,
 )
-from . import priors
+from ..physics import building
 
 # Physical continuous-time process noise spectral densities.
 Q_AIR_BASE_K2_S: float = 2.5e-7
@@ -70,10 +70,10 @@ type Mat3x7 = tuple[
 def surface_temp_divider_gamma(
     zone: contracts.ZoneId,
     r_fh_k_kw: float,
-    h_surf_w_m2k: float = priors.H_SURF_UPWARD_W_M2K,
+    h_surf_w_m2k: float = building.H_SURF_UPWARD_W_M2K,
 ) -> float:
     """Computes clamped PVC surface temperature divider ratio `gamma_surf`."""
-    area_m2 = priors.AREA_WK_M2 if zone == "wk" else priors.AREA_KT_M2
+    area_m2 = building.AREA_WK_M2 if zone == "wk" else building.AREA_KT_M2
     if area_m2 <= 0.0 or h_surf_w_m2k <= 0.0 or r_fh_k_kw <= 0.0:
         return 0.60
     r_surf_k_kw = 1000.0 / (h_surf_w_m2k * area_m2)
@@ -85,7 +85,7 @@ def estimate_surface_temp(
     t_floor_c: float,
     r_fh_k_kw: float,
     area_m2: float,
-    h_surf_w_m2k: float = priors.H_SURF_UPWARD_W_M2K,
+    h_surf_w_m2k: float = building.H_SURF_UPWARD_W_M2K,
 ) -> float:
     """Estimates top-of-PVC floor surface temperature via thermal divider.
 
@@ -125,13 +125,13 @@ def estimate_zone_surface_temp(
     Returns:
         Estimated PVC surface temperature [°C].
     """
-    area_m2 = priors.AREA_WK_M2 if zone == "wk" else priors.AREA_KT_M2
+    area_m2 = building.AREA_WK_M2 if zone == "wk" else building.AREA_KT_M2
     return estimate_surface_temp(
         t_air_c=t_air_c,
         t_floor_c=t_floor_c,
         r_fh_k_kw=params.r_fh_k_kw,
         area_m2=area_m2,
-        h_surf_w_m2k=priors.H_SURF_UPWARD_W_M2K,
+        h_surf_w_m2k=building.H_SURF_UPWARD_W_M2K,
     )
 
 
@@ -525,7 +525,7 @@ def select_sigma_d_w(
     aanwezig: bool,
 ) -> float:
     """Selects context-adaptive disturbance scale `sigma_d(t)` [W]."""
-    hr, mn = time_utils.local_hour_minute(ts_utc, priors.TIMEZONE_NAME)
+    hr, mn = time_utils.local_hour_minute(ts_utc, building.TIMEZONE_NAME)
     return sigma_d_for_local_minutes(zone, hr * 60 + mn, aanwezig=aanwezig)
 
 

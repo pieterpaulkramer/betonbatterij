@@ -37,8 +37,9 @@ from ..control_contracts import (
     ZoneIntent,
     ZoneKey,
 )
-from ..twin import priors
 from . import hp_executor, mhi_ac_guard, sonoff_guard
+
+_DEFAULT_BUFFER_OFFSETS: contracts.BufferSensorOffsets = contracts.BufferSensorOffsets()
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +65,7 @@ def step_domain_execution(  # noqa: PLR0913
     now_utc: int,
     monotonic_s: float,
     *,
-    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    buffer_offsets: contracts.BufferSensorOffsets = _DEFAULT_BUFFER_OFFSETS,
     dhw_target_c: float | None = None,
     dt_s: float = 60.0,
     tank_just_completed: bool = False,

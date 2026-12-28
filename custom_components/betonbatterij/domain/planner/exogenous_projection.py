@@ -18,8 +18,8 @@ from .. import (
     time_utils,
 )
 from ..control_contracts import HorizonForecast
-from ..twin import (
-    priors,
+from ..physics import (
+    building,
     solar_weather,
 )
 
@@ -82,12 +82,12 @@ def project_horizon_exogenous(
         return (), ()
 
     site_geometry = contracts.SiteGeometry(
-        latitude_deg=_finite_or(twin.latitude_deg, priors.LATITUDE_DEG),
-        longitude_deg=_finite_or(twin.longitude_deg, priors.LONGITUDE_DEG),
+        latitude_deg=_finite_or(twin.latitude_deg, building.LATITUDE_DEG),
+        longitude_deg=_finite_or(twin.longitude_deg, building.LONGITUDE_DEG),
         pv_geometry=contracts.PvGeometry(
-            peak_kwp=_finite_or(twin.pv_peak_kwp, priors.PV_PEAK_KWP),
-            tilt_deg=_finite_or(twin.pv_tilt_deg, priors.PV_TILT_DEG),
-            azimuth_deg=_finite_or(twin.pv_azimuth_deg, priors.PV_AZIMUTH_DEG),
+            peak_kwp=_finite_or(twin.pv_peak_kwp, building.PV_PEAK_KWP),
+            tilt_deg=_finite_or(twin.pv_tilt_deg, building.PV_TILT_DEG),
+            azimuth_deg=_finite_or(twin.pv_azimuth_deg, building.PV_AZIMUTH_DEG),
         ),
     )
     wk_upper_boundary_c, kt_lower_boundary_c = (
@@ -150,9 +150,10 @@ def project_horizon_exogenous(
                 t_out_c=forecast_slot.t_out_c,
                 v_wind_ms=forecast_slot.v_wind_ms,
                 i_sol_wm2=max(0.0, wk_irradiance_wm2),
-                t_down_c=priors.T_GROUND_MEAN_C,
+                t_down_c=building.T_GROUND_MEAN_C,
                 q_int_known_w=(
-                    priors.BASELOAD_WK_W + priors.BETA_DOWN_1E_LEAK * planned_1e_heat_w
+                    building.BASELOAD_WK_W
+                    + building.BETA_DOWN_1E_LEAK * planned_1e_heat_w
                 ),
                 t_up_c=wk_upper_boundary_c,
             )

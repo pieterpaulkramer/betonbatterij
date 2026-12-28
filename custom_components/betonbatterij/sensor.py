@@ -33,7 +33,6 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import BetonBatterijConfigEntry, const
 from .domain import contracts, primitives
-from .domain.twin import priors
 from .entity import BetonBatterijEntity, epoch_to_utc_datetime
 from .runtime import status_formatting
 from .runtime.snapshot import CoordinatorSnapshot
@@ -437,7 +436,7 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
             translation_key="fit_warmtepomp_cop",
         )
         self._last_fit_gen: int | None = None
-        self._cached_cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS
+        self._cached_cop_params: contracts.CopParameters = coordinator.engine.cop_params
         self._cached_cop_diag: dict[str, Any] = {}
         self._cached_buf_offsets: dict[str, Any] = {}
         self._throttle = DeadbandThrottle(deadband=0.05, max_interval_s=3600.0)

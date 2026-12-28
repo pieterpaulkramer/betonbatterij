@@ -31,6 +31,11 @@ from custom_components.betonbatterij.domain import (
     contracts,
     time_utils,
 )
+from custom_components.betonbatterij.domain.physics import (
+    building,
+    solar_geometry,
+    solar_weather,
+)
 from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
@@ -38,7 +43,6 @@ from custom_components.betonbatterij.domain.twin import (
     hydraulics,
     preprocessing,
     priors,
-    solar_weather,
     zoh_kalman,
 )
 from custom_components.betonbatterij.telemetry import telemetry_export
@@ -90,7 +94,7 @@ def _generate_synthetic_columns(
 
         # Diurnal winter outdoor temp (~0.8 °C night .. ~5.2 °C afternoon)
         t_out_raw = 3.0 - 2.2 * math.cos(2.0 * math.pi * (mins_loc - 210.0) / 1440.0)
-        alpha_s, _ = solar_weather.solar_position(ts_k)
+        alpha_s, _ = solar_geometry.solar_position(ts_k)
 
         is_sunny_day = (day_idx % 3) == 2
         if alpha_s > 2.0:
@@ -225,8 +229,8 @@ def _generate_synthetic_columns(
             last_valid_cache=interfloor_cache,
             ts_utc=ts_k,
         )
-        t_dn_wk = priors.T_GROUND_MEAN_C
-        q_int_wk = priors.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
+        t_dn_wk = building.T_GROUND_MEAN_C
+        q_int_wk = building.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
         q_int_kt, q_ac_base = solar_weather.compute_internal_and_ac_loads_kt(
             p_desk_w=None,
             pir_occ=0.0,

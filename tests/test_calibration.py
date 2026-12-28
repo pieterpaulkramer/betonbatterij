@@ -35,6 +35,11 @@ from custom_components.betonbatterij.domain import (
     contracts,
     time_utils,
 )
+from custom_components.betonbatterij.domain.physics import (
+    building,
+    solar_geometry,
+    solar_weather,
+)
 from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
@@ -45,7 +50,6 @@ from custom_components.betonbatterij.domain.twin import (
     kalman_tape,
     preprocessing,
     priors,
-    solar_weather,
     zoh_kalman,
     zone_calibration,
 )
@@ -99,7 +103,7 @@ def _generate_calibration_dataset(
         t_out_raw = base_t_out_c - 2.3 * math.cos(
             2.0 * math.pi * (mins_loc - 210.0) / 1440.0
         )
-        alpha_s, _ = solar_weather.solar_position(ts_k)
+        alpha_s, _ = solar_geometry.solar_position(ts_k)
 
         is_sunny_day = solar_enabled and (day_idx in (2, 4, 8))
         if alpha_s > 2.0 and solar_enabled:
@@ -230,8 +234,8 @@ def _generate_calibration_dataset(
             last_valid_cache=interfloor_cache,
             ts_utc=ts_k,
         )
-        t_dn_wk = priors.T_GROUND_MEAN_C
-        q_int_wk = priors.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
+        t_dn_wk = building.T_GROUND_MEAN_C
+        q_int_wk = building.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
         q_int_kt, q_ac_base = solar_weather.compute_internal_and_ac_loads_kt(
             p_desk_w=None,
             pir_occ=0.0,
@@ -1163,7 +1167,7 @@ def test_freeze_unexcited_params_bound_warnings_khx_cap_and_heat_guard() -> None
         1.65 * priors.DAY1_K_HX_BY_GROUP_W_K["wk"],
         0.85
         * const.DEFAULT_FLOW_RATES_L_MIN["wk"]
-        * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
+        * building.WATER_POWER_FACTOR_W_PER_LMIN_K,
     )
     assert khx_capped["wk"] <= wk_cap + 1e-6
 
@@ -1259,7 +1263,7 @@ def test_calibrate_k_hx_robust_10_lmin_flow_cap_and_buffer_offsets() -> None:
     fit_cap = zone_calibration.calibrate_k_hx_robust(cols_cap, flows_10, init_khx_10)
     phys_cap_10 = min(
         1.65 * init_khx_10["wk"],
-        0.85 * 10.0 * priors.WATER_POWER_FACTOR_W_PER_LMIN_K,
+        0.85 * 10.0 * building.WATER_POWER_FACTOR_W_PER_LMIN_K,
     )
     assert 515.0 < fit_cap["wk"] <= phys_cap_10 + 1e-6
 

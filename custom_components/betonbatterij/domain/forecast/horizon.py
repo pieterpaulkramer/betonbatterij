@@ -12,10 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .. import (
-    solar_geometry,
-    time_utils,
-)
+from .. import time_utils
 from ..control_contracts import (
     DT_PLAN_S,
     HORIZON_MAX_SLOTS,
@@ -32,6 +29,7 @@ from ..control_contracts import (
     WeatherAnchor,
     WeeklySchedule,
 )
+from ..physics import solar_geometry
 from . import (
     prices,
     solar,

@@ -25,6 +25,11 @@ from custom_components.betonbatterij.domain import (
     time_utils,
     zones,
 )
+from custom_components.betonbatterij.domain.physics import (
+    building,
+    solar_geometry,
+    solar_weather,
+)
 from custom_components.betonbatterij.domain.twin import (
     cop_model,
     engine,
@@ -33,7 +38,6 @@ from custom_components.betonbatterij.domain.twin import (
     hydraulics,
     preprocessing,
     priors,
-    solar_weather,
     zoh_kalman,
     zone_calibration,
 )
@@ -117,8 +121,8 @@ def _make_clean_winter_columns(
             t_out_c=t_out_c,
             v_wind_ms=3.0,
             i_sol_wm2=0.0,
-            t_down_c=priors.T_GROUND_MEAN_C,
-            q_int_known_w=priors.BASELOAD_WK_W,
+            t_down_c=building.T_GROUND_MEAN_C,
+            q_int_known_w=building.BASELOAD_WK_W,
             t_up_c=18.0,
         )
         ex_kt = contracts.ExogenousStepInput(
@@ -305,12 +309,12 @@ class TestSolarPvGeometryOverride:
                 ts_mar,
                 p_pv_w=4000.0,
                 site_geometry=contracts.SiteGeometry(
-                    latitude_deg=priors.LATITUDE_DEG,
-                    longitude_deg=priors.LONGITUDE_DEG,
+                    latitude_deg=building.LATITUDE_DEG,
+                    longitude_deg=building.LONGITUDE_DEG,
                     pv_geometry=contracts.PvGeometry(
-                        peak_kwp=priors.PV_PEAK_KWP,
-                        tilt_deg=priors.PV_TILT_DEG,
-                        azimuth_deg=priors.PV_AZIMUTH_DEG,
+                        peak_kwp=building.PV_PEAK_KWP,
+                        tilt_deg=building.PV_TILT_DEG,
+                        azimuth_deg=building.PV_AZIMUTH_DEG,
                     ),
                 ),
             )
@@ -328,8 +332,8 @@ class TestSolarPvGeometryOverride:
             ts_dec,
             p_pv_w=2400.0,
             site_geometry=contracts.SiteGeometry(
-                latitude_deg=priors.LATITUDE_DEG,
-                longitude_deg=priors.LONGITUDE_DEG,
+                latitude_deg=building.LATITUDE_DEG,
+                longitude_deg=building.LONGITUDE_DEG,
                 pv_geometry=contracts.PvGeometry(
                     peak_kwp=5.5, tilt_deg=38.0, azimuth_deg=180.0
                 ),
@@ -342,12 +346,12 @@ class TestSolarPvGeometryOverride:
             ts_mar,
             p_pv_w=4000.0,
             site_geometry=contracts.SiteGeometry(
-                latitude_deg=priors.LATITUDE_DEG,
-                longitude_deg=priors.LONGITUDE_DEG,
+                latitude_deg=building.LATITUDE_DEG,
+                longitude_deg=building.LONGITUDE_DEG,
                 pv_geometry=contracts.PvGeometry(
                     peak_kwp=5.5,
-                    tilt_deg=priors.PV_TILT_DEG,
-                    azimuth_deg=priors.PV_AZIMUTH_DEG,
+                    tilt_deg=building.PV_TILT_DEG,
+                    azimuth_deg=building.PV_AZIMUTH_DEG,
                 ),
             ),
         )
@@ -678,7 +682,7 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
                 t_out_c=2.0 + 0.8 * k,
                 v_wind_ms=1.5 + 1.1 * k,  # Crosses 3.0 m/s wind threshold.
                 i_sol_wm2=45.0 * k,
-                t_down_c=priors.T_GROUND_MEAN_C,
+                t_down_c=building.T_GROUND_MEAN_C,
                 q_int_known_w=50.0 + 30.0 * (k % 3),
                 t_up_c=17.5 + 0.2 * k,
             )
@@ -879,17 +883,17 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
     def test_clear_sky_poa_wm2_horizon_and_south_peak(self) -> None:
         # At or below horizon (and non-finite inputs) => exact 0.0 W/m².
         for bad_elev in (-25.0, -0.01, 0.0, math.nan, math.inf):
-            assert solar_weather.clear_sky_poa_wm2(bad_elev, 180.0) == 0.0
-        assert solar_weather.clear_sky_poa_wm2(45.0, math.nan) == 0.0
+            assert solar_geometry.clear_sky_poa_wm2(bad_elev, 180.0) == 0.0
+        assert solar_geometry.clear_sky_poa_wm2(45.0, math.nan) == 0.0
 
         # South solar peak produces strong positive clear-sky POA (> 700 W/m²).
-        poa_south = solar_weather.clear_sky_poa_wm2(
+        poa_south = solar_geometry.clear_sky_poa_wm2(
             elev_deg=55.0,
             az_deg=180.0,
             tilt_deg=30.0,
             panel_az_deg=180.0,
         )
-        poa_north = solar_weather.clear_sky_poa_wm2(
+        poa_north = solar_geometry.clear_sky_poa_wm2(
             elev_deg=55.0,
             az_deg=180.0,
             tilt_deg=30.0,
@@ -899,16 +903,16 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
         assert poa_south > poa_north > 0.0
 
         # End-to-end with analytical NOAA solar_position: midnight vs summer noon.
-        el_night, az_night = solar_weather.solar_position(_utc_ts(2026, 6, 21, 0, 0))
-        el_noon, az_noon = solar_weather.solar_position(_utc_ts(2026, 6, 21, 11, 40))
+        el_night, az_night = solar_geometry.solar_position(_utc_ts(2026, 6, 21, 0, 0))
+        el_noon, az_noon = solar_geometry.solar_position(_utc_ts(2026, 6, 21, 11, 40))
         assert el_night < 0.0
-        assert solar_weather.clear_sky_poa_wm2(el_night, az_night) == 0.0
-        assert solar_weather.clear_sky_poa_wm2(el_noon, az_noon) > 700.0
+        assert solar_geometry.clear_sky_poa_wm2(el_night, az_night) == 0.0
+        assert solar_geometry.clear_sky_poa_wm2(el_noon, az_noon) > 700.0
 
         # Out-of-range tilt/azimuth falls back cleanly to default priors.
-        assert solar_weather.clear_sky_poa_wm2(
+        assert solar_geometry.clear_sky_poa_wm2(
             45.0, 180.0, tilt_deg=-5.0, panel_az_deg=400.0
-        ) == pytest.approx(solar_weather.clear_sky_poa_wm2(45.0, 180.0), abs=1e-12)
+        ) == pytest.approx(solar_geometry.clear_sky_poa_wm2(45.0, 180.0), abs=1e-12)
 
 
 # ============================================================================
@@ -1030,9 +1034,9 @@ class TestSummerFilteringAndCustomPvGeometry:
     ) -> None:
         eng_default = engine.DigitalTwinEngine()
         eng_half_kwp = engine.DigitalTwinEngine(
-            pv_peak_kwp=priors.PV_PEAK_KWP * 0.5,
-            pv_tilt_deg=priors.PV_TILT_DEG,
-            pv_azimuth_deg=priors.PV_AZIMUTH_DEG,
+            pv_peak_kwp=building.PV_PEAK_KWP * 0.5,
+            pv_tilt_deg=building.PV_TILT_DEG,
+            pv_azimuth_deg=building.PV_AZIMUTH_DEG,
         )
         eng_custom_angles = engine.DigitalTwinEngine(
             pv_peak_kwp=5.5,
@@ -1044,8 +1048,8 @@ class TestSummerFilteringAndCustomPvGeometry:
         snap_half = eng_half_kwp.capture_planning_snapshot()
         snap_angles = eng_custom_angles.capture_planning_snapshot()
 
-        assert snap_default.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP)
-        assert snap_half.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP * 0.5)
+        assert snap_default.pv_peak_kwp == pytest.approx(building.PV_PEAK_KWP)
+        assert snap_half.pv_peak_kwp == pytest.approx(building.PV_PEAK_KWP * 0.5)
         assert snap_angles.pv_peak_kwp == pytest.approx(5.5)
         assert snap_angles.pv_tilt_deg == pytest.approx(42.0)
         assert snap_angles.pv_azimuth_deg == pytest.approx(180.0)
@@ -1053,17 +1057,17 @@ class TestSummerFilteringAndCustomPvGeometry:
         # `update_pv_geometry` updates engine & new snapshots while keeping old
         # snapshots strictly isolated.
         eng_default.update_pv_geometry(
-            pv_peak_kwp=priors.PV_PEAK_KWP * 0.5,
+            pv_peak_kwp=building.PV_PEAK_KWP * 0.5,
             pv_tilt_deg=38.0,
             pv_azimuth_deg=180.0,
         )
         snap_updated = eng_default.capture_planning_snapshot()
-        assert snap_updated.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP * 0.5)
+        assert snap_updated.pv_peak_kwp == pytest.approx(building.PV_PEAK_KWP * 0.5)
         assert snap_updated.pv_tilt_deg == pytest.approx(38.0)
         assert snap_updated.pv_azimuth_deg == pytest.approx(180.0)
-        assert snap_default.pv_peak_kwp == pytest.approx(priors.PV_PEAK_KWP)
-        assert snap_default.pv_tilt_deg == pytest.approx(priors.PV_TILT_DEG)
-        assert snap_default.pv_azimuth_deg == pytest.approx(priors.PV_AZIMUTH_DEG)
+        assert snap_default.pv_peak_kwp == pytest.approx(building.PV_PEAK_KWP)
+        assert snap_default.pv_tilt_deg == pytest.approx(building.PV_TILT_DEG)
+        assert snap_default.pv_azimuth_deg == pytest.approx(building.PV_AZIMUTH_DEG)
 
         # Scaling invariant in `solar_weather.project_solar_irradiance`:
         # (P, 0.5 * kWp) == (2 * P, 1.0 * kWp) to machine precision.
@@ -1078,12 +1082,12 @@ class TestSummerFilteringAndCustomPvGeometry:
             ts_mar,
             p_pv_w=1200.0,
             site_geometry=contracts.SiteGeometry(
-                latitude_deg=priors.LATITUDE_DEG,
-                longitude_deg=priors.LONGITUDE_DEG,
+                latitude_deg=building.LATITUDE_DEG,
+                longitude_deg=building.LONGITUDE_DEG,
                 pv_geometry=contracts.PvGeometry(
-                    peak_kwp=priors.PV_PEAK_KWP * 0.5,
-                    tilt_deg=priors.PV_TILT_DEG,
-                    azimuth_deg=priors.PV_AZIMUTH_DEG,
+                    peak_kwp=building.PV_PEAK_KWP * 0.5,
+                    tilt_deg=building.PV_TILT_DEG,
+                    azimuth_deg=building.PV_AZIMUTH_DEG,
                 ),
             ),
         )
@@ -1094,8 +1098,8 @@ class TestSummerFilteringAndCustomPvGeometry:
 
         # Live `process_5m_window` honours engine PV geometry (stale air
         # measurement lets pure open-loop solar gain show in predicted t_air).
-        eng_live_a = engine.DigitalTwinEngine(pv_peak_kwp=priors.PV_PEAK_KWP)
-        eng_live_b = engine.DigitalTwinEngine(pv_peak_kwp=priors.PV_PEAK_KWP * 0.5)
+        eng_live_a = engine.DigitalTwinEngine(pv_peak_kwp=building.PV_PEAK_KWP)
+        eng_live_b = engine.DigitalTwinEngine(pv_peak_kwp=building.PV_PEAK_KWP * 0.5)
         live_row: dict[str, Any] = {
             "ts_utc": ts_mar,
             "flags": const.FLAG_AANWEZIG,  # No measurement update -> pure ZOH step.
