@@ -13,8 +13,7 @@ invariants** not described there.*
 
 ```mermaid
 flowchart LR
-    cal["nl_calendar<br/>workday & anchors"] --> fc["domain/forecast/<br/>15-min UTC HorizonForecast"]
-    fc --> mode["control/mode_controller<br/>SLIM / AFWEZIG / ZOMER"]
+    fc["domain/forecast/<br/>15-min UTC HorizonForecast"] --> mode["control/mode_controller<br/>SLIM / AFWEZIG / ZOMER"]
     mode --> sched["schedule_projection<br/>7-priority ZoneDemand & WkHorizonSchedule"]
     sched --> leg["legionella_planner<br/>Phase-1 weekly Sonoff slot"]
     leg --> dhw["dhw_planner + block_search<br/>coupled DHW & CV DayPlan"]
@@ -27,7 +26,7 @@ flowchart LR
 blocks in code; `planning_pipeline.py` is the only module in `domain/planner/`
 permitted by AST rules to import `domain/control/`.)*
 
-## 2. Forecast Normalization & Fallback Waterfall (`domain/forecast/`, `nl_calendar.py`)
+## 2. Forecast Normalization & Fallback Waterfall (`domain/forecast/`)
 
 - **Grid alignment & price overlay (`domain/forecast/`):** Forecast
   normalization, settled-first EnergyZero > optional `jeroen.nl` price overlay,
@@ -47,9 +46,11 @@ permitted by AST rules to import `domain/control/`.)*
   irradiance via the pure leaf `domain/solar_geometry.py`; if the solar service
   is missing or stale, `domain/forecast/solar.py` falls back to a Kasten-Czeplak
   cloud-cover model and tracks degradation per source.
-- **Dutch calendar (`nl_calendar.py`):** Pure-Python Easter/holiday calculator
-  and local wall-clock afternoon anchor resolver (`13:00` / Sunday `14:00` when
-  prices are flat).
+- **Workdays & wall-clock anchors:** `schedule_projection.py` uses Home
+  Assistant's `binary_sensor.workday_sensor` for today (passed via
+  `workdays_by_date`) and falls back to plain Mon–Fri for future days or when
+  unavailable. Local wall-clock afternoon anchors (`13:00` / Sunday `14:00` when
+  prices are flat) live in `domain/time_utils.py`.
 
 ## 3. `ZoneDemand` Sum-Type & `t_warm_anchor_c` (`schedule_projection.py`)
 

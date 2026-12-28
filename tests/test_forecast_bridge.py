@@ -1,4 +1,4 @@
-"""Unit tests for mode, forecast bridge, NL calendar, and schedule projection.
+"""Unit tests for mode, forecast bridge, time utils, and schedule projection.
 
 Covers:
 1. `mode_controller.py`:
@@ -6,8 +6,7 @@ Covers:
    - Manual exit from `ZOMER` does NOT bounce back after 60 s (24h cooldown guard).
    - Direct WP cooling (`wp_cooling_active=True`) & `manual_summer_lock` emergency
      unlock at `T_air,wk < 15.0 °C`.
-2. `domain/forecast/` (`prices`, `weather`, `solar`, `horizon`), `time_utils`,
-   & `nl_calendar.py`:
+2. `domain/forecast/` (`prices`, `weather`, `solar`, `horizon`) & `time_utils`:
    - `time_utils.parse_ts_utc` (incl. space-separated UTC), quarter alignment &
      midpoints.
    - `prices.parse_jeroen_price_forecast`, `should_poll_price_forecast`, and
@@ -23,7 +22,7 @@ Covers:
      short updates.
    - 23h spring & 25h autumn EU-DST transitions (incl. `fold=0`/`fold=1` EPEX),
      hourly EPEX ZOH expansion, retry schedule (`13:05/13:30/14:05/15:05`), and
-     pure-Python NL workdays/holidays (`nl_calendar.py`).
+     local wall-clock anchor lookup (`time_utils.next_local_anchor_utc`).
    - Wind unit conversions, 5-tier RH `condition` fallback (`96/92/85/78/70/80`),
      and bounded `±2.5 °C` live outdoor start-anchoring.
    - `project_horizon_exogenous`: time-based screen decay (`7200..10800 s`),
@@ -76,7 +75,6 @@ from custom_components.betonbatterij.domain.planner import (
     block_search,
     dhw_planner,
     exogenous_projection,
-    nl_calendar,
     planner_objective,
     schedule_projection,
 )
@@ -462,7 +460,7 @@ def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. domain/forecast/ & nl_calendar.py: Fallbacks, Solar, Cache, DST & Exog
+# 2. domain/forecast/ & time_utils: Fallbacks, Solar, Cache, DST & Exog
 # ---------------------------------------------------------------------------
 
 
@@ -741,8 +739,8 @@ def test_forecast_bridge_timestamp_cache_merge_preserves_46h_weather() -> None:
     assert cache_3.solar_wh_by_ts == {t0 + 3600: 1200.0}
 
 
-def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> None:
-    """Verifies 23h/25h EU-DST, hourly EPEX expansion, polling, and NL holidays."""
+def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_anchors() -> None:
+    """Verifies 23h/25h EU-DST, hourly EPEX expansion, polling, and wall anchors."""
     # Spring DST 2026-03-29 (23h = 92 quarters) & Autumn DST 2026-10-25 (25h = 100).
     spr_start = _utc_epoch(2026, 3, 28, 23, 0)
     spr_end = _utc_epoch(2026, 3, 29, 22, 0)
@@ -848,15 +846,17 @@ def test_forecast_bridge_eu_dst_23h_25h_hourly_epex_retry_and_nl_workdays() -> N
         is True
     )
 
-    # NL holidays & workday resolver (Easter, King's Day Sunday rule, 5-yr May 5).
-    assert nl_calendar.easter_sunday(2026) == datetime.date(2026, 4, 5)
-    assert nl_calendar.is_nl_workday(datetime.date(2026, 4, 6)) is False
-    assert datetime.date(2025, 4, 26) in nl_calendar.nl_public_holidays(2025)
-    assert nl_calendar.is_nl_workday(datetime.date(2025, 5, 5)) is False
-    assert nl_calendar.is_nl_workday(datetime.date(2026, 5, 5)) is True
-    wed, thu = datetime.date(2026, 2, 11), datetime.date(2026, 2, 12)
-    assert nl_calendar.resolve_workday_flag(wed, wed, ha_workday_today=False) is False
-    assert nl_calendar.resolve_workday_flag(thu, wed, ha_workday_today=False) is True
+    # Local wall-clock anchor lookup (daily 13:00 and Sunday 14:00).
+    wed = datetime.date(2026, 2, 11)
+    assert time_utils.next_local_anchor_utc(
+        _local_utc(wed, 10, 0), 13, time_utils.DEFAULT_TZ_NAME
+    ) == _local_utc(wed, 13, 0)
+    assert time_utils.next_local_anchor_utc(
+        _local_utc(wed, 13, 15), 13, time_utils.DEFAULT_TZ_NAME
+    ) == _local_utc(datetime.date(2026, 2, 12), 13, 0)
+    assert time_utils.next_local_anchor_utc(
+        _local_utc(wed, 10, 0), 14, time_utils.DEFAULT_TZ_NAME, weekday=6
+    ) == _local_utc(datetime.date(2026, 2, 15), 14, 0)
 
 
 def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
@@ -1176,17 +1176,20 @@ def test_schedule_projection_priority_zone_demand_and_manual_off() -> None:
     assert d_fixed.source is cc.SetpointSource.FIXED_COMFORT
     assert d_fixed.t_set_c == pytest.approx(15.5)
 
-    # Per-zone Workday separation on Easter Monday 2026-04-06 10:00.
-    t_easter = _local_utc(datetime.date(2026, 4, 6), 10, 0)
+    # Per-zone Workday separation when HA reports a weekday as a non-workday
+    # (e.g. Easter Monday 2026-04-06), vs plain Mon-Fri fallback when omitted.
+    holiday_date = datetime.date(2026, 4, 6)
+    t_holiday = _local_utc(holiday_date, 10, 0)
     all_live = {zk: _make_live_state(zk) for zk in opts.zone_profiles}
-    ctx_easter = schedule_projection.ScheduleContext(
-        now_utc=t_easter,
+    ctx_holiday = schedule_projection.ScheduleContext(
+        now_utc=t_holiday,
         mode=_make_mode(cc.SystemMode.SLIM),
         options=opts,
         live_states=all_live,
         schedules_by_entity=_standard_schedules(),
+        workdays_by_date={holiday_date: False},
     )
-    demands = schedule_projection.resolve_all_zone_demands(ctx_easter)
+    demands = schedule_projection.resolve_all_zone_demands(ctx_holiday)
     wk_d = demands[zones.ZoneKey.WK]
     kt_d = demands[zones.ZoneKey.KANTOOR]
     wk1_d = demands[zones.ZoneKey.WERKKAMER_1E]
@@ -1196,6 +1199,13 @@ def test_schedule_projection_priority_zone_demand_and_manual_off() -> None:
     assert kt_d.t_set_c == pytest.approx(16.0)
     assert isinstance(wk1_d, cc.ActiveTarget)
     assert wk1_d.t_set_c == pytest.approx(16.5)
+
+    # Without HA workday override, Monday falls back to a regular Mon-Fri workday.
+    ctx_fallback = replace(ctx_holiday, workdays_by_date={})
+    demands_fb = schedule_projection.resolve_all_zone_demands(ctx_fallback)
+    kt_fb = demands_fb[zones.ZoneKey.KANTOOR]
+    assert isinstance(kt_fb, cc.ActiveTarget)
+    assert kt_fb.t_set_c == pytest.approx(20.0)
 
 
 def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:

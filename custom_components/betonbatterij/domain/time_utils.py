@@ -134,3 +134,25 @@ def compute_next_2300_local_utc(now_utc: int, tz_name: str = DEFAULT_TZ_NAME) ->
     local_now = utc_to_local_dt(now_utc, tz_name)
     target = local_now.date() + timedelta(days=1 if local_now.hour >= 23 else 0)
     return local_wall_to_utc(target.year, target.month, target.day, 23, 0, tz_name)
+
+
+def next_local_anchor_utc(
+    after_utc: int,
+    hour: int,
+    tz_name: str,
+    weekday: int | None = None,
+) -> int:
+    """Returns earliest UTC epoch at local `hour:00` >= `after_utc`."""
+    local_dt = utc_to_local_dt(after_utc, tz_name)
+    day_offset = (weekday - local_dt.weekday()) % 7 if weekday is not None else 0
+    target_date = local_dt.date() + timedelta(days=day_offset)
+    candidate_utc = local_wall_to_utc(
+        target_date.year, target_date.month, target_date.day, hour, 0, tz_name
+    )
+    if candidate_utc < after_utc:
+        step_days = 7 if weekday is not None else 1
+        next_date = target_date + timedelta(days=step_days)
+        candidate_utc = local_wall_to_utc(
+            next_date.year, next_date.month, next_date.day, hour, 0, tz_name
+        )
+    return candidate_utc

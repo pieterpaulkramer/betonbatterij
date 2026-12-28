@@ -29,7 +29,6 @@ from ..control_contracts import (
     SystemMode,
     UserPlannerOptions,
 )
-from . import nl_calendar
 
 SONOFF_HEATER_KW: float = 2.8
 SONOFF_SLOT_ENERGY_KWH: float = 0.70  # 2.8 kW * 0.25 h
@@ -248,7 +247,7 @@ def _select_legionella_window(
     use_afternoon_anchor: bool,
 ) -> tuple[ScheduledBlock, float]:
     if use_afternoon_anchor:
-        target_anchor_utc = nl_calendar.next_local_anchor_utc(
+        target_anchor_utc = time_utils.next_local_anchor_utc(
             earliest_start_utc, 14, tz_name, weekday=6
         )
         return min(

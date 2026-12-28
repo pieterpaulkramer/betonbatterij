@@ -188,6 +188,15 @@ def _resolve_schedules_and_demands(
     WkHorizonSchedule,
 ]:
     mode_state = inp.runtime.mode
+    workdays_by_date = (
+        {
+            time_utils.utc_to_local_dt(
+                inp.now_utc, inp.tz_name
+            ).date(): inp.ha_workday_today
+        }
+        if inp.ha_workday_today is not None
+        else {}
+    )
     schedule_ctx = schedule_projection.ScheduleContext(
         now_utc=inp.now_utc,
         mode=mode,
@@ -195,7 +204,7 @@ def _resolve_schedules_and_demands(
         live_states=inp.live_zones,
         zone_overrides=inp.runtime.overrides.zone_overrides,
         schedules_by_entity=schedules_by_entity,
-        ha_workday_today=inp.ha_workday_today,
+        workdays_by_date=workdays_by_date,
         guests_active=mode_state.guests_active,
         guests_until_utc=mode_state.guests_until_utc,
         vacation_return_utc=mode_state.vacation_return_utc,

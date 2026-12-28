@@ -39,7 +39,6 @@ from ..control_contracts import (
 )
 from . import (
     legionella_planner,
-    nl_calendar,
     planner_objective,
 )
 
@@ -499,7 +498,7 @@ def _select_dhw_and_cv_plan(
     use_afternoon_anchor: bool,
 ) -> tuple[DayPlan, _DhwCandidate, int]:
     if use_afternoon_anchor:
-        target_anchor_utc = nl_calendar.next_local_anchor_utc(
+        target_anchor_utc = time_utils.next_local_anchor_utc(
             earliest_start_utc, 13, tz_name
         )
         anchor_candidate = min(

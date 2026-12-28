@@ -42,7 +42,6 @@ from ..control_contracts import (
     ZoneOverride,
     ZoneProfile,
 )
-from . import nl_calendar
 
 EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 UNMODELED_LEAD_MIN_M: int = 30
@@ -64,7 +63,7 @@ class ScheduleContext:
     live_states: Mapping[zones.ZoneKey, ZoneLiveState]
     zone_overrides: Sequence[ZoneOverride] = ()
     schedules_by_entity: Mapping[str, WeeklySchedule] = field(default_factory=dict)
-    ha_workday_today: bool | None = None
+    workdays_by_date: Mapping[date, bool] = field(default_factory=dict)
     guests_active: bool = False
     guests_until_utc: int | None = None
     vacation_return_utc: int | None = None
@@ -88,21 +87,21 @@ def _is_schedule_active(
     schedules_by_entity: Mapping[str, WeeklySchedule],
     ts_utc: int,
     *,
-    ref_today: date,
-    ha_workday_today: bool | None,
+    workdays_by_date: Mapping[date, bool] | None,
     tz_name: str,
 ) -> bool:
     local_dt = time_utils.utc_to_local_dt(
         _slot_evaluation_ts_utc(ts_utc),
         tz_name,
     )
-    is_workday = nl_calendar.resolve_workday_flag(
-        local_dt.date(),
-        ref_today,
-        ha_workday_today=ha_workday_today,
-    )
-    if zone_profile.use_workday and not is_workday:
-        return False
+    if zone_profile.use_workday:
+        local_date = local_dt.date()
+        known = (
+            workdays_by_date.get(local_date) if workdays_by_date is not None else None
+        )
+        is_workday = bool(known) if known is not None else local_date.weekday() < 5
+        if not is_workday:
+            return False
 
     entity_id = zone_profile.schedule_entity_id
     if entity_id and entity_id in schedules_by_entity:
@@ -162,8 +161,7 @@ def find_next_active_block_start_utc(
     ts_utc: int,
     *,
     schedules_by_entity: Mapping[str, WeeklySchedule],
-    ref_today: date,
-    ha_workday_today: bool | None = None,
+    workdays_by_date: Mapping[date, bool] | None = None,
     tz_name: str = time_utils.DEFAULT_TZ_NAME,
     max_lookahead_slots: int = HORIZON_MAX_SLOTS,
 ) -> int | None:
@@ -177,8 +175,7 @@ def find_next_active_block_start_utc(
             profile,
             schedules_by_entity,
             candidate_ts_utc,
-            ref_today=ref_today,
-            ha_workday_today=ha_workday_today,
+            workdays_by_date=workdays_by_date,
             tz_name=tz_name,
         ):
             return candidate_ts_utc
@@ -195,7 +192,6 @@ def _evaluate_guests_or_schedule(
     zone_profile: ZoneProfile,
     ts_utc: int,
     ctx: ScheduleContext,
-    ref_today: date,
 ) -> tuple[float, float, bool]:
     day_comfort_c = max(EMERGENCY_MIN_AIR_C, float(zone_profile.comfort_temp_c))
     guests_active_at_slot = _is_guests_active_at(ctx, ts_utc)
@@ -213,8 +209,7 @@ def _evaluate_guests_or_schedule(
         zone_profile,
         ctx.schedules_by_entity,
         ts_utc,
-        ref_today=ref_today,
-        ha_workday_today=ctx.ha_workday_today,
+        workdays_by_date=ctx.workdays_by_date,
         tz_name=ctx.tz_name,
     )
     if schedule_active:
@@ -246,18 +241,12 @@ def find_next_zone_active_start_utc(
     zone_key: zones.ZoneKey,
     *,
     ts_utc: int | None = None,
-    ref_today: date | None = None,
 ) -> int | None:
     """Returns the next active comfort start UTC for an inactive or away zone."""
     eval_ts_utc = ctx.now_utc if ts_utc is None else int(ts_utc)
     zone_profile = ctx.options.zone_profiles.get(zone_key)
     if zone_profile is None:
         return None
-    today_local_date = (
-        ref_today
-        if ref_today is not None
-        else time_utils.utc_to_local_dt(ctx.now_utc, ctx.tz_name).date()
-    )
 
     if ctx.mode.effective_mode is SystemMode.AFWEZIG and (
         ctx.vacation_return_utc is None or eval_ts_utc < ctx.vacation_return_utc
@@ -275,7 +264,6 @@ def find_next_zone_active_start_utc(
                 zone_profile,
                 ctx.vacation_return_utc,
                 ctx,
-                today_local_date,
             )
         )
         if is_active_at_return:
@@ -292,8 +280,7 @@ def find_next_zone_active_start_utc(
             zone_profile,
             ctx.vacation_return_utc,
             schedules_by_entity=ctx.schedules_by_entity,
-            ref_today=today_local_date,
-            ha_workday_today=ctx.ha_workday_today,
+            workdays_by_date=ctx.workdays_by_date,
             tz_name=ctx.tz_name,
             max_lookahead_slots=remaining_slots,
         )
@@ -305,8 +292,7 @@ def find_next_zone_active_start_utc(
         zone_profile,
         eval_ts_utc,
         schedules_by_entity=ctx.schedules_by_entity,
-        ref_today=today_local_date,
-        ha_workday_today=ctx.ha_workday_today,
+        workdays_by_date=ctx.workdays_by_date,
         tz_name=ctx.tz_name,
     )
 
@@ -387,7 +373,6 @@ def _resolve_away_demand(
     zone_profile: ZoneProfile,
     *,
     eval_ts_utc: int,
-    today_local_date: date,
     day_comfort_c: float,
     current_air_temp_c: float | None,
 ) -> ActiveTarget:
@@ -397,7 +382,6 @@ def _resolve_away_demand(
             zone_profile,
             ctx.vacation_return_utc,
             ctx,
-            today_local_date,
         )
     else:
         return_comfort_c = day_comfort_c
@@ -410,7 +394,6 @@ def _resolve_away_demand(
             ctx,
             zone_key,
             ts_utc=eval_ts_utc,
-            ref_today=today_local_date,
         )
         is_preheat_urgent, in_bundle_window = _compute_preheat_windows(
             zone_key,
@@ -476,7 +459,6 @@ def _resolve_inactive_schedule_demand(
     zone_profile: ZoneProfile,
     *,
     eval_ts_utc: int,
-    today_local_date: date,
     day_comfort_c: float,
     current_air_temp_c: float | None,
 ) -> ActiveTarget:
@@ -491,8 +473,7 @@ def _resolve_inactive_schedule_demand(
             zone_profile,
             eval_ts_utc,
             schedules_by_entity=ctx.schedules_by_entity,
-            ref_today=today_local_date,
-            ha_workday_today=ctx.ha_workday_today,
+            workdays_by_date=ctx.workdays_by_date,
             tz_name=ctx.tz_name,
         )
         is_preheat_urgent, in_bundle_window = _compute_preheat_windows(
@@ -531,15 +512,9 @@ def resolve_zone_demand(
     *,
     ts_utc: int | None = None,
     override: ZoneOverride | None = None,
-    ref_today: date | None = None,
 ) -> ZoneDemand:
     """Resolves the 7-priority `ZoneDemand` sum-type for `(zone_key, ts_utc)`."""
     eval_ts_utc = ctx.now_utc if ts_utc is None else int(ts_utc)
-    today_local_date = (
-        ref_today
-        if ref_today is not None
-        else time_utils.utc_to_local_dt(ctx.now_utc, ctx.tz_name).date()
-    )
 
     # Priority 1: Global stop (Summer or active WP cooling).
     if ctx.mode.cooling_active or ctx.mode.effective_mode is SystemMode.ZOMER:
@@ -579,7 +554,6 @@ def resolve_zone_demand(
             zone_key,
             zone_profile,
             eval_ts_utc=eval_ts_utc,
-            today_local_date=today_local_date,
             day_comfort_c=day_comfort_c,
             current_air_temp_c=current_air_temp_c,
         )
@@ -630,8 +604,7 @@ def resolve_zone_demand(
         zone_profile,
         ctx.schedules_by_entity,
         eval_ts_utc,
-        ref_today=today_local_date,
-        ha_workday_today=ctx.ha_workday_today,
+        workdays_by_date=ctx.workdays_by_date,
         tz_name=ctx.tz_name,
     ):
         return ActiveTarget(
@@ -651,7 +624,6 @@ def resolve_zone_demand(
         zone_key,
         zone_profile,
         eval_ts_utc=eval_ts_utc,
-        today_local_date=today_local_date,
         day_comfort_c=day_comfort_c,
         current_air_temp_c=current_air_temp_c,
     )
@@ -661,7 +633,6 @@ def resolve_all_zone_demands(
     ctx: ScheduleContext,
 ) -> dict[zones.ZoneKey, ZoneDemand]:
     """Resolves `ZoneDemand` for all configured zones at `ctx.now_utc`."""
-    ref_today = time_utils.utc_to_local_dt(ctx.now_utc, ctx.tz_name).date()
     latest_overrides = _index_latest_overrides(ctx.zone_overrides)
     return {
         zone_key: resolve_zone_demand(
@@ -669,7 +640,6 @@ def resolve_all_zone_demands(
             zone_key,
             ts_utc=ctx.now_utc,
             override=latest_overrides.get(zone_key),
-            ref_today=ref_today,
         )
         for zone_key in ctx.options.zone_profiles
     }
@@ -692,7 +662,6 @@ def build_wk_horizon_schedule(
             enable_terminal_value=True,
         )
 
-    ref_today = time_utils.utc_to_local_dt(ctx.now_utc, ctx.tz_name).date()
     wk_override = _index_latest_overrides(ctx.zone_overrides).get(zones.ZoneKey.WK)
     away_target_c = max(EMERGENCY_MIN_AIR_C, float(wk_profile.away_temp_c))
 
@@ -707,7 +676,6 @@ def build_wk_horizon_schedule(
             zones.ZoneKey.WK,
             ts_utc=forecast_slot.ts_utc,
             override=wk_override,
-            ref_today=ref_today,
         )
         if isinstance(zone_demand, ActiveTarget):
             slot_target_c = zone_demand.t_set_c
