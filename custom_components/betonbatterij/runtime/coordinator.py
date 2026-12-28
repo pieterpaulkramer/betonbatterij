@@ -5,8 +5,10 @@ timers, UI mutators, presence sync, snapshot assembly, 1-minute execution,
 15-minute planning, and locks while delegating pure domain control/execution
 steps to `domain/control/` and twin maintenance to `maintenance.py`. Lock hierarchy:
 `_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2); leaf locks
-`_runtime_save_lock`, `_layer1_save_lock`, and `_export_lock` serialize disk
-persistence and diagnostic file exports.
+`_window_apply_lock` and `_export_lock` serialize 5-minute window writes and
+diagnostic file exports, while `RuntimeStateStore` and
+`BetonBatterijPersistence` encapsulate their own private `_save_lock` leaf
+locks for disk persistence.
 """
 
 from __future__ import annotations
@@ -158,49 +160,6 @@ def _load_local_house_config(
     return house_config.HOUSE_ENTITIES, dict(house_config.ROOM_SENSORS), False
 
 
-def _persisted_runtime_fingerprint(
-    state: RuntimePersistenceState,
-) -> tuple[Any, ...]:
-    forecast_cache = state.forecast_cache
-    forecast_signature: tuple[Any, ...] | None = (
-        (
-            forecast_cache.epex_fetched_utc,
-            forecast_cache.price_forecast_fetched_utc,
-            forecast_cache.price_forecast_rate_limit_reset_utc,
-            forecast_cache.weather_fetched_utc,
-            forecast_cache.solar_fetched_utc,
-            forecast_cache.schedules_by_entity,
-        )
-        if forecast_cache is not None
-        else None
-    )
-    # Quantize per-tick DHW streaks and strip t_out_72h_ring below so normal
-    # 1-minute ticks do not dirty the fingerprint and wear the SD card.
-    quantized_hot_streak_s = (
-        primitives.DHW_HOT_SKIP_HOLD_S
-        if state.dhw.dhw_hot_streak_s >= primitives.DHW_HOT_SKIP_HOLD_S
-        else 0
-    )
-    quantized_legionella_s = (
-        sonoff_guard.LEGIONELLA_HOLD_S
-        if state.dhw.legionella_above_60c_s >= sonoff_guard.LEGIONELLA_HOLD_S
-        else 0
-    )
-    dhw_fingerprint = replace(
-        state.dhw,
-        dhw_hot_streak_s=quantized_hot_streak_s,
-        legionella_above_60c_s=quantized_legionella_s,
-    )
-    return (
-        state.active_control,
-        replace(state.mode, t_out_72h_ring=()),
-        state.overrides,
-        dhw_fingerprint,
-        state.execution,
-        forecast_signature,
-    )
-
-
 def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
     """Return trimmed non-empty Jeroen.nl API key from config entry options."""
     raw_key = options.get(const.CONF_JEROEN_API_KEY)
@@ -224,7 +183,8 @@ def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Seven-lock hierarchy (strict acquisition order, no global processing lock):
+    Five-lock hierarchy on coordinator (strict acquisition order, no global
+    processing lock):
     - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
       backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
       rollback, and Day-1 reset (``maintenance.py``).
@@ -240,13 +200,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     - Leaf ``_window_apply_lock``: Serializes 5-minute window application and
       SQLite row persistence against cold-start backfill finalization
       (``_calibration_lock`` > ``_window_apply_lock``).
-    - Leaf ``_runtime_save_lock``: Serializes coalesced atomic writes to
-      ``betonbatterij.runtime_state`` (always acquired outside
-      ``_execution_lock``).
-    - Leaf ``_layer1_save_lock``: Captures twin/episode snapshots and
-      serializes writes to ``betonbatterij.state`` and
-      ``betonbatterij.episode_bank``.
     - Leaf ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
+
+    Store-owned leaf locks (in ``persistence.py``, always acquired outside
+    ``_execution_lock``):
+    - ``RuntimeStateStore._save_lock``: Serializes coalesced atomic writes to
+      ``betonbatterij.runtime_state``.
+    - ``BetonBatterijPersistence._save_lock``: Serializes writes to
+      ``betonbatterij.state`` and ``betonbatterij.episode_bank``.
     """
 
     config_entry: ConfigEntry
@@ -334,8 +295,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._planner_lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
         self._window_apply_lock = asyncio.Lock()
-        self._runtime_save_lock = asyncio.Lock()
-        self._layer1_save_lock = asyncio.Lock()
         self._export_lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
@@ -348,7 +307,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._runtime_restored: bool = False
         self._shutdown_lock: asyncio.Lock = asyncio.Lock()
         self._shutdown_completed: bool = False
-        self._last_persisted_rt_fp = _persisted_runtime_fingerprint(self.runtime_state)
 
         self._last_exec_mono: float | None = None
         self._prev_threeway_valve: str | None = None
@@ -550,13 +508,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     def _schedule_rt_save_if_dirty(self) -> None:
-        runtime_fingerprint = _persisted_runtime_fingerprint(self.runtime_state)
-        if runtime_fingerprint != self._last_persisted_rt_fp:
-            self.runtime_store.stage_dirty(self.runtime_state)
-            if "runtime_save" not in self._named_unsubs:
-                self._schedule_timer(
-                    "runtime_save", 30.0, self._spawn_debounced_runtime_save
-                )
+        if (
+            self.runtime_store.stage_if_dirty(self.runtime_state)
+            and "runtime_save" not in self._named_unsubs
+        ):
+            self._schedule_timer(
+                "runtime_save", 30.0, self._spawn_debounced_runtime_save
+            )
 
     def _spawn_background_task(
         self, coro: Coroutine[Any, Any, object], name: str
@@ -787,7 +745,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if self.is_shut_down():
             return
         self.runtime_state = loaded_runtime
-        self._last_persisted_rt_fp = _persisted_runtime_fingerprint(loaded_runtime)
         self.last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
             loaded_runtime.kpi,
             is_heating_mode=loaded_runtime.mode.system_mode is SystemMode.SLIM,
@@ -1414,7 +1371,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self._maybe_schedule_lockout_replan(watchdog_result, bundle)
 
         # Run repairs and persistence outside _execution_lock so disk I/O and
-        # repair updates never block actuator ticks or nest _runtime_save_lock.
+        # repair updates never block actuator ticks or nest the runtime save lock.
         problem_codes = self.watchdog_manager.reconcile_repairs(repair_signals)
         if not self.is_shut_down():
             if problem_codes != self.active_problem_codes:
@@ -1894,10 +1851,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S,
         serialize_execution: bool = False,
     ) -> None:
+        if self.is_shut_down():
+            return
         lock_ctx: contextlib.AbstractAsyncContextManager[object] = (
             self._execution_lock if serialize_execution else contextlib.nullcontext()
         )
         async with lock_ctx:
+            if self.is_shut_down():
+                return
             utc_now = int(dt_util.utcnow().timestamp())
             self._last_now_utc = utc_now
             mutator(utc_now)
@@ -1988,8 +1949,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     async def async_set_active_control(self, *, enabled: bool) -> None:
         """Toggle active hardware control; `False -> True` reconciles live executor."""
+        if self.is_shut_down():
+            return
         new_active = bool(enabled)
         async with self._execution_lock:
+            if self.is_shut_down():
+                return
             was_active = self.runtime_state.active_control
             if was_active and not new_active:
                 self._cancel_named_unsub("drain_followup")
@@ -2306,36 +2271,25 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     async def async_persist_runtime_state(self) -> None:
-        """Persist `runtime_state` under `_runtime_save_lock`, coalescing edits."""
-        async with self._runtime_save_lock:
-            while True:
-                self._cancel_named_unsub("runtime_save")
-                runtime_snapshot = self.runtime_state
-                runtime_fingerprint = _persisted_runtime_fingerprint(runtime_snapshot)
-                await self.runtime_store.async_save(runtime_snapshot)
-                self._last_persisted_rt_fp = runtime_fingerprint
-                # Coalesce concurrent edits via frozen-dataclass identity.
-                if self.runtime_state is runtime_snapshot:
-                    return
-                if self.is_shut_down():
-                    return
+        """Persist `runtime_state`, cancelling any pending debounce timer."""
+        self._cancel_named_unsub("runtime_save")
+        await self.runtime_store.async_persist(self.runtime_state)
+        if not self.runtime_store.is_dirty:
+            self._cancel_named_unsub("runtime_save")
 
     async def async_flush_storage(self) -> None:
-        """Persist engine state & episode bank atomically under `_layer1_save_lock`."""
-        async with self._layer1_save_lock:
-            last_ts_utc = max(
-                self.clock_guard.last_accepted_utc, self.telemetry_store.latest_ts_utc
-            )
-            auto_cal = self.auto_calibrate_enabled
-            engine_state, episode_bank = persistence.capture_engine_snapshot(
-                self.engine
-            )
-            await self.persistence.async_save_snapshot(
-                last_ts_utc=last_ts_utc,
-                auto_calibrate_enabled=auto_cal,
-                engine_state=engine_state,
-                episode_bank=episode_bank,
-            )
+        """Capture and persist engine state & episode bank atomically."""
+        last_ts_utc = max(
+            self.clock_guard.last_accepted_utc, self.telemetry_store.latest_ts_utc
+        )
+        auto_cal = self.auto_calibrate_enabled
+        engine_state, episode_bank = persistence.capture_engine_snapshot(self.engine)
+        await self.persistence.async_save_snapshot(
+            last_ts_utc=last_ts_utc,
+            auto_calibrate_enabled=auto_cal,
+            engine_state=engine_state,
+            episode_bank=episode_bank,
+        )
 
     async def _async_on_ha_stop(self, _event: Event) -> None:
         self._named_unsubs.pop("stop", None)
@@ -2438,20 +2392,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     "Error flushing twin storage on shutdown",
                 )
             if runtime_restored:
-                async with self._runtime_save_lock:
-                    needs_runtime_save = (
-                        self.runtime_store.is_dirty
-                        or self.runtime_store.latest_state != runtime_snapshot
-                    )
-                    runtime_flush_coro: Awaitable[Any] = (
-                        self.runtime_store.async_save(runtime_snapshot)
-                        if needs_runtime_save
-                        else self.runtime_store.async_flush()
-                    )
-                    await _safe(
-                        runtime_flush_coro,
-                        "Error flushing runtime control store on shutdown",
-                    )
+                await _safe(
+                    self.runtime_store.async_shutdown_flush(runtime_snapshot),
+                    "Error flushing runtime control store on shutdown",
+                )
             try:
                 self.watchdog_manager.clear_stale_repairs()
             except Exception as err:

@@ -102,7 +102,7 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
             last_ops_counter=102,
         ),
     )
-    await store_wrap.async_save(rich)
+    await store_wrap.async_persist(rich)
     assert await store_wrap.async_load() == rich
 
     # NaN inside runtime state is sanitized via to_jsonable to strict JSON
@@ -118,15 +118,18 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     nan_state = replace(
         rich, mode=replace(rich.mode, comfort_value_ct_per_c2h=float("nan"))
     )
-    await store_wrap.async_save(nan_state)
+    await store_wrap.async_persist(nan_state)
     assert len(saved_payloads) == 1
     reloaded_nan = await store_wrap.async_load()
     assert reloaded_nan.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
 
-    # Staged dirty state -> is_dirty -> async_flush
-    store_wrap.stage_dirty(rich)
+    # Staged dirty state -> is_dirty -> async_persist
+    staged_state = replace(
+        reloaded_nan, mode=replace(reloaded_nan.mode, comfort_value_ct_per_c2h=41.0)
+    )
+    assert store_wrap.stage_if_dirty(staged_state) is True
     assert store_wrap.is_dirty is True
-    await store_wrap.async_flush()
+    await store_wrap.async_persist(staged_state)
     assert store_wrap.is_dirty is False
 
     # Corrupt non-mapping payload & storage read error fail safe to active_control=False
@@ -136,6 +139,9 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     monkeypatch.setattr(store_wrap.store, "async_load", _return_corrupt)
     corrupt_loaded = await store_wrap.async_load()
     assert corrupt_loaded.active_control is False
+    assert store_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
+        corrupt_loaded
+    )
 
     async def _raise_io_error() -> Any:
         raise OSError("corrupt json on disk")
@@ -143,6 +149,9 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     monkeypatch.setattr(store_wrap.store, "async_load", _raise_io_error)
     errored_loaded = await store_wrap.async_load()
     assert errored_loaded.active_control is False
+    assert store_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
+        errored_loaded
+    )
 
 
 @pytest.mark.anyio
@@ -158,7 +167,7 @@ async def test_runtime_store_and_coordinator_keep_dirty_flags_when_save_fails(
     orig_store_save = coord.runtime_store.store.async_save
     monkeypatch.setattr(coord.runtime_store.store, "async_save", _boom)
 
-    fp_before = coord._last_persisted_rt_fp
+    fp_before = coord.runtime_store._last_persisted_fp
     coord.runtime_state = replace(
         coord.runtime_state,
         mode=replace(coord.runtime_state.mode, comfort_value_ct_per_c2h=45.0),
@@ -166,13 +175,86 @@ async def test_runtime_store_and_coordinator_keep_dirty_flags_when_save_fails(
     with pytest.raises(OSError, match="disk error"):
         await coord.async_persist_runtime_state()
     assert coord.runtime_store.is_dirty is True
-    assert coord._last_persisted_rt_fp == fp_before
+    assert coord.runtime_store._last_persisted_fp == fp_before
 
     monkeypatch.setattr(coord.runtime_store.store, "async_save", orig_store_save)
     await coord.async_persist_runtime_state()
     assert coord.runtime_store.is_dirty is False
-    assert coord._last_persisted_rt_fp != fp_before
+    assert coord.runtime_store._last_persisted_fp != fp_before
     await coord.async_shutdown()
+
+
+@pytest.mark.anyio
+async def test_runtime_store_stage_if_dirty_and_shutdown_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`stage_if_dirty` checks fingerprint; clean shutdown skips I/O & tracks errors."""
+    hass = FakeHass()
+    store_wrap = persistence.RuntimeStateStore(hass)
+    loaded = await store_wrap.async_load()
+
+    saves: list[dict[str, Any]] = []
+    orig_store_save = store_wrap.store.async_save
+
+    async def _spy_save(payload: dict[str, Any]) -> None:
+        saves.append(payload)
+        await orig_store_save(payload)
+
+    monkeypatch.setattr(store_wrap.store, "async_save", _spy_save)
+
+    assert store_wrap.stage_if_dirty(loaded) is False
+    assert store_wrap.is_dirty is False
+
+    # Persisting the exact clean latest object is a no-op.
+    await store_wrap.async_persist(loaded)
+    assert saves == []
+
+    # Clean shutdown with equal value performs zero writes.
+    await store_wrap.async_shutdown_flush(replace(loaded))
+    assert saves == []
+
+    # Clean shutdown with a changed value (is_dirty=False) still persists once.
+    changed = replace(loaded, mode=replace(loaded.mode, comfort_value_ct_per_c2h=40.0))
+    await store_wrap.async_shutdown_flush(changed)
+    assert len(saves) == 1
+    assert saves[0]["mode"]["comfort_value_ct_per_c2h"] == pytest.approx(40.0)
+    assert store_wrap.is_dirty is False
+
+    # Persisting the same state right after shutdown flush skips duplicate write.
+    await store_wrap.async_persist(changed)
+    assert len(saves) == 1
+
+    # Changed fingerprint stages dirty and asks caller to schedule a timer.
+    updated = replace(
+        changed, mode=replace(changed.mode, comfort_value_ct_per_c2h=42.0)
+    )
+    assert store_wrap.stage_if_dirty(updated) is True
+    assert store_wrap.is_dirty is True
+
+    await store_wrap.async_shutdown_flush(updated)
+    assert len(saves) == 2
+    assert saves[1]["mode"]["comfort_value_ct_per_c2h"] == pytest.approx(42.0)
+    assert store_wrap.is_dirty is False
+
+    # Clean shutdown flush I/O error marks store dirty with latest=err_state.
+    err_state = replace(
+        updated, mode=replace(updated.mode, comfort_value_ct_per_c2h=44.0)
+    )
+
+    async def _boom(_payload: dict[str, Any]) -> None:
+        raise OSError("shutdown disk error")
+
+    monkeypatch.setattr(store_wrap.store, "async_save", _boom)
+    with pytest.raises(OSError, match="shutdown disk error"):
+        await store_wrap.async_shutdown_flush(err_state)
+    assert store_wrap.is_dirty is True
+    assert store_wrap.latest_state is err_state
+
+    monkeypatch.setattr(store_wrap.store, "async_save", _spy_save)
+    await store_wrap.async_shutdown_flush(err_state)
+    assert len(saves) == 3
+    assert saves[2]["mode"]["comfort_value_ct_per_c2h"] == pytest.approx(44.0)
+    assert store_wrap.is_dirty is False
 
 
 @pytest.mark.anyio
@@ -664,7 +746,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     hass2.states.set(e.pump_secondary_switch, "on", last_reported=ts_dt)
     hass2.states.set(e.valve_bg, "on", last_reported=ts_dt)
     store2 = persistence.RuntimeStateStore(hass2)
-    await store2.async_save(
+    await store2.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
             execution=cc.ExecutionPersistenceState(
@@ -998,7 +1080,7 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
             mhi_override_until_utc=None, mhi_last_sent_cmd=sent_cmd
         ),
     )
-    await store.async_save(persisted)
+    await store.async_persist(persisted)
     reloaded = await store.async_load()
     assert reloaded.mode.manual_summer_exit_utc == now_utc - 600
     assert reloaded.overrides.mhi_last_sent_cmd == sent_cmd
@@ -1086,7 +1168,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
         price_forecast_fetched_utc=fetched_utc,
         price_forecast_rate_limit_reset_utc=lockout_a_utc,
     )
-    await coord.runtime_store.async_save(
+    await coord.runtime_store.async_persist(
         cc.RuntimePersistenceState(forecast_cache=persisted_cache)
     )
     await coord.async_config_entry_first_refresh()
@@ -1453,7 +1535,7 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
     hass.states.set(entities.valve_bg, "unavailable")
     hass.states.set(entities.valve_werkkamer_1e, "unavailable")
     _hass, _entry, coord = make_coordinator(hass, entry_id="cold_boot_entry")
-    await coord.runtime_store.async_save(
+    await coord.runtime_store.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
             mode=cc.ModeState(system_mode=cc.SystemMode.AFWEZIG),

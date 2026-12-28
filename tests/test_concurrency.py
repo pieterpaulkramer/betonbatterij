@@ -1,6 +1,7 @@
 """Deterministic concurrency, lifecycle, and lock-hierarchy regression suite.
 
-Validates serialized atomic twin persistence (`_layer1_save_lock`), shutdown
+Validates serialized atomic twin persistence (`BetonBatterijPersistence._save_lock`),
+shutdown
 draining of in-flight Phase 2->3 execution rollback, `_execution_lock`
 serialization for `active_control` toggles, auto-calibrate updates, and MHI
 override clears, non-blocking multi-rate interleaving during blocked actuator
@@ -451,26 +452,144 @@ async def test_persist_runtime_state_retries_when_mutated_during_save(
 ) -> None:
     """Concurrent runtime_state mutation during save must not be clobbered."""
     _hass, _entry, coord = make_coordinator(entry_id="rt_race_entry")
+    try:
+        async with _TaskScope() as scope:
+            first_entered, allow_first = asyncio.Event(), scope.event()
+            saved_values: list[float] = []
+
+            async def _gated_store_save(payload: dict[str, Any]) -> None:
+                saved_values.append(float(payload["mode"]["comfort_value_ct_per_c2h"]))
+                if len(saved_values) == 1:
+                    first_entered.set()
+                    await allow_first.wait()
+
+            monkeypatch.setattr(
+                coord.runtime_store.store, "async_save", _gated_store_save
+            )
+            _set_comfort(coord, 30.0)
+            save_task = scope.spawn(coord.async_persist_runtime_state())
+            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+            assert coord.runtime_store.is_dirty is False
+
+            _set_comfort(coord, 55.0)
+            coord._schedule_rt_save_if_dirty()
+            assert coord.runtime_store.is_dirty is True
+            assert "runtime_save" in coord._named_unsubs
+
+            allow_first.set()
+            await asyncio.wait_for(save_task, timeout=2.0)
+
+        assert saved_values == [30.0, 55.0]
+        assert coord.runtime_store.is_dirty is False
+        assert "runtime_save" not in coord._named_unsubs
+    finally:
+        coord._cancel_named_unsub("runtime_save")
+
+
+@pytest.mark.anyio
+async def test_concurrent_async_persist_same_state_waits_without_duplicate_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second `async_persist(s1)` waits for the in-flight save without rewriting."""
+    hass = FakeHass()
+    store_wrap = persistence.RuntimeStateStore(hass)
+    base = await store_wrap.async_load()
+    s1 = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=30.0))
+
     async with _TaskScope() as scope:
         first_entered, allow_first = asyncio.Event(), scope.event()
         saved_values: list[float] = []
+        orig_store_save = store_wrap.store.async_save
 
-        async def _gated_save(state: cc.RuntimePersistenceState) -> None:
-            saved_values.append(state.mode.comfort_value_ct_per_c2h)
+        async def _gated_store_save(payload: dict[str, Any]) -> None:
+            saved_values.append(float(payload["mode"]["comfort_value_ct_per_c2h"]))
             if len(saved_values) == 1:
                 first_entered.set()
                 await allow_first.wait()
+            await orig_store_save(payload)
 
-        monkeypatch.setattr(coord.runtime_store, "async_save", _gated_save)
-        _set_comfort(coord, 30.0)
-        save_task = scope.spawn(coord.async_persist_runtime_state())
+        monkeypatch.setattr(store_wrap.store, "async_save", _gated_store_save)
+        first_task = scope.spawn(store_wrap.async_persist(s1))
         await asyncio.wait_for(first_entered.wait(), timeout=2.0)
 
-        _set_comfort(coord, 55.0)
-        allow_first.set()
-        await asyncio.wait_for(save_task, timeout=2.0)
+        second_task = scope.spawn(store_wrap.async_persist(s1))
+        await _yield_loop()
+        assert second_task.done() is False
 
-    assert saved_values == [30.0, 55.0]
+        allow_first.set()
+        await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=2.0)
+
+    assert saved_values == [30.0]
+    assert store_wrap.is_dirty is False
+    assert (
+        await store_wrap.async_load()
+    ).mode.comfort_value_ct_per_c2h == pytest.approx(30.0)
+
+
+@pytest.mark.anyio
+async def test_stage_if_dirty_revert_during_inflight_persist_is_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reverting to the previous fingerprint mid-save must still persist."""
+    hass = FakeHass()
+    store_wrap = persistence.RuntimeStateStore(hass)
+    base = await store_wrap.async_load()
+    s1 = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=50.0))
+    reverted = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=25.0))
+
+    async with _TaskScope() as scope:
+        first_entered, allow_first = asyncio.Event(), scope.event()
+        saved_values: list[float] = []
+        orig_store_save = store_wrap.store.async_save
+
+        async def _gated_store_save(payload: dict[str, Any]) -> None:
+            saved_values.append(float(payload["mode"]["comfort_value_ct_per_c2h"]))
+            if len(saved_values) == 1:
+                first_entered.set()
+                await allow_first.wait()
+            await orig_store_save(payload)
+
+        monkeypatch.setattr(store_wrap.store, "async_save", _gated_store_save)
+        persist_task = scope.spawn(store_wrap.async_persist(s1))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        assert store_wrap.stage_if_dirty(reverted) is True
+        assert store_wrap.is_dirty is True
+
+        allow_first.set()
+        await asyncio.wait_for(persist_task, timeout=2.0)
+
+    assert saved_values == [50.0, 25.0]
+    assert store_wrap.is_dirty is False
+    assert (
+        await store_wrap.async_load()
+    ).mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
+
+
+@pytest.mark.anyio
+async def test_ui_mutators_ignored_after_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_async_ui_edit` and `async_set_active_control` are no-ops after shutdown."""
+    _hass, coord = await _setup_live_coord(
+        _NOW_UTC,
+        entry_id="ui_after_shutdown",
+        active_control=False,
+        await_backfill=True,
+    )
+    await coord.async_shutdown()
+    state_before = coord.runtime_state
+    writes: list[dict[str, Any]] = []
+
+    async def _spy_store_save(payload: dict[str, Any]) -> None:
+        writes.append(payload)
+
+    monkeypatch.setattr(coord.runtime_store.store, "async_save", _spy_store_save)
+    await coord.async_set_comfort_value(42.0)
+    await coord.async_set_active_control(enabled=True)
+
+    assert coord.runtime_state is state_before
+    assert writes == []
 
 
 @pytest.mark.anyio
@@ -478,7 +597,7 @@ async def test_persist_runtime_state_retries_when_mutated_during_save(
 async def test_debounced_runtime_save_flushes_under_lock(
     monkeypatch: pytest.MonkeyPatch, trigger: str
 ) -> None:
-    """Dirty debounced saves cancel timer and flush under `_runtime_save_lock`."""
+    """Dirty debounced saves cancel timer and flush under store `_save_lock`."""
     hass, coord = await _setup_live_coord(
         _NOW_UTC,
         entry_id=f"debounced_rt_{trigger}",
@@ -490,7 +609,7 @@ async def test_debounced_runtime_save_flushes_under_lock(
     orig_store_save = coord.runtime_store.store.async_save
 
     async def _spy_store_save(data: dict[str, Any]) -> None:
-        lock_held.append(coord._runtime_save_lock.locked())
+        lock_held.append(coord.runtime_store._save_lock.locked())
         await orig_store_save(data)
         save_done.set()
 
@@ -505,7 +624,7 @@ async def test_debounced_runtime_save_flushes_under_lock(
             ),
         )
 
-    old_fp = coord._last_persisted_rt_fp
+    old_fp = coord.runtime_store._last_persisted_fp
     _set_comfort(coord, 53.0 if trigger == "timer_fire" else 48.0)
     coord._schedule_rt_save_if_dirty()
     assert coord.runtime_store.is_dirty is True
@@ -532,9 +651,10 @@ async def test_debounced_runtime_save_flushes_under_lock(
     assert "runtime_save" not in coord._named_unsubs
     assert coord.runtime_store.is_dirty is False
     if trigger == "timer_fire":
-        assert coord._last_persisted_rt_fp != old_fp
-        assert coord._last_persisted_rt_fp == coord_mod._persisted_runtime_fingerprint(
-            coord.runtime_state
+        assert coord.runtime_store._last_persisted_fp != old_fp
+        assert (
+            coord.runtime_store._last_persisted_fp
+            == persistence.persisted_runtime_fingerprint(coord.runtime_state)
         )
     assert (
         await coord.runtime_store.async_load()
@@ -1051,7 +1171,7 @@ async def test_partial_startup_failure_preserves_persisted_stores(
         last_ts_utc=_NOW_UTC - 600,
         auto_calibrate=False,
     )
-    await persistence.RuntimeStateStore(hass).async_save(
+    await persistence.RuntimeStateStore(hass).async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
             mode=cc.ModeState(comfort_value_ct_per_c2h=47.0),

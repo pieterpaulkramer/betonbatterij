@@ -63,8 +63,9 @@ ______________________________________________________________________
 
 - **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
   `coordinator.py` (`_calibration_lock` R1 -> `{_planner_lock, _execution_lock}`
-  R2 -> leaf locks `_window_apply_lock`, `_runtime_save_lock`,
-  `_layer1_save_lock`, `_export_lock`).
+  R2 -> coordinator leaf locks `_window_apply_lock` and `_export_lock`;
+  `RuntimeStateStore` and `BetonBatterijPersistence` in `persistence.py` each
+  encapsulate their own private `_save_lock` leaf lock).
 - **Executor-offloaded CPU & SQLite I/O (`persistence.py`, `maintenance.py`,
   `coordinator.py`, plus `telemetry/telemetry_db.py`):**
   - `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`,
