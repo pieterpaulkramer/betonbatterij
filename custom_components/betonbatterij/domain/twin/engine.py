@@ -31,10 +31,11 @@ from .. import (
 )
 from ..physics import (
     building,
+    cop,
     solar_weather,
 )
 from . import (
-    cop_model,
+    cop_calibration,
     evaluation,
     hydraulics,
     preprocessing,
@@ -488,7 +489,7 @@ def _fit_cop_with_mode(
     eval_columns: Mapping[str, Sequence[float | int]] | None = None,
 ) -> tuple[contracts.CopParameters, dict[str, Any]]:
     """Fits `CopParameters` and applies `0.80 / 0.20` damping in `auto_weekly`."""
-    fitted_cop, diag_raw = cop_model.fit_cop_parameters(
+    fitted_cop, diag_raw = cop_calibration.fit_cop_parameters(
         columns=columns,
         current_params=current_cop,
         lat_deg=lat_deg,
@@ -535,16 +536,14 @@ def _fit_cop_with_mode(
         final_cop = fitted_cop
 
     diag["sample_20hz_corr_el_w"] = round(
-        cop_model.corrected_wp_electrical_power_w(
+        cop.corrected_wp_electrical_power_w(
             final_cop, 600.0, 20.0, internal_heater_on=False
         ),
         1,
     )
-    diag["cop_cv_7c_27c"] = round(
-        cop_model.predict_cop_cv(final_cop, 7.0, 27.0, 80.0), 3
-    )
+    diag["cop_cv_7c_27c"] = round(cop.predict_cop_cv(final_cop, 7.0, 27.0, 80.0), 3)
     diag["cop_dhw_7c_42_50c"] = round(
-        cop_model.predict_cop_dhw(final_cop, 7.0, 42.0, 50.0, 80.0), 3
+        cop.predict_cop_dhw(final_cop, 7.0, 42.0, 50.0, 80.0), 3
     )
     return final_cop, diag
 
@@ -959,7 +958,7 @@ class _ThermalTwinBase:
 
     def tcap_min_thermal_power_w(self, t_out_c: float, t_sup_c: float) -> float:
         """Estimates steady 19-20 Hz minimum thermal output [W] of T-CAP."""
-        return cop_model.tcap_min_thermal_power_w(t_out_c, t_sup_c)
+        return cop.tcap_min_thermal_power_w(t_out_c, t_sup_c)
 
     def estimate_total_sink_capacity_w(
         self,
@@ -991,7 +990,7 @@ class _ThermalTwinBase:
         t_sup_values: Sequence[float],
     ) -> tuple[float, ...]:
         """Predicts calibrated space-heating COP across `t_sup_values`."""
-        return cop_model.predict_cop_cv_grid(
+        return cop.predict_cop_cv_grid(
             t_out_c, rh_out_pct, t_sup_values, self._planning_snapshot().cop_params
         )
 
@@ -1003,7 +1002,7 @@ class _ThermalTwinBase:
         rh_out_pct: float = 80.0,
     ) -> float:
         """Predicts calibrated 2-stage DHW COP across `[start_c -> target_c]`."""
-        return cop_model.predict_cop_dhw(
+        return cop.predict_cop_dhw(
             self._planning_snapshot().cop_params,
             t_out_c,
             t_dhw_start_c,
@@ -2363,7 +2362,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     # ========================================================================
     def predict_live_expected_cop(self, raw_row: Mapping[str, Any]) -> float:
         """Predicts authoritative live expected space-heating COP from `raw_row`."""
-        return cop_model.predict_live_expected_cop_from_row(
+        return cop_calibration.predict_live_expected_cop_from_row(
             self.cop_params,
             raw_row,
             buffer_offsets=self._buffer_offsets,

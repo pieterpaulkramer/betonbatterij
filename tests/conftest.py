@@ -49,9 +49,9 @@ from custom_components.betonbatterij.domain import (  # noqa: E402
 )
 from custom_components.betonbatterij.domain.physics import (  # noqa: E402
     building,
+    cop,
 )
 from custom_components.betonbatterij.domain.twin import (  # noqa: E402
-    cop_model,
     priors,
 )
 from custom_components.betonbatterij.runtime import (  # noqa: E402
@@ -476,7 +476,7 @@ def make_entry(
 
 
 class StubTwin:
-    """Minimal pure-Python `ThermalTwinProtocol` stub backed by `cop_model`."""
+    """Minimal pure-Python `ThermalTwinProtocol` stub backed by `physics.cop`."""
 
     def __init__(
         self,
@@ -537,7 +537,7 @@ class StubTwin:
     ) -> float:
         if self._fixed_cop_dhw is not None:
             return self._fixed_cop_dhw
-        return cop_model.predict_cop_dhw(
+        return cop.predict_cop_dhw(
             self._cop_params,
             t_out_c=t_out_c,
             t_dhw_start_c=t_dhw_start_c,
@@ -548,7 +548,7 @@ class StubTwin:
     def predict_cop_cv(
         self, t_out_c: float, t_sup_c: float, rh_out_pct: float = 80.0
     ) -> float:
-        return cop_model.predict_cop_cv(self._cop_params, t_out_c, t_sup_c, rh_out_pct)
+        return cop.predict_cop_cv(self._cop_params, t_out_c, t_sup_c, rh_out_pct)
 
     def predict_cop_cv_grid(
         self,
@@ -556,7 +556,7 @@ class StubTwin:
         rh_out_pct: float,
         t_sup_values: Sequence[float],
     ) -> tuple[float, ...]:
-        return cop_model.predict_cop_cv_grid(
+        return cop.predict_cop_cv_grid(
             t_out_c, rh_out_pct, t_sup_values, self._cop_params
         )
 

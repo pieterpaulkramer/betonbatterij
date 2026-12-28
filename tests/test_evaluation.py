@@ -33,11 +33,11 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain.physics import (
     building,
+    cop,
     solar_geometry,
     solar_weather,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_model,
     engine,
     evaluation,
     hydraulics,
@@ -774,7 +774,7 @@ def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
 
     sink_w = eng.estimate_total_sink_capacity_w(32.0, ["wk", "gang", "kantoor"])
     assert sink_w > 1500.0
-    assert 2.5 < cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0) < 6.5
+    assert 2.5 < cop.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0) < 6.5
     assert 1.0 <= eng.predict_cop_dhw(5.0, 40.0, 55.0, 85.0) < 5.0
 
     eng.update_flow_rates({"wk": 5.5})

@@ -37,11 +37,12 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain.physics import (
     building,
+    cop,
     solar_geometry,
     solar_weather,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_model,
+    cop_calibration,
     engine,
     episode_bank,
     evaluation,
@@ -1444,7 +1445,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset() -> None:
     )
     assert math.isclose(
         live_cop,
-        cop_model.predict_cop_cv(eng.cop_params, 5.0, 27.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 5.0, 27.0, 80.0),
         rel_tol=1e-9,
     )
 
@@ -2148,7 +2149,7 @@ def test_auto_weekly_khx_single_damping_consistency(
 
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _stub_eval)
     monkeypatch.setattr(
-        cop_model,
+        cop_calibration,
         "fit_cop_parameters",
         lambda *_args, current_params, **_kwargs: (current_params, {}),
     )

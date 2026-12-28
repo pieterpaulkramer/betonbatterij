@@ -40,10 +40,10 @@ from custom_components.betonbatterij.domain.control import (
 from custom_components.betonbatterij.domain.control import (
     mhi_ac_guard as mhi_mod,
 )
+from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.planner import kpi_tracker
 from custom_components.betonbatterij.domain.planner import planning_pipeline as pipe
 from custom_components.betonbatterij.domain.twin import (
-    cop_model,
     engine,
     priors,
 )
@@ -4226,10 +4226,10 @@ def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() 
 
 def test_kpi_tracker_all_three_kpis_ops_reset_guard_and_midnight_rollover() -> None:
     """Verifies KPI 1/2/3, ops reset/spike guard, and 7-day midnight rollover."""
-    assert cop_model.corrected_wp_electrical_power_w(
+    assert cop.corrected_wp_electrical_power_w(
         priors.DAY1_COP_PARAMS, 800.0, 20.0, internal_heater_on=False
     ) == pytest.approx(945.0)
-    assert cop_model.corrected_wp_electrical_power_w(
+    assert cop.corrected_wp_electrical_power_w(
         priors.DAY1_COP_PARAMS, 800.0, 20.0, internal_heater_on=True
     ) == pytest.approx(3945.0)
 

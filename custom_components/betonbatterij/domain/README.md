@@ -6,7 +6,7 @@ planning, and 1-minute hardware-safe control logic for **BetonBatterij
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 
-All **41 modules** in `domain/` use **only the Python standard library**
+All **42 modules** in `domain/` use **only the Python standard library**
 (`"requirements": []` in `manifest.json`). Every `__init__.py` inside `domain/`
 is intentionally empty (zero barrel imports).
 
@@ -23,11 +23,11 @@ Enforced by AST tests in
     (`primitives`, `time_utils`, `zones` -> none; `contracts` -> `primitives`;
     `control_contracts` -> `contracts`, `primitives`, `time_utils`, `zones`;
     `state_codec` -> `control_contracts`, `primitives`, `zones`).
-  - **`domain/physics/` (3 modules):** Stateless building constants, NOAA solar
-    geometry, and PV/weather/load projection (`building`, `solar_geometry`,
-    `solar_weather`). May import leafs, sibling `physics/` modules, and root
-    `const.py` (`solar_weather.py` only); never imports `twin/`, `forecast/`,
-    `planner/`, or `control/`.
+  - **`domain/physics/` (4 modules):** Stateless building constants, NOAA solar
+    geometry, PV/weather/load projection, and forward Carnot COP physics
+    (`building`, `solar_geometry`, `solar_weather`, `cop`). May import leafs,
+    sibling `physics/` modules, and root `const.py` (`solar_weather.py` only);
+    never imports `twin/`, `forecast/`, `planner/`, or `control/`.
   - **`domain/twin/` (11 modules):** May import leafs, `physics/`, sibling
     `twin/` modules, and root `const.py`; never imports `forecast/`, `planner/`,
     or `control/`.
@@ -49,7 +49,7 @@ flowchart TD
     forecast["domain/forecast/ (4 modules — 0 twin imports)"]
     control["domain/control/ (8 modules — 0 twin imports)"]
     twin["domain/twin/ (11 modules)"]
-    physics["domain/physics/ (3 modules: building, solar_geometry, solar_weather)"]
+    physics["domain/physics/ (4 modules: building, solar_geometry, solar_weather, cop)"]
     leafs["domain/ leafs (6 modules: primitives, time_utils, zones, contracts, control_contracts, state_codec)"]
 
     planner --> forecast
@@ -72,12 +72,13 @@ subpackage READMEs below skip those functional rules and focus on the
 **code-level architecture, math, control reconciliation, and non-obvious
 invariants** needed when reading or modifying the implementation:
 
-- [`domain/physics/README.md`](physics/README.md) — 3-module stateless physics
-  foundation (`building`, `solar_geometry`, `solar_weather`) shared by `twin/`,
-  `planner/`, `control/`, and (`solar_geometry` only) `forecast/`.
+- [`domain/physics/README.md`](physics/README.md) — 4-module stateless physics
+  foundation (`building`, `solar_geometry`, `solar_weather`, `cop`) shared by
+  `twin/`, `planner/`, `control/`, and (`solar_geometry` only) `forecast/`.
 - [`domain/twin/README.md`](twin/README.md) — 11-module online thermal twin: 3×3
   ZOH/Kalman formulation, `PrecomputedZoneTape` fast path, epsilon-NTU
-  hydraulics, Huber-LM MAP calibration, and 3-phase lock-free updates.
+  hydraulics, Huber-LM MAP + COP calibration (`cop_calibration.py`), and 3-phase
+  lock-free updates.
 - [`domain/forecast/README.md`](forecast/README.md) — 4-module forecast
   normalization subpackage (`prices`, `weather`, `solar`, `horizon`), internal
   DAG, EnergyZero > Jeroen.nl overlay precedence, and zero-secret boundary.

@@ -43,7 +43,7 @@ from custom_components.betonbatterij.domain import (
     control_contracts as cc,
 )
 from custom_components.betonbatterij.domain.control import execution_pipeline
-from custom_components.betonbatterij.domain.twin import cop_model
+from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.runtime import status_formatting
 from tests.conftest import (
@@ -1184,7 +1184,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
         }
     )
     assert math.isclose(
-        cop_cv, cop_model.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0), rel_tol=1e-9
+        cop_cv, cop.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0), rel_tol=1e-9
     )
 
     # 2. Active DHW/Tank-run: ignores 58.5 °C boiler water, uses 28.5 °C buffer.
@@ -1198,10 +1198,10 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
             "t_buf_top_end_c": 28.5,
         }
     )
-    cop_at_boiler = cop_model.predict_cop_cv(eng.cop_params, 7.0, 58.5, 80.0)
+    cop_at_boiler = cop.predict_cop_cv(eng.cop_params, 7.0, 58.5, 80.0)
     assert math.isclose(
         cop_dhw_buf,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.5, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 28.5, 80.0),
         rel_tol=1e-9,
     )
     assert cop_dhw_buf > cop_at_boiler + 1.5
@@ -1220,7 +1220,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
     )
     assert math.isclose(
         cop_dhw_nan,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
         rel_tol=1e-9,
     )
 
@@ -1237,7 +1237,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
     )
     assert math.isclose(
         cop_post_dhw,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 28.0, 80.0),
         rel_tol=1e-9,
     )
 
@@ -1255,7 +1255,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
     )
     assert math.isclose(
         cop_post_dhw_nan,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
         rel_tol=1e-9,
     )
 
@@ -1272,7 +1272,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
     )
     assert math.isclose(
         cop_hot_buf,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0),
         rel_tol=1e-9,
     )
     cop_hot_nan = _eval_cop(
@@ -1288,7 +1288,7 @@ def test_cop_fit_sensor_dhw_tank_and_post_dhw_idle_supply_temp() -> None:
     )
     assert math.isclose(
         cop_hot_nan,
-        cop_model.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+        cop.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
         rel_tol=1e-9,
     )
 
@@ -1339,7 +1339,7 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
     # Tiny outdoor-temp nudge (< 0.05 COP delta), same generation -> suppressed
     mono_now = 1300.0
     coord.last_raw_row = {**coord.last_raw_row, "t_out_dak_c": 7.1}
-    small_cop = round(cop_model.predict_cop_cv(eng.cop_params, 7.1, 29.0, 80.0), 2)
+    small_cop = round(cop.predict_cop_cv(eng.cop_params, 7.1, 29.0, 80.0), 2)
     assert abs(small_cop - initial_cop) < 0.05
     cop_ent._refresh_from_engine(force=False)
     assert len(writes) == 1
@@ -1347,9 +1347,7 @@ def test_cop_fit_sensor_live_5m_deadband_heartbeat_and_gen_refresh(
     # Significant outdoor-temp drop (>= 0.05 COP delta), same gen -> writes now
     mono_now = 1600.0
     coord.last_raw_row = {**coord.last_raw_row, "t_out_dak_c": 4.0}
-    expected_drop_cop = round(
-        cop_model.predict_cop_cv(eng.cop_params, 4.0, 29.0, 80.0), 2
-    )
+    expected_drop_cop = round(cop.predict_cop_cv(eng.cop_params, 4.0, 29.0, 80.0), 2)
     assert abs(expected_drop_cop - initial_cop) >= 0.05
     cop_ent._refresh_from_engine(force=False)
     assert len(writes) == 2

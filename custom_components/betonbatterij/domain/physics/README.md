@@ -1,9 +1,9 @@
 # Domain Physics Layer (`custom_components/betonbatterij/domain/physics/`)
 
-Pure-Python stateless physical building constants, NOAA solar geometry, and
-PV/weather/load projection (`"requirements": []`, zero `homeassistant.*`,
-`numpy`, `scipy`, `domain/twin/`, `domain/forecast/`, `domain/planner/`, or
-`domain/control/` imports).
+Pure-Python stateless physical building constants, NOAA solar geometry,
+PV/weather/load projection, and Panasonic 9 kW T-CAP forward COP physics
+(`"requirements": []`, zero `homeassistant.*`, `numpy`, `scipy`, `domain/twin/`,
+`domain/forecast/`, `domain/planner/`, or `domain/control/` imports).
 
 ## 1. Module Responsibilities
 
@@ -29,6 +29,14 @@ PV/weather/load projection (`"requirements": []`, zero `homeassistant.*`,
   interfloor boundaries (`compute_interfloor_boundaries`), and attic-office
   internal/split-AC thermal power models (`ac_heating_cop_scale`,
   `compute_ac_heating_power_w`, `compute_internal_and_ac_loads_kt`).
+- **`cop.py`:** Deterministic Panasonic 9 kW T-CAP heat-pump forward physics:
+  asymmetric Gaussian evaporator frost penalty (`frost_penalty_factor`),
+  space-heating Carnot COP (`predict_cop_cv`, `predict_cop_cv_grid`), two-stage
+  DHW COP (`predict_cop_dhw` with `51.0 °C` compressor ceiling and `3000 W`
+  backup heater), 19–20 Hz minimum steady thermal output
+  (`tcap_min_thermal_power_w`), and floor-quantized electrical power correction
+  (`corrected_wp_electrical_power_w`). P1 flank-bias identification and Huber
+  MAP calibration live in `domain/twin/cop_calibration.py`.
 
 ## 2. Internal Acyclic DAG & Dependency Rules
 
@@ -40,7 +48,7 @@ AST boundaries enforced in
   `domain/` leaf modules and sibling `physics/` modules (zero imports from
   `twin/`, `forecast/`, `planner/`, `control/`, `runtime/`, `telemetry/`,
   `house_config`, `homeassistant.*`, `numpy`, or `scipy`).
-- **Actual minimal footprint:** Today the three modules import only Python
+- **Actual minimal footprint:** Today the four modules import only Python
   stdlib, the `contracts` and `primitives` leafs, sibling `physics/` modules,
   and root `const.py` (used by `solar_weather.py` for `AC_MODE_*` /
   `DT_STEP_S`).
@@ -57,6 +65,7 @@ flowchart TD
     sw["physics/solar_weather.py"]
     bld["physics/building.py"]
     sg["physics/solar_geometry.py"]
+    cop["physics/cop.py"]
     leafs["domain/ leafs (contracts, primitives) + const.py (solar_weather only)"]
 
     sw --> bld
@@ -64,4 +73,5 @@ flowchart TD
     sw --> leafs
     bld --> sg
     bld --> leafs
+    cop --> leafs
 ```

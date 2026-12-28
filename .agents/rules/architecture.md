@@ -7,8 +7,9 @@
   `homeassistant.*` imports, so `python -m pytest` runs offline in seconds.
 - `numpy` and `scipy` are banned package-wide across
   `custom_components/betonbatterij/` (`"requirements": []`).
-- Shared stateless building constants, NOAA solar geometry, and PV/weather/load
-  projection live in `domain/physics/`. Top-level HA UI/root modules
+- Shared stateless building constants, NOAA solar geometry, PV/weather/load
+  projection, and deterministic Carnot COP forward physics live in
+  `domain/physics/`. Top-level HA UI/root modules
   (`custom_components/betonbatterij/*.py`), `domain/planner/`,
   `domain/control/`, and `domain/forecast/` must have zero `domain/twin/`
   imports (`domain/forecast/` may import only `domain/physics/solar_geometry.py`

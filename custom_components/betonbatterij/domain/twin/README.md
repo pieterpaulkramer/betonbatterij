@@ -9,9 +9,9 @@ calibration pipeline** not described there.*
 ## 1. Data & Estimation Pipeline (11 Modules)
 
 `domain/twin/` contains **11 modules** and depends strictly on
-[`domain/physics/`](../physics/README.md) (`building.py`, `solar_weather.py`),
-`domain/` leaf modules, and root `const.py` (never `forecast/`, `planner/`, or
-`control/`).
+[`domain/physics/`](../physics/README.md) (`building.py`, `solar_weather.py`,
+`cop.py`), `domain/` leaf modules, and root `const.py` (never `forecast/`,
+`planner/`, or `control/`).
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
     prep --> bank["episode_bank.py<br/>365d stratified clean windows"]
     tape --> cal["zone_calibration.py + huber_lm.py<br/>K_hx + Box Huber-LM MAP"]
     bank --> cal
-    prep --> cop["cop_model.py<br/>Carnot CV + 2-stage DHW + P1 bias"]
+    prep --> cop["cop_calibration.py<br/>P1 bias + Huber MAP COP fit"]
     cal --> eval["evaluation.py<br/>14d holdout + 6h live FIFO"]
     kf --> eng["engine.py<br/>DigitalTwinEngine facade"]
     cal --> eng
@@ -141,12 +141,15 @@ cannot allocate objects or re-run hydraulics per residual evaluation:
   if all active heat sources stayed verified OFF across the 2 h pre-window and
   rollout.
 
-## 6. COP Model & `DigitalTwinEngine` Concurrency (`cop_model.py`, `engine.py`)
+## 6. COP Calibration & `DigitalTwinEngine` Concurrency (`cop_calibration.py`, `engine.py`)
 
-- **COP model (`cop_model.py`):** Fits Carnot efficiency for CV and a 2-stage
-  DHW curve (compressor up to `51.0 °C`, backup/auxiliary slope above), an
-  asymmetric Gaussian evaporator frost penalty around `0 °C`, and P1 flank bias
-  correction via `huber_lm.py`.
+- **COP calibration (`cop_calibration.py`):** Evaluates live expected CV-COP
+  from raw telemetry rows and fits Carnot efficiency for CV, a 2-stage DHW curve
+  (compressor up to `51.0 °C`, backup/auxiliary slope above), an asymmetric
+  Gaussian evaporator frost penalty around `0 °C`, and nocturnal P1 flank bias
+  correction via inline 1D/2D Huber IRLS/LM fitters. Deterministic forward COP,
+  frost penalty, T-CAP minimum thermal output, and electrical power correction
+  live in `domain/physics/cop.py`.
 - **3-phase lock-free calibration (`engine.py`):**
   1. `capture_calibration_context()` (fast snapshot on coordinator loop, stamps
      `param_epoch`).

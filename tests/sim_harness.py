@@ -44,6 +44,7 @@ from custom_components.betonbatterij.domain.forecast import (
 )
 from custom_components.betonbatterij.domain.physics import (
     building,
+    cop,
     solar_weather,
 )
 from custom_components.betonbatterij.domain.planner import (
@@ -53,7 +54,6 @@ from custom_components.betonbatterij.domain.planner import (
     planning_pipeline,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_model,
     engine,
     hydraulics,
     priors,
@@ -856,7 +856,7 @@ class SimulatedHousePlant:
             self.wp_compressor_freq_hz = 48.0
             self.wp_internal_heater_on = False
             q_dhw_wp_w = 6000.0
-            cop_d = cop_model.predict_cop_dhw(
+            cop_d = cop.predict_cop_dhw(
                 self.cop_params,
                 t_out,
                 self.t_dhw_mean_c,
@@ -932,9 +932,7 @@ class SimulatedHousePlant:
             self.wp_compressor_freq_hz = 0.0
             return 0.0, 0.0
 
-        q_min = cop_model.tcap_min_thermal_power_w(
-            t_out, float(self.wp_z1_target_temp_c)
-        )
+        q_min = cop.tcap_min_thermal_power_w(t_out, float(self.wp_z1_target_temp_c))
         t_out_at_min = self.wp_inlet_temp_c + q_min / (
             building.WATER_POWER_FACTOR_W_PER_LMIN_K * 15.0
         )
@@ -962,7 +960,7 @@ class SimulatedHousePlant:
         est_outlet = self.wp_inlet_temp_c + q_prim_room_w / (
             building.WATER_POWER_FACTOR_W_PER_LMIN_K * self.v_prim_l_min
         )
-        cop_cv = cop_model.predict_cop_cv(self.cop_params, t_out, est_outlet, rh_out)
+        cop_cv = cop.predict_cop_cv(self.cop_params, t_out, est_outlet, rh_out)
         p_el_wp_w = q_prim_room_w / max(1.0, cop_cv)
         if -5.0 <= t_out <= 3.0 and rh_out >= 85.0:
             self.frost_runtime_s += dt_s

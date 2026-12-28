@@ -27,11 +27,12 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain.physics import (
     building,
+    cop,
     solar_geometry,
     solar_weather,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_model,
+    cop_calibration,
     engine,
     episode_bank,
     huber_lm,
@@ -153,8 +154,8 @@ class TestHydraulicsPlanningBridge:
         eng = engine.DigitalTwinEngine()
         snap = eng.capture_planning_snapshot()
 
-        # Reference point (7 °C, 27 °C) == 3550.0 W (canonical cop_model + facade).
-        assert cop_model.tcap_min_thermal_power_w(7.0, 27.0) == pytest.approx(3550.0)
+        # Reference point (7 °C, 27 °C) == 3550.0 W (canonical physics.cop + facade).
+        assert cop.tcap_min_thermal_power_w(7.0, 27.0) == pytest.approx(3550.0)
         assert eng.tcap_min_thermal_power_w(7.0, 27.0) == pytest.approx(3550.0)
         assert snap.tcap_min_thermal_power_w(7.0, 27.0) == pytest.approx(3550.0)
 
@@ -830,16 +831,14 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
             (18.0, 50.0),  # Triggers 14.0 K minimum lift clamp on low t_sup.
         )
         for t_out, rh in conditions:
-            grid_direct = cop_model.predict_cop_cv_grid(
-                t_out, rh, t_sup_grid, eng.cop_params
-            )
+            grid_direct = cop.predict_cop_cv_grid(t_out, rh, t_sup_grid, eng.cop_params)
             grid_eng = eng.predict_cop_cv_grid(t_out, rh, t_sup_grid)
             grid_snap = snap.predict_cop_cv_grid(t_out, rh, t_sup_grid)
             assert len(grid_direct) == 11
             assert grid_eng == grid_direct
             assert grid_snap == grid_direct
             for t_sup, cop_grid_val in zip(t_sup_grid, grid_direct, strict=True):
-                ref = cop_model.predict_cop_cv(eng.cop_params, t_out, t_sup, rh)
+                ref = cop.predict_cop_cv(eng.cop_params, t_out, t_sup, rh)
                 assert abs(cop_grid_val - ref) < 1e-12
 
         # Floor at 1.0 and empty grid edge cases.
@@ -849,10 +848,10 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
             eta_carnot_dhw=0.20,
             delta_p_wp_bias_w=100.0,
         )
-        low_grid = cop_model.predict_cop_cv_grid(0.0, 95.0, t_sup_grid, low_cop)
+        low_grid = cop.predict_cop_cv_grid(0.0, 95.0, t_sup_grid, low_cop)
         for t_sup, val in zip(t_sup_grid, low_grid, strict=True):
             assert val == pytest.approx(
-                cop_model.predict_cop_cv(low_cop, 0.0, t_sup, 95.0), abs=1e-12
+                cop.predict_cop_cv(low_cop, 0.0, t_sup, 95.0), abs=1e-12
             )
         assert eng.predict_cop_cv_grid(5.0, 80.0, ()) == ()
 
@@ -956,7 +955,7 @@ class TestSummerFilteringAndCustomPvGeometry:
         assert all(hist_summer.cooling_or_tail[10:tail_end])
         assert not any(hist_summer.cooling_or_tail[tail_end:])
 
-        # 2. `cop_model.fit_cop_model` (both CV and DHW runs excluded on FLAG_SUMMER).
+        # 2. `cop_calibration.fit_cop_parameters` (CV & DHW excluded on FLAG_SUMMER).
         # Layout: 18-step CV run (0..17), 4 idle (18..21), 8-step DHW (22..29).
         n_cop = 32
         cols_cop: dict[str, list[float | int]] = {
@@ -988,7 +987,7 @@ class TestSummerFilteringAndCustomPvGeometry:
             cols_cop["t_dhw_top_c"][k] = 41.0 + 0.8 * idx_d
             cols_cop["t_dhw_bot_c"][k] = 37.0 + 0.8 * idx_d
 
-        fit_clean, diag_clean = cop_model.fit_cop_parameters(
+        fit_clean, diag_clean = cop_calibration.fit_cop_parameters(
             cols_cop, priors.DAY1_COP_PARAMS
         )
         assert diag_clean["n_cv_runs"] == 1
@@ -1001,14 +1000,14 @@ class TestSummerFilteringAndCustomPvGeometry:
         cols_cop_summer["flags"] = [
             int(fl) | const.FLAG_SUMMER for fl in cols_cop["flags"]
         ]
-        fit_summer, diag_summer = cop_model.fit_cop_parameters(
+        fit_summer, diag_summer = cop_calibration.fit_cop_parameters(
             cols_cop_summer, priors.DAY1_COP_PARAMS
         )
         assert diag_summer["n_cv_runs"] == 0
         assert diag_summer["n_dhw_runs"] == 0
         assert fit_summer == priors.DAY1_COP_PARAMS
 
-        # 3. `cop_model.calibrate_p1_power_bias`: nocturnal flank excluded on
+        # 3. `cop_calibration.calibrate_p1_power_bias`: nocturnal flank excluded on
         #    FLAG_SUMMER.
         # 2026-01-15 01:00 UTC == 02:00 CET (strictly inside 00:30..06:00 local).
         ts_night = _utc_ts(2026, 1, 15, 1, 0)
@@ -1021,13 +1020,15 @@ class TestSummerFilteringAndCustomPvGeometry:
             "p_wp_raw_el_w": [0.0] * 4 + [600.0] * 6 + [0.0] * 8,
             "p_p1_net_w": [250.0] * 4 + [1015.0] * 6 + [250.0] * 8,
         }
-        assert cop_model.calibrate_p1_power_bias(cols_bias) == pytest.approx(165.0)
+        assert cop_calibration.calibrate_p1_power_bias(cols_bias) == pytest.approx(
+            165.0
+        )
 
         cols_bias_summer = {k: list(v) for k, v in cols_bias.items()}
         cols_bias_summer["flags"] = [
             int(fl) | const.FLAG_SUMMER for fl in cols_bias["flags"]
         ]
-        assert cop_model.calibrate_p1_power_bias(cols_bias_summer) is None
+        assert cop_calibration.calibrate_p1_power_bias(cols_bias_summer) is None
 
     def test_custom_pv_geometry_on_engine_and_planning_snapshot(
         self,

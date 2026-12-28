@@ -84,13 +84,12 @@ from ..domain.control_contracts import (
     compute_next_2300_local_utc,
     default_zone_profiles,
 )
-from ..domain.physics import building, solar_weather
+from ..domain.physics import building, cop, solar_weather
 from ..domain.planner import (
     dhw_planner,
     kpi_tracker,
     planning_pipeline,
 )
-from ..domain.twin import cop_model
 from ..domain.twin import engine as twin_engine
 from ..telemetry import accumulator, accumulator_core, row_utils
 from ..telemetry.telemetry_db import TelemetryStorageError
@@ -1027,7 +1026,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         is_heating_mode: bool,
     ) -> tuple[KpiState, KpiSnapshot]:
         dhw_telemetry = bundle.telemetry.dhw
-        wp_power_el_w = cop_model.corrected_wp_electrical_power_w(
+        wp_power_el_w = cop.corrected_wp_electrical_power_w(
             self.engine.cop_params,
             float(bundle.wp_power_raw_w or 0.0),
             float(bundle.telemetry.wp_compressor_freq_hz or 0.0),
