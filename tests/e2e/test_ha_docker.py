@@ -767,7 +767,7 @@ def test_telemetry_snapshot_action(
     }
 
 
-@pytest.mark.e2e
+@pytest.mark.e2e_full
 @pytest.mark.usefixtures("betonbatterij_entry_id")
 def test_all_virtual_house_scenarios_ingested(
     ha_client_session: ha_client.LocalHomeAssistantClient,
@@ -907,7 +907,7 @@ def test_config_entry_reload_and_storage_persistence(
     assert (persisted_rt.get("data") or {}).get("active_control") is False
 
 
-@pytest.mark.e2e
+@pytest.mark.e2e_full
 def test_energyzero_live_fetch_populates_epex_cache(
     ha_client_session: ha_client.LocalHomeAssistantClient,
     betonbatterij_entry_id: str,

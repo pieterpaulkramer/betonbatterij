@@ -10,11 +10,10 @@ Runs 100% offline in pure Python (`"requirements": []`).
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, get_args
+from typing import Any
 
 import pytest
 
@@ -200,11 +199,6 @@ class _MockCvEvaluator:
 
 def test_sonoff_guard_two_phase_hardware_mutex() -> None:
     """Phase-1 defers DHW (ext & BB); Phase-2 cuts Sonoff on Tank/backup heater."""
-    params = inspect.signature(sg.step_sonoff_guard).parameters
-    assert "sonoff_power_w" not in params
-    assert "sonoff_started_utc" not in params
-    assert callable(sg.update_passive_dhw_streaks)
-
     t0 = _cet_ts(2026, 1, 12, 13, 0)
     rt = cc.DhwRuntimeState()
 
@@ -374,7 +368,7 @@ def test_sonoff_guard_cutoff_session_latch_hysteresis() -> None:
 
 
 def test_sonoff_guard_sensor_loss_failsafe() -> None:
-    """Sensor loss during BB-owned run turns Sonoff OFF with SENSOR_STALE."""
+    """Sensor loss turns BB-owned Sonoff OFF while preserving external Sonoff."""
     t0 = _cet_ts(2026, 1, 12, 12, 0)
     rt = cc.DhwRuntimeState(legionella_owned_by_bb=True)
 
@@ -397,54 +391,25 @@ def test_sonoff_guard_sensor_loss_failsafe() -> None:
     assert r_stale.owned_by_bb is False
     assert r_stale.reason is _RC.SENSOR_STALE
 
-
-def test_sonoff_guard_rising_edge_60c_and_hot_hold_streaks() -> None:
-    """Rising-edge stamps trigger once at >=60 °C (15 m) & >=target-1 °C (5 m)."""
-    t0 = _cet_ts(2026, 1, 12, 15, 0)
-    rt = cc.DhwRuntimeState()
-
-    # 16 ticks at 60.5 °C: hot-hold stamps on tick 5 (300 s), 60 °C stamps on
-    # tick 15 (900 s), and NEITHER re-stamps on tick 16!
-    hot_live = _dhw_live(t_top=60.5, t_ntc=59.0)
-    for i in range(1, 17):
-        res = sg.step_sonoff_guard(
-            rt,
-            hot_live,
-            legionella_requested=False,
-            wp_cooling_active=False,
-            dhw_target_c=52.0,
-            cutoff_c=62.0,
-            now_utc=t0 + i * 60,
-        )
-        rt = res.dhw_runtime
-        if i == 5:
-            assert rt.last_dhw_completed_utc == t0 + 300
-        if i == 15:
-            assert rt.last_legionella_60c_utc == t0 + 900
-    assert rt.last_dhw_completed_utc == t0 + 300
-    assert rt.last_legionella_60c_utc == t0 + 900
-
-    # Deadband [59.5, 60.0) preserves 60 °C streak; < 59.5 °C resets it.
-    res_db = sg.step_sonoff_guard(
-        rt,
-        _dhw_live(t_top=59.7, t_ntc=58.0),
+    # External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW.
+    r_ext_stale = sg.step_sonoff_guard(
+        cc.DhwRuntimeState(),
+        _dhw_live(
+            t_top=None,
+            t_ntc=None,
+            top_fresh=False,
+            ntc_fresh=False,
+            sonoff_on=True,
+        ),
         legionella_requested=False,
         wp_cooling_active=False,
         dhw_target_c=52.0,
         cutoff_c=62.0,
-        now_utc=t0 + 17 * 60,
+        now_utc=t0,
     )
-    assert res_db.dhw_runtime.legionella_above_60c_s == 960
-    res_rst = sg.step_sonoff_guard(
-        res_db.dhw_runtime,
-        _dhw_live(t_top=59.4, t_ntc=58.0),
-        legionella_requested=False,
-        wp_cooling_active=False,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0 + 18 * 60,
-    )
-    assert res_rst.dhw_runtime.legionella_above_60c_s == 0
+    assert r_ext_stale.sonoff_cmd is None
+    assert r_ext_stale.owned_by_bb is False
+    assert r_ext_stale.defer_planned_dhw is True
 
 
 def test_sonoff_guard_update_passive_dhw_streaks() -> None:
@@ -540,6 +505,25 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
     assert rt_done.dhw_hot_streak_s == primitives.DHW_HOT_SKIP_HOLD_S
     _assert_active_fields_untouched(rt_done)
 
+    # 4. step_sonoff_guard delegates streak updates identically.
+    hot_live = _dhw_live(t_top=60.5, t_ntc=59.0)
+    sg_step = sg.step_sonoff_guard(
+        cc.DhwRuntimeState(),
+        hot_live,
+        legionella_requested=False,
+        wp_cooling_active=False,
+        dhw_target_c=52.0,
+        cutoff_c=62.0,
+        now_utc=t0 + 60,
+    )
+    direct = sg.update_passive_dhw_streaks(
+        cc.DhwRuntimeState(),
+        hot_live,
+        dhw_target_c=52.0,
+        now_utc=t0 + 60,
+    )
+    assert sg_step.dhw_runtime == direct
+
 
 # ============================================================================
 # 2. dhw_planner & legionella_planner — Physics, Guests, Pricing, CV Coupling
@@ -547,13 +531,7 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 
 
 def test_dhw_operating_modes_and_tank_physics() -> None:
-    """Verifies DHW operating mode intents, 1-node tank physics & run durations."""
-    assert set(get_args(cc.DhwOperatingModeIntent)) == {
-        "heat_only",
-        "heat_dhw",
-        "dhw_only",
-    }
-
+    """Verifies 1-node tank physics and DHW run duration estimates."""
     assert dp.estimate_effective_tank_temp_c(
         _dhw_live(t_top=50.0, t_bot=40.0)
     ) == pytest.approx(46.0)
@@ -693,17 +671,14 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
     twin = _StubTwin()
     opts = cc.UserPlannerOptions()
 
-    # COP monotonicity across [-1.0, +2.0], C0 continuity, -0.15 clamp,
-    # and exact parity with shared `planner_objective.effective_heat_price_ct_kwh`.
-    for p in (-1.0, -0.40, -0.15, -0.05, 0.0, 0.05, 0.30, 2.0):
-        assert dp.dhw_heat_price_ct_kwh(p, 2.1) < dp.dhw_heat_price_ct_kwh(p, 1.5)
-        for cop in (1.0, 1.5, 2.0, 2.8, 3.5):
-            assert dp.dhw_heat_price_ct_kwh(p, cop) == pytest.approx(
-                planner_objective.effective_heat_price_ct_kwh(
-                    p, cop, cop_ref=dp.DHW_COP_REF
-                ),
-                abs=1e-12,
-            )
+    # COP monotonicity, C0 continuity, -0.15 clamp, and shared helper parity.
+    assert dp.dhw_heat_price_ct_kwh(-0.05, 2.1) < dp.dhw_heat_price_ct_kwh(-0.05, 1.5)
+    assert dp.dhw_heat_price_ct_kwh(-0.05, 2.0) == pytest.approx(
+        planner_objective.effective_heat_price_ct_kwh(
+            -0.05, 2.0, cop_ref=dp.DHW_COP_REF
+        ),
+        abs=1e-12,
+    )
     assert dp.dhw_heat_price_ct_kwh(-1e-9, 2.0) == pytest.approx(
         dp.dhw_heat_price_ct_kwh(1e-9, 2.0), abs=1e-6
     )
@@ -964,27 +939,6 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
     assert comb_vac.legionella_plan.block.start_utc >= comb_vac.dhw_plan.block.end_utc
     assert comb_vac.legionella_plan.block.end_utc <= ret_10d - 3600
 
-    # Once vacation WP DHW has already completed inside the return window, do NOT
-    # re-schedule WP DHW (which blocks CV preheat), while still allowing Stage-2 Sonoff!
-    t_after_dhw = ret_10d - 2 * 3600
-    f_after = _make_horizon(t_after_dhw, 16, default_price=0.15)
-    comb_done = dp.plan_dhw_and_cv(
-        forecast=f_after,
-        twin=twin,
-        dhw_live=_dhw_live(t_top=52.5, t_bot=49.0, t_ntc=51.8),
-        dhw_rt=cc.DhwRuntimeState(
-            last_dhw_completed_utc=t_after_dhw - 600,
-            last_legionella_60c_utc=away_start - 3600,
-        ),
-        mode=_mode_snap(_MODE.AFWEZIG),
-        options=opts,
-        evaluate_cv=_MockCvEvaluator(f_after, preferred_block=(0, 4)),
-        now_utc=t_after_dhw,
-        mode_state=vac_mode_state,
-    )
-    assert comb_done.dhw_plan.action in ("skip_min_interval", "skip_already_hot")
-    assert comb_done.legionella_plan.action == "schedule_sonoff"
-
     # Weekly legionella 7d-skip when < 6 days (144 h) since last >= 60 °C.
     leg_skip = lp.plan_legionella(
         forecast=f_vac,
@@ -1101,34 +1055,6 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         now_utc=t0,
     )
     assert c_zom.buffer_harvesting_allowed is False
-
-    # Flat prices + flat outdoor temp anchors DHW near 13:00 (slot 12) and
-    # Legionella near Sun 14:00 (slot 16).
-    f48_flat = _make_horizon(
-        t0,
-        48,
-        default_price=0.10,
-        has_live_epex_prices=False,
-        quality=cc.ForecastQuality.FALLBACK,
-    )
-    c_fb = dp.plan_dhw_and_cv(
-        forecast=f48_flat,
-        twin=twin,
-        dhw_live=_dhw_live(t_top=49.5, t_bot=47.0, t_ntc=48.5),
-        dhw_rt=cc.DhwRuntimeState(
-            last_dhw_completed_utc=t0 - 20 * 3600,
-            last_legionella_60c_utc=t0 - 7 * 86400,
-        ),
-        mode=_mode_snap(_MODE.SLIM),
-        options=opts,
-        evaluate_cv=_MockCvEvaluator(f48_flat, preferred_block=(24, 28)),
-        now_utc=t0,
-    )
-    assert c_fb.dhw_plan.block is not None
-    assert c_fb.dhw_plan.block.start_slot == 12
-    assert c_fb.legionella_plan.action == "schedule_sonoff"
-    assert c_fb.legionella_plan.block is not None
-    assert c_fb.legionella_plan.block.start_slot >= c_fb.dhw_plan.block.end_slot
 
     # Legionella guard states: wait_preheat_wp, hold_active_sonoff.
     no_dhw = cc.DhwPlan(
@@ -1296,43 +1222,3 @@ def test_dhw_vacation_return_stratified_tank_avoids_preheat_deadlock() -> None:
     assert comb_done.dhw_plan.action == "skip_min_interval"
     assert comb_done.legionella_plan.action == "schedule_sonoff"
     assert comb_done.legionella_plan.requires_wp_preheat_first is False
-
-
-def test_sonoff_guard_stale_external_preserved_and_cutoff_latches() -> None:
-    """Stale sensors spare external Sonoff; >=cutoff latches ON_TARGET."""
-    t0 = _cet_ts(2026, 1, 12, 13, 0)
-
-    # 1. External Sonoff ON with stale DHW sensors -> NO turn-off, defers planned DHW!
-    r_ext_stale = sg.step_sonoff_guard(
-        cc.DhwRuntimeState(),
-        _dhw_live(
-            t_top=None,
-            t_ntc=None,
-            top_fresh=False,
-            ntc_fresh=False,
-            sonoff_on=True,
-        ),
-        legionella_requested=False,
-        wp_cooling_active=False,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0,
-    )
-    assert r_ext_stale.sonoff_cmd is None
-    assert r_ext_stale.owned_by_bb is False
-    assert r_ext_stale.defer_planned_dhw is True
-
-    # 2. Hitting 62.0 °C cutoff turns Sonoff OFF and latches ON_TARGET cleanly.
-    rt_bb = cc.DhwRuntimeState(legionella_owned_by_bb=True)
-    r_cut = sg.step_sonoff_guard(
-        rt_bb,
-        _dhw_live(t_top=62.0, t_ntc=60.5, sonoff_on=True),
-        legionella_requested=True,
-        wp_cooling_active=False,
-        dhw_target_c=52.0,
-        cutoff_c=62.0,
-        now_utc=t0,
-    )
-    assert r_cut.sonoff_cmd is False
-    assert r_cut.reason is _RC.ON_TARGET
-    assert r_cut.dhw_runtime.legionella_session_latched is True

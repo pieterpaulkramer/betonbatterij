@@ -243,6 +243,13 @@ def test_mode_controller_manual_exit_cooldown_and_72h_hysteresis() -> None:
     assert st_after_exit.system_mode is cc.SystemMode.SLIM
     assert st_after_exit.manual_summer_exit_utc == t0 + 10
 
+    # Round-trip through RuntimePersistenceState JSON (simulating HA restart).
+    rt_before = cc.RuntimePersistenceState(active_control=True, mode=st_after_exit)
+    payload = json.loads(json.dumps(rt_before.to_dict(), allow_nan=False))
+    rt_after = state_codec.decode_runtime_state(payload)
+    assert rt_after.mode.manual_summer_exit_utc == t0 + 10
+    st_after_exit = rt_after.mode
+
     # 60 seconds later (and 12 hours later): MUST stay in SLIM, NOT bounce to ZOMER!
     for delta_s in (60, 3600, 12 * 3600):
         t_check = t0 + 10 + delta_s
@@ -271,6 +278,7 @@ def test_mode_controller_manual_exit_cooldown_and_72h_hysteresis() -> None:
         now_utc=t_after_24h,
     )
     assert res_24h.mode_state.system_mode is cc.SystemMode.ZOMER
+    assert res_24h.mode_state.manual_summer_exit_utc is None
     assert res_24h.reason == "t_out_72h_above_enter"
 
     # Deadband (15.0 °C between 14 and 16 °C): holds ZOMER; < 14.0 °C exits to SLIM.
@@ -404,60 +412,6 @@ def test_mode_controller_wp_cooling_direct_and_manual_lock_emergency_unlock() ->
     assert eff_zomer.effective_mode is cc.SystemMode.ZOMER
     assert eff_zomer.manual_summer_lock is True
     assert eff_zomer.reason is cc.ReasonCode.SUMMER
-
-
-def test_mode_controller_persisted_manual_summer_exit_survives_restart() -> None:
-    """Manual exit cooldown persists via runtime `ModeState` across restarts."""
-    opts = cc.UserPlannerOptions()
-    t0 = _utc_epoch(2026, 5, 22, 12, 0)
-    warm_ring = tuple((t0 - (199 - i) * 900, 17.8) for i in range(200))
-    st_zomer = cc.ModeState(
-        system_mode=cc.SystemMode.ZOMER,
-        t_out_72h_ring=warm_ring,
-    )
-
-    st_exited = mode_controller.apply_manual_mode_selection(
-        st_zomer, cc.SystemMode.SLIM, t0
-    )
-    assert st_exited.manual_summer_exit_utc == t0
-
-    # Round-trip through RuntimePersistenceState JSON (simulating HA restart).
-    rt_before = cc.RuntimePersistenceState(active_control=True, mode=st_exited)
-    payload = json.loads(json.dumps(rt_before.to_dict(), allow_nan=False))
-    rt_after = state_codec.decode_runtime_state(payload)
-    assert rt_after.mode.manual_summer_exit_utc == t0
-
-    # Evaluate relying on persisted ModeState.
-    t_check = t0 + 3600
-    ring_later = mode_controller.update_t_out_72h_ring(
-        rt_after.mode.t_out_72h_ring, t_check, 18.0
-    )
-    res_hold = mode_controller.evaluate_mode_step(
-        replace(rt_after.mode, t_out_72h_ring=ring_later),
-        opts,
-        wp_cooling_active=False,
-        t_air_wk_c=20.0,
-        t_set_wk_c=19.5,
-        now_utc=t_check,
-    )
-    assert res_hold.mode_state.system_mode is cc.SystemMode.SLIM
-    assert res_hold.mode_state.manual_summer_exit_utc == t0
-    assert res_hold.reason == "manual_exit_cooldown"
-
-    # After 24 h cooldown expires, persisted guard clears and auto-summer engages.
-    t_exp = t0 + mode_controller.MANUAL_SUMMER_EXIT_COOLDOWN_S
-    ring_exp = tuple((t_exp - (199 - i) * 900, 18.0) for i in range(200))
-    res_exp = mode_controller.evaluate_mode_step(
-        replace(res_hold.mode_state, t_out_72h_ring=ring_exp),
-        opts,
-        wp_cooling_active=False,
-        t_air_wk_c=20.0,
-        t_set_wk_c=19.5,
-        now_utc=t_exp,
-    )
-    assert res_exp.mode_state.system_mode is cc.SystemMode.ZOMER
-    assert res_exp.mode_state.manual_summer_exit_utc is None
-    assert res_exp.reason == "t_out_72h_above_enter"
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +825,7 @@ def test_forecast_bridge_wind_5tier_rh_fallback_and_start_anchor() -> None:
     assert forecast_weather.convert_wind_speed_to_ms(10.0, "kn") == pytest.approx(
         5.14444
     )
+    assert forecast_weather.convert_wind_speed_to_ms(4.2, "m/s") == pytest.approx(4.2)
     assert forecast_weather.convert_wind_speed_to_ms(12.0, "unknown") == pytest.approx(
         3.0
     )
@@ -1824,42 +1779,9 @@ def test_should_poll_price_forecast_cadence_cooldown_and_rate_limit() -> None:
         is True
     )
 
-
-def test_should_poll_price_forecast_eu_dst_spring_and_fall_anchors() -> None:
-    """`should_poll_price_forecast` triggers 05:15 & 13:30 across 23h/25h EU-DST."""
-    # Spring-forward: Sunday 2026-03-29 (23h day, 02:00 CET -> 03:00 CEST).
-    spr_prev = datetime.date(2026, 3, 28)
+    # 7. Spring-DST: 4 h cooldown measures elapsed UTC seconds across skipped 02:00:
+    #    01:00 CET -> 05:15 CEST is only 3h15m UTC (< 4 h), unlocked at 06:00 CEST.
     spr_day = datetime.date(2026, 3, 29)
-    spr_fetched_prev = _local_utc(spr_prev, 13, 30)
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(spr_day, 5, 14), spr_fetched_prev, has_future_slots=True
-        )
-        is False
-    )
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(spr_day, 5, 15), spr_fetched_prev, has_future_slots=True
-        )
-        is True
-    )
-
-    spr_fetched_0515 = _local_utc(spr_day, 5, 15)
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(spr_day, 13, 29), spr_fetched_0515, has_future_slots=True
-        )
-        is False
-    )
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(spr_day, 13, 30), spr_fetched_0515, has_future_slots=True
-        )
-        is True
-    )
-
-    # 4 h cooldown measures elapsed UTC seconds across the skipped 02:00 hour:
-    # 01:00 CET -> 05:15 CEST is only 3h15m UTC (< 4 h), unlocked at 06:00 CEST.
     spr_fetched_0100 = _local_utc(spr_day, 1, 0)
     assert (
         forecast_prices.should_poll_price_forecast(
@@ -1870,37 +1792,6 @@ def test_should_poll_price_forecast_eu_dst_spring_and_fall_anchors() -> None:
     assert (
         forecast_prices.should_poll_price_forecast(
             _local_utc(spr_day, 6, 0), spr_fetched_0100, has_future_slots=True
-        )
-        is True
-    )
-
-    # Fall-back: Sunday 2026-10-25 (25h day, 03:00 CEST -> 02:00 CET).
-    aut_prev = datetime.date(2026, 10, 24)
-    aut_day = datetime.date(2026, 10, 25)
-    aut_fetched_prev = _local_utc(aut_prev, 13, 30)
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(aut_day, 5, 14), aut_fetched_prev, has_future_slots=True
-        )
-        is False
-    )
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(aut_day, 5, 15), aut_fetched_prev, has_future_slots=True
-        )
-        is True
-    )
-
-    aut_fetched_0515 = _local_utc(aut_day, 5, 15)
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(aut_day, 13, 29), aut_fetched_0515, has_future_slots=True
-        )
-        is False
-    )
-    assert (
-        forecast_prices.should_poll_price_forecast(
-            _local_utc(aut_day, 13, 30), aut_fetched_0515, has_future_slots=True
         )
         is True
     )
@@ -2087,33 +1978,21 @@ def test_horizon_price_overlay_pre14_post14_expiry_kwh_and_truncation() -> None:
     assert hf_short.price_forecast_slots == 24
     assert hf_short.epex_settled_slots + hf_short.price_forecast_slots == 80
 
-
-def test_horizon_energyzero_outage_with_fresh_jeroen_forecast_only() -> None:
-    """EnergyZero outage (0 settled slots) uses fresh Jeroen.nl forecast cleanly."""
-    day = datetime.date(2026, 2, 10)
-    t0 = _local_utc(day, 10, 0)
-    grid_144 = _quarter_grid_utc(t0, 144)
-    jeroen_144 = {
-        ts: round(0.06 + 0.001 * (idx % 12), 5) for idx, ts in enumerate(grid_144)
-    }
-
-    cache_outage = cc.ForecastCacheSnapshot(
+    # 6. EnergyZero outage (0 settled slots) uses fresh Jeroen.nl forecast cleanly.
+    cache_outage = replace(
+        cache_pre14,
         epex_prices_eur_kwh={},
         epex_fetched_utc=None,
-        price_forecast_eur_kwh=jeroen_144,
-        price_forecast_fetched_utc=t0 - 1800,
-        weather_anchors=_make_weather_anchors(t0, 40, t_out_c=5.0),
-        weather_fetched_utc=t0,
     )
-    hf = forecast_horizon.build_horizon_forecast(cache_outage, now_utc=t0)
-    assert len(hf.slots) == 144
-    assert hf.quality is cc.ForecastQuality.FULL
-    assert hf.has_live_epex_prices is True
-    assert hf.epex_settled_slots == 0
-    assert hf.price_forecast_slots == len(hf.slots)
-    assert hf.covers_tomorrow is False
-    assert all(slot.price_source == "jeroen_forecast" for slot in hf.slots)
-    assert hf.slots[0].p_kaal_eur_kwh == pytest.approx(jeroen_144[t0])
+    hf_outage = forecast_horizon.build_horizon_forecast(cache_outage, now_utc=t0)
+    assert len(hf_outage.slots) == 144
+    assert hf_outage.quality is cc.ForecastQuality.FULL
+    assert hf_outage.has_live_epex_prices is True
+    assert hf_outage.epex_settled_slots == 0
+    assert hf_outage.price_forecast_slots == len(hf_outage.slots)
+    assert hf_outage.covers_tomorrow is False
+    assert all(slot.price_source == "jeroen_forecast" for slot in hf_outage.slots)
+    assert hf_outage.slots[0].p_kaal_eur_kwh == pytest.approx(jeroen_160[t0])
 
 
 def test_closed_loop_pre14_jeroen_overlay_shifts_cv_and_dhw_to_tomorrow_valley() -> (

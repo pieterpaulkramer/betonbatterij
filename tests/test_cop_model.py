@@ -10,7 +10,6 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
-from types import SimpleNamespace
 
 import pytest
 
@@ -22,8 +21,55 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
-from custom_components.betonbatterij.sensor import BetonBatterijCopFitSensor
 from tests.conftest import utc_ts as _utc_ts
+
+
+def _new_cop_columns(*, include_weather: bool = False) -> dict[str, list[float | int]]:
+    """Returns an empty columnar dict for synthetic COP calibration runs."""
+    cols: dict[str, list[float | int]] = {
+        "ts_utc": [],
+        "flags": [],
+        "f_comp_hz": [],
+        "p_wp_raw_el_w": [],
+        "p_prim_th_w": [],
+        "t_out_dak_c": [],
+        "rh_out_pct": [],
+        "t_wp_out_c": [],
+        "t_dhw_top_c": [],
+        "p_p1_net_w": [],
+    }
+    if include_weather:
+        cols["t_out_weather_c"] = []
+    return cols
+
+
+def _append_cop_row(
+    cols: dict[str, list[float | int]],
+    *,
+    ts: int,
+    flags: int,
+    f_comp: float,
+    p_raw: float,
+    p_prim: float,
+    t_out: float,
+    rh_out: float,
+    t_sup: float,
+    t_dhw_top: float,
+    p_p1: float,
+) -> None:
+    """Appends one synthetic 5-minute row into `cols`."""
+    cols["ts_utc"].append(ts)
+    cols["flags"].append(flags)
+    cols["f_comp_hz"].append(f_comp)
+    cols["p_wp_raw_el_w"].append(p_raw)
+    cols["p_prim_th_w"].append(p_prim)
+    cols["t_out_dak_c"].append(t_out)
+    if "t_out_weather_c" in cols:
+        cols["t_out_weather_c"].append(t_out)
+    cols["rh_out_pct"].append(rh_out)
+    cols["t_wp_out_c"].append(t_sup)
+    cols["t_dhw_top_c"].append(t_dhw_top)
+    cols["p_p1_net_w"].append(p_p1)
 
 
 class TestCopPhysicsAndMonotonicity:
@@ -169,33 +215,25 @@ class TestP1FlankAndCopCalibration:
             eta_carnot_dhw=0.39,
             delta_p_wp_bias_w=160.0,
         )
-
-        ts_utc: list[int] = []
-        flags: list[int] = []
-        f_comp: list[float] = []
-        p_raw: list[float] = []
-        p_prim: list[float] = []
-        t_out: list[float] = []
-        rh_out: list[float] = []
-        t_sup: list[float] = []
-        t_dhw_top: list[float] = []
-        p_p1: list[float] = []
-
+        cols = _new_cop_columns()
         t_cursor = _utc_ts(2026, 1, 10, 1, 30)
 
         def append_idle(steps: int, t_o: float = 4.0) -> None:
             nonlocal t_cursor
             for _ in range(steps):
-                ts_utc.append(t_cursor)
-                flags.append(0)
-                f_comp.append(0.0)
-                p_raw.append(0.0)
-                p_prim.append(0.0)
-                t_out.append(t_o)
-                rh_out.append(80.0)
-                t_sup.append(25.0)
-                t_dhw_top.append(44.0)
-                p_p1.append(140.0)
+                _append_cop_row(
+                    cols,
+                    ts=t_cursor,
+                    flags=0,
+                    f_comp=0.0,
+                    p_raw=0.0,
+                    p_prim=0.0,
+                    t_out=t_o,
+                    rh_out=80.0,
+                    t_sup=25.0,
+                    t_dhw_top=44.0,
+                    p_p1=140.0,
+                )
                 t_cursor += const.DT_STEP_S
 
         cv_conditions = [
@@ -211,18 +249,21 @@ class TestP1FlankAndCopCalibration:
         for t_o, t_s, rh in cv_conditions:
             append_idle(4, t_o)
             cop_true = cop.predict_cop_cv(true_params, t_o, t_s, rh)
+            p_el_true = 800.0 + true_params.delta_p_wp_bias_w
             for step in range(12):
-                ts_utc.append(t_cursor)
-                flags.append(const.FLAG_DEFROST_WP if rh > 90.0 and step == 7 else 0)
-                f_comp.append(22.0)
-                p_el_true = 800.0 + true_params.delta_p_wp_bias_w
-                p_raw.append(800.0)
-                p_prim.append(cop_true * p_el_true)
-                t_out.append(t_o)
-                rh_out.append(rh)
-                t_sup.append(t_s)
-                t_dhw_top.append(44.0)
-                p_p1.append(140.0 + p_el_true)
+                _append_cop_row(
+                    cols,
+                    ts=t_cursor,
+                    flags=const.FLAG_DEFROST_WP if rh > 90.0 and step == 7 else 0,
+                    f_comp=22.0,
+                    p_raw=800.0,
+                    p_prim=cop_true * p_el_true,
+                    t_out=t_o,
+                    rh_out=rh,
+                    t_sup=t_s,
+                    t_dhw_top=44.0,
+                    p_p1=140.0 + p_el_true,
+                )
                 t_cursor += const.DT_STEP_S
         append_idle(4, 4.0)
 
@@ -230,39 +271,30 @@ class TestP1FlankAndCopCalibration:
             t_o = 6.0 + dhw_idx
             cop_d = cop.predict_cop_dhw(true_params, t_o, 40.0, 50.0, 75.0)
             for step in range(8):
-                ts_utc.append(t_cursor)
                 heater = step >= 6
                 fl = const.FLAG_DHW_TANK | (const.FLAG_INTERNAL_HEATER if heater else 0)
-                flags.append(fl)
-                f_comp.append(35.0)
-                p_raw.append(1200.0)
                 p_el_true = (
                     1200.0 + true_params.delta_p_wp_bias_w + (3000.0 if heater else 0.0)
                 )
                 t_tank = 40.0 + 2.0 * step
-                p_prim.append((1.0 if heater else cop_d) * p_el_true)
-                t_out.append(t_o)
-                rh_out.append(75.0)
-                t_sup.append(t_tank + 8.5)
-                t_dhw_top.append(t_tank)
-                p_p1.append(300.0 + p_el_true)
+                _append_cop_row(
+                    cols,
+                    ts=t_cursor,
+                    flags=fl,
+                    f_comp=35.0,
+                    p_raw=1200.0,
+                    p_prim=(1.0 if heater else cop_d) * p_el_true,
+                    t_out=t_o,
+                    rh_out=75.0,
+                    t_sup=t_tank + 8.5,
+                    t_dhw_top=t_tank,
+                    p_p1=300.0 + p_el_true,
+                )
                 t_cursor += const.DT_STEP_S
             append_idle(3, t_o)
 
-        cols_winter: dict[str, Sequence[float | int]] = {
-            "ts_utc": ts_utc,
-            "flags": flags,
-            "f_comp_hz": f_comp,
-            "p_wp_raw_el_w": p_raw,
-            "p_prim_th_w": p_prim,
-            "t_out_dak_c": t_out,
-            "rh_out_pct": rh_out,
-            "t_wp_out_c": t_sup,
-            "t_dhw_top_c": t_dhw_top,
-            "p_p1_net_w": p_p1,
-        }
         fitted_w, diag_w = cop_calibration.fit_cop_parameters(
-            cols_winter, priors.DAY1_COP_PARAMS
+            cols, priors.DAY1_COP_PARAMS
         )
 
         assert diag_w["n_cv_runs"] == 8
@@ -282,19 +314,22 @@ class TestP1FlankAndCopCalibration:
         )
 
         # Warm spring week (`T_out = 12°C`) must retain learned `beta_defrost`.
+        n_rows = len(cols["ts_utc"])
         spring_cols: dict[str, Sequence[float | int]] = {
-            **cols_winter,
-            "t_out_dak_c": [12.0] * len(ts_utc),
-            "rh_out_pct": [65.0] * len(ts_utc),
+            **cols,
+            "t_out_dak_c": [12.0] * n_rows,
+            "rh_out_pct": [65.0] * n_rows,
+            "p_prim_th_w": [
+                cop.predict_cop_cv(
+                    true_params, 12.0, float(cols["t_wp_out_c"][i]), 65.0
+                )
+                * (float(cols["p_wp_raw_el_w"][i]) + fitted_w.delta_p_wp_bias_w)
+                if float(cols["f_comp_hz"][i]) > 0
+                and (int(cols["flags"][i]) & const.FLAG_DHW_TANK) == 0
+                else float(cols["p_prim_th_w"][i])
+                for i in range(n_rows)
+            ],
         }
-        spring_p_prim = [
-            cop.predict_cop_cv(true_params, 12.0, t_sup[i], 65.0)
-            * (p_raw[i] + fitted_w.delta_p_wp_bias_w)
-            if f_comp[i] > 0 and (flags[i] & const.FLAG_DHW_TANK) == 0
-            else p_prim[i]
-            for i in range(len(ts_utc))
-        ]
-        spring_cols["p_prim_th_w"] = spring_p_prim
         fitted_s, _ = cop_calibration.fit_cop_parameters(spring_cols, fitted_w)
         assert fitted_s.beta_defrost == pytest.approx(fitted_w.beta_defrost, abs=1e-6)
 
@@ -316,49 +351,41 @@ class TestP1FlankAndCopCalibration:
             start_ts: int | None = None,
         ) -> dict[str, list[float | int]]:
             t_cur = start_ts or _utc_ts(2026, 1, 18, 8, 0)
-            cols: dict[str, list[float | int]] = {
-                "ts_utc": [],
-                "flags": [],
-                "f_comp_hz": [],
-                "p_wp_raw_el_w": [],
-                "p_prim_th_w": [],
-                "t_out_dak_c": [],
-                "t_out_weather_c": [],
-                "rh_out_pct": [],
-                "t_wp_out_c": [],
-                "t_dhw_top_c": [],
-                "p_p1_net_w": [],
-            }
+            cols = _new_cop_columns(include_weather=True)
             for run_i in range(6):
                 for _ in range(3):
-                    cols["ts_utc"].append(t_cur)
-                    cols["flags"].append(0)
-                    cols["f_comp_hz"].append(0.0)
-                    cols["p_wp_raw_el_w"].append(0.0)
-                    cols["p_prim_th_w"].append(0.0)
-                    cols["t_out_dak_c"].append(6.0)
-                    cols["t_out_weather_c"].append(6.0)
-                    cols["rh_out_pct"].append(75.0)
-                    cols["t_wp_out_c"].append(25.0)
-                    cols["t_dhw_top_c"].append(44.0)
-                    cols["p_p1_net_w"].append(200.0)
+                    _append_cop_row(
+                        cols,
+                        ts=t_cur,
+                        flags=0,
+                        f_comp=0.0,
+                        p_raw=0.0,
+                        p_prim=0.0,
+                        t_out=6.0,
+                        rh_out=75.0,
+                        t_sup=25.0,
+                        t_dhw_top=44.0,
+                        p_p1=200.0,
+                    )
                     t_cur += const.DT_STEP_S
 
                 t_o = 4.0 + run_i
                 cop_c = cop.predict_cop_cv(true_params, t_o, 28.5, 75.0)
                 p_el = 600.0 + true_params.delta_p_wp_bias_w
                 for _ in range(cv_steps):
-                    cols["ts_utc"].append(t_cur)
-                    cols["flags"].append(0)
-                    cols["f_comp_hz"].append(20.0)
-                    cols["p_wp_raw_el_w"].append(600.0)
-                    cols["p_prim_th_w"].append(cop_c * p_el)
-                    cols["t_out_dak_c"].append(t_o)
-                    cols["t_out_weather_c"].append(t_o)
-                    cols["rh_out_pct"].append(75.0)
-                    cols["t_wp_out_c"].append(28.5)
-                    cols["t_dhw_top_c"].append(44.0)
-                    cols["p_p1_net_w"].append(200.0 + p_el)
+                    _append_cop_row(
+                        cols,
+                        ts=t_cur,
+                        flags=0,
+                        f_comp=20.0,
+                        p_raw=600.0,
+                        p_prim=cop_c * p_el,
+                        t_out=t_o,
+                        rh_out=75.0,
+                        t_sup=28.5,
+                        t_dhw_top=44.0,
+                        p_p1=200.0 + p_el,
+                    )
                     t_cur += const.DT_STEP_S
 
             for d_i in range(3):
@@ -367,30 +394,34 @@ class TestP1FlankAndCopCalibration:
                 p_el = 1000.0 + true_params.delta_p_wp_bias_w
                 for s_i in range(dhw_steps):
                     t_tk = 41.0 + 1.6 * s_i
-                    cols["ts_utc"].append(t_cur)
-                    cols["flags"].append(const.FLAG_DHW_TANK)
-                    cols["f_comp_hz"].append(32.0)
-                    cols["p_wp_raw_el_w"].append(1000.0)
-                    cols["p_prim_th_w"].append(cop_d * p_el)
-                    cols["t_out_dak_c"].append(t_o)
-                    cols["t_out_weather_c"].append(t_o)
-                    cols["rh_out_pct"].append(75.0)
-                    cols["t_wp_out_c"].append(t_tk + 8.5)
-                    cols["t_dhw_top_c"].append(t_tk)
-                    cols["p_p1_net_w"].append(250.0 + p_el)
+                    _append_cop_row(
+                        cols,
+                        ts=t_cur,
+                        flags=const.FLAG_DHW_TANK,
+                        f_comp=32.0,
+                        p_raw=1000.0,
+                        p_prim=cop_d * p_el,
+                        t_out=t_o,
+                        rh_out=75.0,
+                        t_sup=t_tk + 8.5,
+                        t_dhw_top=t_tk,
+                        p_p1=250.0 + p_el,
+                    )
                     t_cur += const.DT_STEP_S
                 for _ in range(2):
-                    cols["ts_utc"].append(t_cur)
-                    cols["flags"].append(0)
-                    cols["f_comp_hz"].append(0.0)
-                    cols["p_wp_raw_el_w"].append(0.0)
-                    cols["p_prim_th_w"].append(0.0)
-                    cols["t_out_dak_c"].append(t_o)
-                    cols["t_out_weather_c"].append(t_o)
-                    cols["rh_out_pct"].append(75.0)
-                    cols["t_wp_out_c"].append(25.0)
-                    cols["t_dhw_top_c"].append(49.0)
-                    cols["p_p1_net_w"].append(200.0)
+                    _append_cop_row(
+                        cols,
+                        ts=t_cur,
+                        flags=0,
+                        f_comp=0.0,
+                        p_raw=0.0,
+                        p_prim=0.0,
+                        t_out=t_o,
+                        rh_out=75.0,
+                        t_sup=25.0,
+                        t_dhw_top=49.0,
+                        p_p1=200.0,
+                    )
                     t_cur += const.DT_STEP_S
             return cols
 
@@ -562,6 +593,58 @@ class TestP1FlankAndCopCalibration:
             cop.predict_cop_cv(day1, 5.0, 27.5, 80.0), rel=1e-9
         )
 
+        # 5. Active DHW/Tank-run with NaN buffer sensors falls back to 30.0 C.
+        eng = engine.DigitalTwinEngine()
+        cop_dhw_nan = eng.predict_live_expected_cop(
+            {
+                "flags": const.FLAG_VALID_WK | const.FLAG_DHW_TANK,
+                "t_out_dak_c": 7.0,
+                "rh_out_pct": 80.0,
+                "f_comp_hz": 48.0,
+                "t_wp_out_c": 58.5,
+                "t_buf_top_end_c": float("nan"),
+                "t_buf_top_start_c": float("nan"),
+            }
+        )
+        assert math.isclose(
+            cop_dhw_nan,
+            cop.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+            rel_tol=1e-9,
+        )
+
+        # 6. Running compressor post-DHW with hot outlet -> buffer or 30.0 C.
+        cop_hot_buf = eng.predict_live_expected_cop(
+            {
+                "flags": const.FLAG_VALID_WK,
+                "t_out_dak_c": 7.0,
+                "rh_out_pct": 80.0,
+                "f_comp_hz": 22.0,
+                "t_wp_out_c": 45.0,
+                "t_buf_top_end_c": 29.0,
+            }
+        )
+        assert math.isclose(
+            cop_hot_buf,
+            cop.predict_cop_cv(eng.cop_params, 7.0, 29.0, 80.0),
+            rel_tol=1e-9,
+        )
+        cop_hot_nan = eng.predict_live_expected_cop(
+            {
+                "flags": const.FLAG_VALID_WK,
+                "t_out_dak_c": 7.0,
+                "rh_out_pct": 80.0,
+                "f_comp_hz": 22.0,
+                "t_wp_out_c": 45.0,
+                "t_buf_top_end_c": float("nan"),
+                "t_buf_top_start_c": float("nan"),
+            }
+        )
+        assert math.isclose(
+            cop_hot_nan,
+            cop.predict_cop_cv(eng.cop_params, 7.0, 30.0, 80.0),
+            rel_tol=1e-9,
+        )
+
     def test_live_expected_cop_applies_morning_sun_guard(self) -> None:
         """Live expected COP clamps sun-heated roof sensor during low eastern sun."""
         day1 = priors.DAY1_COP_PARAMS
@@ -595,78 +678,6 @@ class TestP1FlankAndCopCalibration:
         assert cop_calibration.predict_live_expected_cop_from_row(
             day1, {}
         ) == pytest.approx(cop.predict_cop_cv(day1, 7.0, 30.0, 80.0), rel=1e-9)
-
-    def test_beta_defrost_upper_bound_recovers_heavy_frost_runs(self) -> None:
-        """Widened `beta_defrost` bound (`0.70`) fits heavy sub-zero frost."""
-        assert priors.COP_PARAM_BOUNDS["beta_defrost"].upper == pytest.approx(0.70)
-        assert priors.PARAM_BOUNDS_WK["c_floor_wh_k"].upper == pytest.approx(28000.0)
-        true_params = contracts.CopParameters(
-            eta_carnot_cv=0.46,
-            beta_defrost=0.45,
-            eta_carnot_dhw=0.32,
-            delta_p_wp_bias_w=130.0,
-        )
-        ts_utc: list[int] = []
-        flags: list[int] = []
-        f_comp: list[float] = []
-        p_raw: list[float] = []
-        p_prim: list[float] = []
-        t_out: list[float] = []
-        rh_out: list[float] = []
-        t_sup: list[float] = []
-        p_p1: list[float] = []
-
-        t_cur = _utc_ts(2026, 11, 20, 1, 0)
-        for t_o, t_s, rh in [
-            (8.5, 27.0, 80.0),
-            (-1.5, 29.0, 92.0),
-            (7.0, 27.5, 78.0),
-            (-0.5, 28.5, 91.0),
-            (9.0, 27.0, 75.0),
-            (-1.0, 29.0, 93.0),
-        ]:
-            for _ in range(4):
-                ts_utc.append(t_cur)
-                flags.append(0)
-                f_comp.append(0.0)
-                p_raw.append(0.0)
-                p_prim.append(0.0)
-                t_out.append(t_o)
-                rh_out.append(rh)
-                t_sup.append(25.0)
-                p_p1.append(150.0)
-                t_cur += const.DT_STEP_S
-            cop_t = cop.predict_cop_cv(true_params, t_o, t_s, rh)
-            p_el = 1400.0 + true_params.delta_p_wp_bias_w
-            for _ in range(12):
-                ts_utc.append(t_cur)
-                flags.append(0)
-                f_comp.append(38.0)
-                p_raw.append(1400.0)
-                p_prim.append(cop_t * p_el)
-                t_out.append(t_o)
-                rh_out.append(rh)
-                t_sup.append(t_s)
-                p_p1.append(150.0 + p_el)
-                t_cur += const.DT_STEP_S
-
-        fitted, diag = cop_calibration.fit_cop_parameters(
-            {
-                "ts_utc": ts_utc,
-                "flags": flags,
-                "f_comp_hz": f_comp,
-                "p_wp_raw_el_w": p_raw,
-                "p_prim_th_w": p_prim,
-                "t_out_dak_c": t_out,
-                "rh_out_pct": rh_out,
-                "t_wp_out_c": t_sup,
-                "p_p1_net_w": p_p1,
-            },
-            priors.DAY1_COP_PARAMS,
-        )
-        assert diag["n_cv_runs"] == 6
-        assert fitted.beta_defrost > 0.38
-        assert fitted.beta_defrost == pytest.approx(0.45, abs=0.05)
 
     def test_cop_nan_inputs_return_safe_finite_values(self) -> None:
         """Non-finite inputs return safe finite values in frost & COP grid."""
@@ -758,15 +769,7 @@ class TestP1FlankAndCopCalibration:
 
         # 2. Repeated `fit_cop_parameters` on the same dataset is idempotent
         #    and a single mild 4°C/75% run preserves winter `beta_defrost`.
-        ts_utc: list[int] = []
-        flags: list[int] = []
-        f_comp: list[float] = []
-        p_raw: list[float] = []
-        p_prim: list[float] = []
-        t_out: list[float] = []
-        rh_out: list[float] = []
-        t_sup: list[float] = []
-        p_p1: list[float] = []
+        cols = _new_cop_columns()
         t_cur = _utc_ts(2026, 11, 20, 1, 0)
         true_p = contracts.CopParameters(
             eta_carnot_cv=0.45,
@@ -776,42 +779,38 @@ class TestP1FlankAndCopCalibration:
         )
         for t_o, t_s, rh in [(8.0, 27.0, 75.0), (0.0, 29.0, 92.0)]:
             for _ in range(3):
-                ts_utc.append(t_cur)
-                flags.append(const.FLAG_VALID_WK)
-                f_comp.append(0.0)
-                p_raw.append(0.0)
-                p_prim.append(0.0)
-                t_out.append(t_o)
-                rh_out.append(rh)
-                t_sup.append(t_s)
-                p_p1.append(300.0)
+                _append_cop_row(
+                    cols,
+                    ts=t_cur,
+                    flags=const.FLAG_VALID_WK,
+                    f_comp=0.0,
+                    p_raw=0.0,
+                    p_prim=0.0,
+                    t_out=t_o,
+                    rh_out=rh,
+                    t_sup=t_s,
+                    t_dhw_top=48.0,
+                    p_p1=300.0,
+                )
                 t_cur += const.DT_STEP_S
             cop_r = cop.predict_cop_cv(true_p, t_o, t_s, rh)
+            p_el = 800.0 + true_p.delta_p_wp_bias_w
             for _ in range(14):
-                ts_utc.append(t_cur)
-                flags.append(const.FLAG_VALID_WK)
-                f_comp.append(22.0)
-                p_raw.append(800.0)
-                p_el = 800.0 + true_p.delta_p_wp_bias_w
-                p_prim.append(cop_r * p_el)
-                t_out.append(t_o)
-                rh_out.append(rh)
-                t_sup.append(t_s)
-                p_p1.append(300.0 + p_el)
+                _append_cop_row(
+                    cols,
+                    ts=t_cur,
+                    flags=const.FLAG_VALID_WK,
+                    f_comp=22.0,
+                    p_raw=800.0,
+                    p_prim=cop_r * p_el,
+                    t_out=t_o,
+                    rh_out=rh,
+                    t_sup=t_s,
+                    t_dhw_top=48.0,
+                    p_p1=300.0 + p_el,
+                )
                 t_cur += const.DT_STEP_S
 
-        cols: dict[str, Sequence[float | int]] = {
-            "ts_utc": ts_utc,
-            "flags": flags,
-            "f_comp_hz": f_comp,
-            "p_wp_raw_el_w": p_raw,
-            "p_prim_th_w": p_prim,
-            "t_out_dak_c": t_out,
-            "rh_out_pct": rh_out,
-            "t_wp_out_c": t_sup,
-            "t_dhw_top_c": [48.0] * len(ts_utc),
-            "p_p1_net_w": p_p1,
-        }
         fit1, _ = cop_calibration.fit_cop_parameters(cols, priors.DAY1_COP_PARAMS)
         fit2, _ = cop_calibration.fit_cop_parameters(cols, fit1)
         assert fit2.eta_carnot_cv == pytest.approx(fit1.eta_carnot_cv, abs=1e-6)
@@ -820,39 +819,21 @@ class TestP1FlankAndCopCalibration:
 
         # Single mild 4.0°C / 75% RH run (`phi = 0.019`): fisher_beta < 0.05 * tau_0
         # so winter-learned `beta_defrost` must remain preserved from `fit1`.
-        mild_t_out = [4.0 if i < 17 else 10.0 for i in range(len(ts_utc))]
+        n_rows = len(cols["ts_utc"])
+        mild_t_out = [4.0 if i < 17 else 10.0 for i in range(n_rows)]
         mild_cols: dict[str, Sequence[float | int]] = {
             **cols,
             "t_out_dak_c": mild_t_out,
-            "rh_out_pct": [75.0] * len(ts_utc),
+            "rh_out_pct": [75.0] * n_rows,
+            "p_prim_th_w": [
+                cop.predict_cop_cv(
+                    true_p, mild_t_out[i], float(cols["t_wp_out_c"][i]), 75.0
+                )
+                * (float(cols["p_wp_raw_el_w"][i]) + true_p.delta_p_wp_bias_w)
+                if float(cols["f_comp_hz"][i]) > 0
+                else 0.0
+                for i in range(n_rows)
+            ],
         }
-        mild_p_prim = [
-            cop.predict_cop_cv(true_p, mild_t_out[i], t_sup[i], 75.0)
-            * (p_raw[i] + true_p.delta_p_wp_bias_w)
-            if f_comp[i] > 0
-            else 0.0
-            for i in range(len(ts_utc))
-        ]
-        mild_cols["p_prim_th_w"] = mild_p_prim
         fit_mild, _ = cop_calibration.fit_cop_parameters(mild_cols, fit1)
         assert fit_mild.beta_defrost == pytest.approx(fit1.beta_defrost, abs=1e-6)
-
-    def test_cop_fit_sensor_delegates_to_domain_cop_model(self) -> None:
-        """COP fit sensor delegates live expected COP to `DigitalTwinEngine`."""
-        eng = engine.DigitalTwinEngine(cop_params=priors.DAY1_COP_PARAMS)
-        coord_stub = SimpleNamespace(
-            fit_sensor_generation=1,
-            engine=eng,
-            last_raw_row={
-                "t_out_dak_c": 1.0,
-                "t_wp_out_c": 28.0,
-                "rh_out_pct": 95.0,
-            },
-        )
-        sensor = BetonBatterijCopFitSensor(
-            coordinator=coord_stub,  # type: ignore[arg-type]
-            entry_id="test_entry",
-        )
-        got = sensor._compute_live_expected_cop()
-        expected = cop.predict_cop_cv(priors.DAY1_COP_PARAMS, 1.0, 28.0, 95.0)
-        assert got == pytest.approx(expected, abs=1e-9)

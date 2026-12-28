@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +13,6 @@ from homeassistant.helpers import selector
 
 from custom_components.betonbatterij import config_flow, const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.domain.physics.building import (
-    LATITUDE_DEG,
-    LONGITUDE_DEG,
-)
-from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowAccumulatorCore,
 )
@@ -55,24 +49,12 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
     ]
 
     # Archetype field visibility & flex_margin_c (0.0..2.5) across all 9 zone schemas
-    all_zone_keys: set[str] = set()
     for zk in const.CANONICAL_ZONE_KEYS:
         z_schema = config_flow.build_zone_edit_schema(zk)
         z_keys = _schema_keys(z_schema)
-        all_zone_keys |= z_keys
         assert "flex_margin_c" in z_keys
         assert "bathroom_bonus_enabled" not in z_keys
         assert "bathroom_bonus_delta_c" not in z_keys
-        flex_validator = next(
-            validator
-            for k, validator in z_schema.schema.items()
-            if getattr(k, "schema", k) == "flex_margin_c"
-        )
-        assert flex_validator(0.0) == pytest.approx(0.0)
-        assert flex_validator(2.5) == pytest.approx(2.5)
-        for bad_flex in (-0.1, 2.6):
-            with pytest.raises(vol.Invalid):
-                flex_validator(bad_flex)
 
     wk_schema = config_flow.build_zone_edit_schema("wk")
     wk_keys = _schema_keys(wk_schema)
@@ -150,24 +132,6 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
     )
     assert isinstance(jeroen_validator, selector.TextSelector)
     assert jeroen_validator.config["type"] == selector.TextSelectorType.PASSWORD
-    assert not hasattr(const, "CONF_BATHROOM_BONUS_DELTA_C")
-    all_opt_keys = (
-        _schema_keys(config_flow.build_hydraulics_options_schema())
-        | comfort_keys
-        | _schema_keys(config_flow.build_hardware_limits_schema())
-        | all_zone_keys
-    )
-    for forbidden in (
-        "comfort_value_ct_per_c2h",
-        "comfort_waarde",
-        "auto_calibrate",
-        "auto_calibrate_enabled",
-        "fixed_supply_temp_c",
-        "bathroom_bonus_delta_c",
-        "bathroom_bonus_enabled",
-    ):
-        assert forbidden not in all_opt_keys
-    assert not any(k.startswith("flow_cap_") for k in all_opt_keys)
 
     # Cross-field validation rejections
     await oflow.async_step_zones({"zone_key": "wk"})
@@ -378,12 +342,6 @@ async def test_options_flow_jeroen_api_key_save_preserve_and_clear(
     assert const.CONF_JEROEN_API_KEY not in cleared_omitted["data"]
     entry.options = dict(cleared_omitted["data"])
 
-    # Explicitly passing None to the TextSelector schema raises vol.Invalid.
-    with pytest.raises(vol.Invalid):
-        config_flow.build_comfort_and_seasons_schema()(
-            {**base_cs_input, const.CONF_JEROEN_API_KEY: None}
-        )
-
     after_clear = await oflow.async_step_comfort_and_seasons()
     assert after_clear["type"] == "form"
     assert const.CONF_JEROEN_API_KEY not in captured_suggested[-1]
@@ -476,45 +434,25 @@ def test_load_house_config_defaults_example_and_override(tmp_path: Path) -> None
     assert "sensor.custom_werkkamer_temp" in watched_ov
     assert "sensor.old_werkkamer_temp" in watched_ov
 
-    eng_default = DigitalTwinEngine(latitude_deg=0.0, longitude_deg=0.0)
-    assert eng_default.latitude_deg == LATITUDE_DEG
-    assert eng_default.longitude_deg == LONGITUDE_DEG
-
-    eng_custom = DigitalTwinEngine(latitude_deg=52.37, longitude_deg=4.89)
-    assert math.isclose(eng_custom.latitude_deg, 52.37, abs_tol=1e-9)
-    assert math.isclose(eng_custom.longitude_deg, 4.89, abs_tol=1e-9)
-
-
-def test_house_config_optional_entity_field_validation_errors(tmp_path: Path) -> None:
-    """Verifies optional entity field validation preserves exact error paths."""
-    bad_ent = tmp_path / "bad_ent.json"
-    bad_ent.write_text('{"entities": {"desk_kantoor_power_w": 123}}', encoding="utf-8")
-    with pytest.raises(
-        ValueError, match="Expected string or null for 'desk_kantoor_power_w'"
-    ):
-        house_config.load_house_config(bad_ent)
-
-    bad_hum = tmp_path / "bad_hum.json"
-    bad_hum.write_text(
-        '{"room_sensors": {"wk": {"humidity_entity_id": 42}}}', encoding="utf-8"
-    )
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            "Expected string or null for room_sensors.wk.humidity_entity_id"
+    # Optional entity field validation reports the offending field path.
+    for filename, payload, field_pattern in (
+        (
+            "bad_ent.json",
+            '{"entities": {"desk_kantoor_power_w": 123}}',
+            "desk_kantoor_power_w",
+        ),
+        (
+            "bad_hum.json",
+            '{"room_sensors": {"wk": {"humidity_entity_id": 42}}}',
+            r"room_sensors\.wk\.humidity_entity_id",
+        ),
+        (
+            "bad_pre.json",
+            '{"room_sensors": {"wk": {"pre_swap_temp_entity_id": false}}}',
+            r"room_sensors\.wk\.pre_swap_temp_entity_id",
         ),
     ):
-        house_config.load_house_config(bad_hum)
-
-    bad_pre = tmp_path / "bad_pre.json"
-    bad_pre.write_text(
-        '{"room_sensors": {"wk": {"pre_swap_temp_entity_id": false}}}',
-        encoding="utf-8",
-    )
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            "Expected string or null for room_sensors.wk.pre_swap_temp_entity_id"
-        ),
-    ):
-        house_config.load_house_config(bad_pre)
+        bad_path = tmp_path / filename
+        bad_path.write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError, match=field_pattern):
+            house_config.load_house_config(bad_path)

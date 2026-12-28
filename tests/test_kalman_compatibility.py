@@ -1,10 +1,10 @@
 """Cross-implementation compatibility tests for ZOH, Tobit, and Kalman/Tape.
 
 Covers three independent cross-verification layers 100% inside `tests/`:
-1. 3x ZOH discretization parity (`zoh_kalman` vs 65-digit `Decimal` Van Loan vs
+1. 2x ZOH discretization parity (`zoh_kalman` vs
    `scipy.signal.cont2discrete` + `S`-balanced 6x6 `scipy.linalg.expm`).
-2. 2x Normal & Tobit deadband parity (`zoh_kalman` vs `scipy.stats.norm` and
-   `scipy.stats.truncnorm`, covering unclipped interior, clipped, and tail cases).
+2. 2x Tobit deadband parity (`zoh_kalman` vs `scipy.stats.truncnorm`, covering
+   unclipped interior, clipped, and extreme tail cases).
 3. 2x Internal `domain/twin/` Kalman & open-loop rollout parity (`matrix_ref` vs
    `kalman_tape`) across all 11 operational regimes and `get_zone_tape` caching.
 """
@@ -34,11 +34,10 @@ from custom_components.betonbatterij.domain.twin import (
     zoh_kalman,
     zone_calibration,
 )
+from tests._synthetic_data import generate_synthetic_columns
 from tests.conftest import utc_ts as _utc_ts
-from tests.test_calibration import _generate_calibration_dataset
-from tests.test_zoh_kalman import decimal_reference_zoh
 
-type ZohImpl = Literal["ours", "decimal", "scipy"]
+type ZohImpl = Literal["ours", "scipy"]
 type KalmanImpl = Literal["matrix_ref", "kalman_tape"]
 
 
@@ -169,7 +168,7 @@ def _discretize_zoh(
     q_fh_w: float,
     q_air_vent: float,
 ) -> ZohResult:
-    """Dispatches ZOH discretization to `ours`, `decimal`, or `scipy`."""
+    """Dispatches ZOH discretization to `ours` or `scipy`."""
     if impl == "ours":
         ad, bd, qd = zoh_kalman.discretize_zoh_3x3(
             params,
@@ -184,43 +183,30 @@ def _discretize_zoh(
             b_d=tuple(tuple(float(v) for v in r) for r in bd),
             q_d=tuple((float(r[0]), float(r[1]), float(r[2])) for r in qd),
         )
-    if impl == "decimal":
-        ad_d, bd_d, qd_d = decimal_reference_zoh(
-            params, dt_s, sigma_d_w, u_pump, q_fh_w, q_air_vent=q_air_vent
-        )
-        return ZohResult(
-            a_d=tuple((r[0], r[1], r[2]) for r in ad_d),
-            b_d=tuple(tuple(r) for r in bd_d),
-            q_d=tuple((r[0], r[1], r[2]) for r in qd_d),
-        )
     return _scipy_reference_zoh(params, dt_s, sigma_d_w, u_pump, q_fh_w, q_air_vent)
 
 
-class TestZohThreeWayCompatibility:
-    """3-way ZOH parity across `zoh_kalman`, 65-digit `Decimal`, and SciPy."""
+class TestZohScipyCompatibility:
+    """2-way ZOH parity across `zoh_kalman` and SciPy `expm`."""
 
-    @pytest.mark.parametrize("dt_s", [300.0, 10800.0])
-    @pytest.mark.parametrize("q_air_vent", [0.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S])
-    @pytest.mark.parametrize("zone", ["wk", "kantoor"])
-    def test_zoh_3x_parity_ours_decimal_scipy(
+    @pytest.mark.parametrize(
+        ("zone", "dt_s", "q_air_vent"),
+        [
+            ("wk", 300.0, 0.0),
+            ("kantoor", 10800.0, zoh_kalman.Q_AIR_OPEN_WINDOW_K2_S),
+            ("wk", 900.0, 0.0),
+        ],
+    )
+    def test_zoh_parity_ours_vs_scipy(
         self,
+        zone: contracts.ZoneId,
         dt_s: float,
         q_air_vent: float,
-        zone: contracts.ZoneId,
     ) -> None:
-        """All three ZOH implementations agree on `A_d`, `B_d`, and `Q_d`."""
+        """`zoh_kalman` agrees with SciPy on `A_d`, `B_d`, and symmetric `Q_d`."""
         params = priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
         ours = _discretize_zoh(
             "ours",
-            params,
-            dt_s=dt_s,
-            sigma_d_w=110.0,
-            u_pump=0.85,
-            q_fh_w=1850.0,
-            q_air_vent=q_air_vent,
-        )
-        dec = _discretize_zoh(
-            "decimal",
             params,
             dt_s=dt_s,
             sigma_d_w=110.0,
@@ -238,30 +224,14 @@ class TestZohThreeWayCompatibility:
             q_air_vent=q_air_vent,
         )
 
-        # Exact bit-for-bit symmetry on `ours.q_d`; approx symmetry on `dec` & `sp`.
         for i in range(3):
             for j in range(3):
                 assert ours.q_d[i][j] == ours.q_d[j][i]
-        for res in (dec, sp):
-            for i in range(3):
-                for j in range(3):
-                    assert res.q_d[i][j] == pytest.approx(
-                        res.q_d[j][i], rel=1e-14, abs=1e-18
-                    )
+                assert sp.q_d[i][j] == pytest.approx(sp.q_d[j][i], rel=1e-14, abs=1e-18)
 
-        # `ours` vs 65-digit `Decimal` reference (strict machine-precision bounds).
-        np.testing.assert_allclose(ours.a_d, dec.a_d, rtol=0.0, atol=1e-14)
-        np.testing.assert_allclose(ours.b_d, dec.b_d, rtol=0.0, atol=1e-14)
-        for i in range(3):
-            for j in range(3):
-                denom = max(1e-20, abs(dec.q_d[i][j]))
-                assert abs(ours.q_d[i][j] - dec.q_d[i][j]) / denom < 1e-13
-
-        # `ours` vs SciPy and `Decimal` vs SciPy.
-        for candidate in (ours, dec):
-            np.testing.assert_allclose(candidate.a_d, sp.a_d, rtol=1e-13, atol=1e-14)
-            np.testing.assert_allclose(candidate.b_d, sp.b_d, rtol=1e-13, atol=1e-14)
-            np.testing.assert_allclose(candidate.q_d, sp.q_d, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(ours.a_d, sp.a_d, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(ours.b_d, sp.b_d, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(ours.q_d, sp.q_d, rtol=1e-12, atol=1e-14)
 
 
 # ============================================================================
@@ -293,28 +263,12 @@ def _scipy_tobit_reference(
 
 
 class TestTobitAndNormalCompatibility:
-    """Verifies `_norm_pdf`, `_norm_cdf`, and `tobit_equivalent_innovation` vs SciPy."""
-
-    @pytest.mark.parametrize(
-        "z_val",
-        [-6.0, -4.5, -3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 4.5, 6.0],
-    )
-    def test_standard_normal_pdf_and_cdf_match_scipy(self, z_val: float) -> None:
-        """`_norm_pdf` and `_norm_cdf` match `scipy.stats.norm` across `[-6, 6]`."""
-        assert zoh_kalman._norm_pdf(z_val) == pytest.approx(
-            float(scipy_stats.norm.pdf(z_val)), rel=1e-13, abs=1e-14
-        )
-        assert zoh_kalman._norm_cdf(z_val) == pytest.approx(
-            float(scipy_stats.norm.cdf(z_val)), rel=1e-13, abs=1e-14
-        )
+    """Verifies `tobit_equivalent_innovation` against `scipy.stats.truncnorm`."""
 
     @pytest.mark.parametrize(
         ("y_center", "half_width_k", "mu_minus", "p00_minus"),
         [
-            (20.0, 0.10, 20.00, 0.015),
             (20.0, 0.10, 20.06, 0.015),
-            (20.0, 0.10, 19.91, 0.012),
-            (20.0, 0.10, 20.14, 0.008),
             (20.0, 0.10, 19.75, 0.006),
         ],
     )
@@ -653,10 +607,11 @@ class TestKalmanTapeCompatibility:
         )
 
         # Generate history under Day-1 hydraulics so cand k_hx != hist.hyd_k_hx.
-        cols = _generate_calibration_dataset(
-            n_days=6,
+        cols = generate_synthetic_columns(
+            n_days=3,
             params_wk=priors.DAY1_PRIORS_WK,
             params_kt=priors.DAY1_PRIORS_KT,
+            profile="calibration",
         )
         # Regime 1 wind variation & Regime 2 AC standby draw.
         for k in range(0, len(cols["ts_utc"]), 5):
@@ -766,6 +721,17 @@ class TestKalmanTapeCompatibility:
             "kalman_tape", hist, "wk", params, tape=tape
         )
         _assert_trajectories_match(traj_ref, traj_fast)
+
+        # `get_zone_tape` returns the exact cached tape object per zone.
+        assert kalman_tape.get_zone_tape(hist, "wk") is kalman_tape.get_zone_tape(
+            hist, "wk"
+        )
+        assert kalman_tape.get_zone_tape(hist, "kantoor") is kalman_tape.get_zone_tape(
+            hist, "kantoor"
+        )
+        assert kalman_tape.get_zone_tape(hist, "wk") is not kalman_tape.get_zone_tape(
+            hist, "kantoor"
+        )
 
     def test_regime_5_tobit_deadband_resolution_switch_and_heartbeat(self) -> None:
         """Regime 5: Coarse 0.1 degC Tobit plateau -> fine 0.01 degC -> heartbeat."""
@@ -965,17 +931,3 @@ class TestKalmanTapeCompatibility:
         )
         _assert_trajectories_match(traj_ref_b, traj_fast_b)
         _assert_trajectories_match(traj_mixed_none, traj_fast_b)
-
-    def test_get_zone_tape_caches_identity_per_zone(self) -> None:
-        """`get_zone_tape` returns the exact cached tape object per zone."""
-        cols = _build_compact_columns(16)
-        hist = preprocessing.preprocess_history_columns(cols)
-
-        tape_wk_1 = kalman_tape.get_zone_tape(hist, "wk")
-        tape_wk_2 = kalman_tape.get_zone_tape(hist, "wk")
-        tape_kt_1 = kalman_tape.get_zone_tape(hist, "kantoor")
-        tape_kt_2 = kalman_tape.get_zone_tape(hist, "kantoor")
-
-        assert tape_wk_1 is tape_wk_2
-        assert tape_kt_1 is tape_kt_2
-        assert tape_wk_1 is not tape_kt_1

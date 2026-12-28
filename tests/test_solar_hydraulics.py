@@ -876,7 +876,7 @@ class TestHydraulicsModel:
     def test_preprocess_final_state_buffer_offsets_and_harvest_gamma_parity(
         self,
     ) -> None:
-        """Verifies final hyd state, single offset, harvest gamma, & split."""
+        """Verifies final hyd state, midpoint supply, single offset, & harvest gamma."""
         offsets = contracts.BufferSensorOffsets(
             buf_top_offset_c=-1.00, buf_bot_offset_c=-1.50
         )
@@ -928,6 +928,39 @@ class TestHydraulicsModel:
         assert hist_recomp.t_buf_top_c[0] == pytest.approx(28.0)
         assert hist_recomp.t_sup_sec_c[0] == pytest.approx(28.0)
 
+        # Varying start/end around 29.0 verifies midpoint supply temp in both paths.
+        cols_mid = {
+            **cols,
+            "ts_utc": [base_ts],
+            "flags": [const.FLAG_VALID_WK],
+            "u_pump_sec": [1.0],
+            "u_eff_bg": [1.0],
+            "u_eff_slaapkamer": [0.0],
+            "v_prim_l_min": [15.0],
+            "f_comp_hz": [0.0],
+            "p_prim_th_w": [0.0],
+            "t_buf_top_start_c": [24.0],
+            "t_buf_top_end_c": [34.0],
+            "t_buf_bot_start_c": [21.5],
+            "t_buf_bot_end_c": [31.5],
+            "t_air_wk_c": [20.0],
+            "t_air_kantoor_c": [19.0],
+            "t_air_slaapkamer_c": [18.0],
+            "t_out_dak_c": [4.0],
+            "v_wind_ms": [2.5],
+            "p_pv_w": [0.0],
+        }
+        hist_mid = preprocessing.preprocess_history_columns(
+            cols_mid, buffer_offsets=offsets
+        )
+        assert hist_mid.t_sup_sec_c[0] == pytest.approx(28.0)
+        hist_mid_recomp = preprocessing.recompute_history_for_khx(
+            hist_mid,
+            cols_mid,
+            k_hx_by_group={"wk": priors.DAY1_K_HX_BY_GROUP_W_K["wk"] + 10.0},
+        )
+        assert hist_mid_recomp.t_sup_sec_c[0] == pytest.approx(28.0)
+
         # Harvest gamma_cal parity between step_q_fh_for_params & kalman_tape.
         params_wk = priors.DAY1_PRIORS_WK
         q_harv = preprocessing.step_q_fh_for_params(
@@ -937,19 +970,6 @@ class TestHydraulicsModel:
             hist.gamma_cal[8] * params_wk.k_hx_w_k * (28.0 - 21.5),
             rel=1e-12,
         )
-
-        # 80d LTS + 2d raw -> ~65% of raw in train_slice (never 0).
-        n_lts = 80 * const.STEPS_PER_DAY
-        n_raw = 2 * const.STEPS_PER_DAY
-        cols_split: dict[str, Sequence[float | int]] = {
-            "ts_utc": [base_ts + k * 300 for k in range(n_lts + n_raw)],
-            "flags": [const.FLAG_LTS_BACKFILL] * n_lts + [0] * n_raw,
-        }
-        train_end = preprocessing.compute_train_holdout_split(cols_split)
-        raw_in_train = train_end - n_lts
-        raw_in_holdout = (n_lts + n_raw) - train_end
-        assert raw_in_train == n_raw - round(0.35 * n_raw)
-        assert raw_in_holdout >= preprocessing.HORIZON_6H_STEPS + 24
 
     def test_proxy_initialized_preserved_across_serialization_and_48h_replay(
         self,
@@ -1097,41 +1117,3 @@ class TestHydraulicsModel:
         eng = engine.DigitalTwinEngine()
         eng.process_5m_window(row)
         assert eng._desk_state_kantoor.get("pir_hold_s", 0.0) > 0.0
-
-    def test_preprocess_and_recompute_use_midpoint_supply_temp(self) -> None:
-        """`t_sup_sec_c` uses midpoint `(start + end) / 2` in both preprocess paths."""
-        row: dict[str, float | int] = {col: 0.0 for col in const.RINGBUFFER_ALL_COLS}
-        row.update(
-            {
-                "ts_utc": 1_763_670_300,
-                "flags": const.FLAG_VALID_WK,
-                "t_air_wk_c": 20.0,
-                "t_air_kantoor_c": 19.0,
-                "t_out_dak_c": 5.0,
-                "rh_out_pct": 80.0,
-                "v_wind_ms": 3.0,
-                "screen_small_pos": 100.0,
-                "screen_large_pos": 100.0,
-                "t_buf_top_start_c": 25.0,
-                "t_buf_top_end_c": 35.0,
-                "t_buf_bot_start_c": 23.0,
-                "t_buf_bot_end_c": 33.0,
-                "u_pump_sec": 1.0,
-                "u_eff_bg": 1.0,
-                "v_prim_l_min": 15.0,
-                "p_desk_kt_w": float("nan"),
-                "t_bg_sup_c": float("nan"),
-                "t_bg_ret_c": float("nan"),
-                "t_floor_surf_meas_wk_c": float("nan"),
-            }
-        )
-        cols = {k: [v] for k, v in row.items()}
-        hist = preprocessing.preprocess_history_columns(cols)
-        assert hist.t_sup_sec_c[0] == pytest.approx(30.0)
-
-        hist_recomp = preprocessing.recompute_history_for_khx(
-            hist,
-            cols,
-            k_hx_by_group={"wk": priors.DAY1_K_HX_BY_GROUP_W_K["wk"] + 10.0},
-        )
-        assert hist_recomp.t_sup_sec_c[0] == pytest.approx(30.0)

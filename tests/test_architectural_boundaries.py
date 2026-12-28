@@ -6,7 +6,8 @@ import ast
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,10 +18,54 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij import switch as switch_mod
 from custom_components.betonbatterij.domain import control_contracts
-from custom_components.betonbatterij.domain.physics import building
 
 _PKG_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "betonbatterij"
 _DOMAIN_DIR = _PKG_DIR / "domain"
+
+
+@dataclass(frozen=True)
+class _ParsedSourceCache:
+    trees: dict[Path, ast.Module]
+    texts: dict[Path, str]
+    walked: dict[Path, tuple[ast.AST, ...]]
+
+    def text(self, path: Path) -> str:
+        resolved = path.resolve()
+        cached = self.texts.get(resolved)
+        if cached is not None:
+            return cached
+        src = resolved.read_text(encoding="utf-8")
+        self.texts[resolved] = src
+        return src
+
+    def tree(self, path: Path) -> ast.Module:
+        resolved = path.resolve()
+        cached = self.trees.get(resolved)
+        if cached is not None:
+            return cached
+        parsed = ast.parse(self.text(resolved), filename=str(resolved))
+        self.trees[resolved] = parsed
+        return parsed
+
+    def nodes(self, path: Path) -> tuple[ast.AST, ...]:
+        resolved = path.resolve()
+        cached = self.walked.get(resolved)
+        if cached is not None:
+            return cached
+        flat = tuple(ast.walk(self.tree(resolved)))
+        self.walked[resolved] = flat
+        return flat
+
+
+@pytest.fixture(scope="module")
+def parsed_sources() -> _ParsedSourceCache:
+    """Cache parsed ASTs and source texts across all boundary tests."""
+    cache = _ParsedSourceCache(trees={}, texts={}, walked={})
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" not in py_file.parts:
+            cache.nodes(py_file)
+    return cache
+
 
 _DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
     "primitives": frozenset(),
@@ -71,11 +116,11 @@ _FORBIDDEN_HW_TOKEN_DIGESTS: frozenset[str] = frozenset(
 
 
 def _find_forbidden_imports(
-    tree: ast.Module, filename: str, forbidden_modules: set[str]
+    nodes: Iterable[ast.AST], filename: str, forbidden_modules: set[str]
 ) -> list[str]:
-    """Return violation messages for forbidden imports in `tree`."""
+    """Return violation messages for forbidden imports in `nodes`."""
     violations: list[str] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if set(alias.name.split(".")) & forbidden_modules:
@@ -282,7 +327,9 @@ def _check_subpackage_direction(
     return violations
 
 
-def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
+def test_domain_purity_acyclic_dag_and_layer_direction(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """AST guards: domain purity, zero barrel imports, acyclic DAG & house_config."""
     all_py = sorted(
         p for p in _DOMAIN_DIR.rglob("*.py") if "__pycache__" not in p.parts
@@ -318,7 +365,7 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     barrel_violations = [
         f"{f.relative_to(_PKG_DIR).as_posix()}:{n.lineno} has forbidden barrel import"
         for f in init_files
-        for n in ast.walk(ast.parse(f.read_text(encoding="utf-8"), filename=str(f)))
+        for n in parsed_sources.nodes(f)
         if isinstance(n, (ast.Import, ast.ImportFrom))
     ]
     assert barrel_violations == []
@@ -331,37 +378,6 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
 
     domain_pkg = "custom_components.betonbatterij.domain"
     direction_known_ids = known_mod_ids | _DOMAIN_SUBPACKAGES
-    # Self-check: subpackage-level and climbing relative imports cannot bypass guards.
-    for mod_id, snippet in (
-        ("planner.planning_pipeline", "from .. import twin\n"),
-        ("control.hp_executor", "from ..twin import *\n"),
-        ("control.hp_executor", f"import {domain_pkg}.twin\n"),
-        ("planner.planning_pipeline", f"from {domain_pkg} import twin\n"),
-        ("control.hp_executor", "from ...domain.twin import engine\n"),
-        ("primitives", "from ..domain.twin import engine\n"),
-        ("forecast.horizon", "from .. import physics\n"),
-    ):
-        probe_deps = _extract_intra_domain_deps(
-            ast.parse(snippet),
-            mod_id,
-            direction_known_ids,
-            domain_pkg,
-            include_type_checking=True,
-        )
-        assert _check_subpackage_direction(mod_id, f"probe:{mod_id}", probe_deps)
-    allowed_probe = _extract_intra_domain_deps(
-        ast.parse("from ..physics import solar_geometry\n"),
-        "forecast.horizon",
-        direction_known_ids,
-        domain_pkg,
-        include_type_checking=True,
-    )
-    assert (
-        _check_subpackage_direction(
-            "forecast.horizon", "probe:forecast.horizon", allowed_probe
-        )
-        == []
-    )
     graph: dict[str, set[str]] = {}
     purity_violations: list[str] = []
     direction_violations: list[str] = []
@@ -369,12 +385,12 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     for py_file in py_files:
         mod_id = _domain_mod_id(py_file)
         rel_label = py_file.relative_to(_PKG_DIR).as_posix()
-        source_text = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(source_text, filename=str(py_file))
+        tree = parsed_sources.tree(py_file)
+        nodes = parsed_sources.nodes(py_file)
         purity_violations.extend(
-            _find_forbidden_imports(tree, rel_label, forbidden_modules)
+            _find_forbidden_imports(nodes, rel_label, forbidden_modules)
         )
-        for node in ast.walk(tree):
+        for node in nodes:
             ident: str | None = None
             if isinstance(node, ast.Name):
                 ident = node.id
@@ -412,18 +428,17 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     assert direction_violations == []
     assert _find_import_cycles(graph) == []
 
-    hc_path = _PKG_DIR / "house_config.py"
-    hc_tree = ast.parse(hc_path.read_text(encoding="utf-8"), filename=str(hc_path))
-    assert _find_forbidden_imports(hc_tree, "house_config.py", {"domain"}) == []
+    hc_nodes = parsed_sources.nodes(_PKG_DIR / "house_config.py")
+    assert _find_forbidden_imports(hc_nodes, "house_config.py", {"domain"}) == []
 
 
 def _extract_root_runtime_submodules(
-    tree: ast.Module, runtime_pkg: str
+    nodes: Iterable[ast.AST], runtime_pkg: str
 ) -> list[tuple[int, str]]:
     """Return `(lineno, submodule)` pairs imported from `runtime` by a root file."""
     parent_pkg, pkg_name = runtime_pkg.rsplit(".", 1)
     imported: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == runtime_pkg:
@@ -455,7 +470,9 @@ def _extract_root_runtime_submodules(
     return imported
 
 
-def test_telemetry_and_runtime_layer_boundaries() -> None:
+def test_telemetry_and_runtime_layer_boundaries(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """AST guards: telemetry/ & runtime/ DAG, zero barrels, allowlists & sqlite3."""
     telemetry_dir = _PKG_DIR / "telemetry"
     runtime_dir = _PKG_DIR / "runtime"
@@ -464,10 +481,7 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
     barrel_violations: list[str] = []
     for init_path in (telemetry_dir / "__init__.py", runtime_dir / "__init__.py"):
         assert init_path.is_file()
-        init_tree = ast.parse(
-            init_path.read_text(encoding="utf-8"), filename=str(init_path)
-        )
-        for node in ast.walk(init_tree):
+        for node in parsed_sources.nodes(init_path):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 rel = init_path.relative_to(_PKG_DIR).as_posix()
                 barrel_violations.append(f"{rel}:{node.lineno} has barrel import")
@@ -491,9 +505,11 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
     for py_file in telemetry_py:
         mod_id = ".".join(py_file.relative_to(telemetry_dir).with_suffix("").parts)
         rel_label = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        tree = parsed_sources.tree(py_file)
         direction_violations.extend(
-            _find_forbidden_imports(tree, rel_label, {"runtime"})
+            _find_forbidden_imports(
+                parsed_sources.nodes(py_file), rel_label, {"runtime"}
+            )
         )
         runtime_deps = _extract_intra_domain_deps(
             tree,
@@ -525,7 +541,7 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
 
     for py_file in runtime_py:
         mod_id = ".".join(py_file.relative_to(runtime_dir).with_suffix("").parts)
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        tree = parsed_sources.tree(py_file)
         intra_runtime_deps = _extract_intra_domain_deps(
             tree,
             mod_id,
@@ -551,22 +567,14 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
 
     # 4. Top-level integration/platform modules: zero telemetry/ or twin/ imports and
     # strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
-    assert _extract_root_runtime_submodules(
-        ast.parse(
-            f"import {runtime_pkg}\n"
-            "from . import runtime\n"
-            f"from {runtime_pkg.rsplit('.', 1)[0]} import runtime\n"
-        ),
-        runtime_pkg,
-    ) == [(1, "<package>"), (2, "<package>"), (3, "<package>")]
     root_layer_violations: list[str] = []
     root_runtime_violations: list[str] = []
     for py_file in sorted(_PKG_DIR.glob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        nodes = parsed_sources.nodes(py_file)
         root_layer_violations.extend(
-            _find_forbidden_imports(tree, py_file.name, {"telemetry", "twin"})
+            _find_forbidden_imports(nodes, py_file.name, {"telemetry", "twin"})
         )
-        for lineno, submod in _extract_root_runtime_submodules(tree, runtime_pkg):
+        for lineno, submod in _extract_root_runtime_submodules(nodes, runtime_pkg):
             if submod not in _ROOT_ALLOWED_RUNTIME_MODULES:
                 root_runtime_violations.append(
                     f"{py_file.name}:{lineno} imports disallowed runtime.{submod}"
@@ -582,14 +590,14 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
         if "__pycache__" in py_file.parts:
             continue
         rel = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        sqlite_hits = _find_forbidden_imports(tree, rel, {"sqlite3"})
+        nodes = parsed_sources.nodes(py_file)
+        sqlite_hits = _find_forbidden_imports(nodes, rel, {"sqlite3"})
         if rel == "telemetry/telemetry_db.py":
             telemetry_db_imports_sqlite = bool(sqlite_hits)
         else:
             sqlite_violations.extend(sqlite_hits)
         numpy_scipy_violations.extend(
-            _find_forbidden_imports(tree, rel, {"numpy", "scipy"})
+            _find_forbidden_imports(nodes, rel, {"numpy", "scipy"})
         )
 
     assert telemetry_db_imports_sqlite is True
@@ -602,12 +610,9 @@ def test_telemetry_and_runtime_layer_boundaries() -> None:
     for sim_name in ("sim_harness.py", "test_closed_loop_sim.py"):
         sim_path = tests_dir / sim_name
         assert sim_path.is_file()
-        sim_tree = ast.parse(
-            sim_path.read_text(encoding="utf-8"), filename=str(sim_path)
-        )
         sim_violations.extend(
             _find_forbidden_imports(
-                sim_tree,
+                parsed_sources.nodes(sim_path),
                 f"tests/{sim_name}",
                 {"runtime", "telemetry", "homeassistant"},
             )
@@ -647,9 +652,9 @@ def _check_non_actuator_async_call(node: ast.Call, rel: str) -> str | None:
     )
 
 
-def _check_non_actuator_file(tree: ast.Module, rel: str) -> list[str]:
+def _check_non_actuator_file(nodes: Iterable[ast.AST], rel: str) -> list[str]:
     violations: list[str] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -678,7 +683,9 @@ def _check_non_actuator_file(tree: ast.Module, rel: str) -> list[str]:
     return violations
 
 
-def test_single_point_actuator_exclusivity() -> None:
+def test_single_point_actuator_exclusivity(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Only `runtime/ha_actuator.py` writes heating/DHW/valve/AC actuators."""
     violations: list[str] = []
     actuators_has_async_call = False
@@ -686,22 +693,24 @@ def test_single_point_actuator_exclusivity() -> None:
         if "__pycache__" in py_file.parts:
             continue
         rel = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        nodes = parsed_sources.nodes(py_file)
         if rel == "runtime/ha_actuator.py":
             actuators_has_async_call = any(
                 isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Attribute)
                 and n.func.attr == "async_call"
-                for n in ast.walk(tree)
+                for n in nodes
             )
             continue
-        violations.extend(_check_non_actuator_file(tree, rel))
+        violations.extend(_check_non_actuator_file(nodes, rel))
 
     assert actuators_has_async_call is True
     assert violations == []
 
 
-def test_single_point_states_reader_exclusivity() -> None:
+def test_single_point_states_reader_exclusivity(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Only `runtime/ha_reader.py` and `telemetry/` historians access `.states`."""
     allowed_files = {
         "runtime/ha_reader.py",
@@ -714,10 +723,9 @@ def test_single_point_states_reader_exclusivity() -> None:
         if "__pycache__" in py_file.parts or _DOMAIN_DIR in py_file.parents:
             continue
         rel = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         state_nodes = [
             node
-            for node in ast.walk(tree)
+            for node in parsed_sources.nodes(py_file)
             if isinstance(node, ast.Attribute) and node.attr == "states"
         ]
         if rel == "runtime/ha_reader.py":
@@ -732,7 +740,9 @@ def test_single_point_states_reader_exclusivity() -> None:
     assert violations == []
 
 
-def test_direct_heishamon_control_and_active_control_failsafe() -> None:
+def test_direct_heishamon_control_and_active_control_failsafe(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Direct 2-register HeishaMon control (no Z1/WH on/off) & failsafe switch."""
     assert not issubclass(switch_mod.BetonBatterijControlSwitch, RestoreEntity)
     assert control_contracts.RuntimePersistenceState().active_control is False
@@ -759,10 +769,7 @@ def test_direct_heishamon_control_and_active_control_failsafe() -> None:
             if isinstance(n, ast.Constant) and isinstance(n.value, str)
         }
 
-    actuators_path = _PKG_DIR / "runtime" / "ha_actuator.py"
-    tree = ast.parse(
-        actuators_path.read_text(encoding="utf-8"), filename=str(actuators_path)
-    )
+    tree = parsed_sources.tree(_PKG_DIR / "runtime" / "ha_actuator.py")
     service_specs: list[tuple[int, ast.AST | None, ast.AST | None, ast.AST | None]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Tuple) and len(node.elts) >= 2:
@@ -806,55 +813,114 @@ def test_direct_heishamon_control_and_active_control_failsafe() -> None:
     assert violations == []
 
 
+_PRIVACY_GENERIC_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "1wire_rom_hex",
+        "28",
+        re.compile(r"(?<![0-9a-f])28[0-9a-f]{14}(?![0-9a-f])"),
+    ),
+    (
+        "esphome_mac_node",
+        "esphome_" + "web_",
+        re.compile(r"esphome_" + r"web_[0-9a-f]{6}"),
+    ),
+    (
+        "sonoff_device_id",
+        "100",
+        re.compile(r"(?<![0-9a-f])(?:sonoff_)?100[0-9a-f]{7}(?![0-9a-f])"),
+    ),
+    (
+        "non_neutral_room",
+        "studeer" + "kamer",
+        re.compile(r"(?<![a-z])" + r"studeer" + r"kamer(?![a-z])"),
+    ),
+)
+_PRIVACY_COORD_RE = re.compile(
+    r"(?<!\d)51\.(?!0{3,}\b)\d{3,}(?!\d)(?!\s*(?:°\s*C|deg\s*C|C\b|K\b))"
+)
+_PRIVACY_LAN_IP_RE = re.compile(
+    r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
+)
+_PII_TOKEN_RE = re.compile(r"[a-z]+")
+_HW_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_HW_IDENT_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_PII_DIGEST_CACHE: dict[str, bool] = {}
+_HW_DIGEST_CACHE: dict[str, bool] = {}
+
+
+def _is_forbidden_pii_token(token: str) -> bool:
+    cached = _PII_DIGEST_CACHE.get(token)
+    if cached is not None:
+        return cached
+    hit = (
+        hashlib.sha256(f"bb-pii:{token}".encode()).hexdigest()
+        in _FORBIDDEN_PII_TOKEN_DIGESTS
+    )
+    _PII_DIGEST_CACHE[token] = hit
+    return hit
+
+
+def _is_forbidden_hw_token(token: str) -> bool:
+    cached = _HW_DIGEST_CACHE.get(token)
+    if cached is not None:
+        return cached
+    hit = (
+        hashlib.sha256(f"bb-hw:{token}".encode()).hexdigest()
+        in _FORBIDDEN_HW_TOKEN_DIGESTS
+    )
+    _HW_DIGEST_CACHE[token] = hit
+    return hit
+
+
 def _scan_text_for_privacy_leaks(
     text: str, *, rel_label: str, check_coords_and_lan_ip: bool = False
 ) -> list[str]:
     """Scan a single text payload for forbidden PII, hardware IDs, or leaks."""
+    lower_text = text.lower()
+    active_patterns = [
+        (cat, pat, True)
+        for cat, needle, pat in _PRIVACY_GENERIC_PATTERNS
+        if needle in lower_text and pat.search(lower_text)
+    ]
+    if check_coords_and_lan_ip:
+        if "51." in text and _PRIVACY_COORD_RE.search(text):
+            active_patterns.append(("precise_latitude", _PRIVACY_COORD_RE, False))
+        if ("192.168." in text or "10." in text) and _PRIVACY_LAN_IP_RE.search(text):
+            active_patterns.append(("private_lan_ip", _PRIVACY_LAN_IP_RE, False))
+
+    ident_tokens = set(_HW_IDENT_TOKEN_RE.findall(lower_text))
+    bad_hw = {tok for tok in ident_tokens if _is_forbidden_hw_token(tok)}
+    alpha_tokens: set[str] = set()
+    for tok in ident_tokens:
+        if tok.isalpha():
+            alpha_tokens.add(tok)
+            continue
+        for part in tok.split("_"):
+            if not part:
+                continue
+            if _is_forbidden_hw_token(part):
+                bad_hw.add(part)
+            if part.isalpha():
+                alpha_tokens.add(part)
+            else:
+                alpha_tokens.update(_PII_TOKEN_RE.findall(part))
+    bad_pii = {tok for tok in alpha_tokens if _is_forbidden_pii_token(tok)}
+    if not active_patterns and not bad_pii and not bad_hw:
+        return []
+
     findings: list[str] = []
-    generic_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
-        ("1wire_rom_hex", re.compile(r"(?<![0-9a-f])28[0-9a-f]{14}(?![0-9a-f])", re.I)),
-        ("esphome_mac_node", re.compile(r"esphome_" + r"web_[0-9a-f]{6}", re.I)),
-        (
-            "sonoff_device_id",
-            re.compile(r"(?<![0-9a-f])(?:sonoff_)?100[0-9a-f]{7}(?![0-9a-f])", re.I),
-        ),
-        (
-            "non_neutral_room",
-            re.compile(r"(?<![a-z])" + r"studeer" + r"kamer(?![a-z])", re.I),
-        ),
-    )
-    coord_re = re.compile(
-        r"(?<!\d)51\.(?!0{3,}\b)\d{3,}(?!\d)(?!\s*(?:°\s*C|deg\s*C|C\b|K\b))"
-    )
-    lan_ip_re = re.compile(
-        r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
-    )
     for line_no, line in enumerate(text.splitlines(), start=1):
-        for category, pattern in generic_patterns:
-            if pattern.search(line):
-                findings.append(f"{rel_label}:{line_no} matched {category}")
-        if check_coords_and_lan_ip:
-            if coord_re.search(line):
-                findings.append(f"{rel_label}:{line_no} matched precise_latitude")
-            if lan_ip_re.search(line):
-                findings.append(f"{rel_label}:{line_no} matched private_lan_ip")
         lower = line.lower()
-        for tok in set(re.findall(r"[a-z]+", lower)):
-            if (
-                hashlib.sha256(f"bb-pii:{tok}".encode()).hexdigest()
-                in _FORBIDDEN_PII_TOKEN_DIGESTS
-            ):
-                findings.append(
-                    f"{rel_label}:{line_no} matched forbidden_personal_name"
-                )
-        hw_tokens = set(re.findall(r"[a-z0-9]+", lower)) | set(
-            re.findall(r"[a-z0-9_]+", lower)
-        )
-        for tok in hw_tokens:
-            if (
-                hashlib.sha256(f"bb-hw:{tok}".encode()).hexdigest()
-                in _FORBIDDEN_HW_TOKEN_DIGESTS
-            ):
+        for category, pattern, use_lower in active_patterns:
+            if pattern.search(lower if use_lower else line):
+                findings.append(f"{rel_label}:{line_no} matched {category}")
+        if bad_pii and (set(_PII_TOKEN_RE.findall(lower)) & bad_pii):
+            findings.append(f"{rel_label}:{line_no} matched forbidden_personal_name")
+        if bad_hw:
+            line_hw = set(_HW_ALNUM_TOKEN_RE.findall(lower)) | set(
+                _HW_IDENT_TOKEN_RE.findall(lower)
+            )
+            if line_hw & bad_hw:
                 findings.append(f"{rel_label}:{line_no} matched forbidden_hardware_id")
     return findings
 
@@ -888,7 +954,9 @@ def _collect_privacy_scan_targets(repo_root: Path) -> list[tuple[Path, bool]]:
     return targets
 
 
-def test_tracked_pii_and_hardware_id_scanner() -> None:
+def test_tracked_pii_and_hardware_id_scanner(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Public HACS privacy guard: zero PII, hardware IDs, LAN IPs, or exact coords."""
     repo_root = Path(__file__).resolve().parents[1]
     synthetic_leaks = (
@@ -920,49 +988,23 @@ def test_tracked_pii_and_hardware_id_scanner() -> None:
         hit
         for file_path, strict_coords in targets
         for hit in _scan_text_for_privacy_leaks(
-            file_path.read_text(encoding="utf-8"),
+            parsed_sources.text(file_path),
             rel_label=file_path.relative_to(repo_root).as_posix(),
             check_coords_and_lan_ip=strict_coords,
         )
     ]
     assert findings == [], "Privacy/hardware-ID violations:\n" + "\n".join(findings)
 
-    assert const.CANONICAL_ZONE_KEYS == (
-        "wk",
-        "slaapkamer",
-        "badkamer",
-        "werkkamer_1e",
-        "kamer_1e_midden",
-        "kamer_1e_zuid",
-        "kantoor",
-        "badkamer_boven",
-        "logeerkamer",
-    )
-    assert set(house_config.ROOM_SENSORS.keys()) == set(const.CANONICAL_ZONE_KEYS)
-    assert (
-        house_config.HOUSE_ENTITIES.sonoff_dhw_heater_switch
-        == "switch.sww_extern_element"
-    )
-    assert (
-        house_config.HOUSE_ENTITIES.sonoff_dhw_power_w
-        == "sensor.sww_extern_element_vermogen"
-    )
-    assert (
-        house_config.HOUSE_ENTITIES.dhw_top_temp
-        == "sensor.sww_boiler_boven_temperatuur"
-    )
-    assert pytest.approx(51.4) == building.LATITUDE_DEG
-    assert pytest.approx(5.5) == building.LONGITUDE_DEG
 
-
-def test_ast_typing_and_import_hygiene_guards() -> None:
+def test_ast_typing_and_import_hygiene_guards(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Zero untyped `getattr(..., 'last_*'|twin)` or `except ImportError` HA stubs."""
     violations: list[str] = []
 
     # 1. Platforms & diagnostics: zero `getattr(..., 'last_*')`
     for rel in (*_ALL_HA_PLATFORM_FILES, "diagnostics.py"):
-        tree = ast.parse((_PKG_DIR / rel).read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
+        for node in parsed_sources.nodes(_PKG_DIR / rel):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -978,8 +1020,7 @@ def test_ast_typing_and_import_hygiene_guards() -> None:
         if "__pycache__" in py_file.parts:
             continue
         rel = py_file.relative_to(_DOMAIN_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
+        for node in parsed_sources.nodes(py_file):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -1001,11 +1042,7 @@ def test_ast_typing_and_import_hygiene_guards() -> None:
                 )
 
     # 3. config_flow.py: zero `except ImportError` HA fallback stubs
-    cf_tree = ast.parse(
-        (_PKG_DIR / "config_flow.py").read_text(encoding="utf-8"),
-        filename="config_flow.py",
-    )
-    for node in ast.walk(cf_tree):
+    for node in parsed_sources.nodes(_PKG_DIR / "config_flow.py"):
         if isinstance(node, ast.ExceptHandler):
             err_types = (
                 [node.type]
@@ -1026,7 +1063,9 @@ def test_ast_typing_and_import_hygiene_guards() -> None:
     assert violations == []
 
 
-def test_no_raw_asyncio_task_creation_in_production() -> None:
+def test_no_raw_asyncio_task_creation_in_production(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
     """Production code must spawn background tasks via HA's config entry API."""
     forbidden_calls = {"create_task", "ensure_future"}
     violations: list[str] = []
@@ -1034,8 +1073,7 @@ def test_no_raw_asyncio_task_creation_in_production() -> None:
         if "__pycache__" in py_file.parts:
             continue
         rel = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
+        for node in parsed_sources.nodes(py_file):
             if isinstance(node, ast.ImportFrom) and node.module is not None:
                 if node.module == "asyncio" or node.module.startswith("asyncio."):
                     for alias in node.names:

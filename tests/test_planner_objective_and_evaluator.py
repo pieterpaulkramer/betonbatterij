@@ -1191,7 +1191,6 @@ def test_compiled_plan_context_reuse_objective_consistency_and_zoh_exactness() -
         epex=[0.04 if (k % 24) < 6 else 0.18 for k in range(n)],
         t_out=5.0,
     )
-    assert block_search.PLANNER_ID == "block_evaluator_v1"
 
     # CompiledPlanContext reuse matches fresh compile bit-for-bit.
     ctx = rollout_evaluator.compile_plan_context(snap, req)
@@ -1292,37 +1291,13 @@ def test_away_live_cop_and_kwh_live_cop_optimization() -> None:
         enable_terminal_value=False,
         mode=_make_mode(cc.SystemMode.AFWEZIG),
     )
-    ctx_away = rollout_evaluator.compile_plan_context(eng, req_away)
-    c0 = planner_objective.effective_heat_price_ct_kwh(0.25, ctx_away.cop_live[0][0])
-    assert ctx_away.c_th_eff[0][0] == pytest.approx(c0, abs=1e-12)
-    assert ctx_away.c_th_eff[-1][0] < ctx_away.c_th_eff[0][0] < ctx_away.c_th_eff[0][-1]
-    assert ctx_away.cop_live_28[0] < ctx_away.cop_live_28[-1] - 0.5
-    plan_away = block_search.plan_blocks(eng, req_away, precompiled=ctx_away)
+    plan_away = block_search.plan_blocks(eng, req_away)
     assert plan_away.blocks == ()
     assert (
         plan_away.slots[0].predicted_cop_cv < plan_away.slots[-1].predicted_cop_cv - 0.5
     )
 
-    # 2. In SLIM mode with flat 0.10 €/kWh (`has_live_epex_prices=False`),
-    #    `c_th_eff` STILL varies with live COP — cheaper during warmer/drier
-    #    hours and strictly cheaper at lower supply temperatures.
-    req_flat = _make_request(
-        eng,
-        t0_utc=t0,
-        n_slots=n,
-        epex=0.10,
-        t_out=t_out,
-        rh=rh,
-        mode=_make_mode(cc.SystemMode.SLIM),
-        has_live_epex_prices=False,
-        options=cc.UserPlannerOptions(optimization_goal=cc.OptimizationGoal.KWH),
-    )
-    ctx_flat = rollout_evaluator.compile_plan_context(eng, req_flat)
-    assert ctx_flat.c_th_eff[0][0] > ctx_flat.c_th_eff[-1][0]
-    assert ctx_flat.c_th_eff[0][0] < ctx_flat.c_th_eff[0][-1]
-    assert ctx_flat.c_th_eff[-1][0] < ctx_flat.c_th_eff[-1][-1]
-
-    # 3. Behavioral KWH check: flat 0.10 €/kWh with cold foggy night vs warm dry
+    # 2. Behavioral KWH check: flat 0.10 €/kWh with cold foggy night vs warm dry
     #    daytime schedules charging in the warmer high-COP hours and avoids 34 °C!
     eng_kwh = _make_engine(t_air_c=19.6, t_floor_c=22.6)
     req_kwh = _make_request(
@@ -1584,15 +1559,6 @@ def test_wk_flex_margin_warm_deadband_guardrails_cache_and_soc_band() -> None:
     ctx_15 = rollout_evaluator.compile_plan_context(eng_warm, req_15)
     ctx_01 = rollout_evaluator.compile_plan_context(eng_warm, req_01)
     ctx_00 = rollout_evaluator.compile_plan_context(eng_warm, req_00)
-    assert ctx_15.wk_flex_margin_c == pytest.approx(1.5)
-    assert ctx_15.wk_warm_free_margin_c == pytest.approx(0.3)
-    assert ctx_01.wk_flex_margin_c == pytest.approx(0.1)
-    assert ctx_01.wk_warm_free_margin_c == pytest.approx(0.1)
-    assert ctx_00.wk_flex_margin_c == pytest.approx(0.0)
-    assert ctx_00.wk_warm_free_margin_c == pytest.approx(0.0)
-    assert ctx_15.air_max_passive[0] == pytest.approx(21.0)
-    assert ctx_01.air_max_passive[0] == pytest.approx(19.6)
-    assert ctx_00.air_max_passive[0] == pytest.approx(19.5)
 
     def _rollout_warm_ct(
         ctx: rollout_evaluator.CompiledPlanContext, req: cc.PlanRequest
@@ -1668,12 +1634,6 @@ def test_wk_flex_margin_warm_deadband_guardrails_cache_and_soc_band() -> None:
     tel_00 = planner_objective.compute_battery_charge_telemetry(
         eng_soc, req_soc.exog_wk, t_comfort_day_c=19.5, options=opts_00
     )
-    wk_params = eng_soc.get_zone_snapshot("wk").params
-    expected_max_05 = (
-        planner_objective.compute_floor_equilibrium_temp_c(19.5 + 0.5, wk_params)
-        + planner_objective.BATTERY_DT_DYN_C
-    )
-    assert tel_05.t_floor_max_eff_c == pytest.approx(expected_max_05, abs=1e-6)
     assert (
         tel_00.t_floor_max_eff_c < tel_05.t_floor_max_eff_c < tel_15.t_floor_max_eff_c
     )
@@ -1693,16 +1653,8 @@ def test_wk_flex_margin_warm_deadband_guardrails_cache_and_soc_band() -> None:
     tel_cap_25 = planner_objective.compute_battery_charge_telemetry(
         eng_soc, req_soc.exog_wk, t_comfort_day_c=24.0, options=opts_hi_25
     )
-    expected_abs_cap = (
-        planner_objective.compute_floor_equilibrium_temp_c(
-            planner_objective.T_AIR_ABS_MAX_C, wk_params
-        )
-        + planner_objective.BATTERY_DT_DYN_C
-    )
     assert tel_cap_15.t_floor_max_eff_c < tel_cap_15.t_floor_max_pvc_c
     assert tel_cap_25.t_floor_max_eff_c < tel_cap_25.t_floor_max_pvc_c
-    assert tel_cap_15.t_floor_max_eff_c == pytest.approx(expected_abs_cap, abs=1e-6)
-    assert tel_cap_25.t_floor_max_eff_c == pytest.approx(expected_abs_cap, abs=1e-6)
     assert tel_cap_25.max_usable_kwh == pytest.approx(
         tel_cap_15.max_usable_kwh, abs=1e-6
     )

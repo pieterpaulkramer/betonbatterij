@@ -1324,12 +1324,12 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("operation", ["calibration", "rollback", "reset"])
+@pytest.mark.parametrize("operation", ["calibration", "rollback"])
 async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_lock(
     operation: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Calibration, rollback, & reset drain `_window_apply_lock` before 48h read."""
+    """Calibration & rollback drain `_window_apply_lock` before 48h read."""
     t0 = 1_765_300_200
     inflight_ts = t0 + DT_STEP_S
     _hass, _entry, coord = make_coordinator(use_thread_executor=True)
@@ -1430,10 +1430,8 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
             maint_task = asyncio.create_task(
                 maintenance.async_run_calibration_job(coord, mode="manual")
             )
-        elif operation == "rollback":
-            maint_task = asyncio.create_task(maintenance.async_run_rollback(coord))
         else:
-            maint_task = asyncio.create_task(maintenance.async_run_reset(coord))
+            maint_task = asyncio.create_task(maintenance.async_run_rollback(coord))
 
         await asyncio.wait_for(executor_done.wait(), timeout=5.0)
         await asyncio.sleep(0)

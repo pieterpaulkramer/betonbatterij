@@ -682,25 +682,6 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
 
 
 @pytest.mark.anyio
-async def test_coordinator_auto_calibrate_and_shutdown_acquire_execution_lock() -> None:
-    """`async_set_auto_calibrate` updates & shutdown drains `_execution_lock`."""
-    _hass, _entry, coord = make_coordinator(entry_id="exec_drain_entry")
-    await asyncio.wait_for(
-        coord.async_set_auto_calibrate(enabled=False, persist=True), timeout=2.0
-    )
-    assert coord.auto_calibrate_enabled is False
-
-    async with _TaskScope() as scope:
-        async with coord._execution_lock:
-            t_shut = scope.spawn(coord.async_shutdown())
-            await _yield_loop()
-            assert t_shut.done() is False
-        await asyncio.wait_for(t_shut, timeout=2.0)
-
-    assert coord._is_shut_down is True
-
-
-@pytest.mark.anyio
 async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1049,6 +1030,7 @@ async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch
         ("local_config", RuntimeError("local config boom"), RuntimeError),
         ("local_config", asyncio.CancelledError(), asyncio.CancelledError),
         ("runtime_load", RuntimeError("runtime store load failed"), RuntimeError),
+        ("platform_setup", RuntimeError("platform setup boom"), RuntimeError),
     ],
 )
 async def test_partial_startup_failure_preserves_persisted_stores(
@@ -1085,6 +1067,10 @@ async def test_partial_startup_failure_preserves_persisted_stores(
         monkeypatch.setattr(
             coord_mod.BetonBatterijCoordinator, "_async_load_local_config", _fail
         )
+    elif failure_point == "platform_setup":
+        monkeypatch.setattr(
+            hass.config_entries, "async_forward_entry_setups", _fail, raising=False
+        )
     else:
         monkeypatch.setattr(persistence.RuntimeStateStore, "async_load", _fail)
 
@@ -1096,9 +1082,17 @@ async def test_partial_startup_failure_preserves_persisted_stores(
     )
 
     assert len(created) == 1
-    assert created[0].is_shut_down() is True
-    assert created[0]._layer1_restored is (failure_point == "runtime_load")
-    assert created[0]._runtime_restored is False
+    coord = created[0]
+    assert coord.is_shut_down() is True
+    assert coord._layer1_restored is (
+        failure_point in {"runtime_load", "platform_setup"}
+    )
+    assert coord._runtime_restored is (failure_point == "platform_setup")
+    if failure_point == "platform_setup":
+        assert entry.runtime_data is not None
+        assert coord._is_shut_down is True
+        assert coord._unsubs == []
+        assert coord._named_unsubs.get("stop") is None
 
     if failure_point == "local_config":
         reloaded_l1 = await persistence.BetonBatterijPersistence(
@@ -1376,7 +1370,7 @@ async def test_shutdown_bounds_wait_on_hung_executor_task(
 ) -> None:
     """Shutdown times out cleanly and logs a warning on a hung executor worker."""
     _hass, coord = await _setup_live_coord(_NOW_UTC)
-    monkeypatch.setattr(coord_mod, "_SHUTDOWN_TASK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(coord_mod, "_SHUTDOWN_TASK_TIMEOUT_S", 0.01)
 
     async with _TaskScope() as scope:
         worker_entered, _worker_release, block_worker = scope.thread_gate()

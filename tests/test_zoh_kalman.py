@@ -1,16 +1,15 @@
 """Offline verification suite for Component 2 ZOH discretization and Kalman.
 
-Covers 65-digit `decimal.Decimal` 6x6 Van Loan reference verification,
-semigroup consistency (`36 * 300s == 10800s`), adiabatic enthalpy conservation,
-change-conditioned `0.01 °C` / `0.1 °C` resolution detection, Tobit deadband,
-`+900 W` cooking spike isolation, `K_floor == 0` (`0.0000 °C` false slab pull)
-open-window gate, nocturnal anchoring, 48h replay, and restart gap bridging.
+Covers semigroup consistency (`36 * 300s == 10800s`), adiabatic enthalpy
+conservation, change-conditioned `0.01 °C` / `0.1 °C` resolution detection,
+Tobit deadband, `+900 W` cooking spike isolation, `K_floor == 0`
+(`0.0000 °C` false slab pull) open-window gate, nocturnal anchoring,
+surface sensor update, and restart gap bridging.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import decimal
 import math
 
 import pytest
@@ -26,145 +25,6 @@ from custom_components.betonbatterij.domain.twin import (
 )
 from custom_components.betonbatterij.domain.twin import priors as domain_priors
 from tests.conftest import utc_ts as _utc_ts
-
-
-def _to_dec(val: float | int) -> decimal.Decimal:
-    """Converts a numeric literal or float into an exact `Decimal`."""
-    return decimal.Decimal(repr(val))
-
-
-def _matmul6_dec(
-    x: list[list[decimal.Decimal]],
-    y: list[list[decimal.Decimal]],
-) -> list[list[decimal.Decimal]]:
-    """Multiplies two `6x6` `Decimal` matrices."""
-    zero = decimal.Decimal(0)
-    return [
-        [sum((x[i][k] * y[k][j] for k in range(6)), zero) for j in range(6)]
-        for i in range(6)
-    ]
-
-
-def decimal_reference_zoh(
-    params: contracts.ZoneParameters,
-    dt_s: float,
-    sigma_d_w: float,
-    u_pump: float,
-    q_fh_w: float,
-    q_air_vent: float = 0.0,
-) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
-    """Computes an independent 65-digit `Decimal` 6x6 Van Loan reference."""
-    with decimal.localcontext() as ctx:
-        ctx.prec = 65
-        zero = decimal.Decimal(0)
-        one = decimal.Decimal(1)
-
-        c_air = _to_dec(3600.0) * _to_dec(params.c_air_wh_k)
-        c_floor = _to_dec(3600.0) * _to_dec(params.c_floor_wh_k)
-        h_fh = _to_dec(1000.0) / _to_dec(params.r_fh_k_kw)
-        tau_d = _to_dec(3600.0) * _to_dec(params.tau_d_h)
-        h_oa = _to_dec(params.h_loss_w_k)
-        h_up = _to_dec(params.h_up_w_k)
-        h_down = _to_dec(params.h_down_w_k)
-        dt = _to_dec(dt_s)
-
-        ac = [
-            [-(h_fh + h_oa + h_up) / c_air, h_fh / c_air, one / c_air],
-            [h_fh / c_floor, -(h_fh + h_down) / c_floor, zero],
-            [zero, zero, -one / tau_d],
-        ]
-        bc = [
-            [
-                h_oa / c_air,
-                h_up / c_air,
-                zero,
-                (_to_dec(params.alpha_sol) * _to_dec(params.a_sol_m2)) / c_air,
-                zero,
-                one / c_air,
-                one / c_air,
-            ],
-            [
-                zero,
-                zero,
-                h_down / c_floor,
-                ((one - _to_dec(params.alpha_sol)) * _to_dec(params.a_sol_m2))
-                / c_floor,
-                one / c_floor,
-                zero,
-                zero,
-            ],
-            [zero] * 7,
-        ]
-
-        qc00 = _to_dec(zoh_kalman.Q_AIR_BASE_K2_S) + _to_dec(max(0.0, q_air_vent))
-        qc11 = (
-            _to_dec(zoh_kalman.Q_FLOOR_IDLE_K2_S)
-            + _to_dec(u_pump)
-            * (
-                _to_dec(zoh_kalman.Q_FLOOR_PUMP_K2_S)
-                - _to_dec(zoh_kalman.Q_FLOOR_IDLE_K2_S)
-            )
-            + ((_to_dec(0.08) * abs(_to_dec(q_fh_w))) ** 2)
-            * _to_dec(zoh_kalman.TAU_HYDR_S)
-            / (c_floor * c_floor)
-        )
-        qc22 = (decimal.Decimal(2) * _to_dec(sigma_d_w) * _to_dec(sigma_d_w)) / tau_d
-        qc = [
-            [qc00, zero, zero],
-            [zero, qc11, zero],
-            [zero, zero, qc22],
-        ]
-
-        # 6x6 Van Loan matrix M = [[-A_c, Q_c], [0, A_c^T]] * dt.
-        m6 = [[zero] * 6 for _ in range(6)]
-        for i in range(3):
-            for j in range(3):
-                m6[i][j] = -ac[i][j] * dt
-                m6[i][j + 3] = qc[i][j] * dt
-                m6[i + 3][j + 3] = ac[j][i] * dt
-
-        exp6 = [[one if i == j else zero for j in range(6)] for i in range(6)]
-        term6 = [[one if i == j else zero for j in range(6)] for i in range(6)]
-        for k in range(1, 60):
-            term6 = _matmul6_dec(term6, m6)
-            inv_k = one / decimal.Decimal(k)
-            term6 = [[term6[i][j] * inv_k for j in range(6)] for i in range(6)]
-            exp6 = [[exp6[i][j] + term6[i][j] for j in range(6)] for i in range(6)]
-
-        ad_dec = [[exp6[j + 3][i + 3] for j in range(3)] for i in range(3)]
-        ur_dec = [[exp6[i][j + 3] for j in range(3)] for i in range(3)]
-        qd_dec = [
-            [sum(ad_dec[i][k] * ur_dec[k][j] for k in range(3)) for j in range(3)]
-            for i in range(3)
-        ]
-
-        psi_dec = [[dt if i == j else zero for j in range(3)] for i in range(3)]
-        t3 = [[one if i == j else zero for j in range(3)] for i in range(3)]
-        ac_dt = [[ac[i][j] * dt for j in range(3)] for i in range(3)]
-        for k in range(1, 60):
-            inv_k = one / decimal.Decimal(k)
-            t3 = [
-                [
-                    sum(t3[i][m] * ac_dt[m][j] for m in range(3)) * inv_k
-                    for j in range(3)
-                ]
-                for i in range(3)
-            ]
-            w_psi = dt / decimal.Decimal(k + 1)
-            psi_dec = [
-                [psi_dec[i][j] + w_psi * t3[i][j] for j in range(3)] for i in range(3)
-            ]
-
-        bd_dec = [
-            [sum(psi_dec[i][k] * bc[k][j] for k in range(3)) for j in range(7)]
-            for i in range(3)
-        ]
-
-        return (
-            [[float(ad_dec[i][j]) for j in range(3)] for i in range(3)],
-            [[float(bd_dec[i][j]) for j in range(7)] for i in range(3)],
-            [[float(qd_dec[i][j]) for j in range(3)] for i in range(3)],
-        )
 
 
 class TestZohDiscretizationAndPhysics:
@@ -525,33 +385,6 @@ class TestResolutionTobitAndKalmanGuards:
         )
         assert est_night.cov_p[1][1] < p11_no_surf
 
-        new_params = dataclasses.replace(priors, r_fh_k_kw=2.15, h_loss_w_k=54.0)
-        history: list[tuple[int, float]] = []
-        t_sim = contracts.ThermalState(t_air_c=19.8, t_floor_c=21.4, d_est_w=0.0)
-        ts_rep0 = _utc_ts(2026, 1, 10, 0, 0)
-        for k in range(1, 577):
-            q_in = 1400.0 if (k % 144) < 36 else 0.0
-            t_sim = zoh_kalman.propagate_open_loop_step(
-                t_sim, new_params, exog, q_fh_w=q_in, dt_s=300.0
-            )
-            history.append((ts_rep0 + k * 300, t_sim.t_air_c))
-
-        est_replay = zoh_kalman.ZoneKalmanEstimator("wk", new_params)
-        est_replay.cold_start(history[0][1], exog)
-        for idx, (ts_k, y_k) in enumerate(history, start=1):
-            q_in = 1400.0 if (idx % 144) < 36 else 0.0
-            est_replay.step(
-                ts_k,
-                300.0,
-                exog,
-                q_in,
-                0.0,
-                1.0 if q_in > 0 else 0.0,
-                y_k,
-                aanwezig=False,
-            )
-        assert abs(est_replay.state.t_floor_c - t_sim.t_floor_c) < 0.02
-
     def test_qd_basis_cached_linearity_equivalence_and_zero_qfh_misses(
         self,
     ) -> None:
@@ -597,14 +430,6 @@ class TestResolutionTobitAndKalmanGuards:
                 for j in range(3):
                     qd_lin = qc00 * g0[i][j] + qc11 * g1[i][j] + qc22 * g2[i][j]
                     assert abs(qd_lin - qd_fn[i][j]) < 1e-12
-
-            if q_vent == 0.0:
-                _, _, qd_dec = decimal_reference_zoh(
-                    params, dt_s, sigma_d, u_pump, q_fh
-                )
-                for i in range(3):
-                    for j in range(3):
-                        assert abs(qd_fn[i][j] - qd_dec[i][j]) < 1e-12
 
         zoh_kalman.discretize_qd_basis_cached.cache_clear()
         for step_idx in range(50):

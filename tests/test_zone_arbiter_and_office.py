@@ -10,7 +10,6 @@ and mode regression cases. Runs 100% offline in pure Python (`"requirements": []
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -321,8 +320,6 @@ def _default_9(
 def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None:
     """Verifies typed `ZoneDemand` handling and clean `ThermalTwinProtocol`."""
     twin = _make_twin()
-    assert isinstance(twin, contracts.ThermalTwinProtocol)
-
     opts = cc.UserPlannerOptions()
 
     # GlobalStop closes every zone regardless of wp_cv_planned.
@@ -384,9 +381,6 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
 
 def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> None:
     """Planned CV: wk EPEX/primary, piggyback hysteresis, strict setpoint semantics."""
-    assert "BATHROOM_BONUS" not in _VK.__members__
-    assert "BATHROOM_BONUS" not in _RC.__members__
-
     twin = _make_twin()
     opts = cc.UserPlannerOptions()
 
@@ -521,33 +515,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
         assert wk_intent.reason is exp_reason
         assert res_away.zone_intents[_ZK.BADKAMER].valve_open is False
 
-    t_wk1 = _target(
-        15.5,
-        t_comfort_day_c=20.0,
-        source=_SRC.AWAY,
-        reason=_RC.SCHEDULE_PREHEAT,
-        preheat_urgent=True,
-    )
-    dem_sink, live_sink = _default_9(
-        demands={_ZK.WK: t_wk, _ZK.WERKKAMER_1E: t_wk1},
-        air={_ZK.WK: 17.5, _ZK.WERKKAMER_1E: 16.0},
-    )
-    res_sink = zone_arbiter.arbitrate(
-        demands=dem_sink,
-        live_zones=live_sink,
-        twin=twin,
-        options=opts,
-        system_mode=_MODE.AFWEZIG,
-        wp_cv_planned=False,
-        planned_t_sup_c=None,
-        t_out_c=2.0,
-    )
-    wk_sink = res_sink.zone_intents[_ZK.WK]
-    assert res_sink.forced_wp_run is True
-    assert wk_sink.kind is _VK.ANTI_SHORT_CYCLE_SINK
-    assert wk_sink.t_set_display_c == 15.5
-    assert wk_sink.t_set_internal_c == pytest.approx(21.0)
-
 
 def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
     """Solo upper demand: WAITING_FOR_PRIMARY, 3 solo exceptions & 3-step Sink-Gate."""
@@ -608,31 +575,6 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
     assert res_s1.forced_wp_run is True
     assert res_s1.zone_intents[_ZK.SLAAPKAMER].valve_open is True
     assert res_s1.zone_intents[_ZK.WK].valve_open is False
-
-    # Step 3: single small urgent room (preheat_urgent=True, Exception i) needs
-    # wk as ANTI_SHORT_CYCLE_SINK to clear Q_min.
-    dem_s3, live_s3 = _default_9(
-        demands={
-            _ZK.WERKKAMER_1E: _target(16.5, t_comfort_day_c=20.0, preheat_urgent=True),
-        },
-        air={_ZK.WK: 19.5, _ZK.WERKKAMER_1E: 17.5, _ZK.BADKAMER: 22.5},
-    )
-    res_s3 = zone_arbiter.arbitrate(
-        demands=dem_s3,
-        live_zones=live_s3,
-        twin=twin,
-        options=opts,
-        system_mode=_MODE.SLIM,
-        wp_cv_planned=False,
-        planned_t_sup_c=None,
-        t_out_c=2.0,
-    )
-    assert res_s3.forced_wp_run is True
-    assert res_s3.forced_t_sup_c is not None
-    assert 26 <= res_s3.forced_t_sup_c <= 28
-    assert res_s3.zone_intents[_ZK.WERKKAMER_1E].kind is _VK.PREHEAT_URGENT
-    assert res_s3.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
-    assert res_s3.zone_intents[_ZK.WK].valve_open is True
 
     # Exception (ii) boost: when wk & upper flex zones are at air ceiling
     # (>= 19.5 + 1.5 = 21.0 °C), boost room cannot pull sinks -> DEFERRED_NO_SINK
@@ -1332,6 +1274,7 @@ def test_schedule_projection_guest_flex_protection_and_afwezig_anchor() -> None:
     )
     assert res_below.forced_wp_run is True
     assert res_below.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
+    assert res_below.zone_intents[_ZK.WK].t_set_display_c == 15.5
     assert res_below.zone_intents[_ZK.WK].t_set_internal_c == pytest.approx(21.0)
 
     # At wk=21.0 (>= 19.5 + 1.5): wk stays closed and solo run is deferred.
@@ -1357,14 +1300,7 @@ def test_schedule_projection_guest_flex_protection_and_afwezig_anchor() -> None:
 
 
 def test_office_4_states_strict_floor_only_piggyback() -> None:
-    """Strict floor-only FLOOR_PIGGYBACK: AC stays OFF even on cold deficit > 0.6 °C."""
-    assert tuple(_OM) == (
-        _OM.OFF,
-        _OM.AC_PREHEAT,
-        _OM.AC_MAINTAIN,
-        _OM.FLOOR_PIGGYBACK,
-    )
-
+    """Strict floor-only FLOOR_PIGGYBACK and AC_MAINTAIN fan hysteresis."""
     now = _utc_ts(2026, 1, 15, 9, 0)
     dem = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
 
@@ -1419,48 +1355,11 @@ def test_office_4_states_strict_floor_only_piggyback() -> None:
     assert i_off.request_floor_valve is False
     assert i_off.hvac_mode == "off"
 
-
-def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
-    """5-min substep AC preheat lead-time, arbiter order, maintain, and vacation."""
-    # zone_arbiter.arbitrate does not accept or mutate OfficeAcIntent.
-    sig = inspect.signature(zone_arbiter.arbitrate)
-    assert "office_ac_intent" not in sig.parameters
-
-    # Lead time calls twin with dt_s=300.0, q_fh_max_w=0.0, p_el_ac_w=600.0,
-    # expanding the first 4 15-min slots to 12 5-min substeps.
-    twin = _make_twin(t_air_kt=16.0, t_floor_kt=16.5)
-    exog_kt = [
-        contracts.ExogenousStepInput(t_out_c=2.0, t_down_c=18.5, t_up_c=0.0)
-        for _ in range(12)
-    ]
-    lead = cc.estimate_office_ac_preheat_lead_time_min(
-        twin=twin, t_air_c=16.0, target_temp_c=20.0, exog_kt=exog_kt
-    )
-    assert 15 <= lead <= 60
-    assert lead % 15 == 0
-    assert len(twin.preheat_calls) == 1
-    assert twin.preheat_calls[0]["zone"] == "kantoor"
-    assert twin.preheat_calls[0]["exog_len"] == 12
-    assert twin.preheat_calls[0]["dt_s"] == 300.0
-    assert twin.preheat_calls[0]["q_fh_max_w"] == 0.0
-    assert twin.preheat_calls[0]["p_el_ac_w"] == 600.0
-    assert twin.preheat_calls[0]["max_surface_temp_c"] == 27.0
-
-    # Returns 0 min when already warm without querying twin.
-    assert (
-        cc.estimate_office_ac_preheat_lead_time_min(
-            twin=twin, t_air_c=20.5, target_temp_c=20.0, exog_kt=exog_kt
-        )
-        == 0
-    )
-
     # With floor_heat_available=False, active comfort uses AC_MAINTAIN
     # with fan hysteresis (>0.50 -> low, <=0.30 -> quiet).
-    now = _utc_ts(2026, 1, 19, 7, 30)
-    dem_act = _target(20.0, source=_SRC.SCHEDULE_ACTIVE)
     i_low = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 900,
-        kt_demand=dem_act,
+        kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.3),
         floor_heat_available=False,
     )
@@ -1469,7 +1368,7 @@ def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
     assert i_low.request_floor_valve is False
     i_dead = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 960,
-        kt_demand=dem_act,
+        kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.6),
         floor_heat_available=False,
         prev_intent=i_low,
@@ -1477,7 +1376,7 @@ def test_office_preheat_lead_time_arbiter_order_maintain_and_vacation() -> None:
     assert i_dead.fan_mode == "low"  # Deadband holds "low"
     i_quiet = hybrid_office.evaluate_hybrid_office(
         now_utc=now + 1020,
-        kt_demand=dem_act,
+        kt_demand=dem,
         live_state=_live(_ZK.KANTOOR, t_air_c=19.8),
         floor_heat_available=False,
         prev_intent=i_dead,

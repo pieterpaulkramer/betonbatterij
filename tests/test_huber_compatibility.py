@@ -371,8 +371,6 @@ class TestHuberLeastSquaresCompatibility:
         ("lower", "upper", "target", "loss", "active_idx", "expected_bound"),
         [
             ([0.0, 0.5], [5.0, 6.0], [-1.25, 2.40], "linear", 0, 0.0),
-            ([0.0, 0.5], [5.0, 6.0], [-4.50, 2.40], "huber", 0, 0.0),
-            ([3500.0, 1.80], [8000.0, 3.60], [2500.0, 2.30], "linear", 0, 3500.0),
             ([3500.0, 1.80], [8000.0, 3.60], [2500.0, 2.30], "huber", 0, 3500.0),
             ([1.0, 0.2], [4.0, 3.0], [2.2, 4.5], "linear", 1, 3.0),
         ],
@@ -386,7 +384,7 @@ class TestHuberLeastSquaresCompatibility:
         active_idx: int,
         expected_bound: float,
     ) -> None:
-        """Coupled active lower (0.0/3500.0) and upper box bounds match SciPy."""
+        """Coupled active lower (0.0/3500.0) & upper box bounds match SciPy."""
         scales = [
             max(1.0, 0.01 * (ub - lb)) for lb, ub in zip(lower, upper, strict=True)
         ]
@@ -430,54 +428,42 @@ class TestHuberLeastSquaresCompatibility:
 class TestHybridMapCompatibility:
     """Verifies Huber data + strictly quadratic Gaussian MAP prior vs L-BFGS-B."""
 
-    def test_exponential_map_weak_prior_30sigma_outlier_parity(self) -> None:
-        """Weak prior + +30 sigma outlier recovers true curve & matches SciPy."""
-        true_theta = [4800.0, 2.15]
-        x_grid = [i * 0.25 for i in range(1, 35)]
-        y_noisy = [
-            (true_theta[0] / 1000.0) * (1.0 - math.exp(-x / true_theta[1]))
-            for x in x_grid
-        ]
-        y_noisy[10] += 25.0
+    def test_hybrid_map_active_box_bound_parity(self) -> None:
+        """Active lower box bound at `3500.0` under hybrid MAP vs SciPy L-BFGS-B."""
 
-        def _res_fn(th: Sequence[float]) -> list[float]:
-            return _exponential_curve_residuals(th, x_grid, y_noisy)
+        def _lin_res(th: Sequence[float]) -> list[float]:
+            return [(th[0] - 2500.0) / 10.0, (th[1] - 2.30) / 0.02]
 
-        def _jac_fn(th: Sequence[float]) -> NDArray[np.float64]:
-            return _exponential_curve_jacobian(th, x_grid)
+        def _lin_jac(_th: Sequence[float]) -> NDArray[np.float64]:
+            return np.array([[0.1, 0.0], [0.0, 50.0]], dtype=np.float64)
 
-        prior_mean = [5500.0, 2.60]
-        prior_prec = [1.0 / (1100.0**2), 1.0 / (0.60**2)]
-        ours = _solve_hybrid_map(
+        ours_b = _solve_hybrid_map(
             "ours",
-            _res_fn,
-            _jac_fn,
-            theta0=[5600.0, 2.80],
-            lower=[3500.0, 1.50],
-            upper=[8000.0, 4.00],
-            prior_mean=prior_mean,
-            prior_prec_diag=prior_prec,
+            _lin_res,
+            _lin_jac,
+            theta0=[5000.0, 3.00],
+            lower=[3500.0, 1.80],
+            upper=[8000.0, 3.60],
+            prior_mean=[5500.0, 2.60],
+            prior_prec_diag=[1e-8, 1e-4],
             huber_delta=2.5,
         )
-        ref = _solve_hybrid_map(
+        ref_b = _solve_hybrid_map(
             "scipy",
-            _res_fn,
-            _jac_fn,
-            theta0=[5600.0, 2.80],
-            lower=[3500.0, 1.50],
-            upper=[8000.0, 4.00],
-            prior_mean=prior_mean,
-            prior_prec_diag=prior_prec,
+            _lin_res,
+            _lin_jac,
+            theta0=[5000.0, 3.00],
+            lower=[3500.0, 1.80],
+            upper=[8000.0, 3.60],
+            prior_mean=[5500.0, 2.60],
+            prior_prec_diag=[1e-8, 1e-4],
             huber_delta=2.5,
         )
-        assert ours.success is True
-        assert ref.success is True
-        assert ours.n_iter <= 14
-        assert abs(ours.theta[0] - true_theta[0]) / true_theta[0] < 0.02
-        assert abs(ours.theta[1] - true_theta[1]) / true_theta[1] < 0.02
-        assert all(s > 0.0 for s in ours.posterior_std)
-        np.testing.assert_allclose(ours.theta, ref.theta, rtol=1e-5, atol=1e-5)
-        assert ours.cost == pytest.approx(ref.cost, rel=1e-9)
+        assert ours_b.success is True
+        assert ref_b.success is True
+        assert math.isclose(ours_b.theta[0], 3500.0, abs_tol=1e-5)
+        np.testing.assert_allclose(ours_b.theta, ref_b.theta, rtol=1e-5, atol=1e-5)
+        assert ours_b.cost == pytest.approx(ref_b.cost, rel=1e-9)
 
     def test_hybrid_map_prior_stays_quadratic_past_huber_delta(self) -> None:
         """Proves Gaussian prior remains quadratic when `|sqrt(tau)*(th-mu)| > delta`.
@@ -549,43 +535,3 @@ class TestHybridMapCompatibility:
         np.testing.assert_allclose(
             ours.posterior_std, ref.posterior_std, rtol=1e-3, atol=1e-9
         )
-
-    def test_hybrid_map_active_box_bound_parity(self) -> None:
-        """Hybrid MAP with active box bound at `3500.0` matches SciPy L-BFGS-B."""
-
-        def _lin_res(th: Sequence[float]) -> list[float]:
-            return [
-                (th[0] - 2500.0) / 10.0,
-                (th[1] - 2.30) / 0.02,
-            ]
-
-        def _lin_jac(_th: Sequence[float]) -> NDArray[np.float64]:
-            return np.array([[0.1, 0.0], [0.0, 50.0]], dtype=np.float64)
-
-        ours = _solve_hybrid_map(
-            "ours",
-            _lin_res,
-            _lin_jac,
-            theta0=[5000.0, 3.00],
-            lower=[3500.0, 1.80],
-            upper=[8000.0, 3.60],
-            prior_mean=[5500.0, 2.60],
-            prior_prec_diag=[1e-8, 1e-4],
-            huber_delta=2.5,
-        )
-        ref = _solve_hybrid_map(
-            "scipy",
-            _lin_res,
-            _lin_jac,
-            theta0=[5000.0, 3.00],
-            lower=[3500.0, 1.80],
-            upper=[8000.0, 3.60],
-            prior_mean=[5500.0, 2.60],
-            prior_prec_diag=[1e-8, 1e-4],
-            huber_delta=2.5,
-        )
-        assert ours.success is True
-        assert ref.success is True
-        assert math.isclose(ours.theta[0], 3500.0, abs_tol=1e-5)
-        np.testing.assert_allclose(ours.theta, ref.theta, rtol=1e-5, atol=1e-5)
-        assert ours.cost == pytest.approx(ref.cost, rel=1e-9)

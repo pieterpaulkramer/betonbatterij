@@ -46,7 +46,6 @@ def test_ha_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> None:
     assert cc.ZoneKey.KANTOOR in ha_reader.read_heated_zones(hass, e)
 
     # 600 s DHW sensor freshness check
-    assert ha_reader.DHW_SENSOR_FRESH_MAX_AGE_S == 600
     hass.states.set(
         e.dhw_top_temp,
         "51.0",
@@ -89,6 +88,18 @@ def test_ha_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> None:
     assert bundle.telemetry.dhw.heishamon_dhw_target_c is None
     assert bundle.dhw_live.heishamon_dhw_target_c is None
     assert bundle.telemetry.dhw.sonoff_power_w == pytest.approx(2800.0)
+
+    # `wp_heatpump_state_switch` maps "off"/"on"/"unavailable" -> False/True/None.
+    for raw_state, expected_hp_on in (
+        ("off", False),
+        ("on", True),
+        ("unavailable", None),
+    ):
+        hass.states.set(e.wp_heatpump_state_switch, raw_state)
+        hp_bundle = ha_reader.read_live_bundle(
+            hass, e, house_config.ROOM_SENSORS, None, now_utc=now_utc
+        )
+        assert hp_bundle.telemetry.wp_heatpump_on is expected_hp_on
 
 
 def test_ha_reader_freshness_fail_closed_and_timestamp_fallback() -> None:

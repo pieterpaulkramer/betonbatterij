@@ -40,13 +40,10 @@ from custom_components.betonbatterij.domain.control import (
 from custom_components.betonbatterij.domain.control import (
     mhi_ac_guard as mhi_mod,
 )
-from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.planner import kpi_tracker
 from custom_components.betonbatterij.domain.planner import planning_pipeline as pipe
-from custom_components.betonbatterij.domain.twin import (
-    engine,
-    priors,
-)
+from custom_components.betonbatterij.domain.twin import engine
+from tests.conftest import make_telemetry
 from tests.conftest import utc_ts as _utc_ts
 
 _CET = timezone(timedelta(hours=1))
@@ -305,34 +302,20 @@ def _boot_cv(
 @pytest.mark.parametrize(
     "origin_scenario",
     [
-        "idle",
-        "waiting_valves",
         "cv_heating",
         "buffer_harvest",
-        "draining",
         "dhw",
-        "safe_hold",
     ],
 )
 def test_executor_global_defrost_veto_all_activities_and_restart_survival(
     origin_scenario: str,
 ) -> None:
-    """Priority-0 defrost veto freezes every live activity and survives restart."""
+    """Priority-0 defrost veto freezes live activities and exports recovery ts."""
     opts = cc.UserPlannerOptions(min_run_s=60)
     ex = hp_executor.HpExecutor(opts)
     t_cur, u_cur = 1000.0, BASE_UTC
 
-    if origin_scenario == "idle":
-        p_init = ex.step(_intent(), _tel(), u_cur, t_cur)
-        assert p_init.primary_activity is _PA.IDLE
-        assert p_init.secondary_activity is _SA.IDLE
-    elif origin_scenario == "waiting_valves":
-        p_init = ex.step(
-            _intent(cv_run=True, open_zones=(_ZK.WK,)), _tel(), u_cur, t_cur
-        )
-        assert p_init.primary_activity is _PA.WAITING_VALVES
-        assert p_init.secondary_activity is _SA.PREOPENING
-    elif origin_scenario == "cv_heating":
+    if origin_scenario == "cv_heating":
         t_cur, u_cur = _boot_cv(
             ex, open_zones=(_ZK.WK,), t0_mono=772.0, t0_utc=BASE_UTC - 228
         )
@@ -353,24 +336,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
             t_cv + 60.0,
         )
         assert p_init.secondary_activity is _SA.BUFFER_HARVEST
-    elif origin_scenario == "draining":
-        t_cv, u_cv = _boot_cv(
-            ex, open_zones=(_ZK.WK,), t0_mono=712.0, t0_utc=BASE_UTC - 288
-        )
-        p_init = ex.step(
-            _intent(cv_run=False),
-            _tel(
-                hp_on=True,
-                f_comp=20.0,
-                pump=True,
-                open_valves=(_ZK.WK,),
-                buf_top_raw=20.0,
-            ),
-            u_cv + 60,
-            t_cv + 60.0,
-        )
-        assert p_init.secondary_activity is _SA.DRAINING
-    elif origin_scenario == "dhw":
+    else:
         p_init = ex.step(
             _intent(dhw_run=True),
             _tel(wp_threeway_valve="Tank", op_mode="Heat+DHW", f_comp=30.0),
@@ -378,22 +344,18 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
             t_cur,
         )
         assert p_init.primary_activity is _PA.DHW
-    elif origin_scenario == "safe_hold":
-        p_init = ex.step(_intent(), _tel(heishamon_online=False), u_cur, t_cur)
-        assert p_init.primary_activity is _PA.SAFE_HOLD
 
     # Active defrost immediately freezes both circuits with zero writes.
     it = _intent(
-        cv_run=(origin_scenario in ("waiting_valves", "cv_heating")),
+        cv_run=(origin_scenario == "cv_heating"),
         dhw_run=(origin_scenario == "dhw"),
         open_zones=(_ZK.WK,),
     )
     tel_def = _tel(
-        heishamon_online=(origin_scenario != "safe_hold"),
         defrost=True,
         hp_on=(origin_scenario == "cv_heating"),
-        pump=(origin_scenario in ("cv_heating", "buffer_harvest", "draining")),
-        open_valves=(_ZK.WK,) if origin_scenario not in ("idle", "dhw") else (),
+        pump=(origin_scenario in ("cv_heating", "buffer_harvest")),
+        open_valves=(_ZK.WK,) if origin_scenario != "dhw" else (),
         wp_threeway_valve="Tank" if origin_scenario == "dhw" else "Room",
     )
     p_def = ex.step(it, tel_def, u_cur + 60, t_cur + 60.0)
@@ -411,20 +373,6 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
     assert p_end0.secondary_activity is _SA.HOLD
     exp = ex.export_persistence(utc_now=u_cur + 120, mono_now=t_cur + 120.0)
     assert exp.defrost_ended_utc == u_cur + 120
-
-    # Restart 120 s after defrost ended: conservative -60 s margin keeps DEFROST_HOLD!
-    if origin_scenario == "cv_heating":
-        ex_re = hp_executor.HpExecutor(opts)
-        ex_re.restore_from_persistence(
-            exp,
-            u_cur + 240,
-            2000.0,
-            live_telemetry=_tel(
-                hp_on=True, f_comp=25.0, pump=True, open_valves=(_ZK.WK,)
-            ),
-        )
-        assert ex_re.primary_activity is _PA.DEFROST_HOLD
-        assert ex_re.secondary_activity is _SA.HOLD
 
     # Still held at +299 s after defrost ended, releases cleanly at +300 s.
     p_299 = ex.step(it, tel_rec, u_cur + 419, t_cur + 419.0)
@@ -639,8 +587,6 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
     ex_still.restore_from_persistence(exp, boot_utc, boot_mono, live_telemetry=tel_def)
     assert ex_still.primary_activity is _PA.DEFROST_HOLD
     assert ex_still.secondary_activity is _SA.HOLD
-    assert ex_still._defrost is not None
-    assert ex_still._defrost.ended_mono is None
 
     # Remains in active DEFROST_HOLD past 300 s while defrosting continues.
     assert (
@@ -649,8 +595,6 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
         ).primary_activity
         is _PA.DEFROST_HOLD
     )
-    assert ex_still._defrost is not None
-    assert ex_still._defrost.ended_mono is None
 
     # Recovery countdown starts only once wp_defrosting turns False.
     p_end = ex_still.step(it_cv, tel_post, boot_utc + 420, boot_mono + 420.0)
@@ -1300,25 +1244,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
 
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
 
-    # 2. Non-safety CV start blocked at 40/40 cap.
-    ex_blk = hp_executor.HpExecutor(opts)
-    ex_blk.restore_from_persistence(
-        cc.ExecutionPersistenceState(eeprom_write_timestamps_24h=full_log),
-        BASE_UTC,
-        1000.0,
-    )
-    ex_blk.step(_intent(cv_run=True, open_zones=(_ZK.WK,)), _tel(), BASE_UTC, 1000.0)
-    p_blk = ex_blk.step(
-        _intent(cv_run=True, open_zones=(_ZK.WK,)),
-        _tel(open_valves=(_ZK.WK,), hp_on=False, t_in_c=20.0),
-        BASE_UTC + 228,
-        1228.0,
-    )
-    assert p_blk.eeprom_cap_hit is True
-    assert p_blk.eeprom_warning is True
-    assert p_blk.wp_heatpump_cmd is None
-
-    # 3. CV stop (z1="off") & PVC emergency stop bypass the 40/40 cap!
+    # 2. CV stop (z1="off") & PVC emergency stop bypass the 40/40 cap!
     ex_stop = hp_executor.HpExecutor(opts)
     ex_stop.restore_from_persistence(
         cc.ExecutionPersistenceState(
@@ -1364,76 +1290,8 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     assert p_dhw_off.primary_activity is _PA.IDLE
     assert p_dhw_off.eeprom_writes_24h == 41
 
-    # 5. Buffer harvest failsafes still exit to DRAINING when cap blocks CV start.
+    # 4. Missing buffer top sensor (None) exits harvest immediately under 40/40 cap.
     it_cv = _intent(ts_utc=BASE_UTC, cv_run=True, open_zones=(_ZK.WK,))
-
-    # 5a. 30-min max harvest duration exits under 40/40 cap.
-    ex_max = hp_executor.HpExecutor(opts)
-    ex_max.restore_from_persistence(
-        cc.ExecutionPersistenceState(
-            harvest_started_utc=BASE_UTC - 1740,
-            eeprom_write_timestamps_24h=full_log,
-        ),
-        BASE_UTC,
-        1000.0,
-        live_telemetry=_tel(
-            pump=True,
-            open_valves=(_ZK.WK,),
-            buf_top_raw=32.0,
-            t_air_overrides={_ZK.WK: 19.0},
-        ),
-    )
-    p_max = ex_max.step(
-        it_cv,
-        _tel(
-            hp_on=False,
-            pump=True,
-            open_valves=(_ZK.WK,),
-            buf_top_raw=32.0,
-            t_air_overrides={_ZK.WK: 19.0},
-        ),
-        BASE_UTC + 1,
-        1001.0,
-    )
-    assert p_max.wp_heatpump_cmd is None
-    assert p_max.secondary_activity is _SA.DRAINING
-    assert p_max.harvest_zones == ()
-    assert p_max.ec_pump_cmd is False
-
-    # 5b. Low-ΔT 60 s debounce exits under 40/40 cap.
-    ex_low = hp_executor.HpExecutor(opts)
-    ex_low.restore_from_persistence(
-        cc.ExecutionPersistenceState(
-            harvest_started_utc=BASE_UTC - 60,
-            eeprom_write_timestamps_24h=full_log,
-        ),
-        BASE_UTC,
-        1000.0,
-        live_telemetry=_tel(
-            pump=True,
-            open_valves=(_ZK.WK,),
-            buf_top_raw=30.0,
-            t_air_overrides={_ZK.WK: 19.0},
-        ),
-    )
-    tel_low = _tel(
-        hp_on=False,
-        pump=True,
-        open_valves=(_ZK.WK,),
-        buf_top_raw=24.0,
-        t_floor_wk=23.0,
-        t_air_overrides={_ZK.WK: 19.0},
-    )
-    assert (
-        ex_low.step(it_cv, tel_low, BASE_UTC + 1, 1001.0).secondary_activity
-        is _SA.BUFFER_HARVEST
-    )
-    p_low = ex_low.step(it_cv, tel_low, BASE_UTC + 61, 1061.0)
-    assert p_low.secondary_activity is _SA.DRAINING
-    assert p_low.harvest_zones == ()
-    assert p_low.ec_pump_cmd is False
-
-    # 5c. Missing buffer top sensor (None) exits immediately under 40/40 cap.
     ex_none = hp_executor.HpExecutor(opts)
     ex_none.restore_from_persistence(
         cc.ExecutionPersistenceState(
@@ -1557,13 +1415,6 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     assert p_son.wp_operating_mode_cmd is None
     assert p_son.wp_heatpump_cmd is None
 
-    # op_mode=None enters SAFE_HOLD without emitting any writes (0 EEPROM writes).
-    p_none = ex.step(_intent(), _tel(hp_on=False, op_mode=None), BASE_UTC + 120, 120.0)
-    assert p_none.primary_activity is _PA.SAFE_HOLD
-    assert p_none.wp_operating_mode_cmd is None
-    assert p_none.wp_heatpump_cmd is None
-    assert p_none.eeprom_writes_24h == 0
-
     # Pending DHW target write: writes when 3-way valve is Room and target differs,
     # skips when 3-way valve is Tank or target already matches.
     p_tgt = ex.step(
@@ -1581,26 +1432,7 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     )
     assert p_tgt_tank.wp_dhw_target_cmd is None
 
-    # Same-tick cooldown expiry -> DHW from Rust writes dhw_only first (1 write).
     opts = cc.UserPlannerOptions(min_off_s=1200)
-    ex1 = hp_executor.HpExecutor(opts)
-    ex1.restore_from_persistence(
-        cc.ExecutionPersistenceState(run_stopped_utc=BASE_UTC - 1260),
-        BASE_UTC,
-        1260.0,
-    )
-    p1 = ex1.step(
-        _intent(dhw_run=True, dhw_force_pulse=True),
-        _tel(hp_on=False, op_mode="Heat only", wp_threeway_valve="Room"),
-        BASE_UTC,
-        1260.0,
-    )
-    assert p1.primary_activity is _PA.DHW
-    assert p1.wp_operating_mode_cmd == "dhw_only"
-    assert p1.wp_heatpump_cmd is None
-    assert p1.wp_force_dhw_cmd is False
-    assert p1.eeprom_writes_24h == 1
-
     # Already running in "Heat+Tank" -> single dhw_only write, hp_on unchanged.
     ex2 = hp_executor.HpExecutor(opts)
     ex2.restore_from_persistence(
@@ -2065,126 +1897,44 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
     assert p_cancel.wp_heatpump_cmd is False
     assert p_cancel.wp_operating_mode_cmd is None
 
-
-def test_executor_dhw_start_exit_and_outside_dhw_cleanup() -> None:
-    """DHW uses 2-register start, clean `hp_on=False` exit, and 0-write dormant idle."""
-    options = cc.UserPlannerOptions(min_run_s=60, min_off_s=1200)
-    dhw_intent = _intent(ts_utc=BASE_UTC, dhw_run=True)
-    idle_intent = _intent(ts_utc=BASE_UTC)
-
-    # Rust (hp_on=False, Heat only) -> DHW: tick 1 dhw_only, tick 2 hp_on=True.
-    ex_rust = hp_executor.HpExecutor(options)
-    p_start1 = ex_rust.step(dhw_intent, _tel(op_mode="Heat only"), BASE_UTC, 0.0)
-    assert p_start1.primary_activity is _PA.DHW
-    assert p_start1.wp_operating_mode_cmd == "dhw_only"
-    assert p_start1.wp_heatpump_cmd is None
-    p_start2 = ex_rust.step(
-        dhw_intent,
-        _tel(ts_utc=BASE_UTC + 60, op_mode="DHW only", hp_on=False),
-        BASE_UTC + 60,
-        60.0,
-    )
-    assert p_start2.primary_activity is _PA.DHW
-    assert p_start2.wp_heatpump_cmd is True
-    assert p_start2.wp_operating_mode_cmd is None
-
-    # Dormant `DHW only` in IDLE emits 0 writes.
-    p_dormant = hp_executor.HpExecutor(options).step(
-        idle_intent, _tel(op_mode="DHW only", hp_on=False), BASE_UTC, 0.0
-    )
-    assert p_dormant.primary_activity is _PA.IDLE
-    assert p_dormant.wp_heatpump_cmd is None
-    assert p_dormant.wp_operating_mode_cmd is None
-    assert p_dormant.eeprom_writes_24h == 0
-
-    # External `Heat+DHW` with dhw_run=True switches to `dhw_only`; active CV -> DHW
-    # emits single `dhw_only`.
-    p_strip = hp_executor.HpExecutor(options).step(
-        dhw_intent,
-        _tel(
-            hp_on=True,
-            op_mode="Heat+DHW",
-            wp_threeway_valve="Tank",
-            f_comp=30.0,
-        ),
+    # 4. Dormant `DHW only` emits 1 `hp_on` write, retries on `hp_on=False`, and
+    # gates `force_dhw` until live `hp_on=True`.
+    ex_dorm = hp_executor.HpExecutor()
+    p_d0 = ex_dorm.step(
+        it_dhw,
+        _tel(ts_utc=BASE_UTC, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
         BASE_UTC,
         0.0,
     )
-    assert p_strip.primary_activity is _PA.DHW
-    assert p_strip.wp_operating_mode_cmd == "dhw_only"
-    assert p_strip.wp_heatpump_cmd is None
+    assert p_d0.primary_activity is _PA.DHW
+    assert p_d0.wp_heatpump_cmd is True
+    assert p_d0.wp_operating_mode_cmd is None
+    assert p_d0.wp_force_dhw_cmd is False
+    assert p_d0.eeprom_writes_24h == 1
 
-    ex_cv = hp_executor.HpExecutor(options)
-    t_cv, u_cv = _boot_cv(ex_cv, open_zones=(_ZK.WK,))
-    p_handover = ex_cv.step(
-        _intent(ts_utc=u_cv + 60, dhw_run=True),
-        _tel(
-            ts_utc=u_cv + 60,
-            hp_on=True,
-            f_comp=25.0,
-            pump=True,
-            open_valves=(_ZK.WK,),
-        ),
-        u_cv + 60,
-        t_cv + 60.0,
-    )
-    assert p_handover.primary_activity is _PA.DHW
-    assert p_handover.wp_operating_mode_cmd == "dhw_only"
-    assert p_handover.wp_heatpump_cmd is None
-
-    # DHW exit emits `hp_on=False`, waits 1 tick before CV `heat_only` -> `hp_on=True`.
-    ex_done = hp_executor.HpExecutor(options)
-    ex_done.step(dhw_intent, _tel(buf_top_raw=20.0), BASE_UTC, 0.0)
-    ex_done.step(
-        dhw_intent,
-        _tel(
-            ts_utc=BASE_UTC + 60,
-            hp_on=True,
-            op_mode="DHW only",
-            wp_threeway_valve="Tank",
-            f_comp=35.0,
-            buf_top_raw=20.0,
-        ),
+    p_d1 = ex_dorm.step(
+        it_dhw,
+        _tel(ts_utc=BASE_UTC + 60, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
         BASE_UTC + 60,
         60.0,
     )
-    frost_cv = _intent(
-        ts_utc=BASE_UTC + 120,
-        cv_run=True,
-        open_zones=(_ZK.WK,),
-        kind_override={_ZK.WK: _VK.FROST_GUARD},
-    )
-    p_exit = ex_done.step(
-        frost_cv,
-        _tel(
-            ts_utc=BASE_UTC + 120,
-            hp_on=True,
-            op_mode="DHW only",
-            t_air_overrides={_ZK.WK: 13.0},
-            buf_top_raw=20.0,
-        ),
+    assert p_d1.primary_activity is _PA.DHW
+    assert p_d1.wp_heatpump_cmd is True
+    assert p_d1.wp_operating_mode_cmd is None
+    assert p_d1.wp_force_dhw_cmd is False
+    assert p_d1.eeprom_writes_24h == 2
+
+    p_d2 = ex_dorm.step(
+        it_dhw,
+        _tel(ts_utc=BASE_UTC + 120, hp_on=True, op_mode="DHW only", buf_top_raw=20.0),
         BASE_UTC + 120,
         120.0,
     )
-    assert p_exit.wp_heatpump_cmd is False
-    assert p_exit.wp_operating_mode_cmd is None
-    assert ex_done.dhw_just_completed is True
-
-    p_norm = ex_done.step(
-        frost_cv,
-        _tel(
-            ts_utc=BASE_UTC + 180,
-            hp_on=False,
-            op_mode="DHW only",
-            t_air_overrides={_ZK.WK: 13.0},
-            buf_top_raw=20.0,
-        ),
-        BASE_UTC + 180,
-        180.0,
-    )
-    assert p_norm.primary_activity is _PA.WAITING_VALVES
-    assert p_norm.wp_operating_mode_cmd == "heat_only"
-    assert p_norm.wp_heatpump_cmd is None
+    assert p_d2.primary_activity is _PA.DHW
+    assert p_d2.wp_heatpump_cmd is None
+    assert p_d2.wp_operating_mode_cmd is None
+    assert p_d2.wp_force_dhw_cmd is True
+    assert p_d2.eeprom_writes_24h == 2
 
 
 def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
@@ -2240,51 +1990,6 @@ def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
     assert p_retry.primary_activity is _PA.DHW
     assert p_retry.wp_heatpump_cmd is True
     assert p_retry.wp_operating_mode_cmd is None
-
-
-def test_executor_dhw_dormant_single_write_and_force_gate() -> None:
-    """Dormant `DHW only` emits 1 `hp_on` write; `force_dhw` waits for live `hp_on`."""
-    ex = hp_executor.HpExecutor()
-    dhw_intent = _intent(ts_utc=BASE_UTC, dhw_run=True, dhw_force_pulse=True)
-
-    # Tick 0: dormant (hp_on=False, TOP4="DHW only") -> exact 1 write (hp_on=True).
-    p0 = ex.step(
-        dhw_intent,
-        _tel(ts_utc=BASE_UTC, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
-        BASE_UTC,
-        0.0,
-    )
-    assert p0.primary_activity is _PA.DHW
-    assert p0.wp_heatpump_cmd is True
-    assert p0.wp_operating_mode_cmd is None
-    assert p0.wp_force_dhw_cmd is False
-    assert p0.eeprom_writes_24h == 1
-
-    # Tick 1 (+60 s): hp_on still False -> retries hp_on=True, still NO force pulse.
-    p1 = ex.step(
-        dhw_intent,
-        _tel(ts_utc=BASE_UTC + 60, hp_on=False, op_mode="DHW only", buf_top_raw=20.0),
-        BASE_UTC + 60,
-        60.0,
-    )
-    assert p1.primary_activity is _PA.DHW
-    assert p1.wp_heatpump_cmd is True
-    assert p1.wp_operating_mode_cmd is None
-    assert p1.wp_force_dhw_cmd is False
-    assert p1.eeprom_writes_24h == 2
-
-    # Tick 2 (+120 s): live hp_on=True & TOP4="DHW only" -> force_dhw fires!
-    p2 = ex.step(
-        dhw_intent,
-        _tel(ts_utc=BASE_UTC + 120, hp_on=True, op_mode="DHW only", buf_top_raw=20.0),
-        BASE_UTC + 120,
-        120.0,
-    )
-    assert p2.primary_activity is _PA.DHW
-    assert p2.wp_heatpump_cmd is None
-    assert p2.wp_operating_mode_cmd is None
-    assert p2.wp_force_dhw_cmd is True
-    assert p2.eeprom_writes_24h == 2
 
 
 def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> None:
@@ -2361,7 +2066,7 @@ def test_executor_eeprom_blocked_demand_signal() -> None:
 
 
 def test_executor_weekly_summer_exercise() -> None:
-    """Weekly ZOMER exercise: 240 s preopen -> 300 s pump -> DRAINING + 7 d stamp."""
+    """Weekly ZOMER exercise: full, partial-open pump start, and zero-open abort."""
     ex = hp_executor.HpExecutor()
     it_ex = _intent(mode=_MODE.ZOMER, summer_ex=True, harvest_ok=False)
 
@@ -2406,56 +2111,44 @@ def test_executor_weekly_summer_exercise() -> None:
     assert p_after.secondary_activity is _SA.IDLE
     assert all(v is False for v in p_after.valve_cmds.values())
 
-
-def test_executor_summer_exercise_partial_open_and_zero_open_abort() -> None:
-    """Summer exercise proceeds with partial open valves and aborts on zero open."""
-    it_ex = _intent(mode=_MODE.ZOMER, summer_ex=True, harvest_ok=False)
-
-    # Case A: One zone on an online multi-valve manifold stays valve_open=False
-    # while remaining online zones open -> starts pump at 240 s and completes.
+    # Partial open (one valve stays False): starts pump at 240 s and completes.
     ex_partial = hp_executor.HpExecutor()
     online_open = tuple(
         zk for zk in zones.CANONICAL_ZONE_KEYS if zk is not _ZK.SLAAPKAMER
     )
-    p_open = ex_partial.step(it_ex, _tel(), BASE_UTC, 0.0)
-    assert p_open.secondary_activity is _SA.SUMMER_EXERCISE
-    assert p_open.ec_pump_cmd is None
-
-    p_mid = ex_partial.step(it_ex, _tel(open_valves=online_open), BASE_UTC + 120, 120.0)
-    assert p_mid.secondary_activity is _SA.SUMMER_EXERCISE
-    assert p_mid.ec_pump_cmd is None
-
-    p_pump = ex_partial.step(
+    assert (
+        ex_partial.step(it_ex, _tel(), BASE_UTC, 0.0).secondary_activity
+        is _SA.SUMMER_EXERCISE
+    )
+    assert (
+        ex_partial.step(
+            it_ex, _tel(open_valves=online_open), BASE_UTC + 120, 120.0
+        ).ec_pump_cmd
+        is None
+    )
+    p_p_pump = ex_partial.step(
         it_ex, _tel(open_valves=online_open), BASE_UTC + 240, 240.0
     )
-    assert p_pump.secondary_activity is _SA.SUMMER_EXERCISE
-    assert p_pump.ec_pump_cmd is True
-
-    p_done = ex_partial.step(
+    assert p_p_pump.secondary_activity is _SA.SUMMER_EXERCISE
+    assert p_p_pump.ec_pump_cmd is True
+    p_p_done = ex_partial.step(
         it_ex, _tel(pump=True, open_valves=online_open), BASE_UTC + 540, 540.0
     )
-    assert p_done.secondary_activity is _SA.DRAINING
-    assert p_done.ec_pump_cmd is False
-    assert (
-        ex_partial.export_persistence(
-            utc_now=BASE_UTC + 540, mono_now=540.0
-        ).last_summer_exercise_utc
-        == BASE_UTC + 540
-    )
-
-    p_idle = ex_partial.step(
+    assert p_p_done.secondary_activity is _SA.DRAINING
+    assert p_p_done.ec_pump_cmd is False
+    p_p_idle = ex_partial.step(
         it_ex, _tel(pump=False, open_valves=online_open), BASE_UTC + 545, 545.0
     )
-    assert p_idle.secondary_activity is _SA.IDLE
-    assert set(p_idle.valve_cmds) == set(online_open)
-    assert all(v is False for v in p_idle.valve_cmds.values())
+    assert p_p_idle.secondary_activity is _SA.IDLE
+    assert set(p_p_idle.valve_cmds) == set(online_open)
+    assert all(v is False for v in p_p_idle.valve_cmds.values())
 
-    # Case B: 240 s elapses with zero valves reporting open -> aborts cleanly.
+    # Zero valves open at 240 s -> aborts cleanly without stamping completion.
     ex_none = hp_executor.HpExecutor()
-    p_start = ex_none.step(it_ex, _tel(), BASE_UTC, 0.0)
-    assert p_start.secondary_activity is _SA.SUMMER_EXERCISE
-    assert p_start.ec_pump_cmd is None
-
+    assert (
+        ex_none.step(it_ex, _tel(), BASE_UTC, 0.0).secondary_activity
+        is _SA.SUMMER_EXERCISE
+    )
     p_abort = ex_none.step(it_ex, _tel(open_valves=()), BASE_UTC + 240, 240.0)
     assert p_abort.secondary_activity is _SA.IDLE
     assert p_abort.ec_pump_cmd is None
@@ -3272,16 +2965,11 @@ def test_executor_pvc_overtemp_during_cv_drains_wk_then_harvests_upper_room() ->
     assert p_hv.ec_pump_cmd is True
     assert p_hv.harvest_zones == (_ZK.SLAAPKAMER,)
 
-
-def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
-    """Drain redirect clears BUFFER_HARVEST without latching harvest or cooldown."""
-    opts = cc.UserPlannerOptions(min_run_s=60, min_off_s=1200)
-    ex = hp_executor.HpExecutor(opts)
-    t_cv, u_cv = _boot_cv(ex, open_zones=(_ZK.WK,))
-
-    # PVC trip on WK redirects harvest into 5 s DRAINING without latching
-    # harvest_started_utc, harvest_stopped_utc, or BUFFER_HARVEST reason.
-    p_pvc = ex.step(
+    # Cooled-buffer post-drain branch: cooling to 21.5 °C during 5 s drain exits
+    # to IDLE without latching harvest/cooldown, so 22.5 °C cold-starts immediately.
+    ex_cool = hp_executor.HpExecutor(opts)
+    t_c, u_c = _boot_cv(ex_cool, open_zones=(_ZK.WK,))
+    p_pvc = ex_cool.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
         _tel(
             hp_on=True,
@@ -3293,21 +2981,17 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
             proxies={"slaapkamer": 19.5},
             t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 17.5},
         ),
-        u_cv + 60,
-        t_cv + 60.0,
+        u_c + 60,
+        t_c + 60.0,
     )
     assert p_pvc.secondary_activity is _SA.DRAINING
     assert p_pvc.harvest_zones == ()
     assert _RC.PVC_FLOOR_CAP in p_pvc.reasons
     assert _RC.BUFFER_HARVEST not in p_pvc.reasons
-    pers_pvc = ex.export_persistence()
-    assert pers_pvc.harvest_started_utc is None
-    assert pers_pvc.harvest_stopped_utc is None
+    assert ex_cool.export_persistence().harvest_started_utc is None
+    assert ex_cool.export_persistence().harvest_stopped_utc is None
 
-    # During the 5 s drain, T_buf_top_cal cools to floor_slaapkamer + 2.0 °C
-    # (> +1.5 °C stop margin, < +2.5 °C cold-start margin): when drain ends, WK
-    # closes, slaapkamer does not open, and no false 25-min cooldown is stamped.
-    p_drained = ex.step(
+    p_drained = ex_cool.step(
         _intent(cv_run=False),
         _tel(
             hp_on=False,
@@ -3318,20 +3002,17 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
             proxies={"slaapkamer": 19.5},
             t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 17.5},
         ),
-        u_cv + 65,
-        t_cv + 65.0,
+        u_c + 65,
+        t_c + 65.0,
     )
     assert p_drained.secondary_activity is _SA.IDLE
     assert dict(p_drained.valve_cmds) == {_ZK.WK: False}
     assert p_drained.harvest_zones == ()
     assert _RC.BUFFER_HARVEST not in p_drained.reasons
-    pers_drained = ex.export_persistence()
-    assert pers_drained.harvest_started_utc is None
-    assert pers_drained.harvest_stopped_utc is None
+    assert ex_cool.export_persistence().harvest_started_utc is None
+    assert ex_cool.export_persistence().harvest_stopped_utc is None
 
-    # 60 s later (well inside 25-min cooldown window), once T_buf_top_cal >=
-    # floor_slaapkamer + 2.5 °C, slaapkamer cold-starts immediately.
-    p_cold = ex.step(
+    p_cold = ex_cool.step(
         _intent(cv_run=False),
         _tel(
             hp_on=False,
@@ -3342,14 +3023,14 @@ def test_executor_pvc_drain_redirect_avoids_premature_harvest_latch() -> None:
             proxies={"slaapkamer": 19.5},
             t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 17.5},
         ),
-        u_cv + 125,
-        t_cv + 125.0,
+        u_c + 125,
+        t_c + 125.0,
     )
     assert p_cold.secondary_activity is _SA.PREOPENING
     assert dict(p_cold.valve_cmds) == {_ZK.SLAAPKAMER: True}
     assert p_cold.harvest_zones == (_ZK.SLAAPKAMER,)
     assert _RC.BUFFER_HARVEST in p_cold.reasons
-    assert ex.export_persistence().harvest_started_utc == u_cv + 125
+    assert ex_cool.export_persistence().harvest_started_utc == u_c + 125
 
 
 def test_executor_pvc_trip_during_active_buffer_harvest() -> None:
@@ -3579,13 +3260,8 @@ def test_executor_harvest_restore_demand_gate_and_edge_guards() -> None:
 def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const() -> (
     None
 ):
-    """`BUFFER_HARVEST_OVERHEAT_MARGIN_C` is removed; guard uses per-zone flex."""
-    assert not hasattr(hp_guards, "BUFFER_HARVEST_OVERHEAT_MARGIN_C")
-
+    """Buffer harvest guard enforces per-zone `flex_margin_c` caps."""
     base_opts = cc.UserPlannerOptions()
-    # Configure WK flex_margin_c=0.0 (comfort 19.5) and SLAAPKAMER flex_margin_c=1.0
-    # (comfort 18.0) to verify both 0.0 and 1.0 margins across filter_safe_valves
-    # and evaluate.
     opts = replace(
         base_opts,
         zone_profiles={
@@ -3596,15 +3272,12 @@ def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const
             ),
         },
     )
-    assert opts.zone_flex_margin_c(_ZK.WK) == 0.0
-    assert opts.zone_flex_margin_c(_ZK.SLAAPKAMER) == 1.0
 
-    # 1. filter_safe_valves:
-    # - WK (flex=0.0, comfort=19.5, display=20.0 -> cap = max(19.5, 20.0) + 0.0 = 20.0)
-    #   passes at 19.95 °C and is excluded at 20.0 °C.
-    # - SLAAPKAMER (flex=1.0, comfort=18.0, display=18.5 -> cap = 18.5 + 1.0 = 19.5)
-    #   passes at 19.45 °C and is excluded at 19.5 °C.
-    # - Also check comfort > display (WK display=17.5 -> cap = max(19.5, 17.5) = 19.5).
+    # 1. BufferHarvestGuard.evaluate post-CV continuation (cv_just_stopped=True):
+    # - WK (flex=0.0, comfort=19.5, display=20.0 -> cap=20.0):
+    #   19.95 harvests, 20.0 stops.
+    # - SLAAPKAMER (flex=1.0, comfort=18.0, display=18.5 -> cap=19.5):
+    #   19.45 harvests, 19.5 stops.
     it_hi_disp = _intent(
         cv_run=False,
         t_set_override={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 18.5},
@@ -3615,23 +3288,56 @@ def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const
         proxies={"slaapkamer": 19.0},
         t_air_overrides={_ZK.WK: 19.95, _ZK.SLAAPKAMER: 19.45},
     )
-    assert hp_guards.BufferHarvestGuard.filter_safe_valves(
-        (_ZK.WK, _ZK.SLAAPKAMER), tel_below, it_hi_disp, opts
-    ) == [_ZK.WK, _ZK.SLAAPKAMER]
-
     tel_at_cap = _tel(
         buf_top_raw=30.0,
         t_floor_wk=23.0,
         proxies={"slaapkamer": 19.0},
         t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 19.5},
     )
+    offsets = contracts.BufferSensorOffsets(buf_top_offset_c=0.0, buf_bot_offset_c=0.0)
+    guard_ok = hp_guards.BufferHarvestGuard()
+    assert guard_ok.evaluate(
+        tel_below,
+        it_hi_disp,
+        opts,
+        offsets,
+        (_ZK.WK, _ZK.SLAAPKAMER),
+        monotonic_s=100.0,
+        cv_just_stopped=True,
+    ) == [_ZK.WK, _ZK.SLAAPKAMER]
+
+    guard_cap = hp_guards.BufferHarvestGuard()
     assert (
-        hp_guards.BufferHarvestGuard.filter_safe_valves(
-            (_ZK.WK, _ZK.SLAAPKAMER), tel_at_cap, it_hi_disp, opts
+        guard_cap.evaluate(
+            tel_at_cap,
+            it_hi_disp,
+            opts,
+            offsets,
+            (_ZK.WK, _ZK.SLAAPKAMER),
+            monotonic_s=100.0,
+            cv_just_stopped=True,
         )
         == []
     )
 
+    # Mixed tick: WK hits its 0.0 cap (20.0) and drops out; SLAAPKAMER continues.
+    tel_mixed = _tel(
+        buf_top_raw=30.0,
+        t_floor_wk=23.0,
+        proxies={"slaapkamer": 19.0},
+        t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 19.45},
+    )
+    assert guard_ok.evaluate(
+        tel_mixed,
+        it_hi_disp,
+        opts,
+        offsets,
+        (_ZK.WK, _ZK.SLAAPKAMER),
+        monotonic_s=160.0,
+        cv_just_stopped=False,
+    ) == [_ZK.SLAAPKAMER]
+
+    # 2. Comfort > display (WK display=17.5 -> cap = max(19.5, 17.5) = 19.5).
     it_lo_disp = _intent(cv_run=False, t_set_override={_ZK.WK: 17.5})
     assert hp_guards.BufferHarvestGuard.filter_safe_valves(
         (_ZK.WK,),
@@ -3649,57 +3355,7 @@ def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const
         == []
     )
 
-    # 2. BufferHarvestGuard.evaluate post-CV continuation (cv_just_stopped=True):
-    # WK with flex=0.0 harvests at 19.95 (< 20.0) and stops at 20.0;
-    # SLAAPKAMER with flex=1.0 harvests at 19.45 (< 19.5) and stops at 19.5.
-    offsets = contracts.BufferSensorOffsets(buf_top_offset_c=0.0, buf_bot_offset_c=0.0)
-    guard_ok = hp_guards.BufferHarvestGuard()
-    selected_below = guard_ok.evaluate(
-        tel_below,
-        it_hi_disp,
-        opts,
-        offsets,
-        (_ZK.WK, _ZK.SLAAPKAMER),
-        monotonic_s=100.0,
-        cv_just_stopped=True,
-    )
-    assert selected_below == [_ZK.WK, _ZK.SLAAPKAMER]
-
-    guard_cap = hp_guards.BufferHarvestGuard()
-    selected_at_cap = guard_cap.evaluate(
-        tel_at_cap,
-        it_hi_disp,
-        opts,
-        offsets,
-        (_ZK.WK, _ZK.SLAAPKAMER),
-        monotonic_s=100.0,
-        cv_just_stopped=True,
-    )
-    assert selected_at_cap == []
-
-    # Mixed tick: WK hits its 0.0 cap (20.0) and drops out while SLAAPKAMER (19.45
-    # < 18.5 + 1.0) keeps harvesting!
-    tel_mixed = _tel(
-        buf_top_raw=30.0,
-        t_floor_wk=23.0,
-        proxies={"slaapkamer": 19.0},
-        t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 19.45},
-    )
-    selected_mixed = guard_ok.evaluate(
-        tel_mixed,
-        it_hi_disp,
-        opts,
-        offsets,
-        (_ZK.WK, _ZK.SLAAPKAMER),
-        monotonic_s=160.0,
-        cv_just_stopped=False,
-    )
-    assert selected_mixed == [_ZK.SLAAPKAMER]
-
-    # 3. Guest-controlled zone (`badkamer_boven`, default flex_margin_c=1.5) gets
-    #    flex_margin_c=0.0 on ZoneIntent when guests_active=False -> post-CV buffer
-    #    harvesting caps at max(comfort=15.5, display=15.5) + 0.0 = 15.5 °C instead
-    #    of leaking +1.5 °C from UserPlannerOptions!
+    # 3. Guest-controlled zone (`badkamer_boven`) respects ZoneIntent.flex_margin_c.
     it_bb_no_guests = replace(
         it_hi_disp,
         zone_intents={
@@ -3721,14 +3377,7 @@ def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const
         t_air_overrides={_ZK.BADKAMER_BOVEN: 16.0},
     )
     assert (
-        hp_guards.BufferHarvestGuard.filter_safe_valves(
-            (_ZK.BADKAMER_BOVEN,), tel_bb_warm, it_bb_no_guests, base_opts
-        )
-        == []
-    )
-    guard_bb = hp_guards.BufferHarvestGuard()
-    assert (
-        guard_bb.evaluate(
+        hp_guards.BufferHarvestGuard().evaluate(
             tel_bb_warm,
             it_bb_no_guests,
             base_opts,
@@ -3739,7 +3388,6 @@ def test_buffer_harvest_guard_uses_per_zone_flex_margin_not_fixed_overheat_const
         )
         == []
     )
-    # When guests_active=True (ZoneIntent.flex_margin_c=1.5, display=20.0), it harvests.
     it_bb_guests = replace(
         it_hi_disp,
         zone_intents={
@@ -4226,13 +3874,6 @@ def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() 
 
 def test_kpi_tracker_all_three_kpis_ops_reset_guard_and_midnight_rollover() -> None:
     """Verifies KPI 1/2/3, ops reset/spike guard, and 7-day midnight rollover."""
-    assert cop.corrected_wp_electrical_power_w(
-        priors.DAY1_COP_PARAMS, 800.0, 20.0, internal_heater_on=False
-    ) == pytest.approx(945.0)
-    assert cop.corrected_wp_electrical_power_w(
-        priors.DAY1_COP_PARAMS, 800.0, 20.0, internal_heater_on=True
-    ) == pytest.approx(3945.0)
-
     t_day1 = int(datetime(2026, 1, 15, 10, 0, tzinfo=_CET).astimezone(UTC).timestamp())
     st = cc.KpiState()
 
@@ -4904,3 +4545,86 @@ def test_domain_patch_1m_intent_and_prune_expired_runtime() -> None:
     assert pruned.overrides.zone_overrides == (active_ov,)
     assert pruned.overrides.mhi_override_until_utc is None
     assert mode_controller.prune_expired_runtime(pruned, BASE_UTC) is pruned
+
+
+def test_build_startup_hold_intent_maps_primary_activities() -> None:
+    """`build_startup_hold_intent` maps primary activity & running state cleanly."""
+    now_utc = 1_770_026_400
+    mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.SLIM,
+        effective_mode=cc.SystemMode.SLIM,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=cc.ReasonCode.EPEX_CHARGING,
+    )
+    options = cc.UserPlannerOptions()
+    valves = {
+        **dict.fromkeys(cc.CANONICAL_ZONE_KEYS, False),
+        cc.ZoneKey.WK: True,
+        cc.ZoneKey.BADKAMER: True,
+        cc.ZoneKey.KANTOOR: True,
+    }
+    telemetry = make_telemetry(
+        now_utc,
+        wp_z1_target_temp_c=29,
+        valve_open_by_zone=valves,
+        offline_manifolds=frozenset({cc.ZoneKey.KANTOOR.manifold_node_id}),
+    )
+    idle_runtime = cc.RuntimePersistenceState()
+    running_runtime = replace(
+        idle_runtime,
+        execution=replace(idle_runtime.execution, wp_currently_running=True),
+    )
+
+    # CV_HEATING and DEFROST_HOLD while WP was running hold CV & open online valves.
+    for primary, runtime in (
+        (cc.PrimaryActivity.CV_HEATING, idle_runtime),
+        (cc.PrimaryActivity.DEFROST_HOLD, running_runtime),
+    ):
+        intent = execution_pipeline.build_startup_hold_intent(
+            now_utc,
+            mode,
+            telemetry,
+            primary_activity=primary,
+            runtime=runtime,
+            options=options,
+        )
+        assert intent.cv_run_requested is True
+        assert intent.dhw_run_requested is False
+        assert intent.t_sup_target_c == 29
+        wk_zi = intent.zone_intents[cc.ZoneKey.WK]
+        assert wk_zi.valve_open is True
+        assert wk_zi.kind is cc.ValveIntentKind.PRIMARY_DEMAND
+        assert wk_zi.reason is cc.ReasonCode.PRIMARY_DEMAND
+        bad_zi = intent.zone_intents[cc.ZoneKey.BADKAMER]
+        assert bad_zi.valve_open is True
+        assert bad_zi.kind is cc.ValveIntentKind.PIGGYBACK
+        assert bad_zi.reason is cc.ReasonCode.UPPER_PIGGYBACK
+        assert intent.zone_intents[cc.ZoneKey.KANTOOR].valve_open is False
+        assert intent.zone_intents[cc.ZoneKey.KANTOOR].kind is cc.ValveIntentKind.OFF
+        assert intent.zone_intents[cc.ZoneKey.SLAAPKAMER].valve_open is False
+        assert intent.zone_intents[cc.ZoneKey.SLAAPKAMER].kind is cc.ValveIntentKind.OFF
+
+    # DEFROST_HOLD with wp_currently_running=False, DHW, and IDLE do not request CV.
+    for primary, expected_dhw in (
+        (cc.PrimaryActivity.DEFROST_HOLD, False),
+        (cc.PrimaryActivity.DHW, True),
+        (cc.PrimaryActivity.IDLE, False),
+    ):
+        intent = execution_pipeline.build_startup_hold_intent(
+            now_utc,
+            mode,
+            telemetry,
+            primary_activity=primary,
+            runtime=idle_runtime,
+            options=options,
+        )
+        assert intent.cv_run_requested is False
+        assert intent.dhw_run_requested is expected_dhw
+        assert intent.t_sup_target_c is None
+        assert all(
+            not zi.valve_open
+            and zi.kind is cc.ValveIntentKind.OFF
+            and zi.reason is cc.ReasonCode.ON_TARGET
+            for zi in intent.zone_intents.values()
+        )

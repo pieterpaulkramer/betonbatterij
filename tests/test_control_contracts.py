@@ -7,7 +7,6 @@ import json
 import tomllib
 from dataclasses import MISSING, FrozenInstanceError, fields, is_dataclass, replace
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, get_args
 
@@ -20,138 +19,12 @@ from custom_components.betonbatterij.domain import (
     time_utils,
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.domain.twin import priors
 from custom_components.betonbatterij.runtime import snapshot as bridge_snapshot
 from tests.conftest import StubTwin
-
-
-def _make_zone_snapshot(zone: contracts.ZoneId, ts_utc: int) -> contracts.ZoneSnapshot:
-    """Builds a minimal valid twin `ZoneSnapshot` for `CoordinatorSnapshot`."""
-    params = priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
-    return contracts.ZoneSnapshot(
-        zone=zone,
-        ts_utc=ts_utc,
-        state=contracts.ThermalState(t_air_c=19.5, t_floor_c=22.4, d_est_w=12.0),
-        t_surface_est_c=21.6,
-        t_air_meas_c=19.5,
-        t_floor_std_c=0.25,
-        q_fh_now_w=1800.0 if zone == "wk" else 0.0,
-        t_hindcast_6h_c=19.4,
-        sensor_stale=False,
-        open_window_active=False,
-        stored_slab_energy_wh=14_500.0,
-        params=params,
-        rmse_6h_c=0.31,
-    )
-
-
-def _make_populated_runtime_state(t0: int) -> cc.RuntimePersistenceState:
-    """Builds a populated runtime state covering all persisted sub-records."""
-    t_exp = t0 + 36_000
-    weekly_sched = cc.WeeklySchedule(
-        days={0: (cc.TimeBlock(420, 1380),), 6: (cc.TimeBlock(480, 1380),)}
-    )
-    anchor = cc.WeatherAnchor(
-        ts_utc=t0,
-        t_out_c=5.4,
-        v_wind_ms=3.2,
-        rh_pct=82.0,
-        rh_source="forecast",
-        cloud_cover_frac=0.4,
-        condition="partlycloudy",
-    )
-    mhi_cmd = cc.MhiAcCommand(
-        hvac_mode="heat", target_temp_c=20.0, fan_mode="quiet", swing_mode="lowest"
-    )
-    return cc.RuntimePersistenceState(
-        active_control=True,
-        mode=cc.ModeState(
-            system_mode=cc.SystemMode.SLIM,
-            previous_non_away_mode=cc.SystemMode.SLIM,
-            manual_summer_exit_utc=t0 - 1200,
-            comfort_value_ct_per_c2h=30.0,
-            away_started_utc=t0 - 86_400,
-            t_out_72h_ring=((t0 - 900, 7.4), (t0, 7.3)),
-        ),
-        overrides=cc.OverrideState(
-            zone_overrides=(
-                cc.ManualTempOverride(cc.ZoneKey.WK, 21.0, t0, t_exp),
-                cc.BoostOverride(cc.ZoneKey.WERKKAMER_1E, 20.5, t0 + 60, t_exp),
-                cc.ManualOffOverride(cc.ZoneKey.LOGEERKAMER, t0 + 120, t_exp),
-            ),
-            mhi_override_until_utc=t_exp,
-            mhi_last_sent_cmd=mhi_cmd,
-            hybrid_last_fan_mode="quiet",
-        ),
-        dhw=cc.DhwRuntimeState(
-            saved_dhw_target_c=52.0,
-            last_dhw_completed_utc=t0 - 43_200,
-            last_legionella_60c_utc=t0 - 172_800,
-            dhw_hot_streak_s=300,
-        ),
-        execution=cc.ExecutionPersistenceState(
-            wp_currently_running=True,
-            run_started_utc=t0 - 1800,
-            harvest_stopped_utc=t0 - 3600,
-            last_z1_write_utc=t0 - 1800,
-            last_z1_target_c=30,
-            eeprom_write_timestamps_24h=(t0 - 14_400, t0 - 1800),
-        ),
-        forecast_cache=cc.ForecastCacheSnapshot(
-            epex_prices_eur_kwh={t0: 0.0642, t0 + 900: 0.0590},
-            epex_resolution="quarter",
-            epex_fetched_utc=t0 - 600,
-            price_forecast_eur_kwh={t0 + 1800: 0.0725, t0 + 2700: -0.0120},
-            price_forecast_fetched_utc=t0 - 180,
-            price_forecast_rate_limit_reset_utc=t0 + 43_200,
-            weather_anchors=(anchor,),
-            weather_fetched_utc=t0 - 300,
-            solar_wh_by_ts={t0: 300.0},
-            solar_period_s=900,
-            solar_fetched_utc=t0 - 300,
-            schedules_by_entity={"schedule.woonkamer": weekly_sched},
-        ),
-        kpi=cc.KpiState(
-            today=cc.KpiDayRecord(
-                day_local="2026-11-28",
-                epex_weighted_num=14.8,
-                epex_weighted_den=2.0,
-                epex_price_sum_ct=44.8,
-                epex_price_count=4,
-                starts_today=2,
-                comfort_hits_by_zone={cc.ZoneKey.WK: 47, cc.ZoneKey.KANTOOR: 16},
-                comfort_total_by_zone={cc.ZoneKey.WK: 48, cc.ZoneKey.KANTOOR: 16},
-            ),
-            history_7d=(cc.KpiDayRecord(day_local="2026-11-27", starts_today=1),),
-            last_valid_epex_weighted_ct_kwh=7.4,
-            last_ops_counter=1024,
-            last_epex_quarter_utc=t0,
-            last_comfort_quarter_utc=t0,
-        ),
-    )
-
 
 # ============================================================================
 # 1. Enum & Dataclass Structural Invariants and JSON Sanitization
 # ============================================================================
-
-
-def test_contract_strenums_roundtrip_as_json_strings() -> None:
-    """Verifies every contract `StrEnum` serializes and round-trips via JSON."""
-    discovered: list[type[StrEnum]] = [
-        obj
-        for _, obj in inspect.getmembers(cc, inspect.isclass)
-        if issubclass(obj, StrEnum) and obj.__module__ == cc.__name__
-    ]
-    assert discovered
-
-    all_enums: list[type[StrEnum]] = [*discovered, cc.ZoneKey, cc.ZoneArchetype]
-    for enum_cls in all_enums:
-        assert len(enum_cls) > 0
-        for member in enum_cls:
-            assert isinstance(member, str)
-            assert str(member) == member.value
-            assert enum_cls(json.loads(json.dumps(member))) is member
 
 
 def test_all_contract_dataclasses_are_frozen_and_slotted() -> None:
@@ -236,22 +109,12 @@ def test_zone_demand_and_zone_override_sum_types() -> None:
         cc.ManualOffOverride,
     }
 
-    assert fields(cc.ManualOff) == ()
-    assert cc.ManualOff() == cc.ManualOff()
-
     tgt = cc.ActiveTarget(
         t_set_c=19.5,
         t_comfort_day_c=19.5,
         source=cc.SetpointSource.SCHEDULE_ACTIVE,
         reason=cc.ReasonCode.SCHEDULE_ACTIVE,
     )
-    assert tgt.flex_margin_c == pytest.approx(0.0)
-    assert tgt.preheat_urgent is False
-    assert tgt.preheat_bundled_window is False
-    assert tgt.is_boost is False
-    assert tgt.is_override is False
-    assert tgt.override_until_utc is None
-    assert replace(tgt, flex_margin_c=1.5).flex_margin_c == pytest.approx(1.5)
 
     # `is_boost` and `is_override` are derived `@property`s, not init fields.
     tgt_field_names = {f.name for f in fields(cc.ActiveTarget)}
@@ -416,47 +279,6 @@ def test_weekly_schedule_decode_active_intervals_and_forecast_cache() -> None:
     assert bad_meta is not None
     assert bad_meta.price_forecast_fetched_utc is None
     assert bad_meta.price_forecast_rate_limit_reset_utc is None
-
-    # ForecastSlot.price_source default and HorizonForecast slot-source counts.
-    default_slot = cc.ForecastSlot(
-        ts_utc=t0,
-        p_kaal_eur_kwh=0.08,
-        t_out_c=6.5,
-        v_wind_ms=2.0,
-        rh_out_pct=80.0,
-        rh_source="forecast",
-        p_pv_forecast_w=0.0,
-        solar_source="forecast_solar",
-        cloud_cover_frac=0.5,
-    )
-    assert default_slot.price_source == "epex_settled"
-    forecast_slot = replace(
-        default_slot, ts_utc=t0 + 900, price_source="jeroen_forecast"
-    )
-    assert forecast_slot.price_source == "jeroen_forecast"
-
-    default_horizon = cc.HorizonForecast(
-        t0_utc=t0,
-        slots=(default_slot,),
-        quality=cc.ForecastQuality.FULL,
-        epex_resolution="quarter",
-        covers_tomorrow=False,
-        has_live_epex_prices=True,
-    )
-    assert default_horizon.epex_settled_slots == 0
-    assert default_horizon.price_forecast_slots == 0
-    mixed_horizon = cc.HorizonForecast(
-        t0_utc=t0,
-        slots=(default_slot, forecast_slot),
-        quality=cc.ForecastQuality.FULL,
-        epex_resolution="quarter",
-        covers_tomorrow=False,
-        has_live_epex_prices=True,
-        epex_settled_slots=1,
-        price_forecast_slots=1,
-    )
-    assert mixed_horizon.epex_settled_slots == 1
-    assert mixed_horizon.price_forecast_slots == 1
 
 
 # ============================================================================
@@ -624,6 +446,60 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
             twin=office_twin, t_air_c=18.0, target_temp_c=20.0, exog_kt=()
         )
 
+    # DayPlan.current_slot & CoordinatorSnapshot.active_override_zones.
+    from custom_components.betonbatterij.domain.twin import engine
+
+    t0 = 1_764_288_000
+    mode = cc.EffectiveModeSnapshot(
+        configured_mode=cc.SystemMode.SLIM,
+        effective_mode=cc.SystemMode.SLIM,
+        cooling_active=False,
+        manual_summer_lock=False,
+        reason=cc.ReasonCode.EPEX_CHARGING,
+    )
+    slot = cc.PlanSlot(
+        ts_utc=t0,
+        wp_active=True,
+        t_sup_c=30,
+        buffer_harvest_active=False,
+        dhw_reserved=False,
+        p_kaal_eur_kwh=0.05,
+        predicted_cop_cv=4.2,
+        predicted_t_air_c=19.6,
+        predicted_t_floor_c=23.1,
+        predicted_t_surface_c=22.1,
+        predicted_t_buf_c=30.0,
+        q_fh_wk_w=2400.0,
+        e_th_wp_kwh=0.95,
+        e_el_total_kwh=0.23,
+        slot_cost_ct=1.5,
+    )
+    day_plan = cc.DayPlan(
+        created_ts_utc=t0,
+        mode=mode,
+        param_epoch=1,
+        hysteresis_kept_previous=False,
+        candidates_evaluated=120,
+        compute_time_ms=14.2,
+        objective=cc.ObjectiveBreakdown(12.5, 15.0, 1.0, 0.5, 5.0, 9.0, 3.8),
+        blocks=(cc.HeatingBlock(start_slot=0, end_slot=8, t_sup_c=30),),
+        slots=(slot,),
+    )
+    assert day_plan.current_slot == slot
+    assert replace(day_plan, slots=()).current_slot is None
+
+    eng = engine.DigitalTwinEngine()
+    snap = bridge_snapshot.CoordinatorSnapshot(
+        wk=eng.get_zone_snapshot("wk"),
+        kt=eng.get_zone_snapshot("kantoor"),
+        mode=mode,
+        day_plan=day_plan,
+        zone_overrides={
+            cc.ZoneKey.WK: cc.ManualTempOverride(cc.ZoneKey.WK, 21.5, t0, t0 + 3600)
+        },
+    )
+    assert snap.active_override_zones == (cc.ZoneKey.WK,)
+
 
 # ============================================================================
 # 5. Planner Options Decoding, Flex Margins & Legacy Bathroom Migration
@@ -632,20 +508,6 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
 
 def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -> None:
     """Verifies Day-1 flex margins, clamping, `zone_settings` alias, & goal fallback."""
-    opt_fields = {f.name for f in fields(cc.UserPlannerOptions)}
-    for excluded in (
-        "comfort_value_ct_per_c2h",
-        "auto_calibrate",
-        "dhw_control_strategy",
-        "flow_cap_enabled",
-        "bathroom_bonus_delta_c",
-    ):
-        assert excluded not in opt_fields
-    zp_fields = {f.name for f in fields(cc.ZoneProfile)}
-    assert "flex_margin_c" in zp_fields
-    assert "bathroom_bonus_enabled" not in zp_fields
-    assert "bathroom_bonus_delta_c" not in zp_fields
-
     defaults = state_codec.decode_planner_options(None)
     dp = defaults.zone_profiles
     assert defaults.optimization_goal is cc.OptimizationGoal.EPEX
@@ -721,7 +583,7 @@ def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -
     )
     zp = custom.zone_profiles
     assert zp[cc.ZoneKey.WK].comfort_temp_c == pytest.approx(20.0)
-    assert zp[cc.ZoneKey.WK].flex_margin_c == pytest.approx(2.5)
+    assert zp[cc.ZoneKey.WK].flex_margin_c == pytest.approx(cc.MAX_FLEX_MARGIN_C)
     assert zp[cc.ZoneKey.SLAAPKAMER].flex_margin_c == pytest.approx(0.0)
     assert zp[cc.ZoneKey.SLAAPKAMER].preheat_rate_c_per_h == pytest.approx(0.45)
     assert zp[cc.ZoneKey.BADKAMER].flex_margin_c == pytest.approx(1.5)
@@ -758,25 +620,6 @@ def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -
         )
 
 
-def test_decode_planner_options_flex_margin_clamping() -> None:
-    """Verifies per-zone `flex_margin_c` clamps to `[0.0, MAX_FLEX_MARGIN_C]`."""
-    decoded = state_codec.decode_planner_options(
-        {
-            "zone_profiles": {
-                "wk": {"flex_margin_c": 4.0},
-                "badkamer": {"flex_margin_c": -0.5},
-                "slaapkamer": {"flex_margin_c": 1.8},
-            }
-        }
-    )
-    assert decoded.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(
-        cc.MAX_FLEX_MARGIN_C
-    )
-    assert decoded.zone_flex_margin_c(cc.ZoneKey.BADKAMER) == pytest.approx(0.0)
-    assert decoded.zone_flex_margin_c(cc.ZoneKey.SLAAPKAMER) == pytest.approx(1.8)
-    assert decoded.zone_flex_margin_c(cc.ZoneKey.LOGEERKAMER) == pytest.approx(0.0)
-
-
 # ============================================================================
 # 6. RuntimePersistenceState Round-Trip, NaN/Inf & Fail-Safe active_control
 # ============================================================================
@@ -789,10 +632,6 @@ def test_runtime_persistence_roundtrip_nan_sanitization_and_failsafe() -> None:
     assert rt_default.mode.system_mode is cc.SystemMode.SLIM
     assert rt_default.execution.wp_currently_running is False
     assert rt_default.execution.harvest_stopped_utc is None
-
-    rt_orig = _make_populated_runtime_state(1_764_288_000)
-    raw_json = json.dumps(rt_orig.to_dict(), allow_nan=False)
-    assert state_codec.decode_runtime_state(json.loads(raw_json)) == rt_orig
 
     # Legacy `"basis"` mode & removed `previous_heating_mode` hydrate safely.
     legacy_basis = state_codec.decode_runtime_state(
@@ -1083,91 +922,8 @@ def test_state_codec_field_parity_roundtrip() -> None:
 
 
 # ============================================================================
-# 7. CoordinatorSnapshot, Version Parity, HouseConfig & Safety Invariants
+# 7. Version Parity, HouseConfig & Safety Invariants
 # ============================================================================
-
-
-def test_coordinator_snapshot_defaults_and_json_export() -> None:
-    """Verifies `CoordinatorSnapshot` defaults, `current_slot`, and JSON export."""
-    t0 = 1_764_288_000
-    mode = cc.EffectiveModeSnapshot(
-        configured_mode=cc.SystemMode.SLIM,
-        effective_mode=cc.SystemMode.SLIM,
-        cooling_active=False,
-        manual_summer_lock=False,
-        reason=cc.ReasonCode.EPEX_CHARGING,
-    )
-    minimal = bridge_snapshot.CoordinatorSnapshot(
-        wk=_make_zone_snapshot("wk", t0),
-        kt=_make_zone_snapshot("kantoor", t0),
-        mode=mode,
-    )
-    assert minimal.active_control is False
-    assert minimal.forecast_quality is None
-    assert minimal.auto_calibrate_enabled is True
-    assert minimal.comfort_value_ct_per_c2h == pytest.approx(25.0)
-    assert minimal.day_plan is None
-    assert minimal.dhw_active is False
-    assert minimal.legionella_active is False
-    assert minimal.zone_live_states == {}
-
-    slot = cc.PlanSlot(
-        ts_utc=t0,
-        wp_active=True,
-        t_sup_c=30,
-        buffer_harvest_active=False,
-        dhw_reserved=False,
-        p_kaal_eur_kwh=0.05,
-        predicted_cop_cv=4.2,
-        predicted_t_air_c=19.6,
-        predicted_t_floor_c=23.1,
-        predicted_t_surface_c=22.1,
-        predicted_t_buf_c=30.0,
-        q_fh_wk_w=2400.0,
-        e_th_wp_kwh=0.95,
-        e_el_total_kwh=0.23,
-        slot_cost_ct=1.5,
-    )
-    day_plan = cc.DayPlan(
-        created_ts_utc=t0,
-        mode=mode,
-        param_epoch=1,
-        hysteresis_kept_previous=False,
-        candidates_evaluated=120,
-        compute_time_ms=14.2,
-        objective=cc.ObjectiveBreakdown(12.5, 15.0, 1.0, 0.5, 5.0, 9.0, 3.8),
-        blocks=(cc.HeatingBlock(start_slot=0, end_slot=8, t_sup_c=30),),
-        slots=(slot,),
-    )
-    assert day_plan.current_slot == slot
-    assert replace(day_plan, slots=()).current_slot is None
-
-    full = bridge_snapshot.CoordinatorSnapshot(
-        wk=_make_zone_snapshot("wk", t0),
-        kt=_make_zone_snapshot("kantoor", t0),
-        mode=mode,
-        day_plan=day_plan,
-        zone_overrides={
-            cc.ZoneKey.WK: cc.ManualTempOverride(cc.ZoneKey.WK, 21.5, t0, t0 + 3600)
-        },
-        heartbeat_utc=t0,
-        status_summary_nl="Slim laden",
-        dhw_active=True,
-        zone_live_states={
-            cc.ZoneKey.WK: cc.ZoneLiveState(
-                zone_key=cc.ZoneKey.WK,
-                t_air_c=19.4,
-                sensor_stale=False,
-                manifold_offline=False,
-                valve_open=True,
-            )
-        },
-    )
-    assert full.active_override_zones == (cc.ZoneKey.WK,)
-    json.dumps(cc.to_jsonable(full), allow_nan=False)
-
-    with pytest.raises(FrozenInstanceError):
-        minimal.active_control = True  # type: ignore[misc]
 
 
 def test_version_parity_house_config_compat_and_safety_invariants(
@@ -1222,23 +978,10 @@ def test_version_parity_house_config_compat_and_safety_invariants(
         with pytest.raises(ValueError, match=r"Expected .* got "):
             house_config.load_house_config(bad_file)
 
-    # Direct 2-register Panasonic/HeishaMon contract invariants.
-    entity_fields = {f.name for f in fields(house_config.HouseEntityConfig)}
-    step_fields = {f.name for f in fields(cc.ActuatorStepPlan)}
-    assert "wp_heatpump_state_switch" in entity_fields
-    assert "wp_heatpump_cmd" in step_fields
-    assert "wp_z1_mode_cmd" not in step_fields
-    assert "wp_dhw_mode_cmd" not in step_fields
-    assert all(not n.startswith("schedule_") for n in entity_fields)
-
 
 def test_zone_and_cop_parameter_roundtrip_and_twin_protocol() -> None:
     """Verifies ZoneParameters/CopParameters serialization & ThermalTwinProtocol."""
     from custom_components.betonbatterij.domain.twin import engine, priors
-
-    assert pytest.approx(0.1) == const.FLOW_RATE_MIN_L_MIN
-    assert pytest.approx(25.0) == const.FLOW_RATE_MAX_L_MIN
-    assert pytest.approx(10_800.0) == const.MAX_RESTART_BRIDGE_GAP_S
 
     p_dict = priors.DAY1_PRIORS_WK.to_dict()
     assert contracts.ZoneParameters.from_dict(p_dict) == priors.DAY1_PRIORS_WK

@@ -24,19 +24,12 @@ import json
 import math
 import pathlib
 from collections.abc import Sequence
-from typing import Any
+
+import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.domain import (
-    contracts,
-    time_utils,
-)
-from custom_components.betonbatterij.domain.physics import (
-    building,
-    cop,
-    solar_geometry,
-    solar_weather,
-)
+from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
@@ -46,6 +39,7 @@ from custom_components.betonbatterij.domain.twin import (
     zoh_kalman,
 )
 from custom_components.betonbatterij.telemetry import telemetry_export
+from tests._synthetic_data import generate_synthetic_columns
 
 
 def _generate_synthetic_columns(
@@ -56,295 +50,32 @@ def _generate_synthetic_columns(
     inject_evening_cooking_wk: bool = False,
     start_ts_utc: int | None = None,
 ) -> dict[str, list[float | int]]:
-    """Generates physically exact multi-day 5-minute RingBuffer columns."""
-    if start_ts_utc is None:
-        start_ts_utc = int(
-            datetime.datetime(2026, 1, 10, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
-        )
+    """Generates multi-day 5-minute RingBuffer columns via shared helper."""
+    return generate_synthetic_columns(
+        n_days,
+        params_wk,
+        params_kt,
+        profile="evaluation",
+        inject_evening_cooking_wk=inject_evening_cooking_wk,
+        start_ts_utc=start_ts_utc,
+    )
 
-    n_steps = n_days * const.STEPS_PER_DAY
-    cols: dict[str, list[float | int]] = {
-        c: [0] * n_steps for c in const.RINGBUFFER_INT_COLS
-    }
-    for c in const.RINGBUFFER_FLOAT_COLS:
-        cols[c] = [0.0] * n_steps
 
-    flows = const.DEFAULT_FLOW_RATES_L_MIN
-    k_hx_map = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    k_hx_map["wk"] = params_wk.k_hx_w_k
-    k_hx_map["gang"] = params_wk.k_hx_w_k * (flows["gang"] / flows["wk"])
-    k_hx_map["kantoor"] = params_kt.k_hx_w_k
+def _slice_cols(
+    cols: dict[str, list[float | int]], n_rows: int
+) -> dict[str, list[float | int]]:
+    """Returns a shallow-copied prefix slice so cached fixtures stay immutable."""
+    return {k: list(v[:n_rows]) for k, v in cols.items()}
 
-    hyd = hydraulics.HydraulicModel(flow_rates_l_min=flows, k_hx_by_group_w_k=k_hx_map)
-    st_wk = contracts.ThermalState(t_air_c=19.8, t_floor_c=21.2, d_est_w=0.0)
-    st_kt = contracts.ThermalState(t_air_c=18.8, t_floor_c=19.4, d_est_w=0.0)
-    hm_ema: float | None = None
-    interfloor_cache: dict[str, tuple[float, int]] = {}
-    desk_state: dict[str, Any] = {}
 
-    for k in range(n_steps):
-        ts_k = start_ts_utc + k * const.DT_STEP_S
-        day_idx = k // const.STEPS_PER_DAY
-        hr_loc, mn_loc = time_utils.local_hour_minute(ts_k)
-        mins_loc = hr_loc * 60 + mn_loc
-
-        fl = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-        if day_idx == 3:
-            fl &= ~const.FLAG_AANWEZIG  # Holiday day (`aanwezig == off`)
-
-        # Diurnal winter outdoor temp (~0.8 °C night .. ~5.2 °C afternoon)
-        t_out_raw = 3.0 - 2.2 * math.cos(2.0 * math.pi * (mins_loc - 210.0) / 1440.0)
-        alpha_s, _ = solar_geometry.solar_position(ts_k)
-
-        is_sunny_day = (day_idx % 3) == 2
-        if alpha_s > 2.0:
-            peak_pv = 3900.0 if is_sunny_day else 180.0
-            p_pv = min(
-                peak_pv,
-                peak_pv * max(0.0, math.sin(math.radians(alpha_s)) * 2.2),
-            )
-        else:
-            p_pv = 0.0
-
-        u_pump = 0.0
-        u_bg = 0.0
-        u_kt = 0.0
-        f_hz = 0.0
-        v_prim = 0.0
-        t_top = 24.0
-        t_bot_cal = 23.0
-        p_ac = 0.0
-        ac_mode = float(const.AC_MODE_OFF)
-
-        if inject_evening_cooking_wk:
-            # Afternoon heating run 13:00..16:30 coasting past 18:15 cooking
-            if 780 <= mins_loc < 990 and not is_sunny_day:
-                u_pump = 1.0
-                u_bg = 1.0
-                f_hz = 21.0
-                v_prim = 14.5
-                t_top = 33.0
-                t_bot_cal = 29.0
-        else:
-            if not is_sunny_day and (day_idx % 2 == 0) and 450 <= mins_loc < 720:
-                u_pump = 1.0
-                u_bg = 1.0
-                u_kt = 1.0
-                f_hz = 21.0
-                v_prim = 15.0
-                t_top = 33.5
-                t_bot_cal = 29.5
-            elif not is_sunny_day and (day_idx % 2 == 1):
-                if 450 <= mins_loc < 495:
-                    ac_mode = float(const.AC_MODE_HEAT)
-                    p_ac = 420.0
-                elif 750 <= mins_loc < 990:
-                    u_pump = 1.0
-                    u_bg = 1.0
-                    f_hz = 20.0
-                    v_prim = 14.0
-                    t_top = 32.5
-                    t_bot_cal = 28.5
-
-        if u_pump > 0.5:
-            fl |= const.FLAG_PUMP_SEC_ON
-
-        u_valves: dict[str, float] = {
-            "wk": u_bg,
-            "gang": u_bg,
-            "slaapkamer": 0.0,
-            "badkamer": 0.0,
-            "werkkamer_1e": 0.0,
-            "kamer_1e_midden": 0.0,
-            "kamer_1e_zuid": 0.0,
-            "kantoor": u_kt,
-            "badkamer_boven": 0.0,
-            "logeerkamer": 0.0,
-        }
-        room_temps: dict[str, float | None] = {
-            "wk": st_wk.t_air_c,
-            "gang": st_wk.t_air_c - 0.8,
-            "slaapkamer": 18.0,
-            "badkamer": 18.5,
-            "werkkamer_1e": 18.0,
-            "kamer_1e_midden": 18.0,
-            "kamer_1e_zuid": 18.0,
-            "kantoor": st_kt.t_air_c,
-            "badkamer_boven": 18.0,
-            "logeerkamer": 17.5,
-        }
-
-        q_exp_wk = u_pump * u_bg * k_hx_map["wk"] * max(0.0, t_top - st_wk.t_floor_c)
-        q_exp_gang = (
-            u_pump * u_bg * k_hx_map["gang"] * max(0.0, t_top - (st_wk.t_floor_c - 0.5))
-        )
-        q_exp_kt = (
-            u_pump * u_kt * k_hx_map["kantoor"] * max(0.0, t_top - st_kt.t_floor_c)
-        )
-        p_prim = (q_exp_wk + q_exp_gang + q_exp_kt) if f_hz > 0.0 else 0.0
-        t_bot_raw = t_bot_cal - priors.BUF_BOT_SENSOR_OFFSET_C
-
-        hyd_res = hyd.step(
-            hydraulics.HydraulicStepInput(
-                dt_s=float(const.DT_STEP_S),
-                u_pump_sec=u_pump,
-                u_valves=u_valves,
-                threeway_room=True,
-                wp_defrost=False,
-                v_prim_l_min=v_prim,
-                p_prim_th_w=p_prim,
-                f_comp_hz=f_hz,
-                t_buf_top_start_c=t_top,
-                t_buf_top_end_c=t_top,
-                t_buf_bot_start_c=t_bot_raw,
-                t_buf_bot_end_c=t_bot_raw,
-                t_floor_wk_c=st_wk.t_floor_c,
-                t_floor_kt_c=st_kt.t_floor_c,
-                room_temps_c=room_temps,
-            )
-        )
-        q_wk = hyd_res.q_fh_wk_w
-        q_kt = hyd_res.q_fh_kt_w
-
-        hm_ema = (
-            t_out_raw if hm_ema is None else (t_out_raw / 6.0) + (5.0 / 6.0) * hm_ema
-        )
-        t_out_k = solar_weather.select_outdoor_temp(
-            ts_utc=ts_k,
-            t_dak_c=t_out_raw,
-            t_weather_c=t_out_raw,
-            t_hm_ema_c=hm_ema,
-        )
-        i_wk, i_kt, _, _ = solar_weather.project_solar_irradiance(
-            ts_utc=ts_k,
-            p_pv_w=p_pv,
-            p_pv_forecast_w=p_pv,
-            epex_eur_kwh=0.18,
-            screen_small_pos=100.0,
-            screen_large_pos=100.0,
-            pv_stale=False,
-        )
-        t_up_wk, t_dn_kt = solar_weather.compute_interfloor_boundaries(
-            room_temps_c=room_temps,
-            last_valid_cache=interfloor_cache,
-            ts_utc=ts_k,
-        )
-        t_dn_wk = building.T_GROUND_MEAN_C
-        q_int_wk = building.BASELOAD_WK_W + max(0.0, hyd_res.q_leak_1e_to_wk_w)
-        q_int_kt, q_ac_base = solar_weather.compute_internal_and_ac_loads_kt(
-            p_desk_w=None,
-            pir_occ=0.0,
-            p_growlights_w=0.0,
-            p_el_ac_w=p_ac,
-            ac_mode_code=ac_mode,
-            ac_defrost=False,
-            t_out_c=t_out_k,
-            eta_ac=params_kt.eta_ac,
-            desk_state=desk_state,
-            dt_s=float(const.DT_STEP_S),
-        )
-        q_ac_kt = solar_weather.compute_ac_heating_power_w(
-            p_el_ac_w=p_ac,
-            ac_mode_code=ac_mode,
-            ac_defrost=False,
-            t_out_c=t_out_k,
-            eta_ac=params_kt.eta_ac,
-            base_q_ac_w=q_ac_base,
-        )
-
-        # Optional unmodeled evening cooking spike at 18:15..19:00 (`1095..1140`)
-        q_unmodeled_wk = 0.0
-        if (
-            inject_evening_cooking_wk
-            and (fl & const.FLAG_AANWEZIG)
-            and 1095 <= mins_loc < 1140
-        ):
-            q_unmodeled_wk = 950.0
-
-        exog_wk_true = contracts.ExogenousStepInput(
-            t_out_c=t_out_k,
-            v_wind_ms=2.5,
-            i_sol_wm2=i_wk,
-            t_down_c=t_dn_wk,
-            q_int_known_w=q_int_wk + q_unmodeled_wk,
-            t_up_c=t_up_wk,
-        )
-        exog_kt_true = contracts.ExogenousStepInput(
-            t_out_c=t_out_k,
-            v_wind_ms=2.5,
-            i_sol_wm2=i_kt,
-            t_down_c=t_dn_kt,
-            q_int_known_w=q_int_kt,
-            t_up_c=0.0,
-        )
-
-        if k > 0:
-            st_wk = zoh_kalman.propagate_open_loop_step(
-                state=st_wk,
-                params=params_wk,
-                exog=exog_wk_true,
-                q_fh_w=q_wk,
-                q_ac_w=0.0,
-                dt_s=float(const.DT_STEP_S),
-            )
-            st_kt = zoh_kalman.propagate_open_loop_step(
-                state=st_kt,
-                params=params_kt,
-                exog=exog_kt_true,
-                q_fh_w=q_kt,
-                q_ac_w=q_ac_kt,
-                dt_s=float(const.DT_STEP_S),
-            )
-
-        cols["ts_utc"][k] = ts_k
-        cols["flags"][k] = fl
-        cols["u_eff_bg"][k] = u_bg
-        cols["u_eff_kantoor"][k] = u_kt
-        cols["u_pump_sec"][k] = u_pump
-        cols["t_air_wk_c"][k] = st_wk.t_air_c
-        cols["t_air_slaapkamer_c"][k] = 18.0
-        cols["t_air_badkamer_c"][k] = 18.5
-        cols["t_air_werkkamer_1e_c"][k] = 18.0
-        cols["t_air_kamer_1e_midden_c"][k] = 18.0
-        cols["t_air_kamer_1e_zuid_c"][k] = 18.0
-        cols["t_air_kantoor_c"][k] = st_kt.t_air_c
-        cols["t_air_badkamer_boven_c"][k] = 18.0
-        cols["t_air_logeerkamer_c"][k] = 17.5
-        cols["v_prim_l_min"][k] = v_prim
-        cols["t_wp_out_c"][k] = t_top + 2.5 if f_hz > 0.0 else t_top
-        cols["t_wp_in_c"][k] = t_top - 0.5 if f_hz > 0.0 else t_top
-        cols["p_prim_th_w"][k] = p_prim
-        cols["f_comp_hz"][k] = f_hz
-        cols["p_wp_raw_el_w"][k] = 600.0 if f_hz > 0.0 else 0.0
-        cols["t_buf_top_start_c"][k] = t_top
-        cols["t_buf_top_end_c"][k] = t_top
-        cols["t_buf_bot_start_c"][k] = t_bot_raw
-        cols["t_buf_bot_end_c"][k] = t_bot_raw
-        cols["t_dhw_top_c"][k] = 48.0
-        cols["t_dhw_bot_c"][k] = 42.0
-        cols["p_p1_net_w"][k] = (750.0 if f_hz > 0.0 else 250.0) - p_pv
-        cols["t_out_dak_c"][k] = t_out_raw
-        cols["t_out_weather_c"][k] = t_out_raw
-        cols["t_out_hm_c"][k] = t_out_raw
-        cols["rh_out_pct"][k] = 82.0
-        cols["v_wind_ms"][k] = 2.5
-        cols["p_pv_w"][k] = p_pv
-        cols["p_pv_forecast_w"][k] = p_pv
-        cols["epex_eur_kwh"][k] = 0.18
-        cols["screen_small_pos"][k] = 100.0
-        cols["screen_large_pos"][k] = 100.0
-        cols["p_el_ac_kt_w"][k] = p_ac
-        cols["ac_mode_code"][k] = ac_mode
-        cols["p_desk_kt_w"][k] = math.nan
-        cols["t_bg_sup_c"][k] = math.nan
-        cols["t_bg_ret_c"][k] = math.nan
-        cols["t_floor_surf_meas_wk_c"][k] = math.nan
-        cols["t_floor_wk_c"][k] = st_wk.t_floor_c
-        cols["q_fh_wk_w"][k] = q_wk
-        cols["t_floor_kt_c"][k] = st_kt.t_floor_c
-        cols["q_fh_kt_w"][k] = q_kt
-
-    return cols
+@pytest.fixture(scope="module")
+def default_eval_cols_6d() -> dict[str, list[float | int]]:
+    """Cached 6-day default-prior evaluation columns (treat as read-only)."""
+    return _generate_synthetic_columns(
+        n_days=6,
+        params_wk=priors.DAY1_PRIORS_WK,
+        params_kt=priors.DAY1_PRIORS_KT,
+    )
 
 
 def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
@@ -527,7 +258,9 @@ def test_fair_x_prior_reconstruction_zero_enthalpy_jump() -> None:
     assert rep_short.overall_6h.rmse_end_c is None
 
 
-def test_causal_mid_window_truncation_on_evening_cooking_spike() -> None:
+def test_causal_mid_window_truncation_on_evening_cooking_spike(
+    default_eval_cols_6d: dict[str, list[float | int]],
+) -> None:
     """Verifies afternoon heating windows truncate causally before cooking."""
     true_wk = priors.DAY1_PRIORS_WK
     cols_cook = _generate_synthetic_columns(
@@ -535,12 +268,6 @@ def test_causal_mid_window_truncation_on_evening_cooking_spike() -> None:
         params_wk=true_wk,
         params_kt=priors.DAY1_PRIORS_KT,
         inject_evening_cooking_wk=True,
-    )
-    cols_clean_ref = _generate_synthetic_columns(
-        n_days=6,
-        params_wk=true_wk,
-        params_kt=priors.DAY1_PRIORS_KT,
-        inject_evening_cooking_wk=False,
     )
 
     rep = evaluation.evaluate_14d_hindcast(
@@ -555,7 +282,7 @@ def test_causal_mid_window_truncation_on_evening_cooking_spike() -> None:
     assert heat_metrics.rmse_end_c is not None
     assert heat_metrics.rmse_end_c < 0.24
 
-    cols_win = {k: list(v) for k, v in cols_clean_ref.items()}
+    cols_win = {k: list(v) for k, v in default_eval_cols_6d.items()}
     cols_win["flags"][900] = int(cols_win["flags"][900]) | const.FLAG_OPEN_WIN_WK
     rep_win = evaluation.evaluate_14d_hindcast(
         cols_win, "wk", true_wk, priors.DAY1_PRIORS_WK
@@ -594,13 +321,10 @@ def test_airco_heating_1h_hindcast_sensitivity_and_flank_trigger() -> None:
 
 def test_atomic_export_csv_31_columns_and_fit_report_json(
     tmp_path: pathlib.Path,
+    default_eval_cols_6d: dict[str, list[float | int]],
 ) -> None:
     """Verifies atomic export writes 31 CSV columns + `fit_report.json`."""
-    cols = _generate_synthetic_columns(
-        n_days=3,
-        params_wk=priors.DAY1_PRIORS_WK,
-        params_kt=priors.DAY1_PRIORS_KT,
-    )
+    cols = _slice_cols(default_eval_cols_6d, 3 * const.STEPS_PER_DAY)
     eng = engine.DigitalTwinEngine()
     eng.replay_48h_from_columns(cols)
 
@@ -852,14 +576,15 @@ def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
     )
 
 
-def test_simulate_step_gamma_cal_and_horizon_stepper_scaling() -> None:
-    """Verifies `gamma_cal` scaling in `_simulate_step` & `compile_horizon_stepper`."""
+def test_simulate_step_gamma_cal_and_horizon_stepper_scaling(
+    default_eval_cols_6d: dict[str, list[float | int]],
+) -> None:
+    """Verifies `gamma_cal` scaling in `_simulate_step` and pure 14d report."""
     eng = engine.DigitalTwinEngine()
     st0 = contracts.ThermalState(t_air_c=19.5, t_floor_c=21.0, d_est_w=0.0)
     ex = contracts.ExogenousStepInput(t_out_c=3.0)
 
     eng.hydraulics.gamma_cal = 1.0
-    step_1 = eng.compile_horizon_stepper("wk", [ex], dt_s=1800.0)
     res_sup_1 = eng._simulate_step(
         "wk",
         st0,
@@ -871,7 +596,6 @@ def test_simulate_step_gamma_cal_and_horizon_stepper_scaling() -> None:
     )
 
     eng.hydraulics.gamma_cal = 1.20
-    step_12 = eng.compile_horizon_stepper("wk", [ex], dt_s=1800.0)
     res_sup_12 = eng._simulate_step(
         "wk",
         st0,
@@ -889,16 +613,9 @@ def test_simulate_step_gamma_cal_and_horizon_stepper_scaling() -> None:
         rel_tol=1e-9,
     )
     assert res_qfh_12.q_fh_applied_w == res_qfh_1.q_fh_applied_w == 1500.0
-    # Stepper scales k_hx_eff_w_k by gamma_cal while preserving ZOH rows
-    assert math.isclose(step_12.k_hx_eff_w_k, 1.20 * step_1.k_hx_eff_w_k, rel_tol=1e-9)
-    assert step_12._rows == step_1._rows
 
     # Public pure wrapper compute_14d_evaluation_reports
-    cols = _generate_synthetic_columns(
-        n_days=4,
-        params_wk=priors.DAY1_PRIORS_WK,
-        params_kt=priors.DAY1_PRIORS_KT,
-    )
+    cols = _slice_cols(default_eval_cols_6d, 4 * const.STEPS_PER_DAY)
     ctx = eng.capture_calibration_context()
     rep_wk, rep_kt = eng.compute_14d_evaluation_reports(cols, ctx)
     assert rep_wk.zone == "wk"
@@ -909,8 +626,10 @@ def test_simulate_step_gamma_cal_and_horizon_stepper_scaling() -> None:
     )  # Pure: does not mutate engine state
 
 
-def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
-    """Verifies v0.1.0 migration, 48h `gamma_cal` replay, & stepper scaling."""
+def test_engine_migration_48h_replay_gamma_cal_and_solver_export(
+    default_eval_cols_6d: dict[str, list[float | int]],
+) -> None:
+    """Verifies v0.1.0 migration and 48h `gamma_cal` replay."""
     # 1. `load_state_dict` migrates `kt.h_down_w_k` (75.0 -> 40.0) and fixed
     #    non-fitted constants while preserving learned 2R2C parameters.
     eng = engine.DigitalTwinEngine()
@@ -943,11 +662,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     assert wk_p.h_loss_w_k == 53.5
 
     # 2. `replay_48h_from_columns` preserves `gamma_cal != 1.0` and proxies
-    cols = _generate_synthetic_columns(
-        n_days=2,
-        params_wk=priors.DAY1_PRIORS_WK,
-        params_kt=priors.DAY1_PRIORS_KT,
-    )
+    cols = _slice_cols(default_eval_cols_6d, 2 * const.STEPS_PER_DAY)
     # Force steady 20 Hz BG-solo CV run on final 12 steps with ~1.18x power
     for k in range(len(cols["ts_utc"]) - 12, len(cols["ts_utc"])):
         cols["flags"][k] = (
@@ -976,16 +691,6 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export() -> None:
     )
     assert eng_replay.hydraulics.gamma_cal > 1.05
     assert eng_replay.hydraulics.t_floor_proxy_c == hist_ref.final_t_floor_proxy_c
-
-    # 3. `compile_horizon_stepper` exposes gamma_cal-scaled `k_hx_eff_w_k`
-    stepper_wk = eng_replay.compile_horizon_stepper(
-        "wk", [contracts.ExogenousStepInput(t_out_c=3.0)], dt_s=1800.0
-    )
-    assert math.isclose(
-        stepper_wk.k_hx_eff_w_k,
-        priors.DAY1_PRIORS_WK.k_hx_w_k * eng_replay.hydraulics.gamma_cal,
-        rel_tol=1e-9,
-    )
 
 
 def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(

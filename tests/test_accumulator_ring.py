@@ -26,9 +26,6 @@ from custom_components.betonbatterij.const import (
     TELEMETRY_DB_TABLE,
     TELEMETRY_RETENTION_DAYS,
 )
-from custom_components.betonbatterij.domain.forecast.weather import (
-    convert_wind_speed_to_ms,
-)
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
@@ -166,21 +163,15 @@ def test_wax_valve_close_and_mid_stroke_reversals() -> None:
     assert math.isclose(valve2.position, 0.25, abs_tol=1e-12)
     u_eff_rev = valve2.close_window(t_mono=300.0, window_dt=300.0)
 
-    dt_ref = 0.001
-    pos_ref = 0.0
-    area_ref = 0.0
-    for i in range(int(300.0 / dt_ref)):
-        t = i * dt_ref
-        target_on = (t < 114.0) or (t >= 171.0)
-        pos_next = (
-            min(1.0, pos_ref + dt_ref / 228.0)
-            if target_on
-            else max(0.0, pos_ref - dt_ref / 228.0)
-        )
-        area_ref += 0.5 * (pos_ref + pos_next) * dt_ref
-        pos_ref = pos_next
-
-    assert math.isclose(u_eff_rev, area_ref / 300.0, abs_tol=1e-6)
+    # Analytical piecewise-linear trapezoid over [0, 300]:
+    # [0, 114]: 0.0 -> 0.5, [114, 171]: 0.5 -> 0.25, [171, 300]: 0.25 -> 0.25 + 129/228.
+    end_pos = min(1.0, 0.25 + (300.0 - 171.0) / 228.0)
+    area_ref = (
+        0.5 * (0.0 + 0.5) * 114.0
+        + 0.5 * (0.5 + 0.25) * (171.0 - 114.0)
+        + 0.5 * (0.25 + end_pos) * (300.0 - 171.0)
+    )
+    assert math.isclose(u_eff_rev, area_ref / 300.0, abs_tol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -197,24 +188,6 @@ def test_power_unit_conversions(
     """Power unit conversion normalizes kW/W into watts."""
     assert math.isclose(
         convert_power_to_w(raw_val, unit, default_unit), expected_w, abs_tol=1e-9
-    )
-
-
-@pytest.mark.parametrize(
-    ("raw_speed", "unit", "expected_ms"),
-    [
-        pytest.param(18.0, "km/h", 5.0, id="kmh"),
-        pytest.param(10.0, "mph", 4.4704, id="mph"),
-        pytest.param(10.0, "kn", 5.14444, id="knots"),
-        pytest.param(4.2, "m/s", 4.2, id="ms"),
-    ],
-)
-def test_wind_speed_unit_conversions(
-    raw_speed: float, unit: str, expected_ms: float
-) -> None:
-    """Wind speed unit conversion normalizes km/h, mph, knots, & m/s."""
-    assert math.isclose(
-        convert_wind_speed_to_ms(raw_speed, unit), expected_ms, abs_tol=1e-9
     )
 
 
@@ -599,10 +572,12 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
         ).fetchone()
         assert raw_vals == (None, None, None, None, None, None, 31.25)
 
+    filler_rows = []
     for i in range(1, 10):
         row = make_ringbuffer_row(base_ts + i * DT_STEP_S, idx=i)
         row["t_floor_wk_c"] = 20.0 + i
-        db.append_row(row)
+        filler_rows.append(row)
+    db.append_rows(filler_rows)
 
     assert db.row_count == 10
     assert db.oldest_ts_utc == base_ts
@@ -723,47 +698,6 @@ def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
     assert math.isclose(float(latest_row["t_air_wk_c"]), 23.45, abs_tol=1e-9)
 
 
-def test_telemetry_db_additive_schema_evolution(tmp_path: Path) -> None:
-    """`initialize()` evolves older tables via `ALTER TABLE ADD COLUMN`."""
-    db_path = tmp_path / TELEMETRY_DB_FILENAME
-    omitted_cols = RINGBUFFER_FLOAT_COLS[-3:]
-    legacy_float_cols = RINGBUFFER_FLOAT_COLS[:-3]
-    legacy_ts = 1_765_000_300
-
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn, conn:
-        conn.execute(
-            f"CREATE TABLE {TELEMETRY_DB_TABLE} ("
-            "ts_utc INTEGER PRIMARY KEY, "
-            "flags INTEGER NOT NULL DEFAULT 0, "
-            + ", ".join(f"{col} REAL" for col in legacy_float_cols)
-            + ")"
-        )
-        conn.execute(
-            f"INSERT INTO {TELEMETRY_DB_TABLE} (ts_utc, flags, t_air_wk_c) "
-            "VALUES (?, ?, ?)",
-            (legacy_ts, FLAG_VALID_WK, 19.75),
-        )
-
-    db = TelemetryDatabase(db_path)
-    stats, latest = db.initialize()
-    assert stats == TelemetryStats(
-        row_count=1, oldest_ts_utc=legacy_ts, latest_ts_utc=legacy_ts
-    )
-    assert latest is not None
-    assert math.isclose(float(latest["t_air_wk_c"]), 19.75, abs_tol=1e-9)
-    for added_col in omitted_cols:
-        assert math.isnan(float(latest[added_col]))
-
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
-        col_names = {
-            str(info[1])
-            for info in conn.execute(
-                f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
-            ).fetchall()
-        }
-    assert col_names == set(RINGBUFFER_ALL_COLS)
-
-
 def test_telemetry_db_corrupt_file_quarantine_and_recovery(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -844,8 +778,8 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
     db.append_row(make_ringbuffer_row(seed_ts, idx=1))
 
     # 1. Real EXCLUSIVE lock on another connection -> SQLITE_BUSY, no quarantine.
-    monkeypatch.setattr(telemetry_db_mod, "_BUSY_TIMEOUT_MS", 10)
-    monkeypatch.setattr(telemetry_db_mod, "_SQLITE_CONNECT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(telemetry_db_mod, "_BUSY_TIMEOUT_MS", 0)
+    monkeypatch.setattr(telemetry_db_mod, "_SQLITE_CONNECT_TIMEOUT_S", 0.0)
     lock_conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         # Rollback journal mode ensures BEGIN EXCLUSIVE blocks WAL upgrade & reads.
@@ -980,26 +914,27 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
     assert wal_path2.read_bytes() == b"locked-wal-bytes"
     assert list(fail_dir.glob("*.corrupt.*")) == []
 
+    # Part 3: Repeated quick_check failure raises TelemetryStorageError.
+    monkeypatch.setattr(Path, "replace", orig_replace)
+    rep_dir = tmp_path / "quarantine_repeat"
+    rep_dir.mkdir()
+    db_path3 = rep_dir / TELEMETRY_DB_FILENAME
+    db_path3.write_bytes(b"corrupt-db-bytes")
+    db3 = TelemetryDatabase(db_path3)
+    rep_calls = 0
 
-def test_telemetry_db_repeated_quick_check_failure_raises_storage_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Second quick_check failure after quarantine surfaces as TelemetryStorageError."""
-    db_path = tmp_path / TELEMETRY_DB_FILENAME
-    db_path.write_bytes(b"corrupt-db-bytes")
-    db = TelemetryDatabase(db_path)
-    calls = 0
-
-    def _always_corrupt() -> tuple[TelemetryStats, dict[str, float | int] | None]:
-        nonlocal calls
-        calls += 1
+    def _always_corrupt_repeat() -> tuple[
+        TelemetryStats, dict[str, float | int] | None
+    ]:
+        nonlocal rep_calls
+        rep_calls += 1
         raise telemetry_db_mod._DatabaseCorruptError("repeated quick_check failure")
 
-    monkeypatch.setattr(db, "_init_schema_locked", _always_corrupt)
+    monkeypatch.setattr(db3, "_init_schema_locked", _always_corrupt_repeat)
     with pytest.raises(TelemetryStorageError, match="repeated quick_check failure"):
-        db.initialize()
-    assert calls == 2
-    assert len(list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))) == 1
+        db3.initialize()
+    assert rep_calls == 2
+    assert len(list(rep_dir.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))) == 1
 
 
 def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
@@ -1031,16 +966,14 @@ def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
     assert cols["flags"] == [0]
     assert math.isnan(float(cols["t_air_wk_c"][0]))
 
-    # Part 2: Mixed-case column `T_AIR_WK_C` + missing `t_hind6h_kt_c` evolves cleanly.
+    # Part 2: Mixed-case `T_AIR_WK_C` + 3 omitted columns evolve via ALTER TABLE.
     mixed_path = tmp_path / "mixed_case.db"
-    missing_col = "t_hind6h_kt_c"
+    omitted_cols = RINGBUFFER_FLOAT_COLS[-3:]
     col_defs: list[str] = [
         "ts_utc INTEGER PRIMARY KEY",
         "flags INTEGER NOT NULL DEFAULT 0",
     ]
-    for col in RINGBUFFER_FLOAT_COLS:
-        if col == missing_col:
-            continue
+    for col in RINGBUFFER_FLOAT_COLS[:-3]:
         col_name = "T_AIR_WK_C" if col == "t_air_wk_c" else col
         col_defs.append(f"{col_name} REAL")
 
@@ -1054,10 +987,13 @@ def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
 
     db_mixed = TelemetryDatabase(mixed_path)
     stats_m, latest_m = db_mixed.initialize()
-    assert stats_m.row_count == 1
+    assert stats_m == TelemetryStats(
+        row_count=1, oldest_ts_utc=ts_val, latest_ts_utc=ts_val
+    )
     assert latest_m is not None
     assert math.isclose(float(latest_m["t_air_wk_c"]), 20.75, abs_tol=1e-9)
-    assert math.isnan(float(latest_m[missing_col]))
+    for added_col in omitted_cols:
+        assert math.isnan(float(latest_m[added_col]))
 
     with contextlib.closing(sqlite3.connect(str(mixed_path))) as raw_conn:
         lower_cols = {

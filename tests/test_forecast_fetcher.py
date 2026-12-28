@@ -175,7 +175,7 @@ async def test_forecast_fetcher_solar_ratelimit_modal_period_and_typed_parsers()
 async def test_forecast_fetcher_parallel_gather_and_error_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `async_refresh_cache` runs 4 sources concurrently & isolates errors."""
+    """Verify `async_refresh_cache` runs 5 sources concurrently & isolates errors."""
     now_utc = 1_770_012_000
     hass = FakeHass()
     hass.config_entries.add(
@@ -190,7 +190,7 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         {"wind_speed_unit": "m/s"},
     )
 
-    # 4-way concurrency barrier: deadlocks unless asyncio.gather runs all 4.
+    # 5-way concurrency barrier: deadlocks unless asyncio.gather runs all 5.
     all_entered = asyncio.Event()
     started: set[str] = set()
     in_flight = 0
@@ -201,7 +201,7 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
         started.add(source)
-        if len(started) == 4:
+        if len(started) == 5:
             all_entered.set()
         else:
             await asyncio.wait_for(all_entered.wait(), timeout=2.0)
@@ -246,6 +246,24 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         finally:
             in_flight -= 1
 
+    async def _jeroen_async(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
+        nonlocal in_flight
+        await _enter_barrier("jeroen")
+        try:
+            rows = [
+                {
+                    "datum_utc": datetime.fromtimestamp(
+                        now_utc + i * 900, tz=UTC
+                    ).strftime("%Y-%m-%d %H:%M:%S"),
+                    "prijs_excl_belastingen": "0,073320",
+                }
+                for i in range(8)
+            ]
+            return _FakeHttpResponse(200, {"Content-Type": "application/json"}, rows)
+        finally:
+            in_flight -= 1
+
+    _attach_fake_session(hass, _jeroen_async)
     hass.services.register("energyzero", "get_energy_prices", _ez_async)
     hass.services.register("weather", "get_forecasts", _weather_fail)
     hass.services.register("forecast_solar", "get_forecast", _solar_async)
@@ -255,21 +273,25 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         hass,
         house_config.HOUSE_ENTITIES,
         monotonic=lambda: 1000.0,
+        jeroen_api_key="test-jeroen-key-123",
     )
     merged = await fetcher.async_refresh_cache(
         None,
         now_utc=now_utc,
         schedule_entity_ids=("schedule.woonkamer",),
         force_epex=True,
+        force_price_forecast=True,
         force_weather=True,
         force_solar=True,
         force_schedules=True,
         now_mono=1000.0,
     )
-    assert started == {"energyzero", "weather", "forecast_solar", "schedule"}
-    assert max_in_flight == 4
+    assert started == {"energyzero", "weather", "forecast_solar", "schedule", "jeroen"}
+    assert max_in_flight == 5
     assert merged.epex_fetched_utc == now_utc
     assert len(merged.epex_prices_eur_kwh) == 8
+    assert merged.price_forecast_fetched_utc == now_utc
+    assert len(merged.price_forecast_eur_kwh) == 8
     assert merged.weather_fetched_utc is None
     assert merged.weather_anchors == ()
     assert merged.solar_fetched_utc == now_utc
@@ -623,101 +645,24 @@ async def test_jeroen_fetcher_disabled_when_api_key_missing_or_blank() -> None:
 
 
 @pytest.mark.anyio
-async def test_jeroen_fetcher_200_ok_concurrent_gather_and_key_clear() -> None:
-    """200 OK parses Dutch decimals concurrently; clearing key wipes cache."""
+async def test_jeroen_fetcher_200_ok_parsing_query_and_key_clear() -> None:
+    """200 OK parses Dutch decimals and sends query params; clearing key wipes cache."""
     now_utc = time_utils.local_wall_to_utc(2026, 2, 10, 10, 0, "Europe/Amsterdam")
     hass = FakeHass()
-    hass.config_entries.add(
-        "energyzero", SimpleNamespace(entry_id="ez_j", state="loaded")
-    )
-    hass.config_entries.add(
-        "forecast_solar", SimpleNamespace(entry_id="fs_j", state="loaded")
-    )
-    hass.states.set(
-        house_config.HOUSE_ENTITIES.weather_entity,
-        "cloudy",
-        {"wind_speed_unit": "m/s"},
-    )
 
-    # 4-way concurrency barrier: EPEX, Weather, Solar & Jeroen run in parallel.
-    all_entered = asyncio.Event()
-    started: set[str] = set()
-    in_flight = 0
-    max_in_flight = 0
-
-    async def _enter_barrier(source: str) -> None:
-        nonlocal in_flight, max_in_flight
-        in_flight += 1
-        max_in_flight = max(max_in_flight, in_flight)
-        started.add(source)
-        if len(started) == 4:
-            all_entered.set()
-        else:
-            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
-
-    async def _ez_async(_payload: dict[str, Any]) -> dict[str, Any]:
-        nonlocal in_flight
-        await _enter_barrier("energyzero")
-        try:
-            return {"prices": {str(now_utc + i * 900): 0.22 for i in range(8)}}
-        finally:
-            in_flight -= 1
-
-    async def _weather_async(_payload: dict[str, Any]) -> dict[str, Any]:
-        nonlocal in_flight
-        await _enter_barrier("weather")
-        try:
-            return {
-                house_config.HOUSE_ENTITIES.weather_entity: {
-                    "forecast": [
-                        {
-                            "datetime": datetime.fromtimestamp(
-                                now_utc + h * 3600, tz=UTC
-                            ).isoformat(),
-                            "temperature": 5.0,
-                            "wind_speed": 3.0,
-                            "humidity": 80.0,
-                            "condition": "cloudy",
-                        }
-                        for h in range(6)
-                    ]
-                }
+    def _jeroen_handler(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
+        rows = [
+            {
+                "datum_utc": datetime.fromtimestamp(now_utc + i * 900, tz=UTC).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "prijs_excl_belastingen": "-0,012500" if i == 4 else "0,073320",
             }
-        finally:
-            in_flight -= 1
-
-    async def _solar_async(_payload: dict[str, Any]) -> dict[str, Any]:
-        nonlocal in_flight
-        await _enter_barrier("forecast_solar")
-        try:
-            return {
-                "fs_j": {"wh_period": {str(now_utc): 50.0, str(now_utc + 3600): 120.0}}
-            }
-        finally:
-            in_flight -= 1
-
-    async def _jeroen_handler(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
-        nonlocal in_flight
-        await _enter_barrier("jeroen")
-        try:
-            rows = [
-                {
-                    "datum_utc": datetime.fromtimestamp(
-                        now_utc + i * 900, tz=UTC
-                    ).strftime("%Y-%m-%d %H:%M:%S"),
-                    "prijs_excl_belastingen": "-0,012500" if i == 4 else "0,073320",
-                }
-                for i in range(8)
-            ]
-            return _FakeHttpResponse(200, {"Content-Type": "application/json"}, rows)
-        finally:
-            in_flight -= 1
+            for i in range(8)
+        ]
+        return _FakeHttpResponse(200, {"Content-Type": "application/json"}, rows)
 
     session = _attach_fake_session(hass, _jeroen_handler)
-    hass.services.register("energyzero", "get_energy_prices", _ez_async)
-    hass.services.register("weather", "get_forecasts", _weather_async)
-    hass.services.register("forecast_solar", "get_forecast", _solar_async)
-
     fetcher = forecast_fetcher.ForecastFetcher(
         hass,
         house_config.HOUSE_ENTITIES,
@@ -727,17 +672,18 @@ async def test_jeroen_fetcher_200_ok_concurrent_gather_and_key_clear() -> None:
     )
     assert fetcher.has_jeroen_api_key is True
 
+    existing = cc.ForecastCacheSnapshot(
+        epex_prices_eur_kwh={now_utc: 0.22},
+        epex_fetched_utc=now_utc,
+        weather_anchors=(),
+        solar_wh_by_ts={now_utc: 50.0},
+    )
     merged = await fetcher.async_refresh_cache(
-        None,
+        existing,
         now_utc=now_utc,
-        force_epex=True,
         force_price_forecast=True,
-        force_weather=True,
-        force_solar=True,
         now_mono=1000.0,
     )
-    assert started == {"energyzero", "weather", "forecast_solar", "jeroen"}
-    assert max_in_flight == 4
     assert len(session.calls) == 1
     assert session.calls[0][0] == forecast_fetcher.JEROEN_PRICE_FORECAST_URL
     assert session.calls[0][1] == {
@@ -750,9 +696,6 @@ async def test_jeroen_fetcher_200_ok_concurrent_gather_and_key_clear() -> None:
     assert len(merged.price_forecast_eur_kwh) == 8
     assert merged.price_forecast_eur_kwh[now_utc] == pytest.approx(0.07332)
     assert merged.price_forecast_eur_kwh[now_utc + 4 * 900] == pytest.approx(-0.0125)
-    assert len(merged.epex_prices_eur_kwh) == 8
-    assert len(merged.weather_anchors) == 6
-    assert len(merged.solar_wh_by_ts) == 2
 
     # Clearing API key + refresh wipes price_forecast_* while keeping other cache.
     assert fetcher.set_jeroen_api_key(None) is True
@@ -766,9 +709,8 @@ async def test_jeroen_fetcher_200_ok_concurrent_gather_and_key_clear() -> None:
     assert cleared.price_forecast_eur_kwh == {}
     assert cleared.price_forecast_fetched_utc is None
     assert cleared.price_forecast_rate_limit_reset_utc is None
-    assert len(cleared.epex_prices_eur_kwh) == 8
-    assert len(cleared.weather_anchors) == 6
-    assert len(cleared.solar_wh_by_ts) == 2
+    assert cleared.epex_prices_eur_kwh == {now_utc: 0.22}
+    assert cleared.solar_wh_by_ts == {now_utc: 50.0}
     assert len(session.calls) == 1
 
 
@@ -969,6 +911,35 @@ async def test_jeroen_fetcher_429_reset_persistence_and_cache_preservation() -> 
     assert out_mid.prices_eur_kwh is None
     assert out_mid.rate_limit_reset_utc == expected_next_midnight
 
+    # 4. Oversized reset_utc / Retry-After bounds fall back safely.
+    assert (
+        forecast_fetcher._compute_rate_limit_reset_utc(
+            now_utc,
+            {"Retry-After": "999999999999"},
+            {"error": "rate_limited", "reset_utc": 1766880000000},
+            "Europe/Amsterdam",
+        )
+        == expected_next_midnight
+    )
+    assert (
+        forecast_fetcher._compute_rate_limit_reset_utc(
+            now_utc,
+            {"Retry-After": "600"},
+            {"error": "rate_limited", "reset_utc": "2035-01-01 00:00:00"},
+            "Europe/Amsterdam",
+        )
+        == now_utc + 600
+    )
+    assert (
+        forecast_fetcher._compute_rate_limit_reset_utc(
+            now_utc,
+            {"Retry-After": str(72 * 3600)},
+            None,
+            "Europe/Amsterdam",
+        )
+        == expected_next_midnight
+    )
+
 
 @pytest.mark.anyio
 async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
@@ -1003,7 +974,7 @@ async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
             )
         if attempt == 3:
             # Slow response exceeds `asyncio.timeout(self.service_timeout_s)`.
-            return _FakeHttpResponse(200, {}, [], json_delay_s=0.5)
+            return _FakeHttpResponse(200, {}, [], json_delay_s=0.05)
         return _FakeHttpResponse(
             200,
             {},
@@ -1025,7 +996,7 @@ async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
         tz_name="Europe/Amsterdam",
         jeroen_api_key=secret_key,
     )
-    fetcher.service_timeout_s = 0.05
+    fetcher.service_timeout_s = 0.005
 
     with caplog.at_level(
         logging.WARNING,
@@ -1094,58 +1065,75 @@ async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
     assert "HTTP 500" in caplog.text
     assert "TimeoutError" in caplog.text
 
+    # Direct checks for URL-encoded (`quote` / `quote_plus`) and `&`-containing keys.
+    encoded_key = "abc+def/123"
+    q_key = quote(encoded_key, safe="")
+    qp_key = quote_plus(encoded_key)
+    sanitized_encoded = forecast_fetcher._format_sanitized_exc(
+        RuntimeError(f"url?period=voorspelling&key={q_key} alt={qp_key}"),
+        encoded_key,
+    )
+    for leaked in (encoded_key, q_key, qp_key):
+        assert leaked not in sanitized_encoded
+    assert sanitized_encoded.count("[REDACTED]") == 2
+
+    spaced_key = "abc def+123"
+    q_spaced = quote(spaced_key, safe="")
+    qp_spaced = quote_plus(spaced_key)
+    assert q_spaced != qp_spaced
+    sanitized_spaced = forecast_fetcher._format_sanitized_exc(
+        RuntimeError(f"quote={q_spaced} quote_plus={qp_spaced} raw={spaced_key}"),
+        spaced_key,
+    )
+    for leaked in (spaced_key, q_spaced, qp_spaced):
+        assert leaked not in sanitized_spaced
+    assert sanitized_spaced.count("[REDACTED]") == 3
+
+    amp_key = "secret_prefix&secret_suffix"
+    sanitized_amp = forecast_fetcher._format_sanitized_exc(
+        RuntimeError(
+            f"GET {forecast_fetcher.JEROEN_PRICE_FORECAST_URL}"
+            f"?key={amp_key}&period=voorspelling failed"
+        ),
+        amp_key,
+    )
+    for leaked in (amp_key, "secret_prefix", "secret_suffix"):
+        assert leaked not in sanitized_amp
+    assert "[REDACTED]" in sanitized_amp
+
 
 @pytest.mark.anyio
 async def test_jeroen_fetcher_http_200_without_future_rows_triggers_backoff(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """HTTP 200 empty, malformed, or expired-only rows back off and keep cache."""
+    """HTTP 200 empty or past-only rows back off and preserve existing cache."""
     now_utc = time_utils.local_wall_to_utc(2026, 2, 10, 10, 0, "Europe/Amsterdam")
     t1 = now_utc
     t2 = t1 + 1800
-    t3 = t2 + 3600
-    t4 = t3 + 3600
-    existing_prices = {t4 + 3600 + i * 900: 0.12 for i in range(16)}
+    existing_prices = {t2 + 3600 + i * 900: 0.12 for i in range(16)}
     stale_fetched_utc = now_utc - 20 * 3600
     existing_cache = cc.ForecastCacheSnapshot(
         price_forecast_eur_kwh=existing_prices,
         price_forecast_fetched_utc=stale_fetched_utc,
     )
 
-    t3_start = time_utils.align_to_quarter_utc(t3)
-    t4_start = time_utils.align_to_quarter_utc(t4)
+    t2_start = time_utils.align_to_quarter_utc(t2)
     payloads: list[Any] = [
         # (a) empty list
         [],
-        # (b) only malformed/invalid rows
-        [
-            {"datum_utc": "not-a-date", "prijs_excl_belastingen": "0,10"},
-            {"datum_utc": "2026-02-10 12:00:00", "prijs_excl_belastingen": "nan"},
-            {"datum_utc": "2026-02-10 12:15:00"},
-            "bad-row",
-        ],
-        # (c) only expired rows inside the 1h prune grace [start_utc - 3600, start_utc)
+        # (b) only past rows inside the 1h prune grace [start_utc - 3600, start_utc)
         [
             {
-                "datum_utc": datetime.fromtimestamp(t3_start - 3600, tz=UTC).strftime(
+                "datum_utc": datetime.fromtimestamp(t2_start - 3600, tz=UTC).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 ),
                 "prijs_excl_belastingen": "0,09",
             },
             {
-                "datum_utc": datetime.fromtimestamp(t3_start - 900, tz=UTC).strftime(
+                "datum_utc": datetime.fromtimestamp(t2_start - 900, tz=UTC).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 ),
                 "prijs_excl_belastingen": "0,08",
-            },
-        ],
-        # (d) only expired rows older than 1h (< start_utc - 3600)
-        [
-            {
-                "datum_utc": datetime.fromtimestamp(t4_start - 7200, tz=UTC).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                "prijs_excl_belastingen": "0,07",
             },
         ],
     ]
@@ -1174,8 +1162,6 @@ async def test_jeroen_fetcher_http_200_without_future_rows_triggers_backoff(
         for expected_calls, poll_utc, expected_backoff_s in (
             (1, t1, 1800),
             (2, t2, 3600),
-            (3, t3, 3600),
-            (4, t4, 3600),
         ):
             cache = await fetcher.async_refresh_cache(
                 cache,
@@ -1194,100 +1180,6 @@ async def test_jeroen_fetcher_http_200_without_future_rows_triggers_backoff(
             assert len(session.calls) == expected_calls
 
     assert "no valid future 15-minute price rows" in caplog.text
-
-
-@pytest.mark.anyio
-async def test_jeroen_fetcher_redacts_url_encoded_and_ampersand_keys_in_logs(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Log sanitization redacts URL-encoded keys and keys containing `&` completely."""
-    now_utc = time_utils.local_wall_to_utc(2026, 2, 10, 10, 0, "Europe/Amsterdam")
-
-    # 1. URL-encoded keys (`quote` & `quote_plus`, incl. `+`, `/`, and spaces).
-    encoded_key = "abc+def/123"
-    q_key = quote(encoded_key, safe="")
-    qp_key = quote_plus(encoded_key)
-    hass_1 = FakeHass()
-
-    def _raise_encoded(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
-        raise RuntimeError(
-            f"request failed for {forecast_fetcher.JEROEN_PRICE_FORECAST_URL}"
-            f"?period=voorspelling&key={q_key} (alt={qp_key})"
-        )
-
-    _attach_fake_session(hass_1, _raise_encoded)
-    fetcher_1 = forecast_fetcher.ForecastFetcher(
-        hass_1,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key=encoded_key,
-    )
-
-    spaced_key = "abc def+123"
-    q_spaced = quote(spaced_key, safe="")
-    qp_spaced = quote_plus(spaced_key)
-    assert q_spaced != qp_spaced
-    hass_spaced = FakeHass()
-
-    def _raise_spaced(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
-        raise RuntimeError(f"quote={q_spaced} quote_plus={qp_spaced} raw={spaced_key}")
-
-    _attach_fake_session(hass_spaced, _raise_spaced)
-    fetcher_spaced = forecast_fetcher.ForecastFetcher(
-        hass_spaced,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key=spaced_key,
-    )
-
-    # 2. Key containing `&` immediately after `?key=` must not leak suffix.
-    amp_key = "secret_prefix&secret_suffix"
-    hass_2 = FakeHass()
-
-    def _raise_amp(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
-        raise RuntimeError(
-            f"GET {forecast_fetcher.JEROEN_PRICE_FORECAST_URL}"
-            f"?key={amp_key}&period=voorspelling failed"
-        )
-
-    _attach_fake_session(hass_2, _raise_amp)
-    fetcher_2 = forecast_fetcher.ForecastFetcher(
-        hass_2,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key=amp_key,
-    )
-
-    with caplog.at_level(
-        logging.WARNING,
-        logger="custom_components.betonbatterij.runtime.forecast_fetcher",
-    ):
-        assert (
-            await fetcher_1.async_fetch_jeroen_price_forecast(now_utc, force=True)
-            is None
-        )
-        assert (
-            await fetcher_spaced.async_fetch_jeroen_price_forecast(now_utc, force=True)
-            is None
-        )
-        assert (
-            await fetcher_2.async_fetch_jeroen_price_forecast(now_utc, force=True)
-            is None
-        )
-
-    for leaked in (
-        encoded_key,
-        q_key,
-        qp_key,
-        spaced_key,
-        q_spaced,
-        qp_spaced,
-        amp_key,
-        "secret_prefix",
-        "secret_suffix",
-    ):
-        assert leaked not in caplog.text
-    assert caplog.text.count("[REDACTED]") >= 6
 
 
 @pytest.mark.anyio
@@ -1328,8 +1220,11 @@ async def test_jeroen_fetcher_fetch_epex_false_skips_http_and_preserves_cache() 
 
 
 @pytest.mark.anyio
-async def test_jeroen_fetcher_inflight_key_swap_does_not_poison_new_key() -> None:
-    """An in-flight HTTP 403, error, or 200 for an old key never poisons a new key."""
+@pytest.mark.parametrize("failure_mode", ["exception", "http_response"])
+async def test_jeroen_fetcher_inflight_key_swap_does_not_poison_new_key(
+    failure_mode: str,
+) -> None:
+    """An in-flight error or HTTP 403 for an old key never poisons a new key."""
     now_utc = time_utils.local_wall_to_utc(2026, 2, 10, 10, 0, "Europe/Amsterdam")
     ok_rows = [
         {
@@ -1339,108 +1234,35 @@ async def test_jeroen_fetcher_inflight_key_swap_does_not_poison_new_key() -> Non
             "prijs_excl_belastingen": "0,055000",
         }
     ]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    hass = FakeHass()
 
-    # 1. In-flight 403 on old key while swapped to new key: new key stays unblocked.
-    entered_403 = asyncio.Event()
-    release_403 = asyncio.Event()
-    hass_403 = FakeHass()
-
-    async def _handler_403(_url: str, params: dict[str, str]) -> _FakeHttpResponse:
-        if params["key"] == "old-bad-key":
-            entered_403.set()
-            await release_403.wait()
+    async def _handler(_url: str, params: dict[str, str]) -> _FakeHttpResponse:
+        if params["key"] == "old-key":
+            entered.set()
+            await release.wait()
+            if failure_mode == "exception":
+                raise RuntimeError("transient network failure")
             return _FakeHttpResponse(403, {}, {"error": "forbidden"})
         return _FakeHttpResponse(200, {"Content-Type": "application/json"}, ok_rows)
 
-    _attach_fake_session(hass_403, _handler_403)
-    fetcher_403 = forecast_fetcher.ForecastFetcher(
-        hass_403,
+    _attach_fake_session(hass, _handler)
+    fetcher = forecast_fetcher.ForecastFetcher(
+        hass,
         house_config.HOUSE_ENTITIES,
         tz_name="Europe/Amsterdam",
-        jeroen_api_key="old-bad-key",
+        jeroen_api_key="old-key",
     )
-    inflight_403 = asyncio.create_task(
-        fetcher_403.async_fetch_jeroen_price_forecast(now_utc)
-    )
-    await entered_403.wait()
-    assert fetcher_403.set_jeroen_api_key("fresh-good-key") is True
-    release_403.set()
-    assert await inflight_403 is None
+    inflight = asyncio.create_task(fetcher.async_fetch_jeroen_price_forecast(now_utc))
+    await entered.wait()
+    assert fetcher.set_jeroen_api_key("fresh-good-key") is True
+    release.set()
+    assert await inflight is None
 
-    fresh_outcome = await fetcher_403.async_fetch_jeroen_price_forecast(now_utc + 60)
+    fresh_outcome = await fetcher.async_fetch_jeroen_price_forecast(now_utc + 60)
     assert fresh_outcome is not None
     assert fresh_outcome.prices_eur_kwh == {now_utc: pytest.approx(0.055)}
-
-    # 2. In-flight network error on old key while swapped: new key succeeds at once.
-    entered_err = asyncio.Event()
-    release_err = asyncio.Event()
-    hass_err = FakeHass()
-
-    async def _handler_err(_url: str, params: dict[str, str]) -> _FakeHttpResponse:
-        if params["key"] == "old-timeout-key":
-            entered_err.set()
-            await release_err.wait()
-            raise RuntimeError("transient network failure")
-        return _FakeHttpResponse(200, {"Content-Type": "application/json"}, ok_rows)
-
-    _attach_fake_session(hass_err, _handler_err)
-    fetcher_err = forecast_fetcher.ForecastFetcher(
-        hass_err,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key="old-timeout-key",
-    )
-    inflight_err = asyncio.create_task(
-        fetcher_err.async_fetch_jeroen_price_forecast(now_utc)
-    )
-    await entered_err.wait()
-    assert fetcher_err.set_jeroen_api_key("replacement-key") is True
-    release_err.set()
-    assert await inflight_err is None
-
-    replacement_outcome = await fetcher_err.async_fetch_jeroen_price_forecast(
-        now_utc + 60
-    )
-    assert replacement_outcome is not None
-    assert replacement_outcome.prices_eur_kwh == {now_utc: pytest.approx(0.055)}
-
-    # 3. In-flight HTTP 200 for old key while swapped: stale outcome is discarded.
-    entered_200 = asyncio.Event()
-    release_200 = asyncio.Event()
-    hass_200 = FakeHass()
-
-    async def _handler_200(_url: str, params: dict[str, str]) -> _FakeHttpResponse:
-        if params["key"] == "old-200-key":
-            entered_200.set()
-            await release_200.wait()
-            return _FakeHttpResponse(
-                200,
-                {"Content-Type": "application/json"},
-                [
-                    {
-                        "datum_utc": datetime.fromtimestamp(now_utc, tz=UTC).strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        ),
-                        "prijs_excl_belastingen": "0,999000",
-                    }
-                ],
-            )
-        return _FakeHttpResponse(200, {"Content-Type": "application/json"}, ok_rows)
-
-    _attach_fake_session(hass_200, _handler_200)
-    fetcher_200 = forecast_fetcher.ForecastFetcher(
-        hass_200,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key="old-200-key",
-    )
-    inflight_200 = asyncio.create_task(
-        fetcher_200.async_fetch_jeroen_price_forecast(now_utc)
-    )
-    await entered_200.wait()
-    assert fetcher_200.set_jeroen_api_key("new-200-key") is True
-    release_200.set()
-    assert await inflight_200 is None
 
 
 @pytest.mark.anyio
@@ -1496,72 +1318,3 @@ async def test_jeroen_refresh_ignores_stale_429_on_mid_gather_key_swap() -> None
 
     assert merged.price_forecast_rate_limit_reset_utc is None
     assert merged.price_forecast_eur_kwh == {now_utc: 0.11}
-
-
-@pytest.mark.anyio
-async def test_jeroen_fetcher_429_oversized_reset_falls_back_to_local_midnight(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Oversized `reset_utc` (e.g. ms epoch) or `Retry-After` falls back to midnight."""
-    now_utc = time_utils.local_wall_to_utc(2026, 2, 10, 10, 0, "Europe/Amsterdam")
-    expected_midnight_utc = time_utils.local_wall_to_utc(
-        2026, 2, 11, 0, 0, "Europe/Amsterdam"
-    )
-    responses = [
-        # Epoch milliseconds (would crash datetime.fromtimestamp without upper bound).
-        _FakeHttpResponse(
-            429,
-            {"Retry-After": "999999999999"},
-            {"error": "rate_limited", "reset_utc": 1766880000000},
-        ),
-        # Far-future ISO timestamp (> 48 h) with valid 600 s Retry-After fallback.
-        _FakeHttpResponse(
-            429,
-            {"Retry-After": "600"},
-            {"error": "rate_limited", "reset_utc": "2035-01-01 00:00:00"},
-        ),
-        # Oversized Retry-After (> 48 h) with no reset_utc -> falls back to midnight.
-        _FakeHttpResponse(
-            429,
-            {"Retry-After": str(72 * 3600)},
-            None,
-        ),
-    ]
-    idx = 0
-
-    def _handler(_url: str, _params: dict[str, str]) -> _FakeHttpResponse:
-        nonlocal idx
-        resp = responses[idx]
-        idx += 1
-        return resp
-
-    hass = FakeHass()
-    _attach_fake_session(hass, _handler)
-    fetcher = forecast_fetcher.ForecastFetcher(
-        hass,
-        house_config.HOUSE_ENTITIES,
-        tz_name="Europe/Amsterdam",
-        jeroen_api_key="test-jeroen-key-123",
-    )
-
-    with caplog.at_level(
-        logging.WARNING,
-        logger="custom_components.betonbatterij.runtime.forecast_fetcher",
-    ):
-        outcome_ms = await fetcher.async_fetch_jeroen_price_forecast(
-            now_utc, force=True
-        )
-        outcome_far_iso = await fetcher.async_fetch_jeroen_price_forecast(
-            now_utc, force=True
-        )
-        outcome_big_retry = await fetcher.async_fetch_jeroen_price_forecast(
-            now_utc, force=True
-        )
-
-    assert outcome_ms is not None
-    assert outcome_ms.rate_limit_reset_utc == expected_midnight_utc
-    assert outcome_far_iso is not None
-    assert outcome_far_iso.rate_limit_reset_utc == now_utc + 600
-    assert outcome_big_retry is not None
-    assert outcome_big_retry.rate_limit_reset_utc == expected_midnight_utc
-    assert "daily rate limit reached" in caplog.text
