@@ -913,7 +913,7 @@ async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
         await _wait_thread(plan_entered)
         assert watchdog_calls == 0
         assert coord._execution_lock.locked() is True
-        assert coord._planner_lock.locked() is True
+        assert coord._planner.is_running is True
 
         t0 = time.monotonic()
         await asyncio.wait_for(
@@ -948,9 +948,9 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
         gates = [(asyncio.Event(), scope.event()), (asyncio.Event(), scope.event())]
         fetch_idx = 0
         bypass_flags: list[bool] = []
-        exit_states: list[tuple[bool, bool]] = []
+        exit_states: list[bool] = []
         plan_cbs: list[Any] = []
-        orig_locked = coord._async_run_plan_tick_locked
+        orig_execute = coord._async_execute_plan_session
         orig_debounced = coord._async_run_debounced_plan_tick
         orig_schedule = coord._schedule_timer
 
@@ -964,15 +964,13 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
             await allow.wait()
             return prev
 
-        async def _spy_locked(**kwargs: Any) -> cc.ControlIntent | None:
+        async def _spy_execute(session: Any, **kwargs: Any) -> cc.ControlIntent | None:
             bypass_flags.append(bool(kwargs.get("bypass_hysteresis", False)))
-            return await orig_locked(**kwargs)
+            return await orig_execute(session, **kwargs)
 
         async def _spy_debounced() -> None:
             await orig_debounced()
-            exit_states.append(
-                (coord._plan_tick_waiting_for_lock, coord._pending_bypass_hysteresis)
-            )
+            exit_states.append(coord._plan_tick_queued)
 
         def _spy_schedule(name: str, delay_s: float, on_fire: Any) -> None:
             if name == "plan_debounce":
@@ -980,30 +978,29 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
             orig_schedule(name, delay_s, on_fire)
 
         monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_fetch)
-        monkeypatch.setattr(coord, "_async_run_plan_tick_locked", _spy_locked)
+        monkeypatch.setattr(coord, "_async_execute_plan_session", _spy_execute)
         monkeypatch.setattr(coord, "_async_run_debounced_plan_tick", _spy_debounced)
         monkeypatch.setattr(coord, "_schedule_timer", _spy_schedule)
 
-        coord._pending_bypass_hysteresis = False
-        coord._schedule_debounced_plan_tick(delay_s=0.0, bypass_hysteresis=False)
+        coord._schedule_debounced_plan_tick(delay_s=0.0)
         await asyncio.wait_for(gates[0][0].wait(), timeout=1.0)
-        assert coord._planner_lock.locked() is True
-        assert coord._plan_tick_waiting_for_lock is False
+        assert coord._planner.is_running is True
+        assert coord._plan_tick_queued is False
 
         # Same-turn duplicate callback firing AND repeated triggers spawn one waiter.
-        coord._schedule_debounced_plan_tick(delay_s=10.0, bypass_hysteresis=False)
+        coord._schedule_debounced_plan_tick(delay_s=10.0)
         cancel_debounce(coord)
         plan_cbs[-1]()
         plan_cbs[-1]()
         for _ in range(3):
-            coord._schedule_debounced_plan_tick(delay_s=0.0, bypass_hysteresis=False)
+            coord._schedule_debounced_plan_tick(delay_s=0.0)
         await asyncio.sleep(0)
 
         debounced_name = f"{const.DOMAIN}_debounced_plan_tick"
         spawned = [t for t in hass.created_bg_tasks if t.get_name() == debounced_name]
         scope.track(*spawned)
         assert len(spawned) == 2
-        assert coord._plan_tick_waiting_for_lock is True
+        assert coord._plan_tick_queued is True
 
         # UI edit & stale first-tick exit while waiter is queued skip extra timers.
         cb_count = len(plan_cbs)
@@ -1011,21 +1008,297 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
         assert len(plan_cbs) == cb_count
         assert "plan_debounce" not in coord._named_unsubs
 
-        coord._plan_input_version += 1
+        coord._planner.invalidate_inputs()
         gates[0][1].set()
         await asyncio.wait_for(gates[1][0].wait(), timeout=2.0)
         assert len(plan_cbs) == cb_count
         assert "plan_debounce" not in coord._named_unsubs
-        assert exit_states == [(True, True)]
-        assert coord._plan_tick_waiting_for_lock is False
-        assert bypass_flags == [False, True]
+        assert exit_states == [True]
+        assert coord._plan_tick_queued is False
+        assert bypass_flags == [True, True]
 
         gates[1][1].set()
         await asyncio.wait_for(asyncio.gather(*spawned), timeout=5.0)
 
-    assert coord._plan_tick_waiting_for_lock is False
-    assert coord._planner_lock.locked() is False
+    assert coord._plan_tick_queued is False
+    assert coord._planner.is_running is False
     assert coord.last_control_intent is not None
+
+
+@pytest.mark.anyio
+async def test_debounced_plan_reschedules_stale_retry_and_closes_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale edit swaps 2.0s timer to 0.2s retry; non-stale keeps 2.0s; close works."""
+    now_utc = _now_utc(300)
+    hass, coord = await _setup_live_coord(
+        now_utc,
+        entry_id="debounced_window_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    hass.created_bg_tasks.clear()
+
+    async with _TaskScope() as scope:
+        gates = [(asyncio.Event(), scope.event()), (asyncio.Event(), scope.event())]
+        fetch_idx = 0
+        plan_cbs: list[tuple[float, Any]] = []
+        orig_schedule = coord._schedule_timer
+
+        async def _gated_fetch(
+            prev: cc.ForecastCacheSnapshot | None, **_kw: Any
+        ) -> cc.ForecastCacheSnapshot | None:
+            nonlocal fetch_idx
+            entered, allow = gates[min(fetch_idx, 1)]
+            fetch_idx += 1
+            entered.set()
+            await allow.wait()
+            return prev
+
+        def _spy_schedule(name: str, delay_s: float, on_fire: Any) -> None:
+            if name == "plan_debounce":
+                plan_cbs.append((delay_s, on_fire))
+            orig_schedule(name, delay_s, on_fire)
+
+        monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_fetch)
+        monkeypatch.setattr(coord, "_schedule_timer", _spy_schedule)
+
+        coord._schedule_debounced_plan_tick(delay_s=0.0)
+        await asyncio.wait_for(gates[0][0].wait(), timeout=1.0)
+        debounced_name = f"{const.DOMAIN}_debounced_plan_tick"
+        task_1 = next(
+            t for t in hass.created_bg_tasks if t.get_name() == debounced_name
+        )
+        scope.track(task_1)
+
+        # Invalidating edit mid-tick initially schedules a 2.0s debounce timer.
+        await coord.async_set_comfort_value(41.0)
+        assert coord._plan_tick_queued is False
+        assert "plan_debounce" in coord._named_unsubs
+        assert plan_cbs[-1][0] == pytest.approx(2.0)
+        cb_count_after_edit = len(plan_cbs)
+
+        # Stale task_1 exits and replaces the 2.0s timer with a 0.2s retry timer.
+        gates[0][1].set()
+        await asyncio.wait_for(task_1, timeout=5.0)
+        assert coord._planner.is_running is False
+        assert len(plan_cbs) == cb_count_after_edit + 1
+        assert plan_cbs[-1][0] == pytest.approx(0.2)
+        assert "plan_debounce" in coord._named_unsubs
+        cancel_debounce(coord)
+        plan_cbs[-1][1]()
+        await asyncio.wait_for(gates[1][0].wait(), timeout=1.0)
+        spawned = [t for t in hass.created_bg_tasks if t.get_name() == debounced_name]
+        scope.track(*spawned)
+        assert len(spawned) == 2
+
+        # A non-invalidating mid-run trigger keeps its full 2.0s timer intact.
+        coord._schedule_debounced_plan_tick(delay_s=2.0)
+        assert coord._plan_tick_queued is False
+        assert plan_cbs[-1][0] == pytest.approx(2.0)
+        cb_count_non_stale = len(plan_cbs)
+
+        # Release tick 2 and verify the 2.0s debounce timer was not replaced.
+        gates[1][1].set()
+        await asyncio.wait_for(spawned[1], timeout=5.0)
+        assert len(plan_cbs) == cb_count_non_stale
+        assert plan_cbs[-1][0] == pytest.approx(2.0)
+        assert "plan_debounce" in coord._named_unsubs
+        cancel_debounce(coord)
+
+    # Expired session callable cannot be reused outside `async with runner.session()`.
+    captured_run: Any = None
+    async with coord._planner.session() as run_plan:
+        captured_run = run_plan
+    ctx = coord._capture_planning_context(now_utc, time.monotonic())
+    with pytest.raises(RuntimeError, match="no longer active"):
+        await captured_run(ctx, refresh_forecasts=False)
+
+    # Uncancelled direct plan tick skips capture/fetch/pipeline once closed.
+    calls = {"capture": 0, "fetch": 0, "pipeline": 0}
+    orig_capture = coord._capture_planning_context
+    orig_pipeline = planning_pipeline.run_planning_pipeline
+
+    def _spy_capture(*args: Any, **kwargs: Any) -> Any:
+        calls["capture"] += 1
+        return orig_capture(*args, **kwargs)
+
+    async def _spy_fetch(
+        prev: cc.ForecastCacheSnapshot | None, **_kw: Any
+    ) -> cc.ForecastCacheSnapshot | None:
+        calls["fetch"] += 1
+        return prev
+
+    def _spy_pipeline(*args: Any, **kwargs: Any) -> Any:
+        calls["pipeline"] += 1
+        return orig_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(coord, "_capture_planning_context", _spy_capture)
+    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _spy_fetch)
+    monkeypatch.setattr(planning_pipeline, "run_planning_pipeline", _spy_pipeline)
+    runtime_before = coord.runtime_state
+    telemetry_before = coord.last_telemetry
+
+    coord._planner.close()
+    assert coord.is_shut_down() is False
+    assert coord._planner.is_closed() is True
+    assert (
+        await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True) is None
+    )
+    assert calls == {"capture": 0, "fetch": 0, "pipeline": 0}
+    assert coord.runtime_state == runtime_before
+    assert coord.last_telemetry == telemetry_before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["fetch", "executor"])
+async def test_planning_runner_close_mid_flight_aborts_without_commit(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Calling `close()` without shutdown mid-fetch/executor returns None cleanly."""
+    now_utc = _now_utc(300)
+    _hass, coord = await _setup_live_coord(
+        now_utc,
+        entry_id=f"close_mid_{stage}_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+    prev_plan = coord._planner.last_plan
+    prev_horizon = coord.last_horizon
+    prev_intent = coord.last_control_intent
+    assert prev_plan is not None
+    assert prev_horizon is not None
+    assert prev_intent is not None
+
+    async with _TaskScope() as scope:
+        pipeline_calls = 0
+        orig_pipeline = planning_pipeline.run_planning_pipeline
+        if stage == "fetch":
+            fetch_entered, allow_fetch = _gate_forecast_fetch(monkeypatch, coord, scope)
+
+            def _counted_pipeline(*args: Any, **kwargs: Any) -> Any:
+                nonlocal pipeline_calls
+                pipeline_calls += 1
+                return orig_pipeline(*args, **kwargs)
+
+            monkeypatch.setattr(
+                planning_pipeline, "run_planning_pipeline", _counted_pipeline
+            )
+            plan_task = scope.spawn(
+                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
+            )
+            await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
+            coord._planner.close()
+            allow_fetch.set()
+            result = await asyncio.wait_for(plan_task, timeout=2.0)
+            assert pipeline_calls == 0
+        else:
+            exec_entered, exec_release, block_exec = scope.thread_gate()
+
+            def _gated_pipeline(*args: Any, **kwargs: Any) -> Any:
+                nonlocal pipeline_calls
+                pipeline_calls += 1
+                block_exec()
+                return orig_pipeline(*args, **kwargs)
+
+            monkeypatch.setattr(
+                planning_pipeline, "run_planning_pipeline", _gated_pipeline
+            )
+            plan_task = scope.spawn(
+                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+            )
+            await _wait_thread(exec_entered)
+            coord._planner.close()
+            exec_release.set()
+            result = await asyncio.wait_for(plan_task, timeout=5.0)
+            assert pipeline_calls == 1
+
+    assert result is None
+    assert coord.is_shut_down() is False
+    assert coord._planner.is_closed() is True
+    assert coord._planner.is_running is False
+    assert coord._planner.last_plan is prev_plan
+    assert coord.last_horizon is prev_horizon
+    assert coord.last_control_intent is prev_intent
+
+
+@pytest.mark.anyio
+async def test_lockout_replan_marker_resets_on_waiter_cancel_and_early_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lockout dedup marker resets on waiter cancel and `hass.is_running=False`."""
+    now_utc = _now_utc(300)
+    hass, coord = await _setup_live_coord(
+        now_utc,
+        entry_id="lockout_reset_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    watchdog_res, bundle = coord._read_bundle(now_utc, time.monotonic())
+    base_intent = make_control_intent(now_utc)
+    zone_intents = dict(base_intent.zone_intents)
+    zone_intents[cc.ZoneKey.WK] = replace(
+        zone_intents[cc.ZoneKey.WK], kind=cc.ValveIntentKind.STALE_LOCKOUT
+    )
+    coord.last_control_intent = replace(base_intent, zone_intents=zone_intents)
+
+    assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is True
+    assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is False
+
+    # (a) Waiter cancelled right after task A exits stale (skipping the 0.2s timer).
+    async with _TaskScope() as scope:
+        fetch_entered, allow_fetch = _gate_forecast_fetch(monkeypatch, coord, scope)
+        orig_commit = coord._apply_plan_commit
+        plan_b: asyncio.Task[Any] | None = None
+
+        def _spy_commit(delta: Any) -> Any:
+            res = orig_commit(delta)
+            assert "plan_debounce" not in coord._named_unsubs
+            assert plan_b is not None
+            plan_b.cancel()
+            return res
+
+        monkeypatch.setattr(coord, "_apply_plan_commit", _spy_commit)
+        plan_a = scope.spawn(
+            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
+        )
+        await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
+
+        coord._plan_tick_queued = True
+        plan_b = scope.spawn(coord._async_run_debounced_plan_tick())
+        await _yield_loop()
+
+        coord._planner.invalidate_inputs()
+        allow_fetch.set()
+        assert await asyncio.wait_for(plan_a, timeout=2.0) is None
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(plan_b, timeout=1.0)
+        assert coord._plan_tick_queued is False
+        assert "plan_debounce" not in coord._named_unsubs
+        assert (
+            coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is True
+        )
+
+    # (b) Pre-lock early-return when `hass.is_running` is False (marker already set).
+    assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is False
+    hass.is_running = False
+    coord._plan_tick_queued = True
+    await coord._async_run_debounced_plan_tick()
+    assert coord._plan_tick_queued is False
+    assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is True
+
+    # (c) In-lock early-return when `hass.is_running` turns False while waiting.
+    hass.is_running = True
+    async with _TaskScope() as scope:
+        async with coord._planner.session():
+            coord._plan_tick_queued = True
+            plan_c = scope.spawn(coord._async_run_debounced_plan_tick())
+            await _yield_loop()
+            hass.is_running = False
+        await asyncio.wait_for(plan_c, timeout=1.0)
+    assert coord._plan_tick_queued is False
+    assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is True
 
 
 @pytest.mark.anyio
@@ -1058,13 +1331,13 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
             coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
         )
         await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
-        assert coord._planner_lock.locked() is True
+        assert coord._planner.is_running is True
 
         if interruption == "cancel":
             plan_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(plan_task, timeout=1.0)
-            assert coord._planner_lock.locked() is False
+            assert coord._planner.is_running is False
             assert coord.last_control_intent is initial_intent
             assert pipeline_calls == 0
 
@@ -1074,12 +1347,12 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
             )
             assert next_intent is not None
             assert coord.last_control_intent is next_intent
-            assert coord._planner_lock.locked() is False
+            assert coord._planner.is_running is False
             return
 
         shutdown_task: asyncio.Task[Any] | None = None
         if interruption == "stale_version":
-            coord._plan_input_version += 1
+            coord._planner.invalidate_inputs()
         else:
             shutdown_task = scope.spawn(coord.async_shutdown())
             await asyncio.sleep(0)

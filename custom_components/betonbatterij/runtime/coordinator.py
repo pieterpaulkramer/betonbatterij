@@ -3,12 +3,13 @@
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle,
 timers, UI mutators, presence sync, snapshot assembly, 1-minute execution,
 15-minute planning, and locks while delegating pure domain control/execution
-steps to `domain/control/` and twin maintenance to `maintenance.py`. Lock hierarchy:
-`_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2); leaf locks
-`_window_apply_lock` and `_export_lock` serialize 5-minute window writes and
-diagnostic file exports, while `RuntimeStateStore` and
-`BetonBatterijPersistence` encapsulate their own private `_save_lock` leaf
-locks for disk persistence.
+steps to `domain/control/`, receding-horizon planning to `planning_runner.py`,
+and twin maintenance to `maintenance.py`. Lock hierarchy:
+`_calibration_lock` (R1) > `{PlanningRunner._lock, _execution_lock}` (R2);
+coordinator leaf locks `_window_apply_lock` and `_export_lock` serialize
+5-minute window writes and diagnostic file exports, while `PlanningRunner`,
+`RuntimeStateStore`, and `BetonBatterijPersistence` encapsulate their own
+private `_lock` / `_save_lock` component-owned locks.
 """
 
 from __future__ import annotations
@@ -53,7 +54,6 @@ from ..domain.control import (
     sonoff_guard,
 )
 from ..domain.control_contracts import (
-    CANONICAL_ZONE_KEYS,
     ActiveTarget,
     ActuatorStepPlan,
     BoostOverride,
@@ -65,7 +65,6 @@ from ..domain.control_contracts import (
     ExecutionPersistenceState,
     ExecutionTelemetry,
     FanModeLiteral,
-    ForecastCacheSnapshot,
     ForecastQuality,
     HorizonForecast,
     KpiSnapshot,
@@ -73,13 +72,11 @@ from ..domain.control_contracts import (
     ManualOffOverride,
     ManualTempOverride,
     ModeState,
-    OptimizationGoal,
     OverrideState,
     PrimaryActivity,
     RuntimePersistenceState,
     SystemMode,
     UserPlannerOptions,
-    ValveIntentKind,
     ZoneKey,
     ZoneLiveState,
     ZoneOverride,
@@ -90,7 +87,6 @@ from ..domain.physics import building, cop, solar_weather
 from ..domain.planner import (
     dhw_planner,
     kpi_tracker,
-    planning_pipeline,
 )
 from ..domain.twin import engine as twin_engine
 from ..telemetry import accumulator, accumulator_core, row_utils
@@ -102,6 +98,7 @@ from . import (
     ha_reader,
     maintenance,
     persistence,
+    planning_runner,
     status_formatting,
     watchdog,
 )
@@ -170,26 +167,14 @@ def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _collect_schedule_entity_ids(options: UserPlannerOptions) -> tuple[str, ...]:
-    default_profiles = default_zone_profiles()
-    unique_ids: set[str] = set()
-    for zone_key in CANONICAL_ZONE_KEYS:
-        profile = options.zone_profiles.get(zone_key, default_profiles[zone_key])
-        if profile.schedule_entity_id:
-            unique_ids.add(profile.schedule_entity_id)
-    return tuple(sorted(unique_ids))
-
-
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Five-lock hierarchy on coordinator (strict acquisition order, no global
-    processing lock):
+    Four-lock hierarchy on coordinator (strict acquisition order, no global
+    processing lock; plus ``_shutdown_lock``):
     - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
       backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
       rollback, and Day-1 reset (``maintenance.py``).
-    - R2 ``_planner_lock``: Serializes 15-minute receding-horizon planning
-      ticks. Independent of ``_execution_lock`` — never nested with it.
     - R2 ``_execution_lock``: Serializes 1-minute / 5 s drain ticks,
       ``async_set_active_control``, MHI-clearing overrides
       (``serialize_execution=True``), and shutdown drain. Stays held across
@@ -202,11 +187,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
       (``_calibration_lock`` > ``_window_apply_lock``).
     - Leaf ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
 
-    Store-owned leaf locks (in ``persistence.py``, always acquired outside
-    ``_execution_lock``):
-    - ``RuntimeStateStore._save_lock``: Serializes coalesced atomic writes to
-      ``betonbatterij.runtime_state``.
-    - ``BetonBatterijPersistence._save_lock``: Serializes writes to
+    Component-owned locks:
+    - ``PlanningRunner._lock`` (R2 in ``planning_runner.py``): Serializes
+      15-minute receding-horizon planning ticks. Independent of
+      ``_execution_lock`` — never nested with it.
+    - ``RuntimeStateStore._save_lock`` (leaf in ``persistence.py``, always
+      acquired outside ``_execution_lock``): Serializes coalesced atomic
+      writes to ``betonbatterij.runtime_state``.
+    - ``BetonBatterijPersistence._save_lock`` (leaf in ``persistence.py``,
+      always acquired outside ``_execution_lock``): Serializes writes to
       ``betonbatterij.state`` and ``betonbatterij.episode_bank``.
     """
 
@@ -224,10 +213,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         self.entry = entry
         self.hub_device_id: str | None = None
-        self.last_horizon: HorizonForecast | None = None
-        self.last_day_plan: DayPlan | None = None
-        self.last_dhw_plan: DhwPlan | None = None
-        self.last_control_intent: ControlIntent | None = None
         self.last_step_plan: ActuatorStepPlan | None = None
         self.last_kpi_snapshot: KpiSnapshot | None = None
         self.last_heartbeat_utc: int | None = None
@@ -275,7 +260,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.planner_options: UserPlannerOptions = state_codec.decode_planner_options(
             options
         )
-        self.forecast_fetcher = forecast_fetcher.ForecastFetcher(
+        self._planner = planning_runner.PlanningRunner(
             hass,
             self.entities,
             tz_name=self.tz_name,
@@ -292,7 +277,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
         self._calibration_lock = asyncio.Lock()
-        self._planner_lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
         self._window_apply_lock = asyncio.Lock()
         self._export_lock = asyncio.Lock()
@@ -312,12 +296,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._prev_threeway_valve: str | None = None
         self._wk_cold_streak_s: int = 0
         self._pending_clear_ac_override: bool = False
-        self._last_plan: planning_pipeline.PlanningPipelineOutput | None = None
-        self._plan_input_version: int = 0
-        self._jeroen_key_generation: int = 0
-        self._pending_bypass_hysteresis: bool = False
-        self._plan_tick_waiting_for_lock: bool = False
-        self._lockout_replan_for_intent: ControlIntent | None = None
+        self._plan_tick_queued: bool = False
         self._needs_live_restore: bool = False
 
     # --- Package Interface (`maintenance.py`) ---
@@ -336,6 +315,39 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def export_lock(self) -> asyncio.Lock:
         """Leaf lock serializing diagnostic CSV/JSON file exports."""
         return self._export_lock
+
+    @property
+    def forecast_fetcher(self) -> forecast_fetcher.ForecastFetcher:
+        """Forecast service fetcher owned by the planning runner."""
+        return self._planner.forecast_fetcher
+
+    @property
+    def last_horizon(self) -> HorizonForecast | None:
+        """Latest forecast horizon produced by the planning runner."""
+        return self._planner.last_horizon
+
+    @last_horizon.setter
+    def last_horizon(self, value: HorizonForecast | None) -> None:
+        self._planner.last_horizon = value
+
+    @property
+    def last_day_plan(self) -> DayPlan | None:
+        """Latest day plan produced by the planning runner."""
+        return self._planner.last_day_plan
+
+    @property
+    def last_dhw_plan(self) -> DhwPlan | None:
+        """Latest DHW plan produced by the planning runner."""
+        return self._planner.last_dhw_plan
+
+    @property
+    def last_control_intent(self) -> ControlIntent | None:
+        """Latest control intent produced by the planning runner."""
+        return self._planner.last_control_intent
+
+    @last_control_intent.setter
+    def last_control_intent(self, value: ControlIntent | None) -> None:
+        self._planner.last_control_intent = value
 
     def is_shut_down(self) -> bool:
         """Return True once shutdown has begun."""
@@ -356,7 +368,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Bump fit-sensor generation, optionally schedule replan, and notify."""
         self.fit_sensor_generation += 1
         if replan and self._is_setup_done:
-            self._schedule_debounced_plan_tick(bypass_hysteresis=True)
+            self._schedule_debounced_plan_tick()
         self._notify_listeners()
 
     def replace_engine(self, new_engine: twin_engine.DigitalTwinEngine) -> None:
@@ -385,7 +397,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _build_snapshot(self) -> CoordinatorSnapshot:
         runtime = self.runtime_state
         effective_mode = self._resolve_effective_mode()
-        last_plan = self._last_plan
+        last_plan = self._planner.last_plan
         dhw_live = self._last_bundle.dhw_live if self._last_bundle is not None else None
         reference_utc = (
             self._last_now_utc
@@ -574,26 +586,43 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self,
         *,
         delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S,
-        bypass_hysteresis: bool = False,
     ) -> None:
-        if bypass_hysteresis:
-            self._pending_bypass_hysteresis = True
-        if self._plan_tick_waiting_for_lock:
+        if self._plan_tick_queued:
             self._cancel_named_unsub("plan_debounce")
             return
 
         def _run() -> None:
-            if self._plan_tick_waiting_for_lock:
+            if self._plan_tick_queued:
                 return
-            self._plan_tick_waiting_for_lock = True
+            self._plan_tick_queued = True
             task = self._spawn_background_task(
                 self._async_run_debounced_plan_tick(),
                 f"{const.DOMAIN}_debounced_plan_tick",
             )
             if task is None:
-                self._plan_tick_waiting_for_lock = False
+                self._plan_tick_queued = False
 
         self._schedule_timer("plan_debounce", delay_s, _run)
+
+    async def _async_run_debounced_plan_tick(self) -> None:
+        if not self.hass.is_running or self.is_shut_down():
+            self._plan_tick_queued = False
+            self._planner.clear_lockout_replan()
+            return
+        acquired = False
+        try:
+            async with self._planner.session() as run_plan:
+                acquired = True
+                self._plan_tick_queued = False
+                if not self.hass.is_running or self.is_shut_down():
+                    self._planner.clear_lockout_replan()
+                    return
+                await self._async_execute_plan_session(run_plan, bypass_hysteresis=True)
+        except BaseException:
+            if not acquired:
+                self._plan_tick_queued = False
+                self._planner.clear_lockout_replan()
+            raise
 
     def _read_bundle(
         self,
@@ -662,7 +691,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             )
 
         self.accumulator.configure(self.entities, self.room_sensors)
-        self.forecast_fetcher.entities = self.entities
+        self._planner.set_entities(self.entities)
         self.actuator_adapter.entities = self.entities
         self.watchdog_manager.entities = self.entities
         self.watchdog_manager.room_sensors = dict(self.room_sensors)
@@ -838,7 +867,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._named_unsubs.pop("start", None)
         if not self.is_shut_down():
             _LOGGER.debug("Home Assistant started; scheduling initial planning tick")
-            self._schedule_debounced_plan_tick(delay_s=5.0, bypass_hysteresis=True)
+            self._schedule_debounced_plan_tick(delay_s=5.0)
 
     def _register_listeners_and_timers(self) -> None:
         self._unsubs.extend(
@@ -895,7 +924,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     ),
                 )
             else:
-                self._schedule_debounced_plan_tick(bypass_hysteresis=True)
+                self._schedule_debounced_plan_tick()
 
     async def _async_setup(self) -> None:
         if self._is_setup_done or self.is_shut_down():
@@ -997,7 +1026,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             sonoff_power_w = 0.0
 
         in_band: dict[ZoneKey, bool] = {}
-        last_plan = self._last_plan
+        last_plan = self._planner.last_plan
         if is_heating_mode and last_plan is not None:
             open_window_zones: set[ZoneKey] = set()
             if self.engine.get_zone_snapshot("wk").open_window_active:
@@ -1059,7 +1088,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if updated_ring != runtime.mode.t_out_72h_ring
             else runtime.mode
         )
-        last_plan = self._last_plan
+        last_plan = self._planner.last_plan
         wk_demand = (
             last_plan.zone_demands.get(ZoneKey.WK) if last_plan is not None else None
         )
@@ -1194,32 +1223,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             ),
         )
 
-    def _maybe_schedule_lockout_replan(
-        self,
-        watchdog_result: watchdog.WatchdogCheckResult,
-        bundle: ha_reader.LiveTelemetryBundle,
-    ) -> None:
-        intent = self.last_control_intent
-        if intent is None or self._lockout_replan_for_intent is intent:
-            return
-        recovered_zones = [
-            zone_key
-            for zone_key, zone_intent in intent.zone_intents.items()
-            if zone_intent.kind is ValveIntentKind.STALE_LOCKOUT
-            and zone_key not in watchdog_result.stale_zones
-            and zone_key not in watchdog_result.unavailable_valve_zones
-            and zone_key.manifold_node_id not in watchdog_result.offline_manifolds
-            and primitives.is_finite_float(bundle.telemetry.t_air_by_zone.get(zone_key))
-        ]
-        if not recovered_zones:
-            return
-        self._lockout_replan_for_intent = intent
-        _LOGGER.info(
-            "Zone(s) %s recovered from stale lockout; scheduling immediate replan",
-            ", ".join(sorted(zone_key.value for zone_key in recovered_zones)),
-        )
-        self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
-
     def _schedule_post_tick_actions(
         self,
         step_plan: ActuatorStepPlan | None,
@@ -1246,8 +1249,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 ),
             )
         if mode_changed:
-            self._plan_input_version += 1
-            self._schedule_debounced_plan_tick(bypass_hysteresis=True)
+            self._planner.invalidate_inputs()
+            self._schedule_debounced_plan_tick()
         self._notify_listeners()
 
     async def async_run_execution_tick(
@@ -1368,7 +1371,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 critical_save=critical_save,
                 mode_changed=mode_changed,
             )
-            self._maybe_schedule_lockout_replan(watchdog_result, bundle)
+            if self._planner.maybe_schedule_lockout_replan(watchdog_result, bundle):
+                self._schedule_debounced_plan_tick(delay_s=0.2)
 
         # Run repairs and persistence outside _execution_lock so disk I/O and
         # repair updates never block actuator ticks or nest the runtime save lock.
@@ -1389,61 +1393,44 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             return
         await self.async_run_plan_tick(now_utc=int(now.timestamp()))
 
-    def _retain_stale_forecast_cache(
-        self,
-        refreshed_cache: ForecastCacheSnapshot | None,
-        *,
-        jeroen_key_gen_snap: int,
-    ) -> None:
-        """Retain refreshed cache on a stale tick without reviving cleared keys."""
-        current_runtime = self.runtime_state
-        reconciled = refreshed_cache
-        if reconciled is not None:
-            if not self.forecast_fetcher.has_jeroen_api_key:
-                reconciled = replace(
-                    reconciled,
-                    price_forecast_eur_kwh={},
-                    price_forecast_fetched_utc=None,
-                    price_forecast_rate_limit_reset_utc=None,
-                )
-            elif (
-                self._jeroen_key_generation != jeroen_key_gen_snap
-                and reconciled.price_forecast_rate_limit_reset_utc is not None
-            ):
-                reconciled = replace(
-                    reconciled,
-                    price_forecast_rate_limit_reset_utc=None,
-                )
-        if reconciled != current_runtime.forecast_cache:
-            self.runtime_state = replace(current_runtime, forecast_cache=reconciled)
-            self._schedule_rt_save_if_dirty()
+    def _capture_planning_context(
+        self, utc_now: int, t_mono: float
+    ) -> planning_runner.PlanningContext:
+        twin_snap: contracts.ThermalTwinProtocol = (
+            self.engine.capture_planning_snapshot()
+        )
+        runtime_snapshot = mode_controller.prune_expired_runtime(
+            self.runtime_state, utc_now
+        )
+        self.runtime_state = runtime_snapshot
+        options_snapshot = self.planner_options
+        _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
+        return planning_runner.PlanningContext(
+            now_utc=utc_now,
+            twin_snap=twin_snap,
+            runtime_snapshot=runtime_snapshot,
+            options_snapshot=options_snapshot,
+            bundle=bundle,
+            hp_primary_activity=self.hp_executor.primary_activity,
+            buffer_offsets=self.engine.buffer_offsets,
+        )
 
-    def _commit_plan_output(
-        self,
-        plan_output: planning_pipeline.PlanningPipelineOutput,
-        *,
-        runtime_snapshot: RuntimePersistenceState,
-        refreshed_cache: ForecastCacheSnapshot | None,
-        version_snap: int,
-        jeroen_key_gen_snap: int,
-        captured_epoch: int,
+    def _apply_plan_commit(
+        self, delta: planning_runner.PlanCommitDelta
     ) -> ControlIntent | None:
         current_runtime = self.runtime_state
-        if self._plan_input_version != version_snap:
-            # Concurrent UI edit invalidated this plan; retain fresh cache and replan.
-            self._retain_stale_forecast_cache(
-                refreshed_cache, jeroen_key_gen_snap=jeroen_key_gen_snap
-            )
-            self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
+        if delta.stale_only:
+            if delta.refreshed_cache != current_runtime.forecast_cache:
+                self.runtime_state = replace(
+                    current_runtime, forecast_cache=delta.refreshed_cache
+                )
+                self._schedule_rt_save_if_dirty()
+            self._schedule_debounced_plan_tick(delay_s=0.2)
             return None
 
-        self._last_plan = plan_output
-        self.last_horizon = plan_output.horizon
-        self.last_day_plan = plan_output.day_plan
-        self.last_dhw_plan = plan_output.dhw_plan
-        self.last_control_intent = plan_output.control_intent
-        self._lockout_replan_for_intent = None
-
+        plan_output = delta.plan_output
+        if plan_output is None:
+            raise ValueError("Non-stale PlanCommitDelta must include plan_output")
         next_hybrid_fan_mode: FanModeLiteral | None = (
             plan_output.office_intent.fan_mode
             if plan_output.office_intent.hvac_mode == "heat"
@@ -1461,7 +1448,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if (
                 current_runtime.active_control
                 and current_runtime.dhw.saved_dhw_target_c
-                == runtime_snapshot.dhw.saved_dhw_target_c
+                == delta.runtime_snapshot.dhw.saved_dhw_target_c
             )
             else current_runtime.dhw
         )
@@ -1469,35 +1456,36 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             current_runtime,
             overrides=next_overrides,
             dhw=next_dhw,
-            forecast_cache=refreshed_cache,
+            forecast_cache=delta.refreshed_cache,
         )
         self._schedule_rt_save_if_dirty()
-        if self.engine.param_epoch != captured_epoch:
-            self._schedule_debounced_plan_tick(delay_s=0.5, bypass_hysteresis=True)
+        if self.engine.param_epoch != delta.captured_epoch:
+            self._schedule_debounced_plan_tick(delay_s=0.5)
         self._notify_listeners()
         return plan_output.control_intent
 
-    async def _async_run_debounced_plan_tick(self) -> None:
-        if not self.hass.is_running or self.is_shut_down():
-            self._plan_tick_waiting_for_lock = False
-            self._lockout_replan_for_intent = None
-            return
-        try:
-            await self._planner_lock.acquire()
-        except BaseException:
-            self._plan_tick_waiting_for_lock = False
-            self._lockout_replan_for_intent = None
-            raise
-        self._plan_tick_waiting_for_lock = False
-        try:
-            should_bypass = self._pending_bypass_hysteresis
-            self._pending_bypass_hysteresis = False
-            await self._async_run_plan_tick_locked(bypass_hysteresis=should_bypass)
-        except BaseException:
-            self._lockout_replan_for_intent = None
-            raise
-        finally:
-            self._planner_lock.release()
+    async def _async_execute_plan_session(
+        self,
+        run_plan: planning_runner.PlanSessionRun,
+        *,
+        now_utc: int | None = None,
+        bypass_hysteresis: bool = False,
+        refresh_forecasts: bool = True,
+    ) -> ControlIntent | None:
+        if self.is_shut_down() or self._planner.is_closed():
+            return None
+        utc_now = (
+            int(now_utc) if now_utc is not None else int(dt_util.utcnow().timestamp())
+        )
+        ctx = self._capture_planning_context(utc_now, time.monotonic())
+        delta = await run_plan(
+            ctx,
+            bypass_hysteresis=bypass_hysteresis,
+            refresh_forecasts=refresh_forecasts,
+        )
+        if delta is None or self.is_shut_down():
+            return None
+        return self._apply_plan_commit(delta)
 
     async def async_run_plan_tick(
         self,
@@ -1507,126 +1495,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         refresh_forecasts: bool = True,
     ) -> ControlIntent | None:
         """Run one 3-phase 15-minute receding-horizon planning cycle."""
-        async with self._planner_lock:
-            return await self._async_run_plan_tick_locked(
+        async with self._planner.session() as run_plan:
+            return await self._async_execute_plan_session(
+                run_plan,
                 now_utc=now_utc,
                 bypass_hysteresis=bypass_hysteresis,
                 refresh_forecasts=refresh_forecasts,
             )
-
-    async def _async_run_plan_tick_locked(
-        self,
-        *,
-        now_utc: int | None = None,
-        bypass_hysteresis: bool = False,
-        refresh_forecasts: bool = True,
-    ) -> ControlIntent | None:
-        if self.is_shut_down():
-            return None
-        utc_now = (
-            int(now_utc) if now_utc is not None else int(dt_util.utcnow().timestamp())
-        )
-        t_mono = time.monotonic()
-        version_snap = self._plan_input_version
-        jeroen_key_gen_snap = self._jeroen_key_generation
-        twin_snap: contracts.ThermalTwinProtocol = (
-            self.engine.capture_planning_snapshot()
-        )
-        captured_epoch = twin_snap.param_epoch
-        runtime_snapshot = mode_controller.prune_expired_runtime(
-            self.runtime_state, utc_now
-        )
-        self.runtime_state = runtime_snapshot
-        options_snapshot = self.planner_options
-        _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
-
-        cv_state = execution_pipeline.resolve_active_cv_state(
-            runtime_snapshot,
-            bundle.telemetry,
-            options_snapshot,
-            self.hp_executor.primary_activity,
-            utc_now,
-        )
-        refreshed_cache: ForecastCacheSnapshot | None = (
-            await self.forecast_fetcher.async_refresh_cache(
-                runtime_snapshot.forecast_cache,
-                now_utc=utc_now,
-                schedule_entity_ids=_collect_schedule_entity_ids(options_snapshot),
-                fetch_epex=(
-                    options_snapshot.optimization_goal is OptimizationGoal.EPEX
-                ),
-            )
-            if refresh_forecasts
-            else runtime_snapshot.forecast_cache
-        )
-        if self.is_shut_down():
-            return None
-        if self._plan_input_version != version_snap:
-            self._retain_stale_forecast_cache(
-                refreshed_cache, jeroen_key_gen_snap=jeroen_key_gen_snap
-            )
-            self._schedule_debounced_plan_tick(delay_s=0.2, bypass_hysteresis=True)
-            return None
-
-        prev_plan = self._last_plan
-        t_buf_raw = bundle.telemetry.t_buf_top_raw_c
-        pipeline_input = planning_pipeline.PlanningPipelineInput(
-            now_utc=utc_now,
-            twin=twin_snap,
-            runtime=replace(runtime_snapshot, forecast_cache=refreshed_cache),
-            options=options_snapshot,
-            ha_workday_today=self.forecast_fetcher.read_workday_today(),
-            live_zones=bundle.live_zones,
-            dhw_live=bundle.dhw_live,
-            t_out_live_c=bundle.t_out_live_c,
-            t_buf_top_cal_c=(
-                t_buf_raw + self.engine.buffer_offsets.buf_top_offset_c
-                if t_buf_raw is not None
-                else None
-            ),
-            wp_cooling_active=bundle.telemetry.wp_cooling_active,
-            wp_cv_running_now=cv_state.wp_cv_running_now,
-            active_cv_t_sup_c=cv_state.active_cv_t_sup_c,
-            remaining_min_run_slots=cv_state.remaining_min_run_slots,
-            remaining_min_off_slots=cv_state.remaining_min_off_slots,
-            current_screen_small_pos=bundle.screen_small_pos,
-            current_screen_large_pos=bundle.screen_large_pos,
-            q_int_kt_now_w=bundle.q_int_kt_w,
-            ac_defrosting=bundle.telemetry.ac_defrosting,
-            was_solo_active=(
-                dict(prev_plan.solo_active_zones) if prev_plan is not None else {}
-            ),
-            prev_office_intent=(
-                prev_plan.office_intent if prev_plan is not None else None
-            ),
-            previous_plan=self.last_day_plan,
-            previous_dhw_plan=self.last_dhw_plan,
-            bypass_hysteresis=bool(bypass_hysteresis)
-            or (
-                refresh_forecasts
-                and self.forecast_fetcher.last_epex_newly_covered_tomorrow
-            ),
-            lat_deg=self.forecast_fetcher.lat_deg,
-            lon_deg=self.forecast_fetcher.lon_deg,
-            ac_available=bundle.telemetry.ac_hvac_mode is not None,
-            tz_name=self.tz_name,
-        )
-        plan_output: planning_pipeline.PlanningPipelineOutput = (
-            await self.async_run_in_executor(
-                planning_pipeline.run_planning_pipeline,
-                pipeline_input,
-            )
-        )
-        if self.is_shut_down():
-            return None
-        return self._commit_plan_output(
-            plan_output,
-            runtime_snapshot=runtime_snapshot,
-            refreshed_cache=refreshed_cache,
-            version_snap=version_snap,
-            jeroen_key_gen_snap=jeroen_key_gen_snap,
-            captured_epoch=captured_epoch,
-        )
 
     # --- Timescale 2: 5-Minute Digital Twin Tick ---
 
@@ -1840,8 +1715,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.runtime_state = replace(self.runtime_state, mode=mode)
 
     def _mark_ui_changed(self, *, delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S) -> None:
-        self._plan_input_version += 1
-        self._schedule_debounced_plan_tick(delay_s=delay_s, bypass_hysteresis=True)
+        self._planner.invalidate_inputs()
+        self._schedule_debounced_plan_tick(delay_s=delay_s)
         self._notify_listeners()
 
     async def _async_ui_edit(
@@ -2158,9 +2033,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._apply_flows(new_flow_rates)
         self.planner_options = new_planner_options
         self.hp_executor.update_options(new_planner_options)
-        key_changed = self.forecast_fetcher.set_jeroen_api_key(new_jeroen_key)
-        if key_changed:
-            self._jeroen_key_generation += 1
+        key_changed = self._planner.set_jeroen_api_key(new_jeroen_key)
         updated_price_forecast_cache = False
         forecast_cache = self.runtime_state.forecast_cache
         if forecast_cache is not None:
@@ -2357,6 +2230,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_shutdown(self) -> None:
         """Cancel timers/tasks, drain in-flight execution, snapshot, then flush."""
         self._is_shut_down = True
+        self._planner.close()
         async with self._shutdown_lock:
             if self._shutdown_completed:
                 return

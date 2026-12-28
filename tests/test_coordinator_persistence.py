@@ -625,14 +625,14 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
         drain_cancelled = True
 
     coord._named_unsubs["drain_followup"] = _cancel_drain
-    ver_before = coord._plan_input_version
+    ver_before = coord._planner.input_version
 
     # 2. Pause (True -> False): cancels drain timer, bumps plan version, clears
     #    transient executor/MHI fields, preserves durable history & user overrides.
     await coord.async_set_active_control(enabled=False)
     assert drain_cancelled is True
     assert coord._named_unsubs.get("drain_followup") is None
-    assert coord._plan_input_version == ver_before + 1
+    assert coord._planner.input_version == ver_before + 1
     assert coord._named_unsubs.get("plan_debounce") is not None
     cancel_debounce(coord)
     assert coord.last_step_plan is None
@@ -1316,8 +1316,8 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
     assert cache_1.weather_anchors == weather_1
     assert cache_1.weather_fetched_utc == now_utc
 
-    # 2. Swapping Key A -> Key B while executor planning is in flight prevents
-    #    _commit_plan_output from reviving Key A's 429 lockout while keeping fresh data.
+    # 2. Swapping Key A -> Key B while executor planning is in flight keeps
+    #    fresh data without reviving Key A's 429 lockout on stale reconciliation.
     await coord.async_reload_options({const.CONF_JEROEN_API_KEY: "dummy-key-a"})
     cancel_debounce(coord)
     weather_2 = (
@@ -1341,16 +1341,16 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
 
     plan_entered = asyncio.Event()
     allow_plan_finish = asyncio.Event()
-    orig_run_in_executor = coord.async_run_in_executor
+    orig_add_executor_job = coord.hass.async_add_executor_job
 
     async def _gated_executor(func: Any, *args: Any, **kwargs: Any) -> Any:
-        result = await orig_run_in_executor(func, *args, **kwargs)
+        result = await orig_add_executor_job(func, *args, **kwargs)
         if func is planning_pipeline.run_planning_pipeline:
             plan_entered.set()
             await allow_plan_finish.wait()
         return result
 
-    monkeypatch.setattr(coord, "async_run_in_executor", _gated_executor)
+    monkeypatch.setattr(coord.hass, "async_add_executor_job", _gated_executor)
 
     plan_task_2 = asyncio.create_task(
         coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=True)
