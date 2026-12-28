@@ -449,6 +449,24 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
     assert telemetry_db_imports_sqlite is True
     assert sqlite_violations == []
 
+    # 5. Pure-domain closed-loop simulator: zero ha_bridge/telemetry/HA imports.
+    tests_dir = Path(__file__).resolve().parent
+    sim_violations: list[str] = []
+    for sim_name in ("sim_harness.py", "test_closed_loop_sim.py"):
+        sim_path = tests_dir / sim_name
+        assert sim_path.is_file()
+        sim_tree = ast.parse(
+            sim_path.read_text(encoding="utf-8"), filename=str(sim_path)
+        )
+        sim_violations.extend(
+            _find_forbidden_imports(
+                sim_tree,
+                f"tests/{sim_name}",
+                {"ha_bridge", "telemetry", "homeassistant"},
+            )
+        )
+    assert sim_violations == []
+
 
 def _ast_const_str(node: ast.AST | None) -> str | None:
     return (

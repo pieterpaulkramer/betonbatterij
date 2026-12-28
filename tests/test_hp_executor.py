@@ -34,6 +34,7 @@ from custom_components.betonbatterij.domain.control import (
     execution_pipeline,
     hp_executor,
     hp_guards,
+    mode_controller,
     sonoff_guard,
 )
 from custom_components.betonbatterij.domain.control import (
@@ -46,7 +47,6 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     priors,
 )
-from custom_components.betonbatterij.ha_bridge import execution_helpers
 from tests.conftest import utc_ts as _utc_ts
 
 _CET = timezone(timedelta(hours=1))
@@ -3891,7 +3891,7 @@ def test_executor_restored_harvest_preserved_across_startup_hold_intent() -> Non
             )
         ),
     )
-    hold_intent = execution_helpers.build_startup_hold_intent(
+    hold_intent = execution_pipeline.build_startup_hold_intent(
         BASE_UTC + 10,
         _mode_snap(),
         tel_live,
@@ -4725,3 +4725,65 @@ def test_planning_pipeline_solo_cv_in_progress_decoupling() -> None:
     assert out_planned.day_plan.current_slot is not None
     assert out_planned.day_plan.current_slot.wp_active is True
     assert out_planned.control_intent.zone_intents[_ZK.WK].valve_open is True
+
+
+def test_domain_patch_1m_intent_and_prune_expired_runtime() -> None:
+    """Direct domain regression for `patch_1m_intent` and `prune_expired_runtime`."""
+    base_intent = _intent(
+        ts_utc=BASE_UTC,
+        cv_run=True,
+        t_sup_c=29,
+        open_zones=(_ZK.WK, _ZK.BADKAMER, _ZK.KANTOOR),
+        office=_office_intent(
+            mode=_OM.AC_MAINTAIN,
+            hvac_mode="heat",
+            target_temp_c=20.0,
+            fan_mode="quiet",
+            send_command=True,
+        ),
+    )
+    patched = execution_pipeline.patch_1m_intent(
+        base_intent,
+        _mode_snap(),
+        pending_dhw_target_c=56.4,
+        stale_zones={_ZK.KANTOOR},
+        unavailable_valve_zones={_ZK.BADKAMER},
+        clear_ac_now=False,
+        live_ac_mode="heat",
+    )
+    assert patched.dhw_target_temp_c == 56
+    assert patched.zone_intents[_ZK.WK].valve_open is True
+    assert patched.zone_intents[_ZK.KANTOOR].valve_open is False
+    assert patched.zone_intents[_ZK.KANTOOR].kind is _VK.STALE_LOCKOUT
+    assert patched.zone_intents[_ZK.KANTOOR].reason is _RC.SENSOR_STALE
+    assert patched.zone_intents[_ZK.BADKAMER].valve_open is False
+    assert patched.zone_intents[_ZK.BADKAMER].kind is _VK.STALE_LOCKOUT
+    assert patched.zone_intents[_ZK.BADKAMER].reason is _RC.MANIFOLD_OFFLINE
+    assert patched.office_ac_intent.hvac_mode == "off"
+    assert patched.office_ac_intent.send_command is True
+    assert patched.clear_ac_override is True
+
+    expired_ov = cc.ManualOffOverride(
+        zone_key=_ZK.SLAAPKAMER,
+        set_at_utc=BASE_UTC - 600,
+        expires_at_utc=BASE_UTC,
+    )
+    active_ov = cc.ManualTempOverride(
+        zone_key=_ZK.WK,
+        target_temp_c=21.0,
+        set_at_utc=BASE_UTC - 300,
+        expires_at_utc=BASE_UTC + 600,
+    )
+    rt = cc.RuntimePersistenceState(
+        mode=cc.ModeState(guests_active=True, guests_until_utc=BASE_UTC),
+        overrides=cc.OverrideState(
+            zone_overrides=(expired_ov, active_ov),
+            mhi_override_until_utc=BASE_UTC,
+        ),
+    )
+    pruned = mode_controller.prune_expired_runtime(rt, BASE_UTC)
+    assert pruned.mode.guests_active is False
+    assert pruned.mode.guests_until_utc is None
+    assert pruned.overrides.zone_overrides == (active_ov,)
+    assert pruned.overrides.mhi_override_until_utc is None
+    assert mode_controller.prune_expired_runtime(pruned, BASE_UTC) is pruned

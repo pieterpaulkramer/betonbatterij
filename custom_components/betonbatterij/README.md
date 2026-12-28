@@ -18,7 +18,7 @@ BetonBatterij is structured as a strict acyclic DAG across five layers:
 ```mermaid
 flowchart TD
     ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports)"]
-    bridge["ha_bridge/ (11 modules: coordinator, clock, execution_helpers, ha_state_reader, persistence, watchdog, maintenance, forecast_fetcher, actuators, snapshot, status_formatting)"]
+    bridge["ha_bridge/ (10 modules: coordinator, clock, ha_state_reader, persistence, watchdog, maintenance, forecast_fetcher, actuators, snapshot, status_formatting)"]
     telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
     domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]

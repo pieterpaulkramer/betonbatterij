@@ -2,7 +2,7 @@
 
 Drives the unmodified digital twin (`DigitalTwinEngine`), 15-minute planning
 pipeline (`planning_pipeline.run_planning_pipeline`), 1-minute intent patcher
-(`execution_helpers.patch_1m_intent`), and 1-minute execution pipeline
+(`execution_pipeline.patch_1m_intent`), and 1-minute execution pipeline
 (`execution_pipeline.step_domain_execution`, `HpExecutor`, `MhiAcGuard`,
 `sonoff_guard`) against a pure-Python physical house and heat-pump plant
 (`SimulatedHousePlant`).
@@ -34,6 +34,7 @@ from custom_components.betonbatterij.domain.control import (
     execution_pipeline,
     hp_executor,
     mhi_ac_guard,
+    mode_controller,
 )
 from custom_components.betonbatterij.domain.planner import (
     dhw_planner,
@@ -50,7 +51,6 @@ from custom_components.betonbatterij.domain.twin import (
     solar_weather,
     zoh_kalman,
 )
-from custom_components.betonbatterij.ha_bridge import execution_helpers, watchdog
 
 # ---------------------------------------------------------------------------
 # Canonical physical & schedule constants (100% HACS-neutral, zero PII)
@@ -1282,19 +1282,12 @@ class SimulatedHousePlant:
             for zk in cc.CANONICAL_ZONE_KEYS
         }
 
-    def build_watchdog_result(self) -> watchdog.WatchdogCheckResult:
-        """Builds a 1-minute watchdog result for `coordinator.patch_1m_intent`."""
-        unavailable_valves = frozenset(
+    def unavailable_valve_zones(self) -> frozenset[cc.ZoneKey]:
+        """Returns zones whose manifold is currently offline."""
+        return frozenset(
             zk
             for zk in cc.CANONICAL_ZONE_KEYS
             if zk.manifold_node_id in self.offline_manifolds
-        )
-        return watchdog.WatchdogCheckResult(
-            zone_health={},
-            stale_zones=frozenset(self.stale_zones),
-            offline_manifolds=frozenset(self.offline_manifolds),
-            unavailable_valve_zones=unavailable_valves,
-            heishamon_online=self.heishamon_online,
         )
 
     def build_execution_telemetry(
@@ -1852,7 +1845,7 @@ class _ClosedLoopRunner:
     def _run_planning_step(
         self, now_utc: int, weather: WeatherPricePoint, minute_idx: int
     ) -> None:
-        self.ctrl.runtime = execution_helpers.prune_expired_runtime(
+        self.ctrl.runtime = mode_controller.prune_expired_runtime(
             self.ctrl.runtime, now_utc
         )
         updated_cache = refresh_forecast_cache(
@@ -2083,7 +2076,7 @@ class _ClosedLoopRunner:
         self, weather: WeatherPricePoint, now_utc: int, mono_s: float
     ) -> None:
         assert self.last_plan_out is not None
-        self.ctrl.runtime = execution_helpers.prune_expired_runtime(
+        self.ctrl.runtime = mode_controller.prune_expired_runtime(
             self.ctrl.runtime, now_utc
         )
         guests_dhw = dhw_planner.resolve_guests_dhw_target(
@@ -2096,11 +2089,12 @@ class _ClosedLoopRunner:
         )
         clear_ac_now = self.ctrl.clear_ac_override_once
         self.ctrl.clear_ac_override_once = False
-        eff_intent = execution_helpers.patch_1m_intent(
+        eff_intent = execution_pipeline.patch_1m_intent(
             self.last_plan_out.control_intent,
             self.last_plan_out.mode,
-            self.plant.build_watchdog_result(),
             guests_dhw.pending_target_write_c,
+            stale_zones=self.plant.stale_zones,
+            unavailable_valve_zones=self.plant.unavailable_valve_zones(),
             clear_ac_now=clear_ac_now,
             live_ac_mode=self.plant.ac_hvac_mode if self.plant.ac_available else None,
         )

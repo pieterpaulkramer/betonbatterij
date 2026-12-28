@@ -10,14 +10,17 @@ invariants** not described there.*
 The 8 modules in `domain/control/` serve two distinct cadences:
 
 1. **Planning-time arbitration** (called by
-   `domain/planner/planning_pipeline.py` every 15 min): `mode_controller` ->
-   `zone_arbiter.arbitrate()` -> `hybrid_office.evaluate_hybrid_office()`
+   `domain/planner/planning_pipeline.py` every 15 min): `mode_controller` (also
+   owning `prune_expired_runtime()` across both the 1-minute and 15-minute
+   cadences) -> `zone_arbiter.arbitrate()` ->
+   `hybrid_office.evaluate_hybrid_office()`
    - **Strict ordering invariant:** `zone_arbiter` is strictly waterside and
      never mutates AC state. `hybrid_office` **must** run after `zone_arbiter`
      because it reads `ZoneArbitrationResult` to decide whether ground-floor CV
      makes `FLOOR_PIGGYBACK` available for the attic office.
-1. **Real-time 1-minute execution**
-   (`execution_pipeline.step_domain_execution()`):
+1. **Real-time 1-minute execution** (`execution_pipeline.py` — also owning
+   `build_startup_hold_intent()`, `patch_1m_intent()`, and
+   `resolve_active_cv_state()` alongside `step_domain_execution()`):
    - Evaluates `sonoff_guard` **first** (`tank_completed=False`) so its Phase-2
      mutex output (`defer_planned_dhw`) reaches `HpExecutor.step()`.
    - Runs `mhi_ac_guard.step()` and `hp_executor.step()` on the same

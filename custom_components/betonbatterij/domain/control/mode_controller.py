@@ -16,6 +16,7 @@ from ..control_contracts import (
     EffectiveModeSnapshot,
     ModeState,
     ReasonCode,
+    RuntimePersistenceState,
     SystemMode,
     UserPlannerOptions,
 )
@@ -375,4 +376,48 @@ def resolve_effective_mode(
         cooling_active=False,
         manual_summer_lock=manual_summer_lock,
         reason=ReasonCode.EPEX_CHARGING,
+    )
+
+
+def prune_expired_runtime(
+    state: RuntimePersistenceState, now_utc: int
+) -> RuntimePersistenceState:
+    """Drop expired zone overrides, MHI override, and guest timer entries."""
+    overrides = state.overrides
+    mode_state = state.mode
+    kept_overrides = tuple(
+        ov
+        for ov in overrides.zone_overrides
+        if ov.expires_at_utc is None or ov.expires_at_utc > now_utc
+    )
+    mhi_until = (
+        None
+        if overrides.mhi_override_until_utc is not None
+        and now_utc >= overrides.mhi_override_until_utc
+        else overrides.mhi_override_until_utc
+    )
+    guests_expired = (
+        mode_state.guests_until_utc is not None
+        and now_utc >= mode_state.guests_until_utc
+    )
+    guests_active = False if guests_expired else mode_state.guests_active
+    guests_until = None if guests_expired else mode_state.guests_until_utc
+
+    if (
+        kept_overrides == overrides.zone_overrides
+        and mhi_until == overrides.mhi_override_until_utc
+        and guests_active == mode_state.guests_active
+        and guests_until == mode_state.guests_until_utc
+    ):
+        return state
+    return replace(
+        state,
+        mode=replace(
+            mode_state, guests_active=guests_active, guests_until_utc=guests_until
+        ),
+        overrides=replace(
+            overrides,
+            zone_overrides=kept_overrides,
+            mhi_override_until_utc=mhi_until,
+        ),
     )

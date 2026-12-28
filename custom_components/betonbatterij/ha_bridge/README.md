@@ -6,7 +6,7 @@
 `.storage` JSON persistence, and physical actuator services to the `telemetry/`
 historian layer and the pure-Python `domain/` layer.
 
-- **Owns (11 modules):** Multi-rate coordinator scheduling (`1 min` execution,
+- **Owns (10 modules):** Multi-rate coordinator scheduling (`1 min` execution,
   `5 min` twin tick, `15 min` planning, `6 h` evaluation & SQLite retention
   pruning, weekly calibration), wall-clock jump guarding, live O(1) HA state
   reads, 4-store persistence orchestration (3 `.storage` JSON stores +
@@ -25,25 +25,25 @@ offline unit tests supply lightweight stubs via `tests/_ha_stubs.py`).
 
 ______________________________________________________________________
 
-## 2. Subsystems Overview (11 Modules)
+## 2. Subsystems Overview (10 Modules)
 
 - **Live state, forecasts & watchdog (`ha_state_reader.py`,
   `forecast_fetcher.py`, `watchdog.py`, `clock.py`):** Single-pass O(1) live
   telemetry reads, concurrent rate-limited service fetching (`energyzero`,
   `weather`, `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP jump
   guarding, and resolution-aware sensor staleness/Repairs detection.
-- **Orchestration & persistence (`coordinator.py`, `execution_helpers.py`,
-  `persistence.py`, `snapshot.py`, `status_formatting.py`):** Multi-rate
-  scheduling (`1 min` / `5 s` drain / `5 min` / `15 min`), stateless 1-min
-  intent patching and runtime pruning (`execution_helpers.py`, reused by
-  `tests/sim_harness.py`), optimistic planning versioning (re-runs planning if
-  inputs or `param_epoch` changed mid-tick), frozen `CoordinatorSnapshot`
-  publishing to HA platforms (exposing `primary_activity`, `secondary_activity`,
-  and `execution_details` with `harvest_zones` on the Hub status sensor, plus
-  `BUFFER_HARVEST` display on harvesting zone `climate` entities), and 4-store
-  persistence (`.storage` JSON stores `betonbatterij.state`,
-  `betonbatterij.episode_bank`, `betonbatterij.runtime_state`, plus delegation
-  to `HATelemetryStore` in `telemetry/telemetry_db.py`).
+- **Orchestration & persistence (`coordinator.py`, `persistence.py`,
+  `snapshot.py`, `status_formatting.py`):** Multi-rate scheduling (`1 min` /
+  `5 s` drain / `5 min` / `15 min`, delegating pure 1-min intent patching and
+  runtime expiry pruning to `domain/control/`), optimistic planning versioning
+  (re-runs planning if inputs or `param_epoch` changed mid-tick), frozen
+  `CoordinatorSnapshot` publishing to HA platforms (exposing `primary_activity`,
+  `secondary_activity`, and `execution_details` with `harvest_zones` on the Hub
+  status sensor, plus `BUFFER_HARVEST` display on harvesting zone `climate`
+  entities), and 4-store persistence (`.storage` JSON stores
+  `betonbatterij.state`, `betonbatterij.episode_bank`,
+  `betonbatterij.runtime_state`, plus delegation to `HATelemetryStore` in
+  `telemetry/telemetry_db.py`).
 - **Actuation & maintenance (`actuators.py`, `maintenance.py`):** Single-point
   `ActuatorAdapter` with four physical barriers, and off-loop calibration,
   backfill orchestration, 14-day hindcast refresh, and diagnostic

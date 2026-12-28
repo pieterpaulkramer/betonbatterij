@@ -2,8 +2,8 @@
 
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle,
 timers, UI mutators, presence sync, snapshot assembly, 1-minute execution,
-15-minute planning, and locks while delegating pure stateless helpers to
-`execution_helpers.py` and twin maintenance to `maintenance.py`. Lock hierarchy:
+15-minute planning, and locks while delegating pure domain control/execution
+steps to `domain/control/` and twin maintenance to `maintenance.py`. Lock hierarchy:
 `_calibration_lock` (R1) > `{_planner_lock, _execution_lock}` (R2); leaf locks
 `_runtime_save_lock`, `_layer1_save_lock`, and `_export_lock` serialize disk
 persistence and diagnostic file exports.
@@ -97,7 +97,6 @@ from ..telemetry.telemetry_db import TelemetryStorageError
 from . import (
     actuators,
     clock,
-    execution_helpers,
     forecast_fetcher,
     ha_state_reader,
     maintenance,
@@ -1154,7 +1153,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         base_intent = (
             self.last_control_intent
             if self.last_control_intent is not None
-            else execution_helpers.build_startup_hold_intent(
+            else execution_pipeline.build_startup_hold_intent(
                 utc_now,
                 effective_mode,
                 bundle.telemetry,
@@ -1173,11 +1172,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 self.last_control_intent, clear_ac_override=False
             )
 
-        effective_intent = execution_helpers.patch_1m_intent(
+        effective_intent = execution_pipeline.patch_1m_intent(
             base_intent,
             effective_mode,
-            watchdog_result,
             guests_dhw.pending_target_write_c,
+            stale_zones=watchdog_result.stale_zones,
+            unavailable_valve_zones=watchdog_result.unavailable_valve_zones,
             clear_ac_now=clear_ac_now,
             live_ac_mode=bundle.telemetry.ac_hvac_mode,
         )
@@ -1297,9 +1297,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             t_mono = float(mono_now) if mono_now is not None else time.monotonic()
             dt_exec_s = self._compute_dt_exec_s(t_mono)
 
-            runtime = execution_helpers.prune_expired_runtime(
-                self.runtime_state, utc_now
-            )
+            runtime = mode_controller.prune_expired_runtime(self.runtime_state, utc_now)
             self.runtime_state = runtime
             watchdog_result, bundle = self._read_bundle(utc_now, t_mono)
             if self._needs_live_restore and self.hass.is_running:
@@ -1535,14 +1533,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.engine.capture_planning_snapshot()
         )
         captured_epoch = twin_snap.param_epoch
-        runtime_snapshot = execution_helpers.prune_expired_runtime(
+        runtime_snapshot = mode_controller.prune_expired_runtime(
             self.runtime_state, utc_now
         )
         self.runtime_state = runtime_snapshot
         options_snapshot = self.planner_options
         _, bundle = self._read_bundle(utc_now, t_mono, run_watchdog_check=False)
 
-        cv_state = execution_helpers.resolve_active_cv_state(
+        cv_state = execution_pipeline.resolve_active_cv_state(
             runtime_snapshot,
             bundle.telemetry,
             options_snapshot,
