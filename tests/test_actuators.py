@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.betonbatterij import house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.ha_bridge import actuators, ha_state_reader
+from custom_components.betonbatterij.runtime import ha_actuator, ha_reader
 from tests.conftest import (
     FakeHass,
     cancel_debounce,
@@ -30,8 +30,8 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     now_utc = 1_770_000_000
     seed_house_states(hass, now_utc)
     e = house_config.HOUSE_ENTITIES
-    adapter = actuators.ActuatorAdapter(hass, e)
-    assert actuators.__all__ == ["ALL_STEP_BUCKETS", "ActuatorAdapter"]
+    adapter = ha_actuator.ActuatorAdapter(hass, e)
+    assert ha_actuator.__all__ == ["ALL_STEP_BUCKETS", "ActuatorAdapter"]
 
     tel = make_telemetry(
         ts_utc=now_utc,
@@ -121,7 +121,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
         )
         else None
     )
-    ad1 = actuators.ActuatorAdapter(hass1, e)
+    ad1 = ha_actuator.ActuatorAdapter(hass1, e)
     failed1 = await ad1.async_apply(
         cc.ActuatorStepPlan(
             primary_activity=cc.PrimaryActivity.DHW,
@@ -152,7 +152,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
         )
         else None
     )
-    ad2 = actuators.ActuatorAdapter(hass2, e)
+    ad2 = ha_actuator.ActuatorAdapter(hass2, e)
     wk_only_open = {zk: (zk is cc.ZoneKey.WK) for zk in cc.CANONICAL_ZONE_KEYS}
     failed2 = await ad2.async_apply(
         cc.ActuatorStepPlan(
@@ -229,7 +229,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
         )
         else None
     )
-    ad3 = actuators.ActuatorAdapter(hass3, e)
+    ad3 = ha_actuator.ActuatorAdapter(hass3, e)
     plan_cv = cc.ActuatorStepPlan(
         primary_activity=cc.PrimaryActivity.CV_HEATING,
         secondary_activity=cc.SecondaryActivity.CV_FLOW,
@@ -276,7 +276,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
         )
         else None
     )
-    ad4 = actuators.ActuatorAdapter(hass4, e)
+    ad4 = ha_actuator.ActuatorAdapter(hass4, e)
     failed4 = await ad4.async_apply(
         cc.ActuatorStepPlan(
             primary_activity=cc.PrimaryActivity.IDLE,
@@ -309,7 +309,7 @@ async def test_actuator_adapter_operating_mode_dhw_aliases(
         "Heat",
         {"options": ["Heat", alias_label]},
     )
-    adapter = actuators.ActuatorAdapter(hass, e)
+    adapter = ha_actuator.ActuatorAdapter(hass, e)
     plan = cc.ActuatorStepPlan(
         primary_activity=cc.PrimaryActivity.DHW,
         secondary_activity=cc.SecondaryActivity.IDLE,
@@ -342,9 +342,9 @@ async def test_actuator_service_call_timeout_fails_cleanly(
         await asyncio.Event().wait()
 
     hass.services.register("switch", "turn_on", _hang)
-    monkeypatch.setattr(actuators, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(ha_actuator, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
 
-    adapter = actuators.ActuatorAdapter(hass, e)
+    adapter = ha_actuator.ActuatorAdapter(hass, e)
     plan = cc.ActuatorStepPlan(
         primary_activity=cc.PrimaryActivity.CV_HEATING,
         secondary_activity=cc.SecondaryActivity.CV_FLOW,
@@ -372,8 +372,8 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
     """Hanging service calls abort once overall apply deadline budget expires."""
     hass = FakeHass()
     seed_house_states(hass, 1_770_026_400)
-    monkeypatch.setattr(actuators, "_ACTUATOR_APPLY_BUDGET_S", 0.08)
-    monkeypatch.setattr(actuators, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(ha_actuator, "_ACTUATOR_APPLY_BUDGET_S", 0.08)
+    monkeypatch.setattr(ha_actuator, "_ACTUATOR_CALL_TIMEOUT_S", 0.05)
 
     calls = 0
 
@@ -387,7 +387,7 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
     hass.states.set(e.wp_heatpump_state_switch, "on")
     hass.states.set(e.wp_z1_climate, "heat", {"temperature": 28.0})
 
-    adapter = actuators.ActuatorAdapter(hass, entities=e)
+    adapter = ha_actuator.ActuatorAdapter(hass, entities=e)
     plan = cc.ActuatorStepPlan(
         primary_activity=cc.PrimaryActivity.CV_HEATING,
         secondary_activity=cc.SecondaryActivity.CV_FLOW,
@@ -568,7 +568,7 @@ async def _apply_step(
         desired=make_desired(),
         **plan_kw,
     )
-    failed = await actuators.ActuatorAdapter(hass, e).async_apply(
+    failed = await ha_actuator.ActuatorAdapter(hass, e).async_apply(
         plan, live_telemetry=tel or make_telemetry(ts_utc=now_utc), active_control=True
     )
     calls = [
@@ -649,7 +649,7 @@ async def test_wp_heatpump_cmd_barriers_and_nonblocking_dhw_target() -> None:
         ("unavailable", None),
     ],
 )
-def test_ha_state_reader_reads_wp_heatpump_state_switch_into_wp_heatpump_on(
+def test_ha_reader_reads_wp_heatpump_state_switch_into_wp_heatpump_on(
     raw_state: str, *, expected_wp_heatpump_on: bool | None
 ) -> None:
     """`read_live_bundle` maps `wp_heatpump_state_switch` into `wp_heatpump_on`."""
@@ -658,7 +658,7 @@ def test_ha_state_reader_reads_wp_heatpump_state_switch_into_wp_heatpump_on(
     hass = FakeHass()
     seed_house_states(hass, now_utc, entities=entities)
     hass.states.set(entities.wp_heatpump_state_switch, raw_state)
-    bundle = ha_state_reader.read_live_bundle(
+    bundle = ha_reader.read_live_bundle(
         hass, entities, house_config.ROOM_SENSORS, None, now_utc=now_utc
     )
     assert bundle.telemetry.wp_heatpump_on is expected_wp_heatpump_on

@@ -22,7 +22,7 @@ from .domain import time_utils
 from .entity import BetonBatterijEntity, epoch_to_utc_datetime
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 PARALLEL_UPDATES = 0
 

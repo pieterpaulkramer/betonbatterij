@@ -51,10 +51,10 @@ from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     cop_model,
     priors,
 )
-from custom_components.betonbatterij.ha_bridge import (  # noqa: E402
+from custom_components.betonbatterij.runtime import (  # noqa: E402
     coordinator as coord_mod,
 )
-from custom_components.betonbatterij.ha_bridge import (  # noqa: E402
+from custom_components.betonbatterij.runtime import (  # noqa: E402
     snapshot as snapshot_mod,
 )
 

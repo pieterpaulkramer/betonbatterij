@@ -45,7 +45,7 @@ from custom_components.betonbatterij.domain import (
 from custom_components.betonbatterij.domain.control import execution_pipeline
 from custom_components.betonbatterij.domain.twin import cop_model
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge import status_formatting
+from custom_components.betonbatterij.runtime import status_formatting
 from tests.conftest import (
     FakeHass,
     make_control_intent,

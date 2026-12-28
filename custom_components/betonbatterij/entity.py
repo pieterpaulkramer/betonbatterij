@@ -13,10 +13,10 @@ from .device_info import (
     build_zone_device_info,
     resolve_coordinator_hub_device_id,
 )
-from .ha_bridge.snapshot import CoordinatorSnapshot
+from .runtime.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 
 def epoch_to_utc_datetime(ts_utc: int | None) -> datetime | None:

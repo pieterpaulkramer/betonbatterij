@@ -1,6 +1,6 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration (**`v0.3.7`**, minimum Home Assistant
+Home Assistant custom integration (**`v0.3.10`**, minimum Home Assistant
 **`2026.11.0`**) implementing the **BetonBatterij Digital Twin & EPEX
 Controller** for 9-zone hydronic underfloor heating, Panasonic T-CAP direct-mode
 control, 300 L DHW/legionella scheduling, and hybrid attic-office split-AC
@@ -17,18 +17,18 @@ BetonBatterij is structured as a strict acyclic DAG across five layers:
 
 ```mermaid
 flowchart TD
-    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports)"]
-    bridge["ha_bridge/ (10 modules: coordinator, clock, ha_state_reader, persistence, watchdog, maintenance, forecast_fetcher, actuators, snapshot, status_formatting)"]
+    ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry imports; runtime allowlist: coordinator, snapshot, status_formatting)"]
+    runtime["runtime/ (10 modules: coordinator, ha_reader, ha_actuator, forecast_fetcher, watchdog, maintenance, persistence, clock, snapshot, status_formatting)"]
     telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
     domain["domain/ (36 modules: 6 leafs + twin/ 12 + planner/ 10 + control/ 8)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
 
-    ha_ui --> bridge
+    ha_ui --> runtime
     ha_ui --> domain
     ha_ui --> root_cfg
-    bridge --> telemetry
-    bridge --> domain
-    bridge --> root_cfg
+    runtime --> telemetry
+    runtime --> domain
+    runtime --> root_cfg
     telemetry --> domain
     telemetry --> root_cfg
     domain --> root_cfg
@@ -39,31 +39,48 @@ flowchart TD
 
 ### AST-Enforced Invariants (`tests/test_architectural_boundaries.py`)
 
-- **Pure `domain/`:** Zero `homeassistant.*`, `ha_bridge`, `telemetry`,
+- **Pure `domain/`:** Zero `homeassistant.*`, `runtime`, `telemetry`,
   `house_config`, `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`,
   `subprocess`, `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` imports anywhere in
   `domain/`, zero barrel imports in any `domain/**/__init__.py`, and a strictly
   acyclic DAG. See [`domain/README.md`](domain/README.md).
 - **One-way `telemetry/` & single-point `sqlite3`:** Zero barrel imports in
-  `telemetry/__init__.py` and `ha_bridge/__init__.py`, zero `ha_bridge` imports
-  from `telemetry/` (even under `TYPE_CHECKING`), zero `telemetry` imports from
+  `telemetry/__init__.py` and `runtime/__init__.py`, zero `runtime` imports from
+  `telemetry/` (even under `TYPE_CHECKING`), zero `telemetry` imports from
   top-level `custom_components/betonbatterij/*.py` modules, acyclic
   intra-package `telemetry/` DAG, and `sqlite3` is imported exclusively inside
   `telemetry/telemetry_db.py` (wrapped behind `TelemetryStorageError`). See
   [`telemetry/README.md`](telemetry/README.md).
+- **Acyclic `runtime/` DAG, pure leaf `ha_reader.py`, & root/platform
+  allowlist:** Intra-package imports inside `runtime/` (10 modules) form a
+  strictly acyclic DAG, `runtime/ha_reader.py` is a pure leaf with zero
+  intra-`runtime/` imports (even under `TYPE_CHECKING`), and top-level
+  `custom_components/betonbatterij/*.py` root/platform modules may import from
+  `runtime/` exclusively from `{"coordinator", "snapshot", "status_formatting"}`
+  (never directly from `ha_reader`, `ha_actuator`, `watchdog`, `persistence`,
+  `maintenance`, `forecast_fetcher`, or `clock`). See
+  [`runtime/README.md`](runtime/README.md).
 - **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
   zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
   definitions, and local JSON override loading; all physical building constants
   live in `domain/twin/priors.py`.
-- **Single-point actuator exclusivity:** Only `ha_bridge/actuators.py` is
-  allowed to invoke heating, valve, EC-pump, DHW operating-mode, split-AC, or
-  Sonoff service calls, gated behind `active_control=True` and four physical
-  failure barriers. Panasonic/HeishaMon on/off and mode are driven directly via
-  the two orthogonal registers `wp_heatpump_state_switch` (soft-standby,
-  live-verified to keep Bi-bloc `anti_freeze_mode` enabled) and
-  `wp_operating_mode` (`Heat only` / `DHW only`, never `Heat+DHW`), while Z1
-  `climate` and DHW `water_heater` are used only for `set_temperature` and state
-  reads. See [`ha_bridge/README.md`](ha_bridge/README.md).
+- **Symmetrical HA I/O gates (`runtime/ha_reader.py` &
+  `runtime/ha_actuator.py`):**
+  - **Single-point `.states` reader (`runtime/ha_reader.py`):** Only
+    `runtime/ha_reader.py` may access `.states` across `runtime/` and top-level
+    `custom_components/betonbatterij/*.py` modules (outside `runtime/`, only the
+    two lower-layer historian modules `telemetry/accumulator.py` and
+    `telemetry/backfill.py` access `.states`).
+  - **Single-point physical actuator writer (`runtime/ha_actuator.py`):** Only
+    `runtime/ha_actuator.py` is allowed to invoke heating, valve, EC-pump, DHW
+    operating-mode, split-AC, or Sonoff `hass.services.async_call` calls, gated
+    behind `active_control=True` and four physical failure barriers.
+    Panasonic/HeishaMon on/off and mode are driven directly via the two
+    orthogonal registers `wp_heatpump_state_switch` (soft-standby, live-verified
+    to keep Bi-bloc `anti_freeze_mode` enabled) and `wp_operating_mode`
+    (`Heat only` / `DHW only`, never `Heat+DHW`), while Z1 `climate` and DHW
+    `water_heater` are used only for `set_temperature` and state reads. See
+    [`runtime/README.md`](runtime/README.md).
 - **Translation parity & privacy:** `strings.json` equals `translations/en.json`
   byte-for-byte with full key parity against `translations/nl.json`, and tracked
   `.py`/`.json`/`.md` files are scanned for PII, hardware IDs, LAN IPs, and

@@ -8,17 +8,21 @@ with 7-day rolling history. Pure Python (`"requirements": []`) with zero
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 
 from .. import primitives, time_utils
 from ..control_contracts import (
     CANONICAL_ZONE_KEYS,
     DT_PLAN_S,
+    ActiveTarget,
     KpiDayRecord,
     KpiSnapshot,
     KpiState,
+    SetpointSource,
+    ZoneDemand,
     ZoneKey,
+    ZoneLiveState,
 )
 
 KPI_MIN_ENERGY_KWH: float = 0.05
@@ -28,6 +32,43 @@ KPI_MAX_OPS_STEP: int = 10
 KPI_HISTORY_MAX_DAYS: int = 7
 COMFORT_LOWER_TOL_C: float = 0.5
 COMFORT_UPPER_TOL_C: float = 1.0
+_ACTIVE_COMFORT_SOURCES: frozenset[SetpointSource] = frozenset(
+    {
+        SetpointSource.SCHEDULE_ACTIVE,
+        SetpointSource.FIXED_COMFORT,
+        SetpointSource.GUESTS,
+        SetpointSource.OVERRIDE,
+        SetpointSource.BOOST,
+    }
+)
+
+
+def evaluate_active_comfort_band(
+    zone_demands: Mapping[ZoneKey, ZoneDemand],
+    live_zones: Mapping[ZoneKey, ZoneLiveState],
+    *,
+    open_window_zones: Collection[ZoneKey] = frozenset(),
+) -> dict[ZoneKey, bool]:
+    """Evaluate whether each actively scheduled zone is inside the comfort band."""
+    in_band: dict[ZoneKey, bool] = {}
+    for zone_key, zone_demand in zone_demands.items():
+        if not (
+            isinstance(zone_demand, ActiveTarget)
+            and zone_demand.source in _ACTIVE_COMFORT_SOURCES
+        ):
+            continue
+        if zone_key in open_window_zones:
+            continue
+        live_zone = live_zones.get(zone_key)
+        if (
+            live_zone is not None
+            and not live_zone.sensor_stale
+            and primitives.is_finite_float(live_zone.t_air_c)
+        ):
+            lo = zone_demand.t_set_c - COMFORT_LOWER_TOL_C - 1e-9
+            hi = zone_demand.t_set_c + COMFORT_UPPER_TOL_C + 1e-9
+            in_band[zone_key] = lo <= live_zone.t_air_c <= hi
+    return in_band
 
 
 def _nonneg_finite(value: float | None) -> float:

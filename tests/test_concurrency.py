@@ -36,10 +36,10 @@ from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.domain.twin import engine as twin_engine
 from custom_components.betonbatterij.domain.twin import episode_bank as episode_bank_mod
-from custom_components.betonbatterij.ha_bridge import (
+from custom_components.betonbatterij.runtime import (
     coordinator as coord_mod,
 )
-from custom_components.betonbatterij.ha_bridge import (
+from custom_components.betonbatterij.runtime import (
     maintenance,
     persistence,
 )

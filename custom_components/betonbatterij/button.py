@@ -21,7 +21,7 @@ from .const import DOMAIN
 from .entity import BetonBatterijEntity
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 PARALLEL_UPDATES = 0
 

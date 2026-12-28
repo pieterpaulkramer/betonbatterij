@@ -1,4 +1,4 @@
-"""Unit tests for `ha_state_reader` and `WatchdogManager` (staleness & Repairs)."""
+"""Unit tests for `ha_reader` and `WatchdogManager` (staleness & Repairs)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from homeassistant.helpers.issue_registry import IssueSeverity
 
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.ha_bridge import ha_state_reader, watchdog
+from custom_components.betonbatterij.runtime import ha_reader, watchdog
 from tests.conftest import (
     FakeHass,
     cancel_debounce,
@@ -22,7 +22,7 @@ from tests.conftest import (
 )
 
 
-def test_ha_state_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> None:
+def test_ha_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> None:
     """Verify `zone_valves`, 600 s DHW freshness, AC defrost, offline DHW & ts."""
     now_utc = 1_770_000_000
     hass = FakeHass()
@@ -35,7 +35,7 @@ def test_ha_state_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> Non
     # Multi-loop slaapkamer + custom zone_valves override
     hass.states.set(e.valve_slaapkamer_achter, "on")
     hass.states.set("switch.custom_badkamer_valve", "on")
-    valves = ha_state_reader.read_valve_states(hass, e)
+    valves = ha_reader.read_valve_states(hass, e)
     assert valves[cc.ZoneKey.SLAAPKAMER] is True
     assert valves[cc.ZoneKey.BADKAMER] is True
     assert valves[cc.ZoneKey.WK] is False
@@ -43,10 +43,10 @@ def test_ha_state_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> Non
     # ac_kantoor_defrosting + heated zone detection
     hass.states.set(e.ac_kantoor_defrosting, "on")
     hass.states.set(e.ac_kantoor_climate, "heat", {"temperature": 21.0})
-    assert cc.ZoneKey.KANTOOR in ha_state_reader.read_heated_zones(hass, e)
+    assert cc.ZoneKey.KANTOOR in ha_reader.read_heated_zones(hass, e)
 
     # 600 s DHW sensor freshness check
-    assert ha_state_reader.DHW_SENSOR_FRESH_MAX_AGE_S == 600
+    assert ha_reader.DHW_SENSOR_FRESH_MAX_AGE_S == 600
     hass.states.set(
         e.dhw_top_temp,
         "51.0",
@@ -70,13 +70,13 @@ def test_ha_state_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> Non
     st_fallback = SimpleNamespace(
         state="20.0", last_reported=None, last_updated=ts_upd, last_changed=None
     )
-    assert ha_state_reader.state_timestamp_utc(st_both) == now_utc - 30
-    assert ha_state_reader.state_timestamp_utc(st_fallback) == now_utc - 900
+    assert ha_reader.state_timestamp_utc(st_both) == now_utc - 30
+    assert ha_reader.state_timestamp_utc(st_fallback) == now_utc - 900
 
     # Power kW -> W conversion
     hass.states.set(e.sonoff_dhw_power_w, "2.8", {"unit_of_measurement": "kW"})
 
-    bundle = ha_state_reader.read_live_bundle(
+    bundle = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -91,7 +91,7 @@ def test_ha_state_reader_valves_dhw_freshness_ac_defrost_and_timestamps() -> Non
     assert bundle.telemetry.dhw.sonoff_power_w == pytest.approx(2800.0)
 
 
-def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
+def test_ha_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
     """Missing/invalid timestamps fail closed; malformed last_reported falls back."""
     now_utc = 1_770_000_000
     hass = FakeHass()
@@ -107,10 +107,10 @@ def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
     )
     hass.states.set_raw(e.dhw_top_temp, undated)
     hass.states.set_raw(e.wp_dhw_temp_ntc, SimpleNamespace(state="49.0"))
-    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False
-    assert ha_state_reader.is_sensor_fresh(hass, e.wp_dhw_temp_ntc, now_utc) is False
+    assert ha_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False
+    assert ha_reader.is_sensor_fresh(hass, e.wp_dhw_temp_ntc, now_utc) is False
 
-    bundle = ha_state_reader.read_live_bundle(
+    bundle = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -128,9 +128,9 @@ def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
         last_updated=ts_recent,
         last_changed=None,
     )
-    assert ha_state_reader.state_timestamp_utc(st_bad_rep) == now_utc - 120
+    assert ha_reader.state_timestamp_utc(st_bad_rep) == now_utc - 120
     hass.states.set_raw(e.dhw_top_temp, st_bad_rep)
-    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is True
+    assert ha_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is True
 
     # All three timestamp attributes malformed -> None -> fail closed.
     st_all_bad = SimpleNamespace(
@@ -139,13 +139,13 @@ def test_ha_state_reader_freshness_fail_closed_and_timestamp_fallback() -> None:
         last_updated=float("nan"),
         last_changed="also-bad",
     )
-    assert ha_state_reader.state_timestamp_utc(st_all_bad) is None
+    assert ha_reader.state_timestamp_utc(st_all_bad) is None
     hass.states.set_raw(e.dhw_top_temp, st_all_bad)
-    assert ha_state_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False
+    assert ha_reader.is_sensor_fresh(hass, e.dhw_top_temp, now_utc) is False
 
 
 @pytest.mark.anyio
-async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
+async def test_ha_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
     """Live bundle, last_raw_row fallback, and 5m ring apply morning sun-guard."""
     dt_morning = datetime(2026, 6, 21, 5, 15, tzinfo=UTC)
     ts_morning = int(dt_morning.timestamp())
@@ -162,7 +162,7 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
     )
 
     # 1. Morning sun clamps roof sensor to `t_hm + 1.0 = 15.0 °C`.
-    bundle_morning = ha_state_reader.read_live_bundle(
+    bundle_morning = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -173,7 +173,7 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
 
     # 2. With WP sensor offline, sun-guard clamps against `t_weather + 1.0 = 16.0 °C`.
     hass.states.set(e.wp_outside_temp, "unavailable", last_reported=dt_morning)
-    bundle_weather_clamp = ha_state_reader.read_live_bundle(
+    bundle_weather_clamp = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -184,7 +184,7 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
 
     # 3. Outside the morning solar window (noon), roof sensor is kept unclamped.
     hass.states.set(e.wp_outside_temp, "14.0", last_reported=dt_noon)
-    bundle_noon = ha_state_reader.read_live_bundle(
+    bundle_noon = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -198,7 +198,7 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
     hass.states.set(e.outdoor_temp_dak, "unavailable", last_reported=dt_morning)
     hass.states.set(e.weather_entity, "unavailable", last_reported=dt_morning)
     hass.states.set(e.wp_outside_temp, "unavailable", last_reported=dt_morning)
-    bundle_row_fb = ha_state_reader.read_live_bundle(
+    bundle_row_fb = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -212,7 +212,7 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
         },
     )
     assert bundle_row_fb.t_out_live_c == pytest.approx(15.0)
-    bundle_none = ha_state_reader.read_live_bundle(
+    bundle_none = ha_reader.read_live_bundle(
         hass,
         e,
         house_config.ROOM_SENSORS,
@@ -236,6 +236,47 @@ async def test_ha_state_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
     assert coord.runtime_state.mode.t_out_72h_ring
     assert coord.runtime_state.mode.t_out_72h_ring[-1][1] == pytest.approx(15.0)
     await coord.async_shutdown()
+
+
+def test_ha_reader_read_live_bundle_honors_explicit_watchdog_kwargs() -> None:
+    """`read_live_bundle` maps explicit staleness, manifold, valve & HeishaMon flags."""
+    now_utc = 1_770_000_000
+    hass = FakeHass()
+    e = house_config.HOUSE_ENTITIES
+    seed_house_states(hass, now_utc, entities=e)
+
+    default_bundle = ha_reader.read_live_bundle(
+        hass,
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=now_utc,
+    )
+    assert default_bundle.telemetry.heishamon_online is True
+    assert default_bundle.telemetry.offline_manifolds == frozenset()
+    assert all(not z.sensor_stale for z in default_bundle.live_zones.values())
+    assert all(not z.manifold_offline for z in default_bundle.live_zones.values())
+
+    bundle = ha_reader.read_live_bundle(
+        hass,
+        e,
+        house_config.ROOM_SENSORS,
+        None,
+        now_utc=now_utc,
+        stale_zones=frozenset({cc.ZoneKey.WK}),
+        offline_manifolds=frozenset({"verdeler_2e"}),
+        unavailable_valve_zones=frozenset({cc.ZoneKey.BADKAMER}),
+        heishamon_online=False,
+    )
+    assert bundle.telemetry.heishamon_online is False
+    assert bundle.telemetry.offline_manifolds == frozenset({"verdeler_2e"})
+    for zone_key, live_zone in bundle.live_zones.items():
+        assert live_zone.sensor_stale is (zone_key is cc.ZoneKey.WK)
+        expected_offline = (
+            zone_key.manifold_node_id == "verdeler_2e"
+            or zone_key is cc.ZoneKey.BADKAMER
+        )
+        assert live_zone.manifold_offline is expected_offline
 
 
 def test_watchdog_frozen_sensor_latch_recovery_and_missing_entity_offline() -> None:

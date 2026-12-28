@@ -41,7 +41,7 @@ from ..house_config import (
     HouseEntityConfig,
     RoomSensorConfig,
 )
-from .ha_state_reader import get_state, parse_state_float, state_timestamp_utc
+from .ha_reader import get_state, parse_state_float, state_timestamp_utc
 
 _LOGGER = logging.getLogger(__name__)
 _STATUS_OFFLINE_STATES: frozenset[str] = OFFLINE_HA_STATES | {"off"}

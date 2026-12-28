@@ -145,7 +145,7 @@ def format_calibration_activity_message(
     return f"Kalibratie afgerond ({mode_nl}, {duration_s}s) — {' | '.join(parts)}"
 
 
-async def async_log_activity(
+async def _async_log_activity(
     coordinator: BetonBatterijCoordinator,
     message: str,
     *,
@@ -478,7 +478,7 @@ async def async_run_calibration_job(
         activity_message = format_calibration_activity_message(
             mode, elapsed_s, outcome, cop_diag
         )
-        await async_log_activity(
+        await _async_log_activity(
             coordinator,
             activity_message,
             entity_id="button.betonbatterij_herbereken_parameters",
@@ -562,7 +562,7 @@ async def _async_param_mutation(
         else:
             activity_message = "Parameters teruggezet naar Day-1 priors (reset)"
             button_entity_id = "button.betonbatterij_reset_parameters"
-        await async_log_activity(
+        await _async_log_activity(
             coordinator, activity_message, entity_id=button_entity_id
         )
         return True
@@ -672,7 +672,6 @@ async def async_build_telemetry_snapshot(
 
 __all__ = [
     "async_build_telemetry_snapshot",
-    "async_log_activity",
     "async_refresh_14d_eval",
     "async_run_calibration_job",
     "async_run_cold_start_maintenance",

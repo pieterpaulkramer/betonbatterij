@@ -131,7 +131,7 @@ def reason_to_nl(reason: ReasonCode | str | None) -> str:
     return _DEFAULT_NL
 
 
-def format_zone_reason_nl(
+def _format_zone_reason_nl(
     intent: ZoneIntent | None,
     resolution: ZoneDemand | None = None,
 ) -> str:
@@ -358,7 +358,7 @@ def _forecast_quality_str(snapshot: CoordinatorSnapshot) -> str | None:
     )
 
 
-def serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
+def _serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
     """Serialize day-plan quarter-hour slots for frontend chart attributes."""
     if day_plan is None or not day_plan.slots:
         return []
@@ -380,7 +380,7 @@ def serialize_plan_slots(day_plan: DayPlan | None) -> list[dict[str, Any]]:
     ]
 
 
-def is_cv_primary_active(snapshot: CoordinatorSnapshot | None) -> bool:
+def _is_cv_primary_active(snapshot: CoordinatorSnapshot | None) -> bool:
     """Return whether the primary circuit is actively executing CV heating.
 
     Returns `True` in shadow mode (`not snapshot.active_control`) or before an
@@ -395,7 +395,7 @@ def is_cv_primary_active(snapshot: CoordinatorSnapshot | None) -> bool:
     )
 
 
-def is_zone_buffer_harvesting(
+def _is_zone_buffer_harvesting(
     snapshot: CoordinatorSnapshot | None,
     zone_key: ZoneKey,
 ) -> bool:
@@ -472,7 +472,7 @@ def resolve_zone_ui_state(
                 hvac_action="off",
                 valve_open=live_valve_open,
                 reason_code=str(zone_intent.reason),
-                reason_text_nl=format_zone_reason_nl(zone_intent),
+                reason_text_nl=_format_zone_reason_nl(zone_intent),
             )
         return ZoneUiState(
             hvac_action="off",
@@ -481,13 +481,13 @@ def resolve_zone_ui_state(
             reason_text_nl=reason_to_nl(ReasonCode.MANUAL_OFF),
         )
 
-    if is_zone_buffer_harvesting(snapshot, zone_key):
+    if _is_zone_buffer_harvesting(snapshot, zone_key):
         if zone_intent is not None and zone_intent.kind in _PRIORITY_ZONE_INTENT_KINDS:
             return ZoneUiState(
                 hvac_action="heating",
                 valve_open=True,
                 reason_code=str(zone_intent.reason),
-                reason_text_nl=format_zone_reason_nl(zone_intent),
+                reason_text_nl=_format_zone_reason_nl(zone_intent),
             )
         return ZoneUiState(
             hvac_action="heating",
@@ -496,7 +496,7 @@ def resolve_zone_ui_state(
             reason_text_nl=reason_to_nl(ReasonCode.BUFFER_HARVEST),
         )
 
-    cv_active = is_cv_primary_active(snapshot)
+    cv_active = _is_cv_primary_active(snapshot)
     office_ac = (
         control_intent.office_ac_intent
         if zone_key is ZoneKey.KANTOOR and control_intent is not None
@@ -539,7 +539,7 @@ def resolve_zone_ui_state(
             reason_text_nl = reason_to_nl(office_ac.reason)
         else:
             reason_code = str(zone_intent.reason)
-            reason_text_nl = format_zone_reason_nl(zone_intent)
+            reason_text_nl = _format_zone_reason_nl(zone_intent)
 
         return ZoneUiState(
             hvac_action=hvac_action,
@@ -685,7 +685,7 @@ def build_dagplan_attrs(snapshot: CoordinatorSnapshot) -> dict[str, Any]:
     )
     has_slots = day_plan is not None and bool(day_plan.slots)
     return {
-        "slots": serialize_plan_slots(day_plan),
+        "slots": _serialize_plan_slots(day_plan),
         "objective": (
             primitives.to_jsonable(day_plan.objective) if day_plan is not None else {}
         ),
@@ -950,11 +950,7 @@ __all__ = [
     "format_hub_status_nl",
     "format_status_value",
     "format_sww_status_value",
-    "format_zone_reason_nl",
-    "is_cv_primary_active",
-    "is_zone_buffer_harvesting",
     "reason_to_nl",
     "resolve_zone_ui_state",
     "round_finite",
-    "serialize_plan_slots",
 ]

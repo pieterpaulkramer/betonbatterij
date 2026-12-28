@@ -1,6 +1,6 @@
 """Typed DataUpdateCoordinator snapshot payload for BetonBatterij.
 
-Lives in `ha_bridge/` (outside `domain/`) because it aggregates twin and
+Lives in `runtime/` (outside `domain/`) because it aggregates twin and
 control state specifically for Home Assistant entity platforms. Zero
 `homeassistant.*` imports (`"requirements": []`).
 """

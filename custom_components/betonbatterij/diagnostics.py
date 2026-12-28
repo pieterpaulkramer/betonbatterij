@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from . import BetonBatterijConfigEntry, const
 from .domain.control_contracts import PrimaryActivity, SecondaryActivity
 from .domain.primitives import to_jsonable
-from .ha_bridge.snapshot import CoordinatorSnapshot
+from .runtime.snapshot import CoordinatorSnapshot
 
 # Include `schedule_entity_id` so personal schedule entity names are redacted.
 TO_REDACT: frozenset[str] = frozenset(

@@ -26,7 +26,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from .const import DOMAIN, RINGBUFFER_DAYS
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 __all__ = [
     "GET_TELEMETRY_SNAPSHOT_SCHEMA",

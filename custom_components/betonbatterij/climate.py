@@ -43,11 +43,11 @@ from .domain.control_contracts import (
     ZoneOverride,
 )
 from .entity import BetonBatterijEntity
-from .ha_bridge import status_formatting
-from .ha_bridge.snapshot import CoordinatorSnapshot
+from .runtime import status_formatting
+from .runtime.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 PARALLEL_UPDATES = 0
 

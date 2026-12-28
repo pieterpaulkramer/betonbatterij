@@ -2,7 +2,7 @@
 
 Pure-Python thermal physics, Kalman state estimation, 15-minute receding-horizon
 planning, and 1-minute hardware-safe control logic for **BetonBatterij
-`v0.3.7`**.
+`v0.3.10`**.
 
 ## 1. Purity Contract & Acyclic Subpackage DAG
 
@@ -13,7 +13,7 @@ is intentionally empty (zero barrel imports).
 Enforced by AST tests in
 [`tests/test_architectural_boundaries.py`](../../../tests/test_architectural_boundaries.py):
 
-- **Zero forbidden imports:** No `homeassistant`, `ha_bridge`, `telemetry`,
+- **Zero forbidden imports:** No `homeassistant`, `runtime`, `telemetry`,
   `house_config`, `numpy`, `scipy`, `aiohttp`, `requests`, `urllib`, `socket`,
   `subprocess`, `pathlib`, `os`, `csv`, `gzip`, or `sqlite3` anywhere in
   `domain/` (including function bodies and `TYPE_CHECKING` blocks). All disk

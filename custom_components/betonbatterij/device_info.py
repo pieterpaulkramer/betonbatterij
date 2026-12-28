@@ -16,7 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from .const import DOMAIN, VERSION, ZONE_DISPLAY_NAMES_NL
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 _HUB_NAME: str = "BetonBatterij"
 _HUB_MANUFACTURER: str = "BetonBatterij"

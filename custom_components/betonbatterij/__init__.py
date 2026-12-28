@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.typing import ConfigType
 
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
     type BetonBatterijConfigEntry = ConfigEntry[BetonBatterijCoordinator]
 else:
@@ -69,7 +69,7 @@ async def async_setup_entry(
 ) -> bool:
     """Set up BetonBatterij from a config entry."""
     from .device_info import register_hub_device
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
     coordinator = BetonBatterijCoordinator(hass, entry)
     try:

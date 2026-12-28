@@ -51,6 +51,9 @@ _FORBIDDEN_MODEL_PRIOR_ATTRS: frozenset[str] = frozenset(
 _PLANNING_PIPELINE_ALLOWED_CONTROL: frozenset[str] = frozenset(
     {"control.mode_controller", "control.zone_arbiter", "control.hybrid_office"}
 )
+_ROOT_ALLOWED_RUNTIME_MODULES: frozenset[str] = frozenset(
+    {"coordinator", "snapshot", "status_formatting"}
+)
 _ALL_HA_PLATFORM_FILES: tuple[str, ...] = (
     "climate.py",
     "sensor.py",
@@ -291,7 +294,7 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     assert all_py
     forbidden_modules = {
         "homeassistant",
-        "ha_bridge",
+        "runtime",
         "telemetry",
         "house_config",
         "numpy",
@@ -370,14 +373,52 @@ def test_domain_purity_acyclic_dag_and_layer_direction() -> None:
     assert _find_forbidden_imports(hc_tree, "house_config.py", {"domain"}) == []
 
 
-def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
-    """AST guards: telemetry/ layer direction, zero barrels, acyclic DAG & sqlite3."""
-    telemetry_dir = _PKG_DIR / "telemetry"
-    ha_bridge_dir = _PKG_DIR / "ha_bridge"
+def _extract_root_runtime_submodules(
+    tree: ast.Module, runtime_pkg: str
+) -> list[tuple[int, str]]:
+    """Return `(lineno, submodule)` pairs imported from `runtime` by a root file."""
+    parent_pkg, pkg_name = runtime_pkg.rsplit(".", 1)
+    imported: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == runtime_pkg:
+                    imported.append((node.lineno, "<package>"))
+                elif alias.name.startswith(f"{runtime_pkg}."):
+                    submod = alias.name[len(runtime_pkg) + 1 :].split(".")[0]
+                    imported.append((node.lineno, submod))
+        elif isinstance(node, ast.ImportFrom) and node.level in (0, 1):
+            full_mod = (
+                f"{parent_pkg}.{node.module}"
+                if node.level == 1 and node.module
+                else parent_pkg
+                if node.level == 1
+                else (node.module or "")
+            )
+            if full_mod == runtime_pkg:
+                imported.extend(
+                    (node.lineno, alias.name.split(".")[0]) for alias in node.names
+                )
+            elif full_mod.startswith(f"{runtime_pkg}."):
+                submod = full_mod[len(runtime_pkg) + 1 :].split(".")[0]
+                imported.append((node.lineno, submod))
+            elif full_mod == parent_pkg:
+                imported.extend(
+                    (node.lineno, "<package>")
+                    for alias in node.names
+                    if alias.name == pkg_name
+                )
+    return imported
 
-    # 1. Zero barrel imports in telemetry/__init__.py and ha_bridge/__init__.py.
+
+def test_telemetry_and_runtime_layer_boundaries() -> None:
+    """AST guards: telemetry/ & runtime/ DAG, zero barrels, allowlists & sqlite3."""
+    telemetry_dir = _PKG_DIR / "telemetry"
+    runtime_dir = _PKG_DIR / "runtime"
+
+    # 1. Zero barrel imports in telemetry/__init__.py and runtime/__init__.py.
     barrel_violations: list[str] = []
-    for init_path in (telemetry_dir / "__init__.py", ha_bridge_dir / "__init__.py"):
+    for init_path in (telemetry_dir / "__init__.py", runtime_dir / "__init__.py"):
         assert init_path.is_file()
         init_tree = ast.parse(
             init_path.read_text(encoding="utf-8"), filename=str(init_path)
@@ -388,7 +429,7 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
                 barrel_violations.append(f"{rel}:{node.lineno} has barrel import")
     assert barrel_violations == []
 
-    # 2. One-way telemetry/ layer (zero ha_bridge imports) + acyclic intra-package DAG.
+    # 2. One-way telemetry/ layer (zero runtime imports) + acyclic intra-package DAG.
     telemetry_py = sorted(
         p
         for p in telemetry_dir.rglob("*.py")
@@ -408,7 +449,7 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
         rel_label = py_file.relative_to(_PKG_DIR).as_posix()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         direction_violations.extend(
-            _find_forbidden_imports(tree, rel_label, {"ha_bridge"})
+            _find_forbidden_imports(tree, rel_label, {"runtime"})
         )
         runtime_deps = _extract_intra_domain_deps(
             tree,
@@ -423,16 +464,73 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
     assert direction_violations == []
     assert _find_import_cycles(telemetry_graph) == []
 
-    # 3. No ha_ui -> telemetry imports in top-level integration/platform modules.
+    # 3. Acyclic runtime/ DAG + pure leaf runtime/ha_reader.py (zero intra-runtime
+    # imports, including under TYPE_CHECKING).
+    runtime_py = sorted(
+        p
+        for p in runtime_dir.rglob("*.py")
+        if "__pycache__" not in p.parts and p.name != "__init__.py"
+    )
+    assert runtime_py
+    known_runtime_ids = {
+        ".".join(p.relative_to(runtime_dir).with_suffix("").parts) for p in runtime_py
+    }
+    runtime_pkg = "custom_components.betonbatterij.runtime"
+    runtime_graph: dict[str, set[str]] = {}
+    ha_reader_intra_deps: set[str] | None = None
+
+    for py_file in runtime_py:
+        mod_id = ".".join(py_file.relative_to(runtime_dir).with_suffix("").parts)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        intra_runtime_deps = _extract_intra_domain_deps(
+            tree,
+            mod_id,
+            known_runtime_ids,
+            runtime_pkg,
+            include_type_checking=False,
+        )
+        intra_runtime_deps.discard(mod_id)
+        runtime_graph[mod_id] = intra_runtime_deps
+        if mod_id == "ha_reader":
+            all_ha_reader_deps = _extract_intra_domain_deps(
+                tree,
+                mod_id,
+                known_runtime_ids,
+                runtime_pkg,
+                include_type_checking=True,
+            )
+            all_ha_reader_deps.discard(mod_id)
+            ha_reader_intra_deps = all_ha_reader_deps
+
+    assert _find_import_cycles(runtime_graph) == []
+    assert ha_reader_intra_deps == set()
+
+    # 4. Top-level integration/platform modules: zero telemetry/ imports and
+    # strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
+    assert _extract_root_runtime_submodules(
+        ast.parse(
+            f"import {runtime_pkg}\n"
+            "from . import runtime\n"
+            f"from {runtime_pkg.rsplit('.', 1)[0]} import runtime\n"
+        ),
+        runtime_pkg,
+    ) == [(1, "<package>"), (2, "<package>"), (3, "<package>")]
     root_telemetry_violations: list[str] = []
+    root_runtime_violations: list[str] = []
     for py_file in sorted(_PKG_DIR.glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         root_telemetry_violations.extend(
             _find_forbidden_imports(tree, py_file.name, {"telemetry"})
         )
+        for lineno, submod in _extract_root_runtime_submodules(tree, runtime_pkg):
+            if submod not in _ROOT_ALLOWED_RUNTIME_MODULES:
+                root_runtime_violations.append(
+                    f"{py_file.name}:{lineno} imports disallowed runtime.{submod}"
+                )
     assert root_telemetry_violations == []
+    assert root_runtime_violations == []
 
-    # 4. Single-point sqlite3 exclusivity: only telemetry/telemetry_db.py may import it.
+    # 5. Single-point sqlite3 exclusivity: only telemetry/telemetry_db.py may import it.
     sqlite_violations: list[str] = []
     telemetry_db_imports_sqlite = False
     for py_file in sorted(_PKG_DIR.rglob("*.py")):
@@ -449,7 +547,7 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
     assert telemetry_db_imports_sqlite is True
     assert sqlite_violations == []
 
-    # 5. Pure-domain closed-loop simulator: zero ha_bridge/telemetry/HA imports.
+    # 6. Pure-domain closed-loop simulator: zero runtime/telemetry/HA imports.
     tests_dir = Path(__file__).resolve().parent
     sim_violations: list[str] = []
     for sim_name in ("sim_harness.py", "test_closed_loop_sim.py"):
@@ -462,7 +560,7 @@ def test_telemetry_and_ha_bridge_layer_boundaries() -> None:
             _find_forbidden_imports(
                 sim_tree,
                 f"tests/{sim_name}",
-                {"ha_bridge", "telemetry", "homeassistant"},
+                {"runtime", "telemetry", "homeassistant"},
             )
         )
     assert sim_violations == []
@@ -484,11 +582,11 @@ def _check_non_actuator_async_call(node: ast.Call, rel: str) -> str | None:
     svc_val = _ast_const_str(
         node.args[1] if len(node.args) >= 2 else kw_map.get("service")
     )
-    if rel == "ha_bridge/coordinator.py" and dom_val in ("input_boolean", "logbook"):
+    if rel == "runtime/coordinator.py" and dom_val in ("input_boolean", "logbook"):
         return None
-    if rel == "ha_bridge/maintenance.py" and (dom_val, svc_val) == ("logbook", "log"):
+    if rel == "runtime/maintenance.py" and (dom_val, svc_val) == ("logbook", "log"):
         return None
-    if rel == "ha_bridge/forecast_fetcher.py":
+    if rel == "runtime/forecast_fetcher.py":
         ret_resp = kw_map.get("return_response")
         if isinstance(ret_resp, ast.Constant) and ret_resp.value is True:
             return None
@@ -532,7 +630,7 @@ def _check_non_actuator_file(tree: ast.Module, rel: str) -> list[str]:
 
 
 def test_single_point_actuator_exclusivity() -> None:
-    """Only `ha_bridge/actuators.py` writes heating/DHW/valve/AC actuators."""
+    """Only `runtime/ha_actuator.py` writes heating/DHW/valve/AC actuators."""
     violations: list[str] = []
     actuators_has_async_call = False
     for py_file in sorted(_PKG_DIR.rglob("*.py")):
@@ -540,7 +638,7 @@ def test_single_point_actuator_exclusivity() -> None:
             continue
         rel = py_file.relative_to(_PKG_DIR).as_posix()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        if rel == "ha_bridge/actuators.py":
+        if rel == "runtime/ha_actuator.py":
             actuators_has_async_call = any(
                 isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Attribute)
@@ -551,6 +649,37 @@ def test_single_point_actuator_exclusivity() -> None:
         violations.extend(_check_non_actuator_file(tree, rel))
 
     assert actuators_has_async_call is True
+    assert violations == []
+
+
+def test_single_point_states_reader_exclusivity() -> None:
+    """Only `runtime/ha_reader.py` and `telemetry/` historians access `.states`."""
+    allowed_files = {
+        "runtime/ha_reader.py",
+        "telemetry/accumulator.py",
+        "telemetry/backfill.py",
+    }
+    violations: list[str] = []
+    ha_reader_uses_states = False
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts or _DOMAIN_DIR in py_file.parents:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        state_nodes = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr == "states"
+        ]
+        if rel == "runtime/ha_reader.py":
+            ha_reader_uses_states = bool(state_nodes)
+        elif rel not in allowed_files:
+            violations.extend(
+                f"{rel}:{node.lineno} forbidden '.states' ({ast.unparse(node)})"
+                for node in state_nodes
+            )
+
+    assert ha_reader_uses_states is True
     assert violations == []
 
 
@@ -581,7 +710,7 @@ def test_direct_heishamon_control_and_active_control_failsafe() -> None:
             if isinstance(n, ast.Constant) and isinstance(n.value, str)
         }
 
-    actuators_path = _PKG_DIR / "ha_bridge" / "actuators.py"
+    actuators_path = _PKG_DIR / "runtime" / "ha_actuator.py"
     tree = ast.parse(
         actuators_path.read_text(encoding="utf-8"), filename=str(actuators_path)
     )
@@ -611,7 +740,7 @@ def test_direct_heishamon_control_and_active_control_failsafe() -> None:
         svc_lits = _str_literals(svc_node)
         if "water_heater" in dom_lits and svc_lits != {"set_temperature"}:
             violations.append(
-                f"ha_bridge/actuators.py:{lineno} forbidden water_heater "
+                f"runtime/ha_actuator.py:{lineno} forbidden water_heater "
                 f"service {sorted(svc_lits)}"
             )
         if "climate" in dom_lits and "set_hvac_mode" in svc_lits:
@@ -621,7 +750,7 @@ def test_direct_heishamon_control_and_active_control_failsafe() -> None:
                 and "ac_entity_id" not in payload_src
             ):
                 violations.append(
-                    f"ha_bridge/actuators.py:{lineno} forbidden non-AC "
+                    f"runtime/ha_actuator.py:{lineno} forbidden non-AC "
                     "climate.set_hvac_mode"
                 )
 

@@ -38,12 +38,12 @@ from custom_components.betonbatterij.const import (
 )
 from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge import maintenance
 from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,
     RoomSensorConfig,
 )
+from custom_components.betonbatterij.runtime import maintenance
 from custom_components.betonbatterij.telemetry import backfill
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowCloseResult,

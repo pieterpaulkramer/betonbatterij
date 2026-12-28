@@ -22,10 +22,10 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import BetonBatterijConfigEntry
 from .const import DOMAIN
 from .entity import BetonBatterijEntity
-from .ha_bridge.snapshot import CoordinatorSnapshot
+from .runtime.snapshot import CoordinatorSnapshot
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 PARALLEL_UPDATES = 0
 

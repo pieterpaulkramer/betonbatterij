@@ -30,12 +30,12 @@ from custom_components.betonbatterij.domain.planner.forecast_bridge import (
     convert_wind_speed_to_ms,
 )
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.ha_bridge.clock import ClockJumpGuard
 from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
     ROOM_SENSORS,
     HouseEntityConfig,
 )
+from custom_components.betonbatterij.runtime.clock import ClockJumpGuard
 from custom_components.betonbatterij.telemetry import telemetry_db as telemetry_db_mod
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     HydraulicPowerAccumulator,

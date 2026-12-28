@@ -33,7 +33,7 @@ The 8 modules in `domain/control/` serve two distinct cadences:
 ## 2. `ActuatorStepPlan` Contract (`None`-Semantics)
 
 `step_domain_execution()` returns a single idempotent `ActuatorStepPlan` to
-`ha_bridge/actuators.py`:
+`runtime/ha_actuator.py`:
 
 - **`None` means "do not write / no-op"** (zero HA service call) on every
   optional command field (`wp_heatpump_cmd`, `wp_z1_target_cmd`,
@@ -47,7 +47,7 @@ The 8 modules in `domain/control/` serve two distinct cadences:
   closing valves.
 - **`primary_activity`, `secondary_activity`, and `harvest_zones`:** Carry the
   decoupled primary/secondary loop status and active buffer-harvesting zones to
-  `ha_bridge/status_formatting.py` (`execution_details`) and zone `climate`
+  `runtime/status_formatting.py` (`execution_details`) and zone `climate`
   entities (`ReasonCode.BUFFER_HARVEST`).
 - **`desired` vs. `*_cmd`:** `desired` captures the logical target state for
   telemetry/diagnostics; `*_cmd` holds only the deltas that must actually be
@@ -137,7 +137,7 @@ flowchart TD
      (`_step_start_kick`, `_step_active_cv`) emit
      `wp_operating_mode_cmd="heat_only"` and wait 1 tick for MQTT `Heat only`
      confirmation before emitting `wp_heatpump_cmd=True` (never combining mode
-     switch and heat-pump start on the same tick). In `ha_bridge/actuators.py`,
+     switch and heat-pump start on the same tick). In `runtime/ha_actuator.py`,
      ordered heat-pump buckets (`dhw_start`, `dhw_safe`, `z1_heat`) dispatch
      fail-fast on the first failed call, `hp_off` turns off
      `wp_heatpump_state_switch`, and `dhw_safe` contains

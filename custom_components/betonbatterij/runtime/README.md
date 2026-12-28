@@ -1,10 +1,10 @@
-# Home Assistant Bridge (`custom_components/betonbatterij/ha_bridge/`)
+# Home Assistant Runtime (`custom_components/betonbatterij/runtime/`)
 
 ## 1. Purpose & Layer Boundary
 
-`ha_bridge/` connects Home Assistant event streams, forecast services,
-`.storage` JSON persistence, and physical actuator services to the `telemetry/`
-historian layer and the pure-Python `domain/` layer.
+`runtime/` connects Home Assistant event streams, forecast services, `.storage`
+JSON persistence, and physical actuator services to the `telemetry/` historian
+layer and the pure-Python `domain/` layer.
 
 - **Owns (10 modules):** Multi-rate coordinator scheduling (`1 min` execution,
   `5 min` twin tick, `15 min` planning, `6 h` evaluation & SQLite retention
@@ -19,19 +19,25 @@ historian layer and the pure-Python `domain/` layer.
   Kalman/LM math, Carnot COP curves, block search, and heat-pump executor logic
   live in `domain/`.
 
-`ha_bridge/__init__.py` has zero eager barrel exports, and legacy
-`_ha_compat.py` has been removed (HA modules import `homeassistant.*` directly;
-offline unit tests supply lightweight stubs via `tests/_ha_stubs.py`).
+`runtime/__init__.py` has zero eager barrel exports, intra-package imports form
+a strictly acyclic DAG with `ha_reader.py` as a pure leaf (zero intra-`runtime/`
+imports, even under `TYPE_CHECKING`), and top-level root/platform modules
+(`custom_components/betonbatterij/*.py`) may import from `runtime/` exclusively
+from `{"coordinator", "snapshot", "status_formatting"}`. Legacy `_ha_compat.py`
+has been removed (HA modules import `homeassistant.*` directly; offline unit
+tests supply lightweight stubs via `tests/_ha_stubs.py`).
 
 ______________________________________________________________________
 
 ## 2. Subsystems Overview (10 Modules)
 
-- **Live state, forecasts & watchdog (`ha_state_reader.py`,
-  `forecast_fetcher.py`, `watchdog.py`, `clock.py`):** Single-pass O(1) live
-  telemetry reads, concurrent rate-limited service fetching (`energyzero`,
-  `weather`, `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP jump
-  guarding, and resolution-aware sensor staleness/Repairs detection.
+- **Live state, forecasts & watchdog (`ha_reader.py`, `forecast_fetcher.py`,
+  `watchdog.py`, `clock.py`):** `ha_reader.py` is a pure leaf module (zero
+  intra-`runtime/` imports) and the single-point `.states` reader for `runtime/`
+  and root/platform modules (single-pass O(1) live telemetry reads); paired with
+  concurrent rate-limited service fetching (`energyzero`, `weather`,
+  `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP jump guarding, and
+  resolution-aware sensor staleness/Repairs detection.
 - **Orchestration & persistence (`coordinator.py`, `persistence.py`,
   `snapshot.py`, `status_formatting.py`):** Multi-rate scheduling (`1 min` /
   `5 s` drain / `5 min` / `15 min`, delegating pure 1-min intent patching and
@@ -44,11 +50,11 @@ ______________________________________________________________________
   `betonbatterij.state`, `betonbatterij.episode_bank`,
   `betonbatterij.runtime_state`, plus delegation to `HATelemetryStore` in
   `telemetry/telemetry_db.py`).
-- **Actuation & maintenance (`actuators.py`, `maintenance.py`):** Single-point
-  `ActuatorAdapter` with four physical barriers, and off-loop calibration,
-  backfill orchestration, 14-day hindcast refresh, and diagnostic
-  export/snapshot job coordination (delegating storage and wire codecs to
-  `telemetry/`).
+- **Actuation & maintenance (`ha_actuator.py`, `maintenance.py`):** Single-point
+  physical `hass.services.async_call` writer (`ActuatorAdapter` with four
+  physical barriers), and off-loop calibration, backfill orchestration, 14-day
+  hindcast refresh, and diagnostic export/snapshot job coordination (delegating
+  storage and wire codecs to `telemetry/`).
 
 ______________________________________________________________________
 
@@ -83,7 +89,14 @@ ______________________________________________________________________
 
 ## 4. Key Operational Invariants
 
-- **Single-point actuator gate & 4 physical barriers (`actuators.py`):**
+- **Single-point `.states` reader (`ha_reader.py`):** AST-enforced pure leaf
+  inside `runtime/` (zero intra-`runtime/` imports, even under `TYPE_CHECKING`)
+  and the exclusive `.states` reader across `runtime/` and top-level
+  `custom_components/betonbatterij/*.py` root/platform modules (outside
+  `runtime/`, only the two lower-layer historian modules
+  `telemetry/accumulator.py` and `telemetry/backfill.py` read `.states`).
+- **Single-point physical `hass.services.async_call` writer & 4 physical
+  barriers (`ha_actuator.py`):**
   `ActuatorAdapter.async_apply(..., active_control=False)` performs strictly 0
   HA service calls. Under `active_control=True`, Panasonic/HeishaMon on/off and
   operating mode are driven directly via `wp_heatpump_state_switch`

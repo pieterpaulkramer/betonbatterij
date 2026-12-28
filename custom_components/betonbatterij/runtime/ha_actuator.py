@@ -29,7 +29,7 @@ from ..domain.control_contracts import (
     ZoneKey,
 )
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from .ha_state_reader import get_state
+from .ha_reader import get_state
 
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0

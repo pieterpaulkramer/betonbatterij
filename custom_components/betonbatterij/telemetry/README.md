@@ -7,10 +7,10 @@ sub-5-minute signal aggregation, 10-day raw Recorder + 90-day Long-Term
 Statistics (LTS) cold-start backfill, dedicated SQLite storage
 (`/config/betonbatterij.db`), and diagnostic CSV/JSON/snapshot export.
 
-- **Strict one-way layer (`ha_bridge -> telemetry -> domain`):** Modules in
+- **Strict one-way layer (`runtime -> telemetry -> domain`):** Modules in
   `telemetry/` may import only `domain/`, `const.py`, `house_config.py`, Python
-  stdlib, and Home Assistant event/Recorder helpers — **never** `ha_bridge/`
-  (not even under `TYPE_CHECKING`), and top-level root/platform modules
+  stdlib, and Home Assistant event/Recorder helpers — **never** `runtime/` (not
+  even under `TYPE_CHECKING`), and top-level root/platform modules
   (`custom_components/betonbatterij/*.py`) never import `telemetry/` directly.
 - **Zero barrel imports & acyclic DAG:** `telemetry/__init__.py` contains zero
   imports, and intra-package runtime imports form a strict DAG, enforced by AST
@@ -77,7 +77,7 @@ ______________________________________________________________________
   `TelemetryDatabase` methods (`initialize`, `append_row`, `append_rows`,
   `get_columns`, `prune_old_rows`) wrap `sqlite3.Error` into
   `TelemetryStorageError` (preserving `__cause__`), keeping SQLite internals
-  strictly encapsulated while letting callers like `ha_bridge/coordinator.py`
+  strictly encapsulated while letting callers like `runtime/coordinator.py`
   handle transient lock errors explicitly.
 - **Topology & raw column parity (`accumulator_core.py`, `accumulator.py`,
   `backfill.py`):** Both live aggregation (`HAWindowAccumulator`) and 10-day raw

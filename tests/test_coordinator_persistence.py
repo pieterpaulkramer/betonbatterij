@@ -19,7 +19,7 @@ from homeassistant.util import dt as dt_util
 from custom_components.betonbatterij import async_setup_entry, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.planner import planning_pipeline
-from custom_components.betonbatterij.ha_bridge import coordinator, persistence, snapshot
+from custom_components.betonbatterij.runtime import coordinator, persistence, snapshot
 from tests.conftest import (
     FakeHass,
     cancel_debounce,

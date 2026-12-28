@@ -3,7 +3,7 @@
 Preserves all 13 twin telemetry `unique_id`s and `entity_id`s on per-room Zone
 sub-devices (`wk` -> Woonkamer, `kantoor` -> Kantoor) and the central Hub, plus
 all 11 control Hub and Warmtapwater sensors. Pure UI presenters and plan-slot
-serialization live in `ha_bridge/status_formatting.py`, and all four throttled
+serialization live in `runtime/status_formatting.py`, and all four throttled
 sensor paths share a single `DeadbandThrottle` helper.
 """
 
@@ -35,12 +35,12 @@ from . import BetonBatterijConfigEntry, const
 from .domain import contracts, primitives
 from .domain.twin import priors
 from .entity import BetonBatterijEntity, epoch_to_utc_datetime
-from .ha_bridge import status_formatting
-from .ha_bridge.snapshot import CoordinatorSnapshot
-from .ha_bridge.status_formatting import round_finite
+from .runtime import status_formatting
+from .runtime.snapshot import CoordinatorSnapshot
+from .runtime.status_formatting import round_finite
 
 if TYPE_CHECKING:
-    from .ha_bridge.coordinator import BetonBatterijCoordinator
+    from .runtime.coordinator import BetonBatterijCoordinator
 
 PARALLEL_UPDATES = 0
 HEARTBEAT_THROTTLE_S: float = 300.0

@@ -1,4 +1,4 @@
-"""DigitalTwinEngine facade for Home Assistant (`ha_bridge`) and planners.
+"""DigitalTwinEngine facade for Home Assistant (`runtime`) and planners.
 
 Owns the stateful pure-Python Digital Twin orchestration:
 - Real-time 5-minute online estimation (`process_5m_window`) and 48-hour
@@ -11,7 +11,7 @@ Owns the stateful pure-Python Digital Twin orchestration:
 - Complete JSON-safe state serialization for `betonbatterij.state`.
 
 Does not own Home Assistant entities, recorder/backfill queries, or disk
-storage (`ha_bridge/`). Zero `homeassistant.*`, `numpy`, or `scipy` imports.
+storage (`runtime/`). Zero `homeassistant.*`, `numpy`, or `scipy` imports.
 """
 
 from __future__ import annotations
@@ -1078,7 +1078,7 @@ class TwinPlanningSnapshot(_ThermalTwinBase):
 
 
 class DigitalTwinEngine(_ThermalTwinBase):
-    """Complete pure-Python Digital Twin facade for `ha_bridge` & planners."""
+    """Complete pure-Python Digital Twin facade for `runtime` & planners."""
 
     def __init__(  # noqa: PLR0913
         self,

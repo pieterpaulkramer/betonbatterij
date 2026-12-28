@@ -9,10 +9,9 @@ Sonoff power), `ac_kantoor_defrosting`, and `last_reported`-preferred timestamps
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant, State
 
@@ -25,6 +24,7 @@ from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
     DhwLiveState,
     ExecutionTelemetry,
+    ManifoldNodeId,
     ManualOffOverride,
     OverrideState,
     ZoneKey,
@@ -38,9 +38,6 @@ from ..domain.twin import (
 from ..house_config import HouseEntityConfig, RoomSensorConfig
 from ..telemetry.accumulator_core import convert_power_to_w, is_wp_floor_cooling_active
 from ..telemetry.row_utils import parse_threeway_valve
-
-if TYPE_CHECKING:
-    from .watchdog import WatchdogCheckResult
 
 DHW_SENSOR_FRESH_MAX_AGE_S: int = 600  # 10 min max age for DHW tank temp sensors
 
@@ -109,7 +106,7 @@ def state_timestamp_utc(state_obj: State | None) -> int | None:
     return None
 
 
-def read_str_state(hass: HomeAssistant, entity_id: str | None) -> str | None:
+def _read_str_state(hass: HomeAssistant, entity_id: str | None) -> str | None:
     """Return valid non-offline state string for `entity_id`, or `None`."""
     ha_state = _get_online_state(hass, entity_id)
     if ha_state is None:
@@ -124,7 +121,7 @@ def read_float_state(hass: HomeAssistant, entity_id: str | None) -> float | None
 
 def read_bool_state(hass: HomeAssistant, entity_id: str | None) -> bool | None:
     """Return boolean (`'on'`/`'off'`) state for `entity_id`, or `None`."""
-    raw_state = read_str_state(hass, entity_id)
+    raw_state = _read_str_state(hass, entity_id)
     if raw_state is None:
         return None
     normalized_state = raw_state.lower()
@@ -135,7 +132,7 @@ def read_bool_state(hass: HomeAssistant, entity_id: str | None) -> bool | None:
     return None
 
 
-def read_attr_float(
+def _read_attr_float(
     hass: HomeAssistant, entity_id: str | None, attr_name: str
 ) -> float | None:
     """Return finite float attribute from an online entity, or `None`."""
@@ -145,7 +142,7 @@ def read_attr_float(
     return primitives.parse_finite_float(ha_state.attributes.get(attr_name))
 
 
-def read_attr_str(
+def _read_attr_str(
     hass: HomeAssistant, entity_id: str | None, attr_name: str
 ) -> str | None:
     """Return non-empty string attribute from an online entity, or `None`."""
@@ -158,7 +155,7 @@ def read_attr_str(
     return None
 
 
-def read_power_w(hass: HomeAssistant, entity_id: str | None) -> float | None:
+def _read_power_w(hass: HomeAssistant, entity_id: str | None) -> float | None:
     """Read electrical power sensor and normalize units (W/kW) to Watts [W]."""
     ha_state = get_state(hass, entity_id)
     parsed_value = parse_state_float(ha_state)
@@ -212,7 +209,7 @@ def read_heated_zones(
         for zone_key, is_open in read_valve_states(hass, entities).items()
         if is_open
     }
-    ac_mode = read_str_state(hass, entities.ac_kantoor_climate)
+    ac_mode = _read_str_state(hass, entities.ac_kantoor_climate)
     if ac_mode is not None and ac_mode.lower() == "heat":
         heated.add(ZoneKey.KANTOOR)
     return frozenset(heated)
@@ -224,9 +221,9 @@ def _read_screen_pos(
     last_raw_row: Mapping[str, float | int] | None,
     column_name: str,
 ) -> float:
-    position_pct = read_attr_float(hass, entity_id, "current_position")
+    position_pct = _read_attr_float(hass, entity_id, "current_position")
     if position_pct is None:
-        raw_state = read_str_state(hass, entity_id)
+        raw_state = _read_str_state(hass, entity_id)
         if raw_state is not None:
             normalized_state = raw_state.lower()
             if normalized_state == "closed":
@@ -250,7 +247,7 @@ def _read_t_out_live_c(
     lon_deg: float = priors.LONGITUDE_DEG,
 ) -> float | None:
     t_dak_c = read_float_state(hass, entities.outdoor_temp_dak)
-    t_weather_c = read_attr_float(hass, entities.weather_entity, "temperature")
+    t_weather_c = _read_attr_float(hass, entities.weather_entity, "temperature")
     t_hm_c = read_float_state(hass, entities.wp_outside_temp)
     ts_utc = now_utc
     if t_dak_c is None and t_weather_c is None and t_hm_c is None:
@@ -297,38 +294,41 @@ def _active_off_zones(
     )
 
 
-def read_live_bundle(
+def read_live_bundle(  # noqa: PLR0913
     hass: HomeAssistant,
     entities: HouseEntityConfig,
     room_sensors: Mapping[str, RoomSensorConfig],
     twin_snapshot: contracts.ThermalTwinProtocol | None,
     *,
     now_utc: int,
-    watchdog_result: WatchdogCheckResult | None = None,
+    stale_zones: Collection[ZoneKey] = frozenset(),
+    offline_manifolds: Collection[ManifoldNodeId] = frozenset(),
+    unavailable_valve_zones: Collection[ZoneKey] = frozenset(),
+    heishamon_online: bool = True,
     override_state: OverrideState | None = None,
     last_raw_row: Mapping[str, float | int] | None = None,
 ) -> LiveTelemetryBundle:
     """Collect all live HA states in one non-blocking event-loop pass."""
     valves = read_valve_states(hass, entities)
 
-    wp_heating_mode_raw = read_str_state(hass, entities.wp_heating_mode)
+    wp_heating_mode_raw = _read_str_state(hass, entities.wp_heating_mode)
     wp_heatpump_on = read_bool_state(hass, entities.wp_heatpump_state_switch)
-    wp_z1_mode_raw = read_str_state(hass, entities.wp_z1_climate)
-    wp_operating_mode = read_str_state(hass, entities.wp_operating_mode)
+    wp_z1_mode_raw = _read_str_state(hass, entities.wp_z1_climate)
+    wp_operating_mode = _read_str_state(hass, entities.wp_operating_mode)
     wp_z1_mode = wp_z1_mode_raw.lower() if wp_z1_mode_raw is not None else None
-    wp_z1_target_float_c = read_attr_float(hass, entities.wp_z1_climate, "temperature")
-    wp_cooling_climate_raw = read_str_state(hass, entities.wp_z1_cooling_climate)
+    wp_z1_target_float_c = _read_attr_float(hass, entities.wp_z1_climate, "temperature")
+    wp_cooling_climate_raw = _read_str_state(hass, entities.wp_z1_cooling_climate)
     wp_cooling_active = is_wp_floor_cooling_active(
         wp_operating_mode,
         wp_z1_mode,
         wp_cooling_climate_raw,
     )
     wp_threeway_valve = parse_threeway_valve(
-        read_str_state(hass, entities.wp_threeway_valve)
+        _read_str_state(hass, entities.wp_threeway_valve)
     )
 
     # Strictly None when offline/unavailable — never fabricates a default target.
-    dhw_target_c = read_attr_float(hass, entities.wp_water_heater, "temperature")
+    dhw_target_c = _read_attr_float(hass, entities.wp_water_heater, "temperature")
     wp_internal_heater_on = read_bool_state(hass, entities.wp_internal_heater) is True
     t_dhw_top_c = read_float_state(hass, entities.dhw_top_temp)
     t_dhw_bot_c = read_float_state(hass, entities.dhw_bot_temp)
@@ -336,9 +336,9 @@ def read_live_bundle(
     dhw_top_fresh = is_sensor_fresh(hass, entities.dhw_top_temp, now_utc)
     dhw_ntc_fresh = is_sensor_fresh(hass, entities.wp_dhw_temp_ntc, now_utc)
     sonoff_on = read_bool_state(hass, entities.sonoff_dhw_heater_switch)
-    sonoff_power_w = read_power_w(hass, entities.sonoff_dhw_power_w)
-    ac_hvac_mode_raw = read_str_state(hass, entities.ac_kantoor_climate)
-    ac_fan_mode_raw = read_attr_str(hass, entities.ac_kantoor_climate, "fan_mode")
+    sonoff_power_w = _read_power_w(hass, entities.sonoff_dhw_power_w)
+    ac_hvac_mode_raw = _read_str_state(hass, entities.ac_kantoor_climate)
+    ac_fan_mode_raw = _read_attr_str(hass, entities.ac_kantoor_climate, "fan_mode")
 
     t_air_by_zone: dict[ZoneKey, float | None] = {}
     for zone_key in CANONICAL_ZONE_KEYS:
@@ -350,24 +350,14 @@ def read_live_bundle(
         else:
             t_air_by_zone[zone_key] = None
 
-    if watchdog_result is not None:
-        stale_zones = watchdog_result.stale_zones
-        offline_manifolds = watchdog_result.offline_manifolds
-        unavailable_valve_zones = watchdog_result.unavailable_valve_zones
-        heishamon_online = watchdog_result.heishamon_online
-    else:
-        stale_zones = frozenset()
-        offline_manifolds = frozenset()
-        unavailable_valve_zones = frozenset()
-        heishamon_online = True
-
+    offline_manifolds_set = frozenset(offline_manifolds)
     manual_off_zones = _active_off_zones(override_state, now_utc)
     live_zones = {
         zone_key: ZoneLiveState(
             zone_key,
             t_air_by_zone[zone_key],
             zone_key in stale_zones,
-            zone_key.manifold_node_id in offline_manifolds
+            zone_key.manifold_node_id in offline_manifolds_set
             or zone_key in unavailable_valve_zones,
             valves[zone_key],
             zone_key in manual_off_zones,
@@ -425,29 +415,29 @@ def read_live_bundle(
         dhw=dhw_live,
         ec_pump_on=read_bool_state(hass, entities.pump_secondary_switch),
         valve_open_by_zone=valves,
-        offline_manifolds=offline_manifolds,
+        offline_manifolds=offline_manifolds_set,
         t_air_by_zone=t_air_by_zone,
         t_surface_wk_c=t_surface_wk_c,
         t_floor_wk_c=t_floor_wk_c,
         t_floor_kt_c=t_floor_kt_c,
         t_floor_proxies_c=t_floor_proxies_c,
         ac_hvac_mode=ac_hvac_mode,
-        ac_target_temp_c=read_attr_float(
+        ac_target_temp_c=_read_attr_float(
             hass, entities.ac_kantoor_climate, "temperature"
         ),
         ac_fan_mode=ac_fan_mode,
-        ac_swing_mode=read_attr_str(hass, entities.ac_kantoor_climate, "swing_mode"),
+        ac_swing_mode=_read_attr_str(hass, entities.ac_kantoor_climate, "swing_mode"),
         ac_defrosting=read_bool_state(hass, entities.ac_kantoor_defrosting) is True,
     )
 
     wp_ops_float = read_float_state(hass, entities.wp_operations_counter)
     wp_ops_counter = round(wp_ops_float) if wp_ops_float is not None else None
-    growlights_power_w = read_power_w(hass, entities.growlights_kantoor_power_w)
+    growlights_power_w = _read_power_w(hass, entities.growlights_kantoor_power_w)
     if growlights_power_w is None and last_raw_row is not None:
         growlights_power_w = primitives.parse_finite_float(
             last_raw_row.get("p_growlights_kt_w")
         )
-    desk_power_w = read_power_w(hass, entities.desk_kantoor_power_w)
+    desk_power_w = _read_power_w(hass, entities.desk_kantoor_power_w)
     if desk_power_w is None and last_raw_row is not None:
         desk_power_w = primitives.parse_finite_float(last_raw_row.get("p_desk_kt_w"))
     q_int_kt_w = max(
@@ -480,8 +470,8 @@ def read_live_bundle(
             lon_deg=lon_deg,
         ),
         wp_ops_counter=wp_ops_counter,
-        wp_power_raw_w=read_power_w(hass, entities.wp_power_consumption),
-        ac_power_w=read_power_w(hass, entities.ac_kantoor_power_w),
+        wp_power_raw_w=_read_power_w(hass, entities.wp_power_consumption),
+        ac_power_w=_read_power_w(hass, entities.ac_kantoor_power_w),
         screen_small_pos=_read_screen_pos(
             hass, entities.screen_small_cover, last_raw_row, "screen_small_pos"
         ),
@@ -498,14 +488,10 @@ __all__ = [
     "get_state",
     "is_sensor_fresh",
     "parse_state_float",
-    "read_attr_float",
-    "read_attr_str",
     "read_bool_state",
     "read_float_state",
     "read_heated_zones",
     "read_live_bundle",
-    "read_power_w",
-    "read_str_state",
     "read_valve_states",
     "state_timestamp_utc",
 ]

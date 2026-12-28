@@ -39,7 +39,7 @@ from ..domain.control_contracts import (
 from ..domain.planner import forecast_bridge
 from ..domain.twin import priors
 from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
-from .ha_state_reader import get_state, read_bool_state
+from .ha_reader import get_state, read_bool_state
 
 _LOGGER = logging.getLogger(__name__)
 

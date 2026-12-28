@@ -1,6 +1,6 @@
 # BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling (Home Assistant)
 
-**BetonBatterij `v0.3.9`** is een zelflerende Digital Twin en
+**BetonBatterij `v0.3.10`** is een zelflerende Digital Twin en
 EPEX/kWh-verwarmingsregelaar voor multizone vloerverwarming en warmtapwater in
 Home Assistant (**minimum HA `2026.11.0`**). De volledige integratie draait op
 100% pure Python standaardbibliotheek (`"requirements": []`, geen `numpy` of
@@ -34,7 +34,7 @@ ______________________________________________________________________
 
 BetonBatterij combineert een zuiver-Python fysicakern (`domain/`), een
 zelfstandige 5-minuten telemetrie- en SQLite-laag (`telemetry/`) en een
-asynchrone Home Assistant-brug (`ha_bridge/`) onder een volledige UI-laag:
+asynchrone Home Assistant-runtime (`runtime/`) onder een volledige UI-laag:
 
 1. **Thermische Digital Twin (`domain/twin/`):** Exacte 3×3 ZOH Kalman-filter
    voor woonkamer (`wk`) en zolderkantoor (`kantoor`), 10-groeps epsilon-NTU
@@ -52,7 +52,7 @@ asynchrone Home Assistant-brug (`ha_bridge/`) onder een volledige UI-laag:
    lexicografische beveiliging houdt PVC-vloertemperatuur en comfortgrenzen
    strikt boven prijsvoordeel.
 1. **1-minuten Uitvoeringslaag & Beveiliging (`domain/control/`,
-   `ha_bridge/actuators.py`):** 9-zone klep-arbiter met 3-staps Sink-Gate tegen
+   `runtime/ha_actuator.py`):** 9-zone klep-arbiter met 3-staps Sink-Gate tegen
    pendelen (plus `< 15 °C` vorst-bypass), 4-standen hybride kantoorregelaar,
    3-laags doel- en toestandsgestuurde warmtepomp-executor (`HpExecutor` met
    gescheiden `PrimaryActivity`/`SecondaryActivity`, universele hydraulische
@@ -112,9 +112,9 @@ ______________________________________________________________________
 
 | Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                                                           |
 | :-------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.9`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                                                                |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration (`v0.3.10`): 16 root-/platformmodules, 8 platforms, 11 devices, 49 entiteiten, 4-menu `OptionsFlow` en diagnostics.                                                                               |
 | [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | 100% pure-Python kern (36 modules: 6 leafs, `twin/` 12, `planner/` 10, `control/` 8) zonder HA- of externe imports.                                                                                                     |
-| [`custom_components/betonbatterij/ha_bridge/`](custom_components/betonbatterij/ha_bridge/README.md) | Asynchrone HA-brug (10 modules): coordinator, `clock`, `ha_state_reader`, persistentie, watchdog, maintenance, forecast-fetcher en 4 uitvoerbarrières.                                                                  |
+| [`custom_components/betonbatterij/runtime/`](custom_components/betonbatterij/runtime/README.md)     | Asynchrone HA-runtime (10 modules): `coordinator`, `clock`, `ha_reader`, `ha_actuator` (4 uitvoerbarrières), `persistence`, `watchdog`, `maintenance`, `forecast_fetcher`, `snapshot` en `status_formatting`.           |
 | [`custom_components/betonbatterij/telemetry/`](custom_components/betonbatterij/telemetry/README.md) | Zelfstandige telemetrie- en opslaglaag (6 modules): 5-minuten accumulatie (`accumulator*`, `row_utils`), Recorder/LTS-backfill, 90d SQLite (`telemetry_db.py` met `TelemetryStorageError`) en CSV/JSON/snapshot-export. |
 | [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                                                     |
 | [`tests/`](tests/)                                                                                  | Offline `pytest`-unit- en simulatiesuite plus architectuur-/PII-bewakers (`test_architectural_boundaries.py`) en Docker E2E (`tests/e2e/`).                                                                             |
@@ -139,7 +139,7 @@ Assistant):
 python -m ruff format --check custom_components tests local_ha_test/scripts
 python -m ruff check custom_components tests local_ha_test/scripts
 python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
-python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/ha_bridge/README.md custom_components/betonbatterij/telemetry/README.md
+python -m mdformat --check --wrap 80 README.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/runtime/README.md custom_components/betonbatterij/telemetry/README.md
 python -m pytest -q
 ```
 

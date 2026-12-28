@@ -21,7 +21,7 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain.twin import priors
-from custom_components.betonbatterij.ha_bridge import snapshot as bridge_snapshot
+from custom_components.betonbatterij.runtime import snapshot as bridge_snapshot
 from tests.conftest import StubTwin
 
 

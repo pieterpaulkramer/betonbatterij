@@ -75,7 +75,6 @@ from ..domain.control_contracts import (
     OverrideState,
     PrimaryActivity,
     RuntimePersistenceState,
-    SetpointSource,
     SystemMode,
     UserPlannerOptions,
     ValveIntentKind,
@@ -95,10 +94,10 @@ from ..domain.twin import engine as twin_engine
 from ..telemetry import accumulator, accumulator_core, row_utils
 from ..telemetry.telemetry_db import TelemetryStorageError
 from . import (
-    actuators,
     clock,
     forecast_fetcher,
-    ha_state_reader,
+    ha_actuator,
+    ha_reader,
     maintenance,
     persistence,
     status_formatting,
@@ -132,15 +131,6 @@ _PRESENCE_SYNC_SUPPRESS_S: float = 3.0
 _PLAN_DEBOUNCE_DEFAULT_S: float = 2.0
 _SHUTDOWN_TASK_TIMEOUT_S: float = 10.0
 _SONOFF_FALLBACK_POWER_W: float = 2800.0
-_ACTIVE_COMFORT_SOURCES: frozenset[SetpointSource] = frozenset(
-    {
-        SetpointSource.SCHEDULE_ACTIVE,
-        SetpointSource.FIXED_COMFORT,
-        SetpointSource.GUESTS,
-        SetpointSource.OVERRIDE,
-        SetpointSource.BOOST,
-    }
-)
 
 __all__ = ["BetonBatterijCoordinator"]
 
@@ -270,7 +260,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.last_heartbeat_utc: int | None = None
         self.last_telemetry: ExecutionTelemetry | None = None
         self.active_problem_codes: tuple[str, ...] = ()
-        self._last_bundle: ha_state_reader.LiveTelemetryBundle | None = None
+        self._last_bundle: ha_reader.LiveTelemetryBundle | None = None
         self._backfill_task: asyncio.Task[Any] | None = None
         self._last_now_utc: int | None = None
         options = entry.options or {}
@@ -319,7 +309,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             lat_deg=self.engine.latitude_deg,
             lon_deg=self.engine.longitude_deg,
         )
-        self.actuator_adapter = actuators.ActuatorAdapter(hass, self.entities)
+        self.actuator_adapter = ha_actuator.ActuatorAdapter(hass, self.entities)
         self.watchdog_manager = watchdog.WatchdogManager(
             hass, self.entities, self.room_sensors
         )
@@ -629,22 +619,25 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         mono_now: float,
         *,
         run_watchdog_check: bool = True,
-    ) -> tuple[watchdog.WatchdogCheckResult, ha_state_reader.LiveTelemetryBundle]:
+    ) -> tuple[watchdog.WatchdogCheckResult, ha_reader.LiveTelemetryBundle]:
         self._last_now_utc = now_utc
         if run_watchdog_check or self.watchdog_manager.last_check is None:
-            heated_zones = ha_state_reader.read_heated_zones(self.hass, self.entities)
+            heated_zones = ha_reader.read_heated_zones(self.hass, self.entities)
             watchdog_result = self.watchdog_manager.check_1m(
                 now_utc, mono_now, heated_zones=heated_zones
             )
         else:
             watchdog_result = self.watchdog_manager.last_check
-        bundle = ha_state_reader.read_live_bundle(
+        bundle = ha_reader.read_live_bundle(
             self.hass,
             self.entities,
             self.room_sensors,
             self.engine,
             now_utc=now_utc,
-            watchdog_result=watchdog_result,
+            stale_zones=watchdog_result.stale_zones,
+            offline_manifolds=watchdog_result.offline_manifolds,
+            unavailable_valve_zones=watchdog_result.unavailable_valve_zones,
+            heishamon_online=watchdog_result.heishamon_online,
             override_state=self.runtime_state.overrides,
             last_raw_row=self.last_raw_row,
         )
@@ -796,7 +789,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self,
         utc_now: int,
         t_mono: float,
-        bundle: ha_state_reader.LiveTelemetryBundle,
+        bundle: ha_reader.LiveTelemetryBundle,
     ) -> None:
         tel = bundle.telemetry
         self._prev_threeway_valve = tel.dhw.threeway_valve
@@ -985,7 +978,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             first_slot = self.last_horizon.slots[0]
             if first_slot.ts_utc <= now_utc < first_slot.ts_utc + const.DT_PLAN_S:
                 return float(first_slot.p_kaal_eur_kwh)
-        live_price = ha_state_reader.read_float_state(
+        live_price = ha_reader.read_float_state(
             self.hass, self.entities.epex_price_eur_kwh
         )
         if live_price is not None:
@@ -996,7 +989,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self,
         now_utc: int,
         dt_s: int,
-        bundle: ha_state_reader.LiveTelemetryBundle,
+        bundle: ha_reader.LiveTelemetryBundle,
         *,
         is_heating_mode: bool,
     ) -> tuple[KpiState, KpiSnapshot]:
@@ -1017,27 +1010,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         in_band: dict[ZoneKey, bool] = {}
         last_plan = self._last_plan
         if is_heating_mode and last_plan is not None:
-            wk_open_win = self.engine.get_zone_snapshot("wk").open_window_active
-            kt_open_win = self.engine.get_zone_snapshot("kantoor").open_window_active
-            for zone_key, zone_demand in last_plan.zone_demands.items():
-                if not (
-                    isinstance(zone_demand, ActiveTarget)
-                    and zone_demand.source in _ACTIVE_COMFORT_SOURCES
-                ):
-                    continue
-                if (zone_key is ZoneKey.WK and wk_open_win) or (
-                    zone_key is ZoneKey.KANTOOR and kt_open_win
-                ):
-                    continue
-                live_zone = bundle.live_zones.get(zone_key)
-                if (
-                    live_zone is not None
-                    and not live_zone.sensor_stale
-                    and primitives.is_finite_float(live_zone.t_air_c)
-                ):
-                    lo = zone_demand.t_set_c - kpi_tracker.COMFORT_LOWER_TOL_C - 1e-9
-                    hi = zone_demand.t_set_c + kpi_tracker.COMFORT_UPPER_TOL_C + 1e-9
-                    in_band[zone_key] = lo <= live_zone.t_air_c <= hi
+            open_window_zones: set[ZoneKey] = set()
+            if self.engine.get_zone_snapshot("wk").open_window_active:
+                open_window_zones.add(ZoneKey.WK)
+            if self.engine.get_zone_snapshot("kantoor").open_window_active:
+                open_window_zones.add(ZoneKey.KANTOOR)
+            in_band = kpi_tracker.evaluate_active_comfort_band(
+                last_plan.zone_demands,
+                bundle.live_zones,
+                open_window_zones=open_window_zones,
+            )
 
         new_kpi = kpi_tracker.update_kpi_state(
             self.runtime_state.kpi,
@@ -1075,7 +1057,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _evaluate_mode_step(
         self,
         runtime: RuntimePersistenceState,
-        bundle: ha_state_reader.LiveTelemetryBundle,
+        bundle: ha_reader.LiveTelemetryBundle,
         utc_now: int,
         dt_exec_s: int,
     ) -> tuple[ModeState, EffectiveModeSnapshot, bool]:
@@ -1125,7 +1107,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self,
         effective_mode: EffectiveModeSnapshot,
         watchdog_result: watchdog.WatchdogCheckResult,
-        bundle: ha_state_reader.LiveTelemetryBundle,
+        bundle: ha_reader.LiveTelemetryBundle,
         guests_dhw: dhw_planner.GuestsDhwResolution,
         *,
         utc_now: int,
@@ -1226,7 +1208,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _maybe_schedule_lockout_replan(
         self,
         watchdog_result: watchdog.WatchdogCheckResult,
-        bundle: ha_state_reader.LiveTelemetryBundle,
+        bundle: ha_reader.LiveTelemetryBundle,
     ) -> None:
         intent = self.last_control_intent
         if intent is None or self._lockout_replan_for_intent is intent:
@@ -1361,7 +1343,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                         completed_steps=completed_steps,
                     )
                 except BaseException:
-                    unconfirmed_steps = actuators.ALL_STEP_BUCKETS - completed_steps
+                    unconfirmed_steps = ha_actuator.ALL_STEP_BUCKETS - completed_steps
                     if unconfirmed_steps:
                         self._apply_rollback(unconfirmed_steps)
                     raise
@@ -1818,7 +1800,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if (
             not self.runtime_state.active_control
             or not entity_id
-            or ha_state_reader.read_bool_state(self.hass, entity_id) is present
+            or ha_reader.read_bool_state(self.hass, entity_id) is present
         ):
             return
         ha_context = Context()

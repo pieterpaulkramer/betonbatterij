@@ -16,7 +16,7 @@ from custom_components.betonbatterij import house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.domain import time_utils
 from custom_components.betonbatterij.domain.planner import forecast_bridge
-from custom_components.betonbatterij.ha_bridge import forecast_fetcher
+from custom_components.betonbatterij.runtime import forecast_fetcher
 from tests.conftest import FakeHass
 
 
@@ -487,7 +487,7 @@ async def test_forecast_fetcher_epex_timeout_logging_and_midnight_skip(
     # 2. Forced bare `TimeoutError()` logs class name, not empty string.
     with caplog.at_level(
         logging.WARNING,
-        logger="custom_components.betonbatterij.ha_bridge.forecast_fetcher",
+        logger="custom_components.betonbatterij.runtime.forecast_fetcher",
     ):
         assert await fetcher.async_fetch_epex(t_midnight, force=True) is None
     assert len(calls) == 1

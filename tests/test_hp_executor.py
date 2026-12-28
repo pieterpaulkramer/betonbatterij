@@ -4362,6 +4362,123 @@ def test_kpi_tracker_ignores_backward_ntp_jump_across_midnight() -> None:
     assert st_recovered.history_7d[0].epex_weighted_den == pytest.approx(0.5)
 
 
+def test_kpi_tracker_evaluate_active_comfort_band() -> None:
+    """Verify comfort-band filtering, open-window/stale exclusions, & exact bounds."""
+
+    def _live(
+        zone: cc.ZoneKey,
+        t_air_c: float | None,
+        *,
+        stale: bool = False,
+    ) -> cc.ZoneLiveState:
+        return cc.ZoneLiveState(
+            zone_key=zone,
+            t_air_c=t_air_c,
+            sensor_stale=stale,
+            manifold_offline=False,
+            valve_open=False,
+        )
+
+    def _target(
+        source: cc.SetpointSource,
+        t_set_c: float = 20.0,
+        reason: cc.ReasonCode = _RC.SCHEDULE_ACTIVE,
+    ) -> cc.ActiveTarget:
+        return cc.ActiveTarget(
+            t_set_c=t_set_c,
+            t_comfort_day_c=t_set_c,
+            source=source,
+            reason=reason,
+        )
+
+    # 1. All 5 active comfort sources are included; non-comfort sources and
+    #    non-ActiveTarget demands (GlobalStop, ManualOff, SensorLockout) are excluded.
+    demands_sources: dict[cc.ZoneKey, cc.ZoneDemand] = {
+        _ZK.WK: _target(cc.SetpointSource.SCHEDULE_ACTIVE, 20.0),
+        _ZK.SLAAPKAMER: _target(cc.SetpointSource.FIXED_COMFORT, 18.0),
+        _ZK.LOGEERKAMER: _target(cc.SetpointSource.GUESTS, 19.0),
+        _ZK.BADKAMER: _target(cc.SetpointSource.OVERRIDE, 21.0),
+        _ZK.KANTOOR: _target(cc.SetpointSource.BOOST, 20.5),
+        _ZK.WERKKAMER_1E: _target(
+            cc.SetpointSource.SCHEDULE_INACTIVE, 16.0, reason=_RC.FROST_GUARD
+        ),
+        _ZK.KAMER_1E_MIDDEN: _target(cc.SetpointSource.AWAY, 15.5, reason=_RC.AWAY),
+        _ZK.KAMER_1E_ZUID: cc.GlobalStop(reason=_RC.SUMMER),
+        _ZK.BADKAMER_BOVEN: cc.ManualOff(),
+    }
+    live_all_ok = {
+        _ZK.WK: _live(_ZK.WK, 20.0),
+        _ZK.SLAAPKAMER: _live(_ZK.SLAAPKAMER, 18.0),
+        _ZK.LOGEERKAMER: _live(_ZK.LOGEERKAMER, 19.0),
+        _ZK.BADKAMER: _live(_ZK.BADKAMER, 21.0),
+        _ZK.KANTOOR: _live(_ZK.KANTOOR, 20.5),
+        _ZK.WERKKAMER_1E: _live(_ZK.WERKKAMER_1E, 16.0),
+        _ZK.KAMER_1E_MIDDEN: _live(_ZK.KAMER_1E_MIDDEN, 15.5),
+        _ZK.KAMER_1E_ZUID: _live(_ZK.KAMER_1E_ZUID, 20.0),
+        _ZK.BADKAMER_BOVEN: _live(_ZK.BADKAMER_BOVEN, 20.0),
+    }
+    res_sources = kpi_tracker.evaluate_active_comfort_band(demands_sources, live_all_ok)
+    assert res_sources == {
+        _ZK.WK: True,
+        _ZK.SLAAPKAMER: True,
+        _ZK.LOGEERKAMER: True,
+        _ZK.BADKAMER: True,
+        _ZK.KANTOOR: True,
+    }
+    assert (
+        kpi_tracker.evaluate_active_comfort_band(
+            {_ZK.WK: cc.SensorLockout(reason=_RC.SENSOR_STALE)},
+            {_ZK.WK: _live(_ZK.WK, 20.0)},
+        )
+        == {}
+    )
+
+    # 2. Excludes open_window_zones and stale / missing / None / NaN / inf sensors.
+    demands_excl: dict[cc.ZoneKey, cc.ZoneDemand] = {
+        _ZK.WK: _target(cc.SetpointSource.SCHEDULE_ACTIVE, 20.0),
+        _ZK.KANTOOR: _target(cc.SetpointSource.SCHEDULE_ACTIVE, 20.0),
+        _ZK.BADKAMER: _target(cc.SetpointSource.FIXED_COMFORT, 20.0),
+        _ZK.SLAAPKAMER: _target(cc.SetpointSource.FIXED_COMFORT, 20.0),
+        _ZK.WERKKAMER_1E: _target(cc.SetpointSource.OVERRIDE, 20.0),
+        _ZK.KAMER_1E_MIDDEN: _target(cc.SetpointSource.BOOST, 20.0),
+        _ZK.LOGEERKAMER: _target(cc.SetpointSource.GUESTS, 20.0),
+    }
+    live_excl = {
+        _ZK.WK: _live(_ZK.WK, 20.0),  # excluded by open_window_zones
+        _ZK.KANTOOR: _live(_ZK.KANTOOR, 20.0, stale=True),
+        # BADKAMER missing from live_zones
+        _ZK.SLAAPKAMER: _live(_ZK.SLAAPKAMER, None),
+        _ZK.WERKKAMER_1E: _live(_ZK.WERKKAMER_1E, float("nan")),
+        _ZK.KAMER_1E_MIDDEN: _live(_ZK.KAMER_1E_MIDDEN, float("inf")),
+        _ZK.LOGEERKAMER: _live(_ZK.LOGEERKAMER, 20.0),  # only valid zone
+    }
+    assert kpi_tracker.evaluate_active_comfort_band(
+        demands_excl,
+        live_excl,
+        open_window_zones=frozenset({_ZK.WK}),
+    ) == {_ZK.LOGEERKAMER: True}
+
+    # 3. Exact tolerance boundaries: -0.5 °C lower, +1.0 °C upper.
+    demands_bounds: dict[cc.ZoneKey, cc.ZoneDemand] = {
+        _ZK.WK: _target(cc.SetpointSource.SCHEDULE_ACTIVE, 20.0),
+        _ZK.KANTOOR: _target(cc.SetpointSource.SCHEDULE_ACTIVE, 20.0),
+        _ZK.BADKAMER: _target(cc.SetpointSource.FIXED_COMFORT, 20.0),
+        _ZK.SLAAPKAMER: _target(cc.SetpointSource.FIXED_COMFORT, 20.0),
+    }
+    live_bounds = {
+        _ZK.WK: _live(_ZK.WK, 19.5),  # exact lower bound (-0.5 °C) -> True
+        _ZK.KANTOOR: _live(_ZK.KANTOOR, 19.5 - 1e-4),  # just below lower -> False
+        _ZK.BADKAMER: _live(_ZK.BADKAMER, 21.0),  # exact upper bound (+1.0 °C) -> True
+        _ZK.SLAAPKAMER: _live(_ZK.SLAAPKAMER, 21.0 + 1e-4),  # just above upper -> False
+    }
+    assert kpi_tracker.evaluate_active_comfort_band(demands_bounds, live_bounds) == {
+        _ZK.WK: True,
+        _ZK.KANTOOR: False,
+        _ZK.BADKAMER: True,
+        _ZK.SLAAPKAMER: False,
+    }
+
+
 # ============================================================================
 # 7. End-to-End Pure-Python Domain Pipeline & Sonoff Phase-2 Mutex
 # ============================================================================
