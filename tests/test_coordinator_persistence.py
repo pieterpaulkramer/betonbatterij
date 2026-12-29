@@ -920,10 +920,8 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
 
 
 @pytest.mark.anyio
-async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Steady warm DHW boiler triggers at most 1 save at threshold, then 0."""
+async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves() -> None:
+    """Steady warm DHW boiler dirties runtime store at threshold, then flushes once."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
     hass, _entry, coord = make_coordinator(
@@ -937,21 +935,11 @@ async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves(
     cancel_debounce(coord)
     assert coord.runtime_state.active_control is False
 
-    save_ticks: list[int] = []
-    orig_sched_timer = coord._schedule_timer
-    current_tick = 0
-
-    def _spy_sched_timer(name: str, delay_s: float, action: Any) -> None:
-        if name == "runtime_save":
-            save_ticks.append(current_tick)
-        orig_sched_timer(name, delay_s, action)
-
-    monkeypatch.setattr(coord, "_schedule_timer", _spy_sched_timer)
+    dirty_ticks: list[int] = []
 
     # 10 consecutive paused 1m ticks at steady warm boiler (52.0 °C):
-    # threshold crosses on tick 5 (300 s); ticks 6..10 trigger 0 saves.
+    # threshold crosses on tick 5 (300 s); ticks 6..10 keep is_dirty False.
     for i in range(1, 11):
-        current_tick = i
         ts_i = now_utc + i * 60
         dt_i = datetime.fromtimestamp(ts_i, tz=UTC)
         hass.states.set(e.dhw_top_temp, "52.0", last_reported=dt_i)
@@ -960,15 +948,13 @@ async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves(
             now_utc=ts_i, mono_now=1000.0 + i * 60.0
         )
         assert step is None
-        if i == 5:
-            unsub = coord._named_unsubs.pop("runtime_save", None)
-            if unsub is not None:
-                unsub()
-            await coord.async_persist_runtime_state()
+        if coord.runtime_store.is_dirty:
+            dirty_ticks.append(i)
+            await coord._async_on_5m_tick(dt_i)
 
     assert coord.runtime_state.dhw.dhw_hot_streak_s == 600
     assert coord.runtime_state.dhw.last_dhw_completed_utc == now_utc + 300
-    assert save_ticks == [5]
+    assert dirty_ticks == [5]
     assert coord.runtime_store.is_dirty is False
     await coord.async_shutdown()
 

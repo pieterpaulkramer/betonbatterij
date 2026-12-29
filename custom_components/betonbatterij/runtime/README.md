@@ -82,10 +82,12 @@ ______________________________________________________________________
     and `HATelemetryStore.async_initialize()` concurrently via
     `asyncio.gather()`, validating/evolving the SQLite schema and reading
     startup `TelemetryStats` + latest row off the event loop.
-  - Live 5-minute ticks persist via `HATelemetryStore.async_append_row()` and
-    6-hour maintenance prunes via `HATelemetryStore.async_prune_old_rows()`,
-    catching `TelemetryStorageError` so transient SQLite lock contention never
-    aborts the live control loop. See
+  - Live 5-minute ticks persist via `HATelemetryStore.async_append_row()`, flush
+    non-critical dirty `runtime_state` (critical/UI saves remain immediate), and
+    flag elapsed intervals > `330 s` with `FLAG_GAP_BRIDGED` (bridging restart
+    gaps without a boot-time synthetic write). 6-hour maintenance prunes via
+    `HATelemetryStore.async_prune_old_rows()`, catching `TelemetryStorageError`
+    so transient SQLite lock contention never aborts the live control loop. See
     [`../telemetry/README.md`](../telemetry/README.md) for SQLite connection,
     WAL, schema-evolution, and corruption-quarantine invariants.
   - Heavy domain work (`get_columns(RINGBUFFER_ROWS)`, 48 h replay,

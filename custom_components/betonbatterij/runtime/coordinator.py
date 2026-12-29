@@ -519,20 +519,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def _notify_listeners(self) -> None:
         self.async_set_updated_data(self._build_snapshot())
 
-    def _spawn_debounced_runtime_save(self) -> None:
-        self._spawn_background_task(
-            self.async_persist_runtime_state(),
-            f"{const.DOMAIN}_runtime_state_save",
-        )
-
     def _schedule_rt_save_if_dirty(self) -> None:
-        if (
-            self.runtime_store.stage_if_dirty(self.runtime_state)
-            and "runtime_save" not in self._named_unsubs
-        ):
-            self._schedule_timer(
-                "runtime_save", 30.0, self._spawn_debounced_runtime_save
-            )
+        self.runtime_store.stage_if_dirty(self.runtime_state)
 
     def _spawn_background_task(
         self, coro: Coroutine[Any, Any, object], name: str
@@ -791,10 +779,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         self._runtime_restored = True
 
-    async def _async_setup_telemetry_and_eval_tasks(
-        self, now_utc: int, t_mono: float
-    ) -> None:
-        aligned_now_utc = (now_utc // const.DT_STEP_S) * const.DT_STEP_S
+    async def _async_setup_telemetry_and_eval_tasks(self) -> None:
         if self.telemetry_store.row_count == 0:
             backfill_task = self._spawn_background_task(
                 maintenance.async_run_cold_start_maintenance(self),
@@ -810,20 +795,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 backfill_task.add_done_callback(_clear_backfill_task)
             return
 
-        gap_s = aligned_now_utc - self.telemetry_store.latest_ts_utc
-        if (
-            aligned_now_utc >= self.clock_guard.min_valid_utc
-            and const.DT_STEP_S <= gap_s <= const.MAX_RESTART_BRIDGE_GAP_S
-        ):
-            bridged_window = self.accumulator.close_window(
-                ts_utc=aligned_now_utc, t_mono=t_mono, window_dt=float(gap_s)
-            )
-            await self._async_apply_closed_window(
-                bridged_window, float(gap_s), bridged=True
-            )
-            if self.is_shut_down():
-                return
-            self.clock_guard.record_bridged_utc(aligned_now_utc, t_mono)
         if (
             self.engine.get_zone_eval_report("wk") is not None
             and self.engine.get_zone_eval_report("kantoor") is not None
@@ -925,7 +896,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_restore_runtime_state(now_utc, t_mono)
         if self.is_shut_down():
             return
-        await self._async_setup_telemetry_and_eval_tasks(now_utc, t_mono)
+        await self._async_setup_telemetry_and_eval_tasks()
         if self.is_shut_down():
             return
         self._register_listeners_and_timers()
@@ -1249,14 +1220,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self,
         closed: accumulator_core.WindowCloseResult,
         step_dt_s: float,
-        *,
-        bridged: bool = False,
     ) -> dict[str, float | int] | None:
         async with self._window_apply_lock:
             if self.is_shut_down():
                 return None
             raw_row = closed.raw_row
-            if bridged:
+            if step_dt_s > 330.0:
                 raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
             floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
             effective_mode = self._resolve_effective_mode(
@@ -1264,24 +1233,16 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             )
             if effective_mode.effective_mode is SystemMode.ZOMER:
                 raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
-            try:
-                outputs = self.engine.process_5m_window(
-                    raw_row,
-                    temp_changed_wk=closed.temp_changed_wk,
-                    hum_changed_wk=closed.hum_changed_wk,
-                    stale_wk=closed.stale_wk,
-                    temp_changed_kt=closed.temp_changed_kt,
-                    hum_changed_kt=closed.hum_changed_kt,
-                    stale_kt=closed.stale_kt,
-                    dt_s=step_dt_s,
-                )
-            except Exception as err:
-                if bridged:
-                    _LOGGER.warning(
-                        "Failed bridging restart gap (%.0f s): %s", step_dt_s, err
-                    )
-                    return None
-                raise
+            outputs = self.engine.process_5m_window(
+                raw_row,
+                temp_changed_wk=closed.temp_changed_wk,
+                hum_changed_wk=closed.hum_changed_wk,
+                stale_wk=closed.stale_wk,
+                temp_changed_kt=closed.temp_changed_kt,
+                hum_changed_kt=closed.hum_changed_kt,
+                stale_kt=closed.stale_kt,
+                dt_s=step_dt_s,
+            )
             row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
             self.last_raw_row = raw_row
             try:
@@ -1354,6 +1315,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                         replace(self.runtime_state.mode, t_out_72h_ring=new_ring)
                     )
         self._notify_listeners()
+        if self.runtime_store.is_dirty and not self.is_shut_down():
+            await self.async_persist_runtime_state()
 
     # --- 2-Way Presence Sync & UI Mutators ---
 
@@ -1875,11 +1838,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
 
     async def async_persist_runtime_state(self) -> None:
-        """Persist `runtime_state`, cancelling any pending debounce timer."""
-        self._cancel_named_unsub("runtime_save")
+        """Persist `runtime_state` and any newer staged state."""
         await self.runtime_store.async_persist(self.runtime_state)
-        if not self.runtime_store.is_dirty:
-            self._cancel_named_unsub("runtime_save")
 
     async def async_flush_storage(self) -> None:
         """Capture and persist engine state & episode bank atomically."""
@@ -1900,12 +1860,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self.async_shutdown()
 
     async def _async_drain_background_tasks(self) -> None:
-        exempt_task_names = frozenset(
-            {
-                f"{const.DOMAIN}_drain_followup_tick",
-                f"{const.DOMAIN}_runtime_state_save",
-            }
-        )
+        exempt_task_names = frozenset({f"{const.DOMAIN}_drain_followup_tick"})
         try:
             tasks = list(
                 dict.fromkeys(
@@ -1918,8 +1873,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 )
             )
             for task in tasks:
-                # Let active pump-drain follow-ups and debounced runtime saves
-                # finish cleanly within the shutdown timeout.
+                # Let active pump-drain follow-ups finish cleanly within the
+                # shutdown timeout.
                 if task.get_name() not in exempt_task_names:
                     task.cancel()
             if tasks:

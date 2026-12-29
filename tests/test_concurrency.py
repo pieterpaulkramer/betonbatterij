@@ -461,38 +461,32 @@ async def test_persist_runtime_state_retries_when_mutated_during_save(
 ) -> None:
     """Concurrent runtime_state mutation during save must not be clobbered."""
     _hass, _entry, coord = make_coordinator(entry_id="rt_race_entry")
-    try:
-        async with _TaskScope() as scope:
-            first_entered, allow_first = asyncio.Event(), scope.event()
-            saved_values: list[float] = []
+    async with _TaskScope() as scope:
+        first_entered, allow_first = asyncio.Event(), scope.event()
+        saved_values: list[float] = []
 
-            async def _gated_store_save(payload: dict[str, Any]) -> None:
-                saved_values.append(float(payload["mode"]["comfort_value_ct_per_c2h"]))
-                if len(saved_values) == 1:
-                    first_entered.set()
-                    await allow_first.wait()
+        async def _gated_store_save(payload: dict[str, Any]) -> None:
+            saved_values.append(float(payload["mode"]["comfort_value_ct_per_c2h"]))
+            if len(saved_values) == 1:
+                first_entered.set()
+                await allow_first.wait()
 
-            monkeypatch.setattr(
-                coord.runtime_store.store, "async_save", _gated_store_save
-            )
-            _set_comfort(coord, 30.0)
-            save_task = scope.spawn(coord.async_persist_runtime_state())
-            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
-            assert coord.runtime_store.is_dirty is False
-
-            _set_comfort(coord, 55.0)
-            coord._schedule_rt_save_if_dirty()
-            assert coord.runtime_store.is_dirty is True
-            assert "runtime_save" in coord._named_unsubs
-
-            allow_first.set()
-            await asyncio.wait_for(save_task, timeout=2.0)
-
-        assert saved_values == [30.0, 55.0]
+        monkeypatch.setattr(coord.runtime_store.store, "async_save", _gated_store_save)
+        _set_comfort(coord, 30.0)
+        save_task = scope.spawn(coord.async_persist_runtime_state())
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
         assert coord.runtime_store.is_dirty is False
+
+        _set_comfort(coord, 55.0)
+        coord._schedule_rt_save_if_dirty()
+        assert coord.runtime_store.is_dirty is True
         assert "runtime_save" not in coord._named_unsubs
-    finally:
-        coord._cancel_named_unsub("runtime_save")
+
+        allow_first.set()
+        await asyncio.wait_for(save_task, timeout=2.0)
+
+    assert saved_values == [30.0, 55.0]
+    assert coord.runtime_store.is_dirty is False
 
 
 @pytest.mark.anyio
@@ -602,64 +596,51 @@ async def test_ui_mutators_ignored_after_shutdown(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("trigger", ["shutdown", "timer_fire"])
-async def test_debounced_runtime_save_flushes_under_lock(
+@pytest.mark.parametrize("trigger", ["shutdown", "tick_5m"])
+async def test_dirty_runtime_save_flushes_under_lock(
     monkeypatch: pytest.MonkeyPatch, trigger: str
 ) -> None:
-    """Dirty debounced saves cancel timer and flush under store `_save_lock`."""
+    """Dirty staged saves use no debounce timer and flush on 5m tick or shutdown."""
     hass, coord = await _setup_live_coord(
         _NOW_UTC,
-        entry_id=f"debounced_rt_{trigger}",
+        entry_id=f"dirty_rt_{trigger}",
         active_control=False,
         await_backfill=True,
     )
     hass.created_bg_tasks.clear()
-    save_done, lock_held = asyncio.Event(), []
+    lock_held: list[bool] = []
     orig_store_save = coord.runtime_store.store.async_save
 
     async def _spy_store_save(data: dict[str, Any]) -> None:
         lock_held.append(coord.runtime_store._save_lock.locked())
         await orig_store_save(data)
-        save_done.set()
 
     monkeypatch.setattr(coord.runtime_store.store, "async_save", _spy_store_save)
-    if trigger == "timer_fire":
-        orig_schedule = coord._schedule_timer
-        monkeypatch.setattr(
-            coord,
-            "_schedule_timer",
-            lambda name, delay_s, on_fire: orig_schedule(
-                name, 0.0 if name == "runtime_save" else delay_s, on_fire
-            ),
-        )
 
     old_fp = coord.runtime_store._last_persisted_fp
-    _set_comfort(coord, 53.0 if trigger == "timer_fire" else 48.0)
+    _set_comfort(coord, 53.0 if trigger == "tick_5m" else 48.0)
     coord._schedule_rt_save_if_dirty()
     assert coord.runtime_store.is_dirty is True
-    assert "runtime_save" in coord._named_unsubs
+    assert "runtime_save" not in coord._named_unsubs
 
-    async with _TaskScope() as scope:
-        if trigger == "shutdown":
-            _set_comfort(coord, 61.0)
-            await coord.async_shutdown()
-            expected = 61.0
-        else:
-            await asyncio.wait_for(save_done.wait(), timeout=1.0)
-            save_tasks = [
-                t
-                for t in hass.created_bg_tasks
-                if t.get_name() == f"{const.DOMAIN}_runtime_state_save"
-            ]
-            scope.track(*save_tasks)
-            assert len(save_tasks) == 1
-            await asyncio.wait_for(asyncio.gather(*save_tasks), timeout=1.0)
-            expected = 53.0
+    if trigger == "shutdown":
+        _set_comfort(coord, 61.0)
+        await coord.async_shutdown()
+        expected = 61.0
+    else:
+        await coord._async_on_5m_tick(
+            datetime.fromtimestamp(_NOW_UTC + const.DT_STEP_S, tz=UTC)
+        )
+        assert not any(
+            t.get_name() == f"{const.DOMAIN}_runtime_state_save"
+            for t in hass.created_bg_tasks
+        )
+        expected = 53.0
 
     assert lock_held == [True]
     assert "runtime_save" not in coord._named_unsubs
     assert coord.runtime_store.is_dirty is False
-    if trigger == "timer_fire":
+    if trigger == "tick_5m":
         assert coord.runtime_store._last_persisted_fp != old_fp
         assert (
             coord.runtime_store._last_persisted_fp
@@ -1857,10 +1838,10 @@ async def test_shutdown_preserves_drain_followup_and_flushes_on_drain_error(
 
 
 @pytest.mark.anyio
-async def test_shutdown_drains_inflight_runtime_state_save_and_calls_super(
+async def test_shutdown_waits_for_inflight_runtime_state_save_and_calls_super(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`async_shutdown()` invokes `super().async_shutdown()` and drains active saves."""
+    """`async_shutdown()` calls `super().async_shutdown()` and waits on `_save_lock`."""
     _hass, coord = await _setup_live_coord(_NOW_UTC)
 
     async with _TaskScope() as scope:
@@ -1884,13 +1865,7 @@ async def test_shutdown_drains_inflight_runtime_state_save_and_calls_super(
         super_entered, super_calls = _spy_super_shutdown(monkeypatch, coord)
 
         _set_comfort(coord, 49.0)
-        coord._spawn_debounced_runtime_save()
-        save_task = next(
-            t
-            for t in coord._background_tasks
-            if t.get_name() == f"{const.DOMAIN}_runtime_state_save"
-        )
-        scope.track(save_task)
+        save_task = scope.spawn(coord.async_persist_runtime_state())
         await asyncio.wait_for(save_entered.wait(), timeout=1.0)
 
         shutdown_task = scope.spawn(coord.async_shutdown())

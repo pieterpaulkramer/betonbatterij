@@ -1161,11 +1161,9 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     step_dts: list[float] = []
     orig_apply_window = coord._async_apply_closed_window
 
-    async def _spy_apply_window(
-        closed: WindowCloseResult, step_dt_s: float, *, bridged: bool = False
-    ) -> Any:
+    async def _spy_apply_window(closed: WindowCloseResult, step_dt_s: float) -> Any:
         step_dts.append(step_dt_s)
-        return await orig_apply_window(closed, step_dt_s, bridged=bridged)
+        return await orig_apply_window(closed, step_dt_s)
 
     append_attempts = 0
     orig_append_row = coord.telemetry_store.async_append_row
@@ -1195,7 +1193,8 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     assert coord.telemetry_store.latest_ts_utc == t2
     assert coord.telemetry_store.row_count == 2
 
-    # 1b. Startup gap bridging (bridged=True) tolerates transient TelemetryStorageError.
+    # 1b. Restart gaps are not bridged at boot; the first 5m tick handles them
+    # and tolerates transient TelemetryStorageError.
     monkeypatch.setattr(dt_util, "utcnow", lambda: datetime.fromtimestamp(t2, tz=UTC))
     hass_b = FakeHass(tmp_path=tmp_path / "boot", use_thread_executor=True)
     _, _, coord_b = make_coordinator(
@@ -1214,6 +1213,11 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
         await coord_b._async_setup()
     cancel_debounce(coord_b)
     assert coord_b._is_setup_done is True
+    assert int(coord_b.last_raw_row["ts_utc"]) == t2 - 600
+    assert "Failed persisting 5m telemetry row" not in caplog.text
+
+    with caplog.at_level(logging.WARNING):
+        await coord_b._async_on_5m_tick(datetime.fromtimestamp(t2, tz=UTC))
     assert int(coord_b.last_raw_row["ts_utc"]) == t2
     assert bool(int(coord_b.last_raw_row["flags"]) & FLAG_GAP_BRIDGED) is True
     assert "Failed persisting 5m telemetry row" in caplog.text
@@ -1259,7 +1263,7 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
 async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Restart reloads `betonbatterij.db`, restores state, & bridges 600 s gap."""
+    """Restart reloads DB, restores state, & bridges 600 s gap on 5m tick."""
     now_utc = 1_770_027_000
     prev_ts = now_utc - 600
     clock_utc = [prev_ts]
@@ -1286,31 +1290,35 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
 
     await coord1.async_shutdown()
 
-    # Coordinator #2: fresh Hass on same config dir, 600 s later -> restore + bridge.
+    # Coordinator #2: fresh Hass on same config dir, 600 s later -> restore only;
+    # first regular 5m tick bridges the 600 s gap with FLAG_GAP_BRIDGED.
     clock_utc[0] = now_utc
     hass2 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
     _, _, coord2 = make_coordinator(
         hass2, entry_id="restart_2", now_utc=now_utc, seed_house=True
     )
 
-    restored_before_bridge: list[int] = []
-    bridged_invocations: list[tuple[float, bool]] = []
+    restored_before_tick: list[int] = []
+    window_invocations: list[float] = []
     orig_apply_window = coord2._async_apply_closed_window
 
-    async def _spy_apply_window(
-        closed: Any, step_dt_s: float, *, bridged: bool = False
-    ) -> Any:
-        restored_before_bridge.append(int(coord2.last_raw_row.get("ts_utc", 0) or 0))
-        bridged_invocations.append((step_dt_s, bridged))
-        return await orig_apply_window(closed, step_dt_s, bridged=bridged)
+    async def _spy_apply_window(closed: Any, step_dt_s: float) -> Any:
+        restored_before_tick.append(int(coord2.last_raw_row.get("ts_utc", 0) or 0))
+        window_invocations.append(step_dt_s)
+        return await orig_apply_window(closed, step_dt_s)
 
     monkeypatch.setattr(coord2, "_async_apply_closed_window", _spy_apply_window)
 
     await coord2._async_setup()
     cancel_debounce(coord2)
 
-    assert restored_before_bridge == [prev_ts]
-    assert bridged_invocations == [(600.0, True)]
+    assert window_invocations == []
+    assert int(coord2.last_raw_row["ts_utc"]) == prev_ts
+    assert coord2.telemetry_store.row_count == 1
+
+    await coord2._async_on_5m_tick(datetime.fromtimestamp(now_utc, tz=UTC))
+    assert restored_before_tick == [prev_ts]
+    assert window_invocations == [600.0]
     assert int(coord2.last_raw_row["ts_utc"]) == now_utc
     assert coord2.clock_guard.last_accepted_utc == now_utc
     assert coord2.telemetry_store.row_count == 2
