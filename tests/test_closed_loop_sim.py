@@ -268,7 +268,7 @@ def test_sonoff_legionella_mutex_and_thermal_session_latch() -> None:
 def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
     """8 h compressed EPEX outage, faults, cooking spike, IR override & guests."""
     base = build_faults_and_life_scenario(duration_days=1)
-    # Mon 2025-01-20 16:00 -> Tue 00:00 CET covers workday kantoor, 23:00 IR
+    # Mon 2025-01-20 16:00 -> Tue 00:00 CET covers workday kantoor, 3 h IR
     # release, EPEX outage/recovery, offline manifold, cooking spike & guests.
     t0 = base.t_start_utc + 16 * 3600
     scenario = dataclasses.replace(
@@ -291,9 +291,9 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
     v1_off_start = t0 + 90 * 60
     v1_off_end = t0 + 150 * 60
 
-    # MHI IR manual override on Mon 22:00 -> respected until 23:00 local.
-    ir_override_utc = t0 + 6 * 3600
-    ir_expected_2300 = t0 + 7 * 3600
+    # MHI IR manual override on Mon 20:00 -> respected for 3 hours (until 23:00).
+    ir_override_utc = t0 + 4 * 3600
+    ir_expected_expiry = ir_override_utc + cc.HARDWARE_OVERRIDE_DURATION_S
 
     # Guests (`Logees`): Mon 20:00 -> Mon 21:30 (52 -> 56 -> 52 °C).
     guests_start = t0 + 4 * 3600
@@ -374,18 +374,18 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
             else:
                 plant.extra_q_int_wk_w = 0.0
 
-        # (e) Physical MHI IR remote override at Mon 22:00 -> held until 23:00.
+        # (e) Physical MHI IR override at Mon 20:00 -> held for 3 h (until 23:00).
         if now_utc == ir_override_utc:
             plant.ac_hvac_mode = "heat"
             plant.ac_target_temp_c = 22.5
             plant.ac_fan_mode = "low"
             ctrl.events["ir_injected"] = True
-        if ir_override_utc + 60 <= now_utc < ir_expected_2300 and (
+        if ir_override_utc + 60 <= now_utc < ir_expected_expiry and (
             plant.ac_target_temp_c != 22.5 or plant.ac_hvac_mode != "heat"
         ):
             ctrl.events["ir_overwritten_early"] = True
-        if now_utc == ir_expected_2300 + 120:
-            ctrl.events["ac_mode_after_2300"] = plant.ac_hvac_mode
+        if now_utc == ir_expected_expiry + 120:
+            ctrl.events["ac_mode_after_expiry"] = plant.ac_hvac_mode
 
         # (f) Logees guest mode: 52 -> 56 -> 52 °C target save and restore.
         if now_utc == guests_start:
@@ -433,7 +433,7 @@ def test_epex_outage_sensor_faults_ir_override_and_guest_mode() -> None:
     assert res.events["mhi_cmds_during_override"] == 0
     assert res.events.get("ir_overwritten_early") is not True
     assert res.events["mhi_override_released"] is True
-    assert res.events.get("ac_mode_after_2300") == "off"
+    assert res.events.get("ac_mode_after_expiry") == "off"
 
     assert res.events["guest_target_56_seen"] is True
     assert res.events["guest_target_restored_52_seen"] is True

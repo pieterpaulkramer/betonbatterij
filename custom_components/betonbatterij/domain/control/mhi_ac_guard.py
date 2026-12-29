@@ -1,9 +1,10 @@
 """Pure-Python MHI attic split-AC echo-tracker, IR-override & defrost guard.
 
 Single owner of MHI defrost veto (`OFFICE_AC_DEFROST`), restart-safe IR-remote
-override detection until local `23:00`, case-normalized `fan_mode` comparison,
-and clean post-override reacquisition. Pure Python (`"requirements": []`) with
-zero `homeassistant.*`, `numpy`, `scipy`, `zoh_kalman`, `hydraulics`, or
+override detection for 3 hours (`HARDWARE_OVERRIDE_DURATION_S`), post-apply
+dispatch confirmation, case-normalized `fan_mode` comparison, and clean
+post-override reacquisition. Pure Python (`"requirements": []`) with zero
+`homeassistant.*`, `numpy`, `scipy`, `zoh_kalman`, `hydraulics`, or
 `domain/twin/engine.py` imports.
 """
 
@@ -13,8 +14,9 @@ import math
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from .. import time_utils
 from ..control_contracts import (
+    HARDWARE_OVERRIDE_DURATION_S,
+    DispatchOutcome,
     ExecutionTelemetry,
     FanModeLiteral,
     MhiAcCommand,
@@ -36,16 +38,6 @@ class MhiAcStepResult:
     override_active: bool
     override_until_utc: int | None
     reason: ReasonCode | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _MhiRollbackSnapshot:
-    """Per-tick echo-tracker state snapshot for service-call failure rollback."""
-
-    last_sent_cmd: MhiAcCommand | None
-    sent_mono: float | None
-    observed_mode: str | None
-    reacquire_pending: bool
 
 
 def _normalize_label(raw: str | None) -> str | None:
@@ -92,14 +84,12 @@ def _live_as_command(
 class MhiAcGuard:
     """Stateful MHI attic split-AC echo tracker, IR-override & defrost guard."""
 
-    def __init__(self, *, tz_name: str = time_utils.DEFAULT_TZ_NAME) -> None:
-        self._tz_name: str = tz_name
+    def __init__(self) -> None:
         self._last_sent_cmd: MhiAcCommand | None = None
         self._sent_mono: float | None = None
         self._observed_mode: str | None = None
         self._reacquire_pending: bool = False
         self._override_until_utc: int | None = None
-        self._rollback_snapshot: _MhiRollbackSnapshot | None = None
 
     @property
     def override_until_utc(self) -> int | None:
@@ -131,33 +121,40 @@ class MhiAcGuard:
             self._observed_mode = None
         self._sent_mono = None
         self._reacquire_pending = False
-        self._rollback_snapshot = None
 
     def clear_override(self) -> None:
         """Explicitly releases an active MHI override without self-relatching.
 
         Sets `_reacquire_pending=True` because live AC telemetry still reflects
-        the user's IR setting right after release (at 23:00 or UI reset); the
-        flag suppresses override re-detection until BB issues a clean command
-        or observes `"off"` / matching state.
+        the user's IR setting right after release (after 3 hours or UI reset);
+        the flag suppresses override re-detection until BB issues a clean
+        command or observes `"off"` / matching state.
         """
         self._override_until_utc = None
         self._last_sent_cmd = None
         self._sent_mono = None
         self._observed_mode = None
         self._reacquire_pending = True
-        self._rollback_snapshot = None
 
-    def rollback_failed_command(self) -> None:
-        """Restores echo-tracker state when an HA AC service call fails."""
-        snapshot = self._rollback_snapshot
-        if snapshot is None:
+    def confirm_dispatch(
+        self,
+        command: MhiAcCommand | None,
+        outcome: DispatchOutcome,
+        monotonic_s: float,
+    ) -> None:
+        """Update echo-tracker strictly after physical HA dispatch finishes."""
+        if command is None:
             return
-        self._last_sent_cmd = snapshot.last_sent_cmd
-        self._sent_mono = snapshot.sent_mono
-        self._observed_mode = snapshot.observed_mode
-        self._reacquire_pending = snapshot.reacquire_pending
-        self._rollback_snapshot = None
+        if outcome is DispatchOutcome.SUCCEEDED:
+            self._record_sent(command, monotonic_s)
+        elif outcome is DispatchOutcome.UNCERTAIN:
+            # Partial failure or timeout/cancel: suppress false IR-override and
+            # avoid immediate 5 s follow-up re-sends while live echo settles.
+            self._last_sent_cmd = None
+            self._observed_mode = None
+            self._sent_mono = monotonic_s
+            self._reacquire_pending = True
+        # NOT_ATTEMPTED / FAILED_CLEAN: leave previous confirmed state untouched.
 
     def _hold(
         self,
@@ -191,7 +188,6 @@ class MhiAcGuard:
         clear_override: bool = False,
     ) -> MhiAcStepResult:
         """Evaluates MHI defrost veto, IR-override detection, and delta command."""
-        self._rollback_snapshot = None
         live_hvac_mode = _normalize_label(telemetry.ac_hvac_mode)
         live_target_temp_c = telemetry.ac_target_temp_c
         live_fan_mode = _normalize_label(telemetry.ac_fan_mode)
@@ -219,9 +215,6 @@ class MhiAcGuard:
                 ReasonCode.OFFICE_OVERRIDE,
             )
 
-        if self._reacquire_pending and live_hvac_mode == "off":
-            self._reacquire_pending = False
-
         # 15 s echo-grace: the ESPHome/MQTT MHI bridge takes several seconds to
         # echo back written mode/temp/fan changes; suppress IR-override triggers
         # and duplicate re-sends during this window so BB never trips on itself.
@@ -229,15 +222,19 @@ class MhiAcGuard:
             self._sent_mono is not None
             and (monotonic_s - self._sent_mono) <= MHI_ECHO_GRACE_S + 1e-9
         )
+        if in_echo_grace and self._reacquire_pending:
+            return self._hold(now_utc, live_command)
+
+        if self._reacquire_pending and live_hvac_mode == "off":
+            self._reacquire_pending = False
+
         if not self._reacquire_pending and self._detect_ir_override(
             live_hvac_mode,
             live_target_temp_c,
             live_fan_mode,
             in_echo_grace=in_echo_grace,
         ):
-            self._override_until_utc = time_utils.compute_next_2300_local_utc(
-                now_utc, self._tz_name
-            )
+            self._override_until_utc = now_utc + HARDWARE_OVERRIDE_DURATION_S
             return self._hold(
                 now_utc,
                 live_command,
@@ -251,7 +248,6 @@ class MhiAcGuard:
             live_target_temp_c,
             live_fan_mode,
             live_command,
-            monotonic_s,
             in_echo_grace=in_echo_grace,
             clear_override=clear_override,
         )
@@ -298,7 +294,6 @@ class MhiAcGuard:
         live_target_temp_c: float | None,
         live_fan_mode: str | None,
         live_command: MhiAcCommand | None,
-        monotonic_s: float,
         *,
         in_echo_grace: bool,
         clear_override: bool = False,
@@ -310,8 +305,6 @@ class MhiAcGuard:
             and live_hvac_mode != "off"
         ):
             off_command = MhiAcCommand(hvac_mode="off")
-            self._snapshot_for_rollback()
-            self._record_sent(off_command, monotonic_s)
             return MhiAcStepResult(
                 command=off_command,
                 desired=off_command,
@@ -394,21 +387,11 @@ class MhiAcGuard:
                 override_until_utc=None,
             )
 
-        self._snapshot_for_rollback()
-        self._record_sent(desired_command, monotonic_s)
         return MhiAcStepResult(
             command=desired_command,
             desired=desired_command,
             override_active=False,
             override_until_utc=None,
-        )
-
-    def _snapshot_for_rollback(self) -> None:
-        self._rollback_snapshot = _MhiRollbackSnapshot(
-            last_sent_cmd=self._last_sent_cmd,
-            sent_mono=self._sent_mono,
-            observed_mode=self._observed_mode,
-            reacquire_pending=self._reacquire_pending,
         )
 
     def _record_sent(

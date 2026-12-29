@@ -36,12 +36,18 @@ def test_all_contract_dataclasses_are_frozen_and_slotted() -> None:
     ]
     assert discovered
 
+    # DispatchReport is an intentionally mutable per-tick ledger populated live
+    # by ActuatorAdapter so coordinator finally-blocks read partial outcomes on cancel.
+    mutable_ledgers = {cc.DispatchReport}
     for cls in (*discovered, bridge_snapshot.CoordinatorSnapshot):
-        assert cls.__dataclass_params__.frozen is True, f"{cls.__name__} not frozen"
         assert hasattr(cls, "__slots__"), f"{cls.__name__} missing slots=True"
 
         inst: Any = object.__new__(cls)
         assert not hasattr(inst, "__dict__"), f"{cls.__name__} has __dict__"
+
+        if cls in mutable_ledgers:
+            continue
+        assert cls.__dataclass_params__.frozen is True, f"{cls.__name__} not frozen"
 
         cls_fields = fields(cls)
         if cls_fields:

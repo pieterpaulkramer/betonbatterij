@@ -61,6 +61,8 @@ from ..domain.control_contracts import (
     DayPlan,
     DhwPlan,
     DhwRuntimeState,
+    DispatchOutcome,
+    DispatchReport,
     EffectiveModeSnapshot,
     ExecutionPersistenceState,
     ExecutionTelemetry,
@@ -179,7 +181,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
       ``async_set_active_control``, MHI-clearing overrides
       (``serialize_execution=True``), and shutdown drain. Stays held across
       ``ActuatorAdapter.async_apply`` (bounded by the 20 s budget) and
-      failed-step rollback; non-conflicting UI edits skip it, and
+      post-apply dispatch confirmation; non-conflicting UI edits skip it, and
       ``reconcile_repairs()`` / ``async_persist_runtime_state()`` run outside
       it so disk I/O never blocks execution.
     - Leaf ``_window_apply_lock``: Serializes 5-minute window application and
@@ -273,7 +275,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             hass, self.entities, self.room_sensors
         )
         self.hp_executor = hp_executor.HpExecutor(self.planner_options)
-        self.mhi_guard = mhi_ac_guard.MhiAcGuard(tz_name=self.tz_name)
+        self.mhi_guard = mhi_ac_guard.MhiAcGuard()
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
         self._calibration_lock = asyncio.Lock()
@@ -1056,10 +1058,20 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             new_kpi, is_heating_mode=is_heating_mode
         )
 
-    def _apply_rollback(self, failed_steps: frozenset[str]) -> None:
-        if "mhi_ac" not in failed_steps:
+    def _confirm_dispatch(
+        self,
+        step_plan: ActuatorStepPlan,
+        report: DispatchReport,
+        confirm_mono: float,
+    ) -> None:
+        if step_plan.mhi_ac_cmd is None or report.mhi_ac not in (
+            DispatchOutcome.SUCCEEDED,
+            DispatchOutcome.UNCERTAIN,
+        ):
             return
-        self.mhi_guard.rollback_failed_command()
+        self.mhi_guard.confirm_dispatch(
+            step_plan.mhi_ac_cmd, report.mhi_ac, confirm_mono
+        )
         next_mhi_last_sent_cmd = (
             self.mhi_guard.last_sent_cmd if self.runtime_state.active_control else None
         )
@@ -1324,23 +1336,20 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.last_kpi_snapshot = kpi_snapshot
             self.last_heartbeat_utc = utc_now
 
-            failed_steps: frozenset[str] = frozenset()
+            dispatch_report = DispatchReport()
             if active_control_now and step_plan is not None:
-                completed_steps: set[str] = set()
+                apply_wall_start = time.monotonic()
                 try:
-                    failed_steps = await self.actuator_adapter.async_apply(
+                    await self.actuator_adapter.async_apply(
                         step_plan,
                         live_telemetry=bundle.telemetry,
+                        report=dispatch_report,
                         active_control=True,
-                        completed_steps=completed_steps,
                     )
-                except BaseException:
-                    unconfirmed_steps = ha_actuator.ALL_STEP_BUCKETS - completed_steps
-                    if unconfirmed_steps:
-                        self._apply_rollback(unconfirmed_steps)
-                    raise
-            if active_control_now and failed_steps:
-                self._apply_rollback(failed_steps)
+                finally:
+                    apply_elapsed_s = max(0.0, time.monotonic() - apply_wall_start)
+                    confirm_mono = t_mono + apply_elapsed_s
+                    self._confirm_dispatch(step_plan, dispatch_report, confirm_mono)
             if self.is_shut_down():
                 return step_plan
 

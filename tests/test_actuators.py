@@ -1,4 +1,4 @@
-"""Unit tests for ActuatorAdapter barriers, aliases, timeouts, & rollback."""
+"""Unit tests for ActuatorAdapter barriers, aliases, timeouts, & DispatchReport."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     seed_house_states(hass, now_utc)
     e = house_config.HOUSE_ENTITIES
     adapter = ha_actuator.ActuatorAdapter(hass, e)
-    assert ha_actuator.__all__ == ["ALL_STEP_BUCKETS", "ActuatorAdapter"]
+    assert ha_actuator.__all__ == ["ActuatorAdapter"]
 
     tel = make_telemetry(
         ts_utc=now_utc,
@@ -53,19 +53,35 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
     )
 
     # Single-point gate: default and explicit active_control=False -> 0 HA calls
-    assert await adapter.async_apply(plan_dhw, live_telemetry=tel) == frozenset()
-    assert hass.services.calls == []
-    assert (
-        await adapter.async_apply(plan_dhw, live_telemetry=tel, active_control=False)
-        == frozenset()
+    rep_default = await adapter.async_apply(
+        plan_dhw, live_telemetry=tel, report=cc.DispatchReport()
     )
+    assert rep_default.failed_steps == set()
+    assert rep_default.sonoff is cc.DispatchOutcome.NOT_ATTEMPTED
+    assert hass.services.calls == []
+    rep_off = await adapter.async_apply(
+        plan_dhw,
+        live_telemetry=tel,
+        report=cc.DispatchReport(),
+        active_control=False,
+    )
+    assert rep_off.failed_steps == set()
     assert hass.services.calls == []
 
     # Live DHW dispatch: Sonoff off -> op_mode -> heatpump_state -> force_dhw -> target
-    assert (
-        await adapter.async_apply(plan_dhw, live_telemetry=tel, active_control=True)
-        == frozenset()
+    rep_dhw = await adapter.async_apply(
+        plan_dhw,
+        live_telemetry=tel,
+        report=cc.DispatchReport(),
+        active_control=True,
     )
+    assert rep_dhw.failed_steps == set()
+    assert rep_dhw.sonoff is cc.DispatchOutcome.SUCCEEDED
+    assert rep_dhw.wp_operating_mode is cc.DispatchOutcome.SUCCEEDED
+    assert rep_dhw.wp_heatpump is cc.DispatchOutcome.SUCCEEDED
+    assert rep_dhw.wp_dhw_target is cc.DispatchOutcome.SUCCEEDED
+    assert rep_dhw.wp_z1_target is cc.DispatchOutcome.NOT_ATTEMPTED
+    assert rep_dhw.mhi_ac is cc.DispatchOutcome.NOT_ATTEMPTED
     call_keys = [
         (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
     ]
@@ -87,20 +103,36 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
         wp_operating_mode_cmd="heat_only",
         sonoff_cmd=True,
     )
-    assert (
-        await adapter.async_apply(
-            plan_leg,
-            live_telemetry=make_telemetry(wp_operating_mode="DHW only"),
-            active_control=True,
-        )
-        == frozenset()
+    rep_leg = await adapter.async_apply(
+        plan_leg,
+        live_telemetry=make_telemetry(wp_operating_mode="DHW only"),
+        report=cc.DispatchReport(),
+        active_control=True,
     )
+    assert rep_leg.failed_steps == set()
+    assert rep_leg.wp_operating_mode is cc.DispatchOutcome.SUCCEEDED
+    assert rep_leg.sonoff is cc.DispatchOutcome.SUCCEEDED
     assert [
         (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
     ] == [
         ("select", "select_option", e.wp_operating_mode),
         ("switch", "turn_on", e.sonoff_dhw_heater_switch),
     ]
+
+    # Z1 target write reports DispatchOutcome.SUCCEEDED on wp_z1_target
+    rep_z1 = await adapter.async_apply(
+        cc.ActuatorStepPlan(
+            primary_activity=cc.PrimaryActivity.CV_HEATING,
+            secondary_activity=cc.SecondaryActivity.IDLE,
+            desired=make_desired(wp_z1_target_c=29),
+            wp_z1_target_cmd=29,
+        ),
+        live_telemetry=make_telemetry(wp_operating_mode="Heat only"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_z1.failed_steps == set()
+    assert rep_z1.wp_z1_target is cc.DispatchOutcome.SUCCEEDED
 
 
 async def _apply_step(
@@ -129,13 +161,16 @@ async def _apply_step(
         desired=desired if desired is not None else make_desired(),
         **plan_kw,
     )
-    failed = await ha_actuator.ActuatorAdapter(hass, e).async_apply(
-        plan, live_telemetry=tel or make_telemetry(ts_utc=now_utc), active_control=True
+    report = await ha_actuator.ActuatorAdapter(hass, e).async_apply(
+        plan,
+        live_telemetry=tel or make_telemetry(ts_utc=now_utc),
+        report=cc.DispatchReport(),
+        active_control=True,
     )
     calls = [
         (dom, srv, data.get("entity_id")) for dom, srv, data, _ in hass.services.calls
     ]
-    return failed, calls
+    return frozenset(report.failed_steps), calls
 
 
 @pytest.mark.anyio
@@ -299,12 +334,14 @@ async def test_actuator_adapter_operating_mode_dhw_aliases(
         desired=make_desired(),
         wp_operating_mode_cmd="dhw_only",
     )
-    failed = await adapter.async_apply(
+    report = await adapter.async_apply(
         plan,
         live_telemetry=make_telemetry(ts_utc=now_utc, wp_operating_mode="Heat"),
+        report=cc.DispatchReport(),
         active_control=True,
     )
-    assert failed == frozenset()
+    assert report.failed_steps == set()
+    assert report.wp_operating_mode is cc.DispatchOutcome.SUCCEEDED
     assert any(
         dom == "select" and srv == "select_option" and data.get("option") == alias_label
         for dom, srv, data, _ in hass.services.calls
@@ -335,16 +372,17 @@ async def test_actuator_service_call_timeout_fails_cleanly(
         valve_cmds={cc.ZoneKey.WK: True},
         ec_pump_cmd=True,
     )
-    failed = await asyncio.wait_for(
+    report = await asyncio.wait_for(
         adapter.async_apply(
             plan,
             live_telemetry=make_telemetry(ts_utc=now_utc, ec_pump_on=False),
+            report=cc.DispatchReport(),
             active_control=True,
         ),
         timeout=1.0,
     )
-    assert "valves_open" in failed
-    assert "pump_on" in failed
+    assert "valves_open" in report.failed_steps
+    assert "pump_on" in report.failed_steps
 
 
 @pytest.mark.anyio
@@ -391,18 +429,214 @@ async def test_actuator_apply_enforces_overall_deadline_budget(
     )
 
     t0 = time.monotonic()
-    failed = await adapter.async_apply(
-        plan, live_telemetry=telemetry, active_control=True
+    report = await adapter.async_apply(
+        plan,
+        live_telemetry=telemetry,
+        report=cc.DispatchReport(),
+        active_control=True,
     )
     elapsed = time.monotonic() - t0
     assert elapsed < 0.5
-    assert len(failed) >= 1
+    assert len(report.failed_steps) >= 1
     assert calls <= 3
 
 
 @pytest.mark.anyio
-async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> None:
-    """Failed MHI and DHW calls roll back optimistic state and retry cleanly."""
+async def test_actuator_adapter_dispatch_report_mhi_partial_timeout_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DispatchReport outcomes for MHI empty, clean, partial, timeout, cancel."""
+    now_utc = 1_770_000_000
+    e = house_config.HOUSE_ENTITIES
+
+    # 1. Empty mhi_ac step (live already matches) -> NOT_ATTEMPTED
+    hass_empty = FakeHass()
+    seed_house_states(hass_empty, now_utc, entities=e)
+    plan_ac = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.IDLE,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=make_desired(),
+        mhi_ac_cmd=cc.MhiAcCommand(
+            hvac_mode="heat", target_temp_c=21.0, fan_mode="medium", swing_mode="lowest"
+        ),
+    )
+    rep_empty = await ha_actuator.ActuatorAdapter(hass_empty, e).async_apply(
+        plan_ac,
+        live_telemetry=make_telemetry(
+            ts_utc=now_utc,
+            ac_hvac_mode="heat",
+            ac_target_temp_c=21.0,
+            ac_fan_mode="medium",
+            ac_swing_mode="lowest",
+        ),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_empty.mhi_ac is cc.DispatchOutcome.NOT_ATTEMPTED
+    assert rep_empty.failed_steps == set()
+
+    # 2. All MHI calls fail cleanly -> FAILED_CLEAN
+    hass_clean = FakeHass()
+    seed_house_states(hass_clean, now_utc, entities=e)
+    hass_clean.services.fail_predicate = lambda dom, _srv, _data: (
+        HomeAssistantError("bridge down") if dom == "climate" else None
+    )
+    rep_clean = await ha_actuator.ActuatorAdapter(hass_clean, e).async_apply(
+        plan_ac,
+        live_telemetry=make_telemetry(ts_utc=now_utc, ac_hvac_mode="off"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_clean.mhi_ac is cc.DispatchOutcome.FAILED_CLEAN
+    assert "mhi_ac" in rep_clean.failed_steps
+
+    # 3. Partial MHI failure (call 1 succeeds, call 2 fails) -> UNCERTAIN
+    hass_partial = FakeHass()
+    seed_house_states(hass_partial, now_utc, entities=e)
+    hass_partial.services.fail_predicate = lambda dom, srv, _data: (
+        HomeAssistantError("temp write failed")
+        if dom == "climate" and srv == "set_temperature"
+        else None
+    )
+    rep_partial = await ha_actuator.ActuatorAdapter(hass_partial, e).async_apply(
+        plan_ac,
+        live_telemetry=make_telemetry(ts_utc=now_utc, ac_hvac_mode="off"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_partial.mhi_ac is cc.DispatchOutcome.UNCERTAIN
+    assert "mhi_ac" in rep_partial.failed_steps
+
+    # 4. Timeout during single MHI call -> UNCERTAIN
+    hass_to = FakeHass()
+    seed_house_states(hass_to, now_utc, entities=e)
+
+    async def _timeout_call(*_args: Any, **_kwargs: Any) -> None:
+        raise TimeoutError("bridge timeout")
+
+    monkeypatch.setattr(hass_to.services, "async_call", _timeout_call)
+    rep_to = await ha_actuator.ActuatorAdapter(hass_to, e).async_apply(
+        cc.ActuatorStepPlan(
+            primary_activity=cc.PrimaryActivity.IDLE,
+            secondary_activity=cc.SecondaryActivity.IDLE,
+            desired=make_desired(),
+            mhi_ac_cmd=cc.MhiAcCommand(hvac_mode="off"),
+        ),
+        live_telemetry=make_telemetry(ts_utc=now_utc, ac_hvac_mode="heat"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_to.mhi_ac is cc.DispatchOutcome.UNCERTAIN
+    assert "mhi_ac" in rep_to.failed_steps
+
+    # 5. Mid-await CancelledError on call 2 after call 1 succeeded -> UNCERTAIN
+    hass_cancel = FakeHass()
+    seed_house_states(hass_cancel, now_utc, entities=e)
+    orig_call = hass_cancel.services.async_call
+    temp_entered = asyncio.Event()
+
+    async def _cancel_on_temp(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if domain == "climate" and service == "set_temperature":
+            temp_entered.set()
+            await asyncio.Event().wait()
+        return await orig_call(domain, service, service_data, **kwargs)
+
+    monkeypatch.setattr(hass_cancel.services, "async_call", _cancel_on_temp)
+    live_report = cc.DispatchReport()
+    task = asyncio.create_task(
+        ha_actuator.ActuatorAdapter(hass_cancel, e).async_apply(
+            plan_ac,
+            live_telemetry=make_telemetry(ts_utc=now_utc, ac_hvac_mode="off"),
+            report=live_report,
+            active_control=True,
+        )
+    )
+    await asyncio.wait_for(temp_entered.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+    assert live_report.mhi_ac is cc.DispatchOutcome.UNCERTAIN
+    assert "mhi_ac" in live_report.failed_steps
+
+    # 6. Mid-await CancelledError on Sonoff relay -> UNCERTAIN + failed_steps
+    hass_wp_cancel = FakeHass()
+    seed_house_states(hass_wp_cancel, now_utc, entities=e)
+    wp_entered = asyncio.Event()
+
+    async def _cancel_on_sonoff(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if domain == "switch" and service == "turn_off":
+            wp_entered.set()
+            await asyncio.Event().wait()
+        return await orig_call(domain, service, service_data, **kwargs)
+
+    monkeypatch.setattr(hass_wp_cancel.services, "async_call", _cancel_on_sonoff)
+    wp_report = cc.DispatchReport()
+    wp_task = asyncio.create_task(
+        ha_actuator.ActuatorAdapter(hass_wp_cancel, e).async_apply(
+            cc.ActuatorStepPlan(
+                primary_activity=cc.PrimaryActivity.IDLE,
+                secondary_activity=cc.SecondaryActivity.IDLE,
+                desired=make_desired(sonoff_heater_on=False),
+                sonoff_cmd=False,
+            ),
+            live_telemetry=make_telemetry(ts_utc=now_utc, sonoff_heater_on=True),
+            report=wp_report,
+            active_control=True,
+        )
+    )
+    await asyncio.wait_for(wp_entered.wait(), timeout=1.0)
+    wp_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(wp_task, timeout=1.0)
+    assert wp_report.sonoff is cc.DispatchOutcome.UNCERTAIN
+    assert "sonoff_off" in wp_report.failed_steps
+
+    # 7. Single-entity TimeoutError -> UNCERTAIN; expired apply deadline -> FAILED_CLEAN
+    plan_z1 = cc.ActuatorStepPlan(
+        primary_activity=cc.PrimaryActivity.CV_HEATING,
+        secondary_activity=cc.SecondaryActivity.IDLE,
+        desired=make_desired(wp_z1_target_c=29),
+        wp_z1_target_cmd=29,
+    )
+    hass_z1_to = FakeHass()
+    seed_house_states(hass_z1_to, now_utc, entities=e)
+    monkeypatch.setattr(hass_z1_to.services, "async_call", _timeout_call)
+    rep_z1_to = await ha_actuator.ActuatorAdapter(hass_z1_to, e).async_apply(
+        plan_z1,
+        live_telemetry=make_telemetry(ts_utc=now_utc, wp_operating_mode="Heat only"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_z1_to.wp_z1_target is cc.DispatchOutcome.UNCERTAIN
+    assert "z1_heat" in rep_z1_to.failed_steps
+
+    hass_z1_dl = FakeHass()
+    seed_house_states(hass_z1_dl, now_utc, entities=e)
+    monkeypatch.setattr(ha_actuator, "_ACTUATOR_APPLY_BUDGET_S", 0.0)
+    rep_z1_dl = await ha_actuator.ActuatorAdapter(hass_z1_dl, e).async_apply(
+        plan_z1,
+        live_telemetry=make_telemetry(ts_utc=now_utc, wp_operating_mode="Heat only"),
+        report=cc.DispatchReport(),
+        active_control=True,
+    )
+    assert rep_z1_dl.wp_z1_target is cc.DispatchOutcome.FAILED_CLEAN
+    assert "z1_heat" in rep_z1_dl.failed_steps
+    assert hass_z1_dl.services.calls == []
+
+
+@pytest.mark.anyio
+async def test_coordinator_post_apply_confirm_and_retry_on_failed_mhi_and_dhw() -> None:
+    """Failed MHI leaves confirmed state intact and retries cleanly; DHW self-heals."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
     hass, _entry, coord = make_coordinator(
@@ -412,7 +646,7 @@ async def test_coordinator_rollback_and_retry_on_failed_mhi_and_dhw_calls() -> N
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
 
-    # 1. Failing MHI climate.* call rolls back `mhi_last_sent_cmd` -> no false override
+    # 1. Failing MHI climate.* call leaves confirmed `mhi_last_sent_cmd` intact
     coord.last_control_intent = make_control_intent(
         now_utc,
         office_ac_intent=cc.OfficeAcIntent(

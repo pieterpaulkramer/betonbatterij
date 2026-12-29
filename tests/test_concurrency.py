@@ -2,7 +2,7 @@
 
 Validates serialized atomic twin persistence (`BetonBatterijPersistence._save_lock`),
 shutdown
-draining of in-flight Phase 2->3 execution rollback, `_execution_lock`
+draining of in-flight Phase 2->3 post-apply dispatch confirmation, `_execution_lock`
 serialization for `active_control` toggles, auto-calibrate updates, and MHI
 override clears, non-blocking multi-rate interleaving during blocked actuator
 I/O and planning, partial-startup storage safety, bounded shutdown, off-loop
@@ -269,14 +269,22 @@ def _gate_actuator_apply(
     scope: _TaskScope,
     *,
     failed_steps: frozenset[str] = frozenset(),
+    mhi_outcome: cc.DispatchOutcome = cc.DispatchOutcome.NOT_ATTEMPTED,
 ) -> tuple[asyncio.Event, asyncio.Event]:
     """Suspend `coord.actuator_adapter.async_apply` until released."""
     entered, release = asyncio.Event(), scope.event()
 
-    async def _suspended(*_args: Any, **_kwargs: Any) -> frozenset[str]:
+    async def _suspended(
+        _plan: cc.ActuatorStepPlan,
+        *,
+        report: cc.DispatchReport,
+        **_kwargs: Any,
+    ) -> cc.DispatchReport:
         entered.set()
         await release.wait()
-        return failed_steps
+        report.failed_steps.update(failed_steps)
+        report.mhi_ac = mhi_outcome
+        return report
 
     monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended)
     return entered, release
@@ -661,24 +669,33 @@ async def test_debounced_runtime_save_flushes_under_lock(
     ).mode.comfort_value_ct_per_c2h == pytest.approx(expected)
 
 
-# --- Execution Lock Serialization, Rollback & Cancellation ---
+# --- Execution Lock Serialization, Post-Apply Confirm & Cancellation ---
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["shutdown", "cancel"])
-async def test_inflight_execution_rollback_on_shutdown_or_cancel(
+async def test_inflight_execution_confirm_on_shutdown_or_cancel(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """Shutdown drains rollback before flush; external cancel triggers full rollback."""
+    """Shutdown drains post-apply confirm before flush; cancel leaves MHI unset."""
     now_utc = _now_utc(60)
     _hass, coord = await _setup_live_coord(
         now_utc, entry_id=f"exec_rb_{mode}", cv_running=True
     )
     failed = frozenset({"z1_heat", "mhi_ac"}) if mode == "shutdown" else frozenset()
+    mhi_outcome = (
+        cc.DispatchOutcome.FAILED_CLEAN
+        if mode == "shutdown"
+        else cc.DispatchOutcome.NOT_ATTEMPTED
+    )
 
     async with _TaskScope() as scope:
         apply_entered, allow_apply = _gate_actuator_apply(
-            monkeypatch, coord, scope, failed_steps=failed
+            monkeypatch,
+            coord,
+            scope,
+            failed_steps=failed,
+            mhi_outcome=mhi_outcome,
         )
         exec_task = scope.spawn(
             coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
@@ -687,7 +704,9 @@ async def test_inflight_execution_rollback_on_shutdown_or_cancel(
 
         assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
         assert coord.runtime_state.execution.last_z1_target_c == 29
-        assert coord.runtime_state.overrides.mhi_last_sent_cmd is not None
+        # Post-apply commit: unconfirmed MHI command is NOT visible during async_apply.
+        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
 
         if mode == "shutdown":
             shutdown_task = scope.spawn(coord.async_shutdown())
@@ -720,15 +739,23 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
     _hass, coord = await _setup_live_coord(now_utc)
     async with _TaskScope() as scope:
         events: list[str] = []
-        orig_rollback = coord._apply_rollback
+        orig_confirm = coord._confirm_dispatch
 
-        def _tracked_rollback(failed: frozenset[str]) -> None:
-            events.append("rollback")
-            orig_rollback(failed)
+        def _tracked_confirm(
+            plan: cc.ActuatorStepPlan,
+            report: cc.DispatchReport,
+            confirm_mono: float,
+        ) -> None:
+            events.append("confirm")
+            orig_confirm(plan, report, confirm_mono)
 
-        monkeypatch.setattr(coord, "_apply_rollback", _tracked_rollback)
+        monkeypatch.setattr(coord, "_confirm_dispatch", _tracked_confirm)
         apply_entered, allow_apply = _gate_actuator_apply(
-            monkeypatch, coord, scope, failed_steps=frozenset({"valves_open", "mhi_ac"})
+            monkeypatch,
+            coord,
+            scope,
+            failed_steps=frozenset({"valves_open", "mhi_ac"}),
+            mhi_outcome=cc.DispatchOutcome.FAILED_CLEAN,
         )
         exec_task = scope.spawn(
             coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
@@ -751,7 +778,7 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
             asyncio.gather(exec_task, pause_task, resume_task), timeout=1.0
         )
 
-    assert events == ["rollback", "paused", "resumed"]
+    assert events == ["confirm", "paused", "resumed"]
     assert coord.runtime_state.active_control is True
     assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
     assert coord.runtime_state.execution.wp_currently_running is False
@@ -763,7 +790,7 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
 async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`async_clear_all_overrides` waits for failing Phase 2 MHI rollback."""
+    """`async_clear_all_overrides` waits for failing Phase 2 MHI dispatch."""
     now_utc = _now_utc(60)
     _hass, coord = await _setup_live_coord(now_utc)
     prev_cmd = cc.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
@@ -781,7 +808,11 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
 
     async with _TaskScope() as scope:
         apply_entered, allow_apply = _gate_actuator_apply(
-            monkeypatch, coord, scope, failed_steps=frozenset({"mhi_ac"})
+            monkeypatch,
+            coord,
+            scope,
+            failed_steps=frozenset({"mhi_ac"}),
+            mhi_outcome=cc.DispatchOutcome.FAILED_CLEAN,
         )
         exec_task = scope.spawn(
             coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
@@ -805,7 +836,7 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
 async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation in `valves_close` preserves already-dispatched `mhi_ac` state."""
+    """Cancellation in `valves_close` commits completed `mhi_ac` with confirm_mono."""
     now_utc = _now_utc(60)
     e = house_config.HOUSE_ENTITIES
     # Keep CV_HEATING active with `valve_badkamer` open so `z1_heat` (step 5)
@@ -817,14 +848,19 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
         extra_open_valves=(e.valve_badkamer,),
         await_backfill=True,
     )
+    tick_mono = time.monotonic() + 60.0
     async with _TaskScope() as scope:
         valves_entered, valves_release = asyncio.Event(), scope.event()
-        rollback_buckets: list[frozenset[str]] = []
-        orig_rollback, orig_call = coord._apply_rollback, hass.services.async_call
+        confirm_snapshots: list[tuple[cc.DispatchOutcome, float]] = []
+        orig_confirm, orig_call = coord._confirm_dispatch, hass.services.async_call
 
-        def _spy_rollback(failed: frozenset[str], **kwargs: Any) -> None:
-            rollback_buckets.append(failed)
-            orig_rollback(failed, **kwargs)
+        def _spy_confirm(
+            plan: cc.ActuatorStepPlan,
+            report: cc.DispatchReport,
+            confirm_mono: float,
+        ) -> None:
+            confirm_snapshots.append((report.mhi_ac, confirm_mono))
+            orig_confirm(plan, report, confirm_mono)
 
         async def _gated_call(
             domain: str,
@@ -841,31 +877,32 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
                 await valves_release.wait()
             return await orig_call(domain, service, service_data, **kwargs)
 
-        monkeypatch.setattr(coord, "_apply_rollback", _spy_rollback)
+        monkeypatch.setattr(coord, "_confirm_dispatch", _spy_confirm)
         monkeypatch.setattr(hass.services, "async_call", _gated_call)
 
         exec_task = scope.spawn(
-            coord.async_run_execution_tick(
-                now_utc=now_utc, mono_now=time.monotonic() + 60.0
-            )
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=tick_mono)
         )
         await asyncio.wait_for(valves_entered.wait(), timeout=2.0)
 
-        sent_cmd = coord.mhi_guard.last_sent_cmd
-        assert sent_cmd is not None
-        assert sent_cmd.hvac_mode == "heat"
-        assert coord.mhi_guard._sent_mono is not None
+        # Still inside `async_apply` -> post-apply confirm has NOT run yet.
+        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
+        assert coord.last_step_plan is not None
+        expected_cmd = coord.last_step_plan.mhi_ac_cmd
+        assert expected_cmd is not None
+        assert expected_cmd.hvac_mode == "heat"
 
         exec_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(exec_task, timeout=1.0)
 
-    assert len(rollback_buckets) == 1
-    assert {"valves_close", "sonoff_on"} <= rollback_buckets[0]
-    assert rollback_buckets[0].isdisjoint({"mhi_ac", "z1_heat"})
-    assert coord.mhi_guard.last_sent_cmd == sent_cmd
-    assert coord.mhi_guard._sent_mono is not None
-    assert coord.runtime_state.overrides.mhi_last_sent_cmd == sent_cmd
+    assert len(confirm_snapshots) == 1
+    assert confirm_snapshots[0][0] is cc.DispatchOutcome.SUCCEEDED
+    assert confirm_snapshots[0][1] >= tick_mono
+    assert coord.mhi_guard.last_sent_cmd == expected_cmd
+    assert coord.mhi_guard._sent_mono == confirm_snapshots[0][1]
+    assert coord.runtime_state.overrides.mhi_last_sent_cmd == expected_cmd
     assert coord.runtime_state.execution.last_z1_target_c == 29
     assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
 

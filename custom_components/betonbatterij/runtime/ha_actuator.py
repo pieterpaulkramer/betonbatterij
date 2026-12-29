@@ -13,7 +13,8 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from homeassistant.core import HomeAssistant
 
@@ -21,6 +22,8 @@ from ..const import OFFLINE_HA_STATES
 from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
     ActuatorStepPlan,
+    DispatchOutcome,
+    DispatchReport,
     ExecutionTelemetry,
     ManifoldNodeId,
     MhiAcCommand,
@@ -38,7 +41,40 @@ _OP_MODE_MATCH: Mapping[WpOperatingModeCommand, tuple[tuple[str, ...], str]] = {
     "heat_only": (("heat", "heatonly"), "Heat only"),
     "dhw_only": (("dhw", "dhwonly", "tank", "tankonly"), "DHW only"),
 }
-_ServiceCall = tuple[str, str, dict[str, Any]]
+
+
+_ReportField = Literal[
+    "wp_heatpump",
+    "wp_operating_mode",
+    "wp_z1_target",
+    "wp_dhw_target",
+    "sonoff",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _ServiceCall:
+    domain: str
+    service: str
+    payload: dict[str, Any]
+    report_field: _ReportField | None = None
+
+
+def _set_report_field(
+    report: DispatchReport, field: _ReportField, outcome: DispatchOutcome
+) -> None:
+    if field == "wp_heatpump":
+        report.wp_heatpump = outcome
+    elif field == "wp_operating_mode":
+        report.wp_operating_mode = outcome
+    elif field == "wp_z1_target":
+        report.wp_z1_target = outcome
+    elif field == "wp_dhw_target":
+        report.wp_dhw_target = outcome
+    else:
+        report.sonoff = outcome
+
+
 _STEP_BUCKET_ORDER: tuple[str, ...] = (
     "sonoff_off",
     "hp_off",
@@ -53,7 +89,16 @@ _STEP_BUCKET_ORDER: tuple[str, ...] = (
     "valves_close",
     "sonoff_on",
 )
-ALL_STEP_BUCKETS: frozenset[str] = frozenset(_STEP_BUCKET_ORDER)
+
+
+def _aggregate_mhi_outcomes(outcomes: Sequence[DispatchOutcome]) -> DispatchOutcome:
+    if not outcomes:
+        return DispatchOutcome.NOT_ATTEMPTED
+    if all(outcome is DispatchOutcome.SUCCEEDED for outcome in outcomes):
+        return DispatchOutcome.SUCCEEDED
+    if all(outcome is DispatchOutcome.FAILED_CLEAN for outcome in outcomes):
+        return DispatchOutcome.FAILED_CLEAN
+    return DispatchOutcome.UNCERTAIN
 
 
 def _normalize_option(raw_text: str) -> str:
@@ -121,7 +166,7 @@ class ActuatorAdapter:
         ac_entity_id = self.entities.ac_kantoor_climate
         if ac_command.hvac_mode == "off":
             return [
-                (
+                _ServiceCall(
                     "climate",
                     "set_hvac_mode",
                     {"entity_id": ac_entity_id, "hvac_mode": "off"},
@@ -133,7 +178,7 @@ class ActuatorAdapter:
             or _normalize_option(live_telemetry.ac_hvac_mode) != "heat"
         ):
             step_calls.append(
-                (
+                _ServiceCall(
                     "climate",
                     "set_hvac_mode",
                     {"entity_id": ac_entity_id, "hvac_mode": "heat"},
@@ -144,7 +189,7 @@ class ActuatorAdapter:
             or abs(live_telemetry.ac_target_temp_c - ac_command.target_temp_c) > 0.1
         ):
             step_calls.append(
-                (
+                _ServiceCall(
                     "climate",
                     "set_temperature",
                     {
@@ -164,7 +209,7 @@ class ActuatorAdapter:
                 live_telemetry.ac_fan_mode
             ) != _normalize_option(fan_option):
                 step_calls.append(
-                    (
+                    _ServiceCall(
                         "climate",
                         "set_fan_mode",
                         {"entity_id": ac_entity_id, "fan_mode": fan_option},
@@ -184,7 +229,7 @@ class ActuatorAdapter:
                 or _normalize_option(live_swing_mode) != _normalize_option(swing_option)
             ):
                 step_calls.append(
-                    (
+                    _ServiceCall(
                         "climate",
                         "set_swing_mode",
                         {"entity_id": ac_entity_id, "swing_mode": swing_option},
@@ -220,20 +265,22 @@ class ActuatorAdapter:
             resolved_option = self._resolve_option(
                 entities.wp_operating_mode, "options", match_targets, default_option
             )
-            service_call: _ServiceCall = (
+            service_call = _ServiceCall(
                 "select",
                 "select_option",
                 {"entity_id": entities.wp_operating_mode, "option": resolved_option},
+                report_field="wp_operating_mode",
             )
             target_step = (
                 "dhw_start" if plan.wp_operating_mode_cmd == "dhw_only" else "dhw_safe"
             )
             steps[target_step].append(service_call)
         if plan.wp_heatpump_cmd is True:
-            hp_on_call: _ServiceCall = (
+            hp_on_call = _ServiceCall(
                 "switch",
                 "turn_on",
                 {"entity_id": entities.wp_heatpump_state_switch},
+                report_field="wp_heatpump",
             )
             if plan.primary_activity is PrimaryActivity.DHW:
                 steps["dhw_start"].append(hp_on_call)
@@ -241,17 +288,20 @@ class ActuatorAdapter:
                 steps["z1_heat"].append(hp_on_call)
         if plan.wp_force_dhw_cmd:
             steps["dhw_start"].append(
-                ("switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch})
+                _ServiceCall(
+                    "switch", "turn_on", {"entity_id": entities.wp_force_dhw_switch}
+                )
             )
         if plan.wp_dhw_target_cmd is not None:
             steps["dhw_target"].append(
-                (
+                _ServiceCall(
                     "water_heater",
                     "set_temperature",
                     {
                         "entity_id": entities.wp_water_heater,
                         "temperature": int(plan.wp_dhw_target_cmd),
                     },
+                    report_field="wp_dhw_target",
                 )
             )
         if plan.wp_z1_target_cmd is not None:
@@ -259,13 +309,14 @@ class ActuatorAdapter:
             # adhesive from overtemp; >= 24 °C avoids low-delta-T HP faults.
             clamped_target_c = max(24, min(34, int(plan.wp_z1_target_cmd)))
             steps["z1_heat"].append(
-                (
+                _ServiceCall(
                     "climate",
                     "set_temperature",
                     {
                         "entity_id": entities.wp_z1_climate,
                         "temperature": clamped_target_c,
                     },
+                    report_field="wp_z1_target",
                 )
             )
 
@@ -283,39 +334,54 @@ class ActuatorAdapter:
         }
         if plan.sonoff_cmd is False:
             steps["sonoff_off"].append(
-                (
+                _ServiceCall(
                     "switch",
                     "turn_off",
                     {"entity_id": entities.sonoff_dhw_heater_switch},
+                    report_field="sonoff",
                 )
             )
         if plan.wp_heatpump_cmd is False:
             steps["hp_off"].append(
-                (
+                _ServiceCall(
                     "switch",
                     "turn_off",
                     {"entity_id": entities.wp_heatpump_state_switch},
+                    report_field="wp_heatpump",
                 )
             )
         if plan.ec_pump_cmd is False:
             steps["pump_off"].append(
-                ("switch", "turn_off", {"entity_id": entities.pump_secondary_switch})
+                _ServiceCall(
+                    "switch",
+                    "turn_off",
+                    {"entity_id": entities.pump_secondary_switch},
+                )
             )
         if unique_open_ids:
             steps["valves_open"].append(
-                ("switch", "turn_on", {"entity_id": unique_open_ids})
+                _ServiceCall("switch", "turn_on", {"entity_id": unique_open_ids})
             )
         if plan.ec_pump_cmd is True:
             steps["pump_on"].append(
-                ("switch", "turn_on", {"entity_id": entities.pump_secondary_switch})
+                _ServiceCall(
+                    "switch",
+                    "turn_on",
+                    {"entity_id": entities.pump_secondary_switch},
+                )
             )
         if unique_close_ids:
             steps["valves_close"].append(
-                ("switch", "turn_off", {"entity_id": unique_close_ids})
+                _ServiceCall("switch", "turn_off", {"entity_id": unique_close_ids})
             )
         if plan.sonoff_cmd is True:
             steps["sonoff_on"].append(
-                ("switch", "turn_on", {"entity_id": entities.sonoff_dhw_heater_switch})
+                _ServiceCall(
+                    "switch",
+                    "turn_on",
+                    {"entity_id": entities.sonoff_dhw_heater_switch},
+                    report_field="sonoff",
+                )
             )
         self._append_heatpump_steps(steps, plan)
         if plan.mhi_ac_cmd is not None:
@@ -326,78 +392,121 @@ class ActuatorAdapter:
 
     async def _async_call(
         self,
-        domain: str,
-        service: str,
-        payload: dict[str, Any],
-    ) -> bool:
+        call: _ServiceCall,
+    ) -> DispatchOutcome:
         timeout_s = _ACTUATOR_CALL_TIMEOUT_S
         if self._apply_deadline_mono is not None:
             remaining_s = self._apply_deadline_mono - time.monotonic()
             if remaining_s <= 0.0:
                 _LOGGER.warning(
                     "Actuator %s.%s skipped for %s: apply deadline exceeded",
-                    domain,
-                    service,
-                    payload.get("entity_id"),
+                    call.domain,
+                    call.service,
+                    call.payload.get("entity_id"),
                 )
-                return False
+                return DispatchOutcome.FAILED_CLEAN
             timeout_s = min(timeout_s, remaining_s)
-        _LOGGER.debug("Dispatching actuator %s.%s: %s", domain, service, payload)
+        _LOGGER.debug(
+            "Dispatching actuator %s.%s: %s", call.domain, call.service, call.payload
+        )
         try:
             async with asyncio.timeout(timeout_s):
                 await self.hass.services.async_call(
-                    domain, service, payload, blocking=True
+                    call.domain, call.service, call.payload, blocking=True
                 )
-            return True
+            return DispatchOutcome.SUCCEEDED
+        except TimeoutError as err:
+            _LOGGER.warning(
+                "Actuator %s.%s timed out for %s: %s",
+                call.domain,
+                call.service,
+                call.payload.get("entity_id"),
+                err,
+            )
+            return DispatchOutcome.UNCERTAIN
         except Exception as err:
             _LOGGER.warning(
                 "Actuator %s.%s failed for %s: %s",
-                domain,
-                service,
-                payload.get("entity_id"),
+                call.domain,
+                call.service,
+                call.payload.get("entity_id"),
                 err,
             )
-            return False
+            return DispatchOutcome.FAILED_CLEAN
 
     async def _dispatch_all(
         self,
         step_calls: Sequence[_ServiceCall],
+        report: DispatchReport,
         *,
         fail_fast: bool = False,
     ) -> bool:
         all_succeeded = True
-        for domain, service, payload in step_calls:
-            call_succeeded = await self._async_call(domain, service, payload)
-            all_succeeded = call_succeeded and all_succeeded
-            if not call_succeeded and fail_fast:
+        for call in step_calls:
+            try:
+                outcome = await self._async_call(call)
+            except asyncio.CancelledError:
+                if call.report_field is not None:
+                    _set_report_field(
+                        report, call.report_field, DispatchOutcome.UNCERTAIN
+                    )
+                raise
+            if call.report_field is not None:
+                _set_report_field(report, call.report_field, outcome)
+            succeeded = outcome is DispatchOutcome.SUCCEEDED
+            all_succeeded = succeeded and all_succeeded
+            if not succeeded and fail_fast:
                 return False
         return all_succeeded
+
+    async def _dispatch_mhi_ac(
+        self,
+        step_calls: Sequence[_ServiceCall],
+        report: DispatchReport,
+    ) -> None:
+        if not step_calls:
+            return
+        outcomes: list[DispatchOutcome] = []
+        try:
+            for call in step_calls:
+                try:
+                    outcomes.append(await self._async_call(call))
+                except asyncio.CancelledError:
+                    outcomes.append(DispatchOutcome.UNCERTAIN)
+                    raise
+        finally:
+            agg = _aggregate_mhi_outcomes(outcomes)
+            report.mhi_ac = agg
+            if agg is not DispatchOutcome.SUCCEEDED:
+                report.failed_steps.add("mhi_ac")
 
     async def _dispatch_step(
         self,
         step_name: str,
         steps: Mapping[str, list[_ServiceCall]],
-        failed_steps: set[str],
+        report: DispatchReport,
         *,
-        completed_steps: set[str] | None = None,
         blocked_reason: str | None = None,
         fail_fast: bool = False,
     ) -> bool:
         """Dispatch `steps[step_name]`, returning True if blocked or failed."""
         step_calls = steps[step_name]
         if not step_calls:
-            if completed_steps is not None:
-                completed_steps.add(step_name)
             return False
         if blocked_reason is not None:
             _LOGGER.warning("%s", blocked_reason)
-            failed_steps.add(step_name)
+            report.failed_steps.add(step_name)
             return True
-        if not await self._dispatch_all(step_calls, fail_fast=fail_fast):
-            failed_steps.add(step_name)
+        try:
+            succeeded = await self._dispatch_all(
+                step_calls, report, fail_fast=fail_fast
+            )
+        except asyncio.CancelledError:
+            report.failed_steps.add(step_name)
+            raise
+        if not succeeded:
+            report.failed_steps.add(step_name)
             return True
-        if completed_steps is not None:
-            completed_steps.add(step_name)
         return False
 
     async def async_apply(
@@ -405,9 +514,9 @@ class ActuatorAdapter:
         plan: ActuatorStepPlan,
         *,
         live_telemetry: ExecutionTelemetry,
+        report: DispatchReport,
         active_control: bool = False,
-        completed_steps: set[str] | None = None,
-    ) -> frozenset[str]:
+    ) -> DispatchReport:
         """Apply `plan` via single-point `active_control` gate with 4 hard barriers.
 
         Steps execute sequentially (with fail-fast within the ordered heat-pump
@@ -430,33 +539,26 @@ class ActuatorAdapter:
           write never blocks `z1_heat` or `sonoff_on`.
         """
         if not active_control:
-            return frozenset()  # Single-point gate: strictly 0 HA service calls!
+            return report  # Single-point gate: strictly 0 HA service calls!
 
         steps = self._build_steps(plan, live_telemetry)
-        failed_steps: set[str] = set()
         self._apply_deadline_mono = time.monotonic() + _ACTUATOR_APPLY_BUDGET_S
         try:
             # Step 1: Safety shutdowns (Sonoff mutex -> HP off -> EC pump off).
-            sonoff_off_failed = await self._dispatch_step(
-                "sonoff_off", steps, failed_steps, completed_steps=completed_steps
-            )
-            hp_off_failed = await self._dispatch_step(
-                "hp_off", steps, failed_steps, completed_steps=completed_steps
-            )
-            pump_off_failed = await self._dispatch_step(
-                "pump_off", steps, failed_steps, completed_steps=completed_steps
-            )
+            sonoff_off_failed = await self._dispatch_step("sonoff_off", steps, report)
+            hp_off_failed = await self._dispatch_step("hp_off", steps, report)
+            pump_off_failed = await self._dispatch_step("pump_off", steps, report)
 
             # Step 2: Open valves (fail closed when requested valves are all offline).
             want_open = any(
                 should_open is True for should_open in plan.valve_cmds.values()
             )
             if want_open and not steps["valves_open"]:
-                failed_steps.add("valves_open")
+                report.failed_steps.add("valves_open")
                 valve_open_failed = True
             else:
                 valve_open_failed = await self._dispatch_step(
-                    "valves_open", steps, failed_steps, completed_steps=completed_steps
+                    "valves_open", steps, report
                 )
 
             # Step 3: Start EC pump behind Barrier 3 (never dead-head closed valves).
@@ -468,8 +570,7 @@ class ActuatorAdapter:
             await self._dispatch_step(
                 "pump_on",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 blocked_reason=(
                     "Barrier 3 aborted EC pump start: "
                     "valve turn_on failed and no valve is open"
@@ -483,8 +584,7 @@ class ActuatorAdapter:
             await self._dispatch_step(
                 "dhw_start",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 blocked_reason=(
                     "Barrier 1 aborted WP DHW start: "
                     "Sonoff turn_off failed (2.8 kW + 3 kW mutex)"
@@ -496,18 +596,14 @@ class ActuatorAdapter:
             dhw_safe_failed = await self._dispatch_step(
                 "dhw_safe",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 fail_fast=True,
             )
-            await self._dispatch_step(
-                "dhw_target", steps, failed_steps, completed_steps=completed_steps
-            )
+            await self._dispatch_step("dhw_target", steps, report)
             await self._dispatch_step(
                 "z1_heat",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 blocked_reason=(
                     "Barrier 4 aborted Z1 heat start: "
                     "WP DHW safe-mode switch failed (prevents Heat+DHW)"
@@ -516,9 +612,7 @@ class ActuatorAdapter:
                 ),
                 fail_fast=True,
             )
-            await self._dispatch_step(
-                "mhi_ac", steps, failed_steps, completed_steps=completed_steps
-            )
+            await self._dispatch_mhi_ac(steps["mhi_ac"], report)
 
             # Step 7: Close valves behind Barrier 2 (never dead-head running pump).
             remaining_open_valves = any(
@@ -547,8 +641,7 @@ class ActuatorAdapter:
             await self._dispatch_step(
                 "valves_close",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 blocked_reason=close_blocked_reason,
             )
 
@@ -556,8 +649,7 @@ class ActuatorAdapter:
             await self._dispatch_step(
                 "sonoff_on",
                 steps,
-                failed_steps,
-                completed_steps=completed_steps,
+                report,
                 blocked_reason=(
                     "Barrier 4 aborted Sonoff start: "
                     "WP DHW safe-mode switch or heat-pump stop failed (mutex)"
@@ -567,7 +659,7 @@ class ActuatorAdapter:
             )
         finally:
             self._apply_deadline_mono = None
-        return frozenset(failed_steps)
+        return report
 
 
-__all__ = ["ALL_STEP_BUCKETS", "ActuatorAdapter"]
+__all__ = ["ActuatorAdapter"]

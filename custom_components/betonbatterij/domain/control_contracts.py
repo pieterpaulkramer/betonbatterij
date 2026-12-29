@@ -31,6 +31,7 @@ compute_next_2300_local_utc = time_utils.compute_next_2300_local_utc
 to_jsonable = primitives.to_jsonable
 
 DT_PLAN_S: int = time_utils.QUARTER_S
+HARDWARE_OVERRIDE_DURATION_S: int = 3 * 3600  # 10_800 s (3 hours)
 MAX_FLEX_MARGIN_C: float = 2.5
 HORIZON_MIN_SLOTS: int = 4
 HORIZON_NOMINAL_MIN_SLOTS: int = 48
@@ -872,6 +873,28 @@ class ActuatorStepPlan:
     eeprom_warning: bool = False
     heating_mode_mismatch: bool = False
     reasons: tuple[ReasonCode, ...] = ()
+
+
+class DispatchOutcome(StrEnum):
+    """Per-command physical HA service dispatch outcome."""
+
+    NOT_ATTEMPTED = "not_attempted"
+    SUCCEEDED = "succeeded"
+    FAILED_CLEAN = "failed_clean"
+    UNCERTAIN = "uncertain"
+
+
+@dataclass(slots=True)
+class DispatchReport:
+    """Mutable per-tick dispatch outcome ledger populated live by `ActuatorAdapter`."""
+
+    mhi_ac: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    wp_heatpump: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    wp_operating_mode: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    wp_z1_target: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    wp_dhw_target: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    sonoff: DispatchOutcome = DispatchOutcome.NOT_ATTEMPTED
+    failed_steps: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)

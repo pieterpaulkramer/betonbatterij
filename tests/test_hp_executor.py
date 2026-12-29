@@ -3654,7 +3654,7 @@ def test_executor_buffer_harvest_min_start_temp_and_effective_air_ref() -> None:
 
 
 # ============================================================================
-# 5. MhiAcGuard — Defrost Freeze, Restart Safety, Rollback & Reacquire
+# 5. MhiAcGuard — Defrost Freeze, Restart Safety, Confirm & Reacquire
 # ============================================================================
 
 
@@ -3662,7 +3662,7 @@ def test_mhi_ac_guard_defrost_restart_fan_case_and_reacquire() -> None:
     """Verifies MHI defrost freeze, restart safety, fan case norm, and reacquire."""
     guard = mhi_mod.MhiAcGuard()
     t0 = int(datetime(2026, 1, 15, 11, 0, tzinfo=_CET).astimezone(UTC).timestamp())
-    t_2300 = int(datetime(2026, 1, 15, 23, 0, tzinfo=_CET).astimezone(UTC).timestamp())
+    t_exp = t0 + 120 + cc.HARDWARE_OVERRIDE_DURATION_S
 
     # First tick after HA restart sees live AC "heat" -> adopts observed_mode,
     # NO false IR override!
@@ -3691,51 +3691,59 @@ def test_mhi_ac_guard_defrost_restart_fan_case_and_reacquire() -> None:
     assert r_def.override_active is False
     assert r_def.reason is _RC.OFFICE_AC_DEFROST
 
-    # Genuine external IR change (mode off after grace) -> latches override until 23:00!
+    # Genuine external IR change (mode off after grace) -> latches 3 h override!
     r_ir = guard.step(
         it_heat, _tel(ac_mode="off", ac_temp=20.0, ac_fan="low"), t0 + 120, 120.0
     )
     assert r_ir.override_active is True
-    assert r_ir.override_until_utc == t_2300
+    assert r_ir.override_until_utc == t_exp
     assert r_ir.command is None
     assert r_ir.reason is _RC.OFFICE_OVERRIDE
 
-    # At 23:00 expiry with live AC still "heat" & intent "off" -> sends OFF cleanly,
+    # At 3 h expiry with live AC still "heat" & intent "off" -> sends OFF cleanly,
     # NO self-relatch!
     it_off = _office_intent(mode=_OM.OFF, hvac_mode="off", send_command=True)
     r_exp = guard.step(
-        it_off, _tel(ac_mode="heat", ac_temp=21.0, ac_fan="medium"), t_2300, 43_200.0
+        it_off,
+        _tel(ac_mode="heat", ac_temp=21.0, ac_fan="medium"),
+        t_exp,
+        float(120 + cc.HARDWARE_OVERRIDE_DURATION_S),
     )
     assert r_exp.override_active is False
     assert r_exp.command == cc.MhiAcCommand(hvac_mode="off")
 
     # Reacquire via explicit clear_override=True while live is "heat" & intent is "off".
-    guard.restore_override(t_2300 + 86400)
+    guard.restore_override(t_exp + 86400)
     r_clr = guard.step(
         it_off,
         _tel(ac_mode="heat", ac_temp=20.5, ac_fan="low"),
-        t_2300 + 60,
-        43_260.0,
+        t_exp + 60,
+        float(180 + cc.HARDWARE_OVERRIDE_DURATION_S),
         clear_override=True,
     )
     assert r_clr.override_active is False
     assert r_clr.command == cc.MhiAcCommand(hvac_mode="off")
+    guard.confirm_dispatch(
+        r_clr.command,
+        cc.DispatchOutcome.SUCCEEDED,
+        float(180 + cc.HARDWARE_OVERRIDE_DURATION_S),
+    )
 
     # 15 s echo grace prevents duplicate commands & false IR override.
     r_grace = guard.step(
         it_off,
         _tel(ac_mode="heat", ac_temp=20.5, ac_fan="low"),
-        t_2300 + 70,
-        43_270.0,
+        t_exp + 70,
+        float(190 + cc.HARDWARE_OVERRIDE_DURATION_S),
     )
     assert r_grace.command is None
     assert r_grace.override_active is False
 
 
-def test_mhi_ac_guard_rollback_failed_command_and_restart_ir_detection() -> None:
-    """Failed command rollback blocks false IR override; restore detects restart IR."""
+def test_mhi_ac_guard_post_apply_confirm_uncertain_and_restart_ir_detection() -> None:
+    """Post-apply confirm handles FAILED_CLEAN, UNCERTAIN, and restart IR detection."""
     t0 = int(datetime(2026, 1, 15, 11, 0, tzinfo=_CET).astimezone(UTC).timestamp())
-    t_2300 = int(datetime(2026, 1, 15, 23, 0, tzinfo=_CET).astimezone(UTC).timestamp())
+    t_exp = t0 + 120 + cc.HARDWARE_OVERRIDE_DURATION_S
     it_heat = _office_intent(
         mode=_OM.AC_MAINTAIN,
         hvac_mode="heat",
@@ -3747,26 +3755,79 @@ def test_mhi_ac_guard_rollback_failed_command_and_restart_ir_detection() -> None
         hvac_mode="heat", target_temp_c=20.0, fan_mode="low", swing_mode="lowest"
     )
 
-    # 1. Failed AC service call -> rollback prevents false IR-override 60 s later!
+    # 1. step() does NOT mutate last_sent_cmd before confirm_dispatch;
+    # FAILED_CLEAN leaves it None and retries without false IR-override.
     g_rb = mhi_mod.MhiAcGuard()
     r1 = g_rb.step(it_heat, _tel(ac_mode="off"), t0, 0.0)
     assert r1.command == exp_cmd
-    assert g_rb.last_sent_cmd == exp_cmd
+    assert g_rb.last_sent_cmd is None
 
-    g_rb.rollback_failed_command()
+    g_rb.confirm_dispatch(r1.command, cc.DispatchOutcome.FAILED_CLEAN, 1.0)
     assert g_rb.last_sent_cmd is None
 
     r2 = g_rb.step(it_heat, _tel(ac_mode="off"), t0 + 60, 60.0)
     assert r2.override_active is False
     assert r2.command == exp_cmd
 
-    # 2. Cross-restart IR detection via restore_override(..., last_sent_cmd=...).
+    # 2. Confirm a prior command first (heat 20.0 low), verify NOT_ATTEMPTED
+    # leaves it intact, then deliver UNCERTAIN on a delta command (heat 21.0):
+    # clears prior confirmed state, suppresses false IR-override and 5 s re-send
+    # during the 15 s echo grace, then retries cleanly once echo grace elapses.
+    g_unc = mhi_mod.MhiAcGuard()
+    r_init = g_unc.step(it_heat, _tel(ac_mode="off"), t0, 0.0)
+    assert r_init.command == exp_cmd
+    g_unc.confirm_dispatch(r_init.command, cc.DispatchOutcome.SUCCEEDED, 1.0)
+    assert g_unc.last_sent_cmd == exp_cmd
+
+    g_unc.confirm_dispatch(r_init.command, cc.DispatchOutcome.NOT_ATTEMPTED, 2.0)
+    assert g_unc.last_sent_cmd == exp_cmd
+
+    it_heat_21 = _office_intent(
+        mode=_OM.AC_MAINTAIN,
+        hvac_mode="heat",
+        target_temp_c=21.0,
+        fan_mode="low",
+        send_command=True,
+    )
+    exp_cmd_21 = cc.MhiAcCommand(
+        hvac_mode="heat", target_temp_c=21.0, fan_mode="low", swing_mode="lowest"
+    )
+    r_unc1 = g_unc.step(
+        it_heat_21, _tel(ac_mode="heat", ac_temp=20.0, ac_fan="low"), t0 + 60, 60.0
+    )
+    assert r_unc1.command == exp_cmd_21
+    g_unc.confirm_dispatch(r_unc1.command, cc.DispatchOutcome.UNCERTAIN, 62.0)
+    assert g_unc.last_sent_cmd is None
+
+    r_unc_5s = g_unc.step(
+        it_heat_21, _tel(ac_mode="heat", ac_temp=19.0, ac_fan="quiet"), t0 + 65, 67.0
+    )
+    assert r_unc_5s.command is None
+    assert r_unc_5s.override_active is False
+
+    r_unc_retry = g_unc.step(
+        it_heat_21, _tel(ac_mode="heat", ac_temp=20.0, ac_fan="low"), t0 + 80, 82.0
+    )
+    assert r_unc_retry.override_active is False
+    assert r_unc_retry.command == exp_cmd_21
+
+    # Stale "off" echo during UNCERTAIN echo-grace must NOT clear
+    # `_reacquire_pending` early and trigger a 5 s re-send of a `heat` command.
+    g_unc.confirm_dispatch(r_unc_retry.command, cc.DispatchOutcome.UNCERTAIN, 83.0)
+    r_unc_off_5s = g_unc.step(it_heat_21, _tel(ac_mode="off"), t0 + 88, 88.0)
+    assert r_unc_off_5s.command is None
+    assert r_unc_off_5s.override_active is False
+    r_unc_off_retry = g_unc.step(it_heat_21, _tel(ac_mode="off"), t0 + 100, 100.0)
+    assert r_unc_off_retry.override_active is False
+    assert r_unc_off_retry.command == exp_cmd_21
+
+    # 3. Cross-restart IR detection via restore_override(..., last_sent_cmd=...).
     g_re = mhi_mod.MhiAcGuard()
     g_re.restore_override(None, last_sent_cmd=exp_cmd)
     assert g_re.last_sent_cmd == exp_cmd
     r_ir = g_re.step(it_heat, _tel(ac_mode="off"), t0 + 120, 120.0)
     assert r_ir.override_active is True
-    assert r_ir.override_until_utc == t_2300
+    assert r_ir.override_until_utc == t_exp
     assert r_ir.command is None
     assert r_ir.reason is _RC.OFFICE_OVERRIDE
 
@@ -3782,8 +3843,8 @@ def test_mhi_ac_guard_rollback_failed_command_and_restart_ir_detection() -> None
     assert r_ok.command is None
 
 
-def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() -> None:
-    """MhiAcGuard: None temp/fan, clear_override rollback, and send_command."""
+def test_mhi_ac_guard_none_readings_clear_and_reacquire_send_command() -> None:
+    """MhiAcGuard: None temp/fan, clear_override post-apply, and send_command."""
     guard = mhi_mod.MhiAcGuard()
     t0 = _utc_ts(2026, 1, 15, 10, 0)
     it_heat = cc.OfficeAcIntent(
@@ -3818,7 +3879,7 @@ def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() 
     )
     assert res_none_fan.override_active is False
 
-    # 2. clear_override() drops rollback snapshot so failed rollback cannot undo it.
+    # 2. clear_override() drops unconfirmed state; late FAILED_CLEAN cannot undo it.
     g_clr = mhi_mod.MhiAcGuard()
     r_send = g_clr.step(
         it_heat,
@@ -3828,7 +3889,7 @@ def test_mhi_ac_guard_none_readings_clear_rollback_and_reacquire_send_command() 
     )
     assert r_send.command is not None
     g_clr.clear_override()
-    g_clr.rollback_failed_command()
+    g_clr.confirm_dispatch(r_send.command, cc.DispatchOutcome.FAILED_CLEAN, 1.0)
     assert g_clr.last_sent_cmd is None
     assert g_clr.override_until_utc is None
 

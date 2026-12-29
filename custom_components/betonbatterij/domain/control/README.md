@@ -278,8 +278,12 @@ flowchart TD
   cleared (`clear_override=True`), this flag suppresses IR-override detection
   until the AC confirms the new BetonBatterij command — preventing the previous
   IR state still sitting on the bus from immediately re-latching an override.
-- **Atomic rollback (`_MhiRollbackSnapshot`):** Rolls back the `15 s` echo-grace
-  tracker if the HA climate service call fails or is cancelled.
+- **Post-apply confirmation (`confirm_dispatch()`):** `step()` never mutates
+  `_last_sent_cmd` or `_sent_mono` before dispatch; `confirm_dispatch()` commits
+  the command on `DispatchOutcome.SUCCEEDED`, leaves prior confirmed state
+  untouched on `NOT_ATTEMPTED`/`FAILED_CLEAN`, and clears `_last_sent_cmd` /
+  `_observed_mode` with a `15 s` echo-grace hold (`_reacquire_pending=True`) on
+  `UNCERTAIN`.
 
 ### `sonoff_guard` (`sonoff_guard.py`)
 

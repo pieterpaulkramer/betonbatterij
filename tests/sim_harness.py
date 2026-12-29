@@ -2068,6 +2068,20 @@ class _ClosedLoopRunner:
             ),
         )
         self.plant.apply_step_plan(exec_res.step_plan)
+        if exec_res.step_plan.mhi_ac_cmd is not None:
+            self.mhi_guard.confirm_dispatch(
+                exec_res.step_plan.mhi_ac_cmd,
+                cc.DispatchOutcome.SUCCEEDED,
+                mono_s,
+            )
+            self.ctrl.runtime = dataclasses.replace(
+                self.ctrl.runtime,
+                overrides=dataclasses.replace(
+                    self.ctrl.runtime.overrides,
+                    mhi_override_until_utc=self.mhi_guard.override_until_utc,
+                    mhi_last_sent_cmd=self.mhi_guard.last_sent_cmd,
+                ),
+            )
         _check_step_safety(
             self.metrics,
             self.plant,
