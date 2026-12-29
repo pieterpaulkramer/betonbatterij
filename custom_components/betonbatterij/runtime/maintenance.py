@@ -1,11 +1,11 @@
 """Digital Twin maintenance jobs extracted from `BetonBatterijCoordinator`.
 
-Owns cold-start backfill (serialized under `calibration_session()`),
+Owns cold-start backfill (serialized under `twin.maintenance_session()`),
 3-phase MAP calibration with direct `inhibit_reason`, 14-day hindcast
 evaluation refresh, rollback/reset, and isolated CSV/JSON diagnostics export.
 All SQLite telemetry reads, calibration, evaluation, and export run off the
 event loop. Live 5-minute ticks are skipped while maintenance holds or awaits
-`_calibration_lock`, so no live catch-up replay or nested lock is needed.
+`TwinRuntime._lock`, so no live catch-up replay or nested lock is needed.
 """
 
 from __future__ import annotations
@@ -183,25 +183,6 @@ def _rows_to_columns(
     return columns
 
 
-def _finalize_backfill_engine_swap(
-    coordinator: BetonBatterijCoordinator,
-    staging_engine: DigitalTwinEngine,
-    *,
-    backfilled_rows: int,
-    latest_ts_utc: int,
-    latest_row: dict[str, float | int],
-) -> None:
-    _LOGGER.info(
-        "BetonBatterij cold-start backfill completed: %d 5-minute rows reconstructed.",
-        backfilled_rows,
-    )
-    staging_engine.update_flow_rates(coordinator.flow_rates_l_min)
-    coordinator.replace_engine(staging_engine)
-    if latest_ts_utc > 0:
-        coordinator.clock_guard.record_bridged_utc(latest_ts_utc, time.monotonic())
-    coordinator.last_raw_row = latest_row
-
-
 def _shutdown_calibration_outcome() -> dict[str, Any]:
     return {
         "accepted_wk": False,
@@ -213,8 +194,8 @@ def _shutdown_calibration_outcome() -> dict[str, Any]:
 async def async_run_cold_start_maintenance(
     coordinator: BetonBatterijCoordinator,
 ) -> int:
-    """Run cold-start backfill under `calibration_session()`."""
-    async with coordinator.calibration_session():
+    """Run cold-start backfill under `twin.maintenance_session()`."""
+    async with coordinator.twin.maintenance_session() as twin_session:
         if coordinator.is_shut_down() or coordinator.telemetry_store.row_count > 0:
             return 0
 
@@ -280,8 +261,7 @@ async def async_run_cold_start_maintenance(
             return backfilled_rows
         latest_row = max(reconstructed_rows, key=lambda row: int(row["ts_utc"]))
         latest_ts_utc = int(latest_row["ts_utc"])
-        _finalize_backfill_engine_swap(
-            coordinator,
+        twin_session.finalize_backfill_swap(
             staging_engine,
             backfilled_rows=backfilled_rows,
             latest_ts_utc=latest_ts_utc,
@@ -298,7 +278,7 @@ async def async_refresh_14d_eval(
     coordinator: BetonBatterijCoordinator, *, flush: bool = False
 ) -> None:
     """Refresh 14-day hindcast evaluation reports off the event loop."""
-    async with coordinator.calibration_session():
+    async with coordinator.twin.maintenance_session():
         if coordinator.is_shut_down() or (
             coordinator.telemetry_store.row_count == 0 and not flush
         ):
@@ -347,7 +327,7 @@ async def async_run_calibration_job(
     inhibit_reason: str | None = None,
 ) -> dict[str, Any]:
     """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
-    async with coordinator.calibration_session():
+    async with coordinator.twin.maintenance_session():
         if coordinator.is_shut_down():
             return _shutdown_calibration_outcome()
         if mode == "auto_weekly" and coordinator.telemetry_store.row_count == 0:
@@ -418,7 +398,7 @@ async def _async_param_mutation(
     *,
     operation: Literal["rollback", "reset"],
 ) -> bool:
-    async with coordinator.calibration_session():
+    async with coordinator.twin.maintenance_session():
         if coordinator.is_shut_down():
             return False
         if operation == "rollback" and not coordinator.engine.rollback_parameters(

@@ -427,7 +427,7 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
             in_flight -= 1
 
         monkeypatch.setattr(
-            coord.persistence.state_store, "async_save", _gated_state_save
+            coord._twin.persistence.state_store, "async_save", _gated_state_save
         )
 
         flush_task = scope.spawn(coord.async_flush_storage())
@@ -1398,7 +1398,7 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
 async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling `async_trigger_manual_calibration()` releases `calibration_lock`."""
+    """Cancelling `async_trigger_manual_calibration()` releases `TwinRuntime._lock`."""
     now_utc = _now_utc(300)
     _hass, coord = await _setup_live_coord(now_utc, await_backfill=True)
     epoch_before = coord.engine.param_epoch
@@ -1422,17 +1422,17 @@ async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch
         monkeypatch.setattr(coord.engine, "compute_calibration_plan", _gated_plan)
         cal_task = scope.spawn(coord.async_trigger_manual_calibration())
         await _wait_thread(worker_entered)
-        assert coord.calibration_lock.locked() is True
+        assert coord._twin._lock.locked() is True
 
         cal_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(cal_task, timeout=1.0)
 
-        assert coord.calibration_lock.locked() is False
+        assert coord._twin._lock.locked() is False
         assert coord.engine.param_epoch == epoch_before
-        async with coord.calibration_lock:
-            assert coord.calibration_lock.locked() is True
-        assert coord.calibration_lock.locked() is False
+        async with coord._twin.maintenance_session():
+            assert coord._twin._lock.locked() is True
+        assert coord._twin._lock.locked() is False
 
 
 # --- Startup, Partial Failure & Entry Lifecycle ---
@@ -1552,7 +1552,7 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
         )
     )
     await _save_engine_snapshot(
-        coord.persistence, seed_engine, last_ts_utc=_NOW_UTC - 300
+        coord._twin.persistence, seed_engine, last_ts_utc=_NOW_UTC - 300
     )
 
     loop_tid, load_tids = threading.get_ident(), []
@@ -1606,7 +1606,7 @@ async def test_corrupt_episode_bank_on_startup_leaves_clean_priors_engine(
         baseline_wk, c_floor_wh_k=baseline_wk.c_floor_wh_k * 1.4
     )
     await _save_engine_snapshot(
-        coord.persistence,
+        coord._twin.persistence,
         modified,
         last_ts_utc=_NOW_UTC - 300,
         episode_bank_override={"schema_version": 1, "buckets": {}, "corrupt": True},
@@ -1643,14 +1643,14 @@ async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_time
     )
     async with _TaskScope() as scope:
         load_entered, allow_load = asyncio.Event(), scope.event()
-        orig_load_all = coord.persistence.async_load_all
+        orig_load_all = coord._twin.persistence.async_load_all
 
         async def _gated_load_all() -> tuple[Any, Any, Any, Any]:
             load_entered.set()
             await allow_load.wait()
             return await orig_load_all()
 
-        monkeypatch.setattr(coord.persistence, "async_load_all", _gated_load_all)
+        monkeypatch.setattr(coord._twin.persistence, "async_load_all", _gated_load_all)
         setup_task = scope.spawn(coord.async_config_entry_first_refresh())
         await asyncio.wait_for(load_entered.wait(), timeout=1.0)
 
@@ -1982,7 +1982,7 @@ async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
 
 @pytest.mark.anyio
 async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None:
-    """`replace_engine()` advances `param_epoch` strictly above the outgoing engine."""
+    """`finalize_backfill_swap()` preserves strictly monotonic `param_epoch`."""
     _hass, _entry, coord = make_coordinator(entry_id="replace_epoch_entry")
     for step in range(5):
         coord.engine.update_flow_rates(
@@ -1993,7 +1993,13 @@ async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None
 
     fresh = twin_engine.DigitalTwinEngine()
     assert fresh.param_epoch == 0
-    coord.replace_engine(fresh)
+    async with coord._twin.maintenance_session() as twin_session:
+        twin_session.finalize_backfill_swap(
+            fresh,
+            backfilled_rows=1,
+            latest_ts_utc=1_768_003_200,
+            latest_row={"ts_utc": 1_768_003_200},
+        )
     assert coord.engine is fresh
     assert coord.engine.param_epoch > old_epoch
     assert (
@@ -2005,9 +2011,174 @@ async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None
     lower.update_flow_rates({**coord.flow_rates_l_min, "wk": 5.2})
     lower.update_flow_rates({**coord.flow_rates_l_min, "wk": 5.3})
     assert lower.param_epoch == 2
-    coord.replace_engine(lower)
+    async with coord._twin.maintenance_session() as twin_session:
+        twin_session.finalize_backfill_swap(
+            lower,
+            backfilled_rows=1,
+            latest_ts_utc=1_768_003_500,
+            latest_row={"ts_utc": 1_768_003_500},
+        )
     assert coord.engine is lower
     assert coord.engine.param_epoch > prev_epoch
+
+
+@pytest.mark.anyio
+async def test_twin_maintenance_session_rejects_reuse_after_exit() -> None:
+    """`TwinMaintenanceSession` rejects calls after exiting its context manager."""
+    _hass, _entry, coord = make_coordinator(entry_id="twin_session_reuse")
+    async with coord._twin.maintenance_session() as twin_session:
+        pass
+
+    candidate = twin_engine.DigitalTwinEngine()
+    with pytest.raises(RuntimeError, match="no longer active"):
+        twin_session.finalize_backfill_swap(
+            candidate,
+            backfilled_rows=1,
+            latest_ts_utc=1_768_003_200,
+            latest_row={"ts_utc": 1_768_003_200},
+        )
+
+
+@pytest.mark.anyio
+async def test_async_shutdown_marks_twin_closing_before_lock_and_flushes_layer1(
+    tmp_path: Path,
+) -> None:
+    """`async_shutdown()` marks closing before `_shutdown_lock` and still flushes."""
+    t0 = 1_768_003_200
+    hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass, _entry, coord = make_coordinator(
+        hass, entry_id="shutdown_fix_c", seed_house=True
+    )
+    coord._twin.start_accumulator()
+    await coord.telemetry_store.async_initialize()
+    coord._layer1_restored = True
+    coord.auto_calibrate_enabled = False
+    await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+
+    async with _TaskScope() as scope:
+        async with coord._shutdown_lock:
+            shutdown_task = scope.spawn(coord.async_shutdown())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert coord._twin.is_closed() is True
+            assert shutdown_task.done() is False
+        await asyncio.wait_for(shutdown_task, timeout=2.0)
+
+    assert coord._twin.is_closed() is True
+    assert (
+        await coord._twin.async_run_5m_tick(
+            datetime.fromtimestamp(t0 + const.DT_STEP_S, tz=UTC),
+            is_summer_mode=False,
+        )
+        is None
+    )
+    state_payload = await coord._twin.persistence.state_store.async_load()
+    assert isinstance(state_payload, dict)
+    assert state_payload["auto_calibrate_enabled"] is False
+    assert state_payload["last_ts_utc"] == t0
+    assert isinstance(state_payload["engine"], dict)
+    assert state_payload["engine"]
+
+
+@pytest.mark.anyio
+async def test_async_restore_layer1_aborts_cleanly_when_closed_mid_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing mid-executor restore returns empty result and leaves twin untouched."""
+    t0 = 1_768_003_200
+    hass1 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass1, _entry1, coord1 = make_coordinator(
+        hass1, entry_id="restore_seed", seed_house=True
+    )
+    coord1._twin.start_accumulator()
+    await coord1.telemetry_store.async_initialize()
+    await coord1._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+    await coord1._twin.async_flush(auto_calibrate_enabled=False)
+    seeded_state = await coord1._twin.persistence.state_store.async_load()
+    assert isinstance(seeded_state, dict)
+    await coord1.async_shutdown()
+
+    hass2 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass2, _entry2, coord2 = make_coordinator(
+        hass2, entry_id="restore_abort", seed_house=True
+    )
+    await coord2._twin.persistence.state_store.async_save(seeded_state)
+    orig_engine = coord2.engine
+    orig_clock_guard = coord2.clock_guard
+    orig_last_raw_row = dict(coord2.last_raw_row)
+    orig_restore = coord2._twin._restore_engine_state_sync
+
+    async with _TaskScope() as scope:
+        worker_entered, worker_release, block_worker = scope.thread_gate()
+
+        def _gated_restore(
+            staging_engine: twin_engine.DigitalTwinEngine,
+            engine_dict: dict[str, Any],
+        ) -> twin_engine.DigitalTwinEngine:
+            block_worker()
+            return orig_restore(staging_engine, engine_dict)
+
+        monkeypatch.setattr(coord2._twin, "_restore_engine_state_sync", _gated_restore)
+        restore_task = scope.spawn(coord2._twin.async_restore_layer1())
+        await _wait_thread(worker_entered)
+        coord2._twin.mark_closing()
+        worker_release.set()
+        result = await asyncio.wait_for(restore_task, timeout=2.0)
+
+    assert result.layer1_restored is False
+    assert result.auto_calibrate_enabled is None
+    assert result.has_persisted_auto_cal_pref is False
+    assert coord2.engine is orig_engine
+    assert coord2.clock_guard is orig_clock_guard
+    assert coord2.last_raw_row == orig_last_raw_row
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("system_mode", "floor_cool", "expected_summer"),
+    [
+        (cc.SystemMode.SLIM, False, False),
+        (cc.SystemMode.ZOMER, False, True),
+        (cc.SystemMode.SLIM, True, True),
+    ],
+)
+async def test_5m_tick_sets_flag_summer_for_summer_mode_or_floor_cooling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    system_mode: cc.SystemMode,
+    *,
+    floor_cool: bool,
+    expected_summer: bool,
+) -> None:
+    """`FLAG_SUMMER` is set iff `SystemMode.ZOMER` or `FLAG_FLOOR_COOL` is active."""
+    t0 = 1_768_003_200
+    hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass, _entry, coord = make_coordinator(
+        hass, entry_id=f"flag_summer_{system_mode.value}_{floor_cool}", seed_house=True
+    )
+    coord._twin.start_accumulator()
+    await coord.telemetry_store.async_initialize()
+    coord._replace_mode(replace(coord.runtime_state.mode, system_mode=system_mode))
+
+    if floor_cool:
+        orig_close = coord._twin.accumulator.close_window
+
+        def _close_with_floor_cool(*args: Any, **kwargs: Any) -> Any:
+            closed = orig_close(*args, **kwargs)
+            closed.raw_row["flags"] = (
+                int(closed.raw_row["flags"]) | const.FLAG_FLOOR_COOL
+            )
+            return closed
+
+        monkeypatch.setattr(
+            coord._twin.accumulator, "close_window", _close_with_floor_cool
+        )
+
+    await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+    cols = await coord.telemetry_store.async_get_columns(5)
+    assert bool(int(cols["flags"][0]) & const.FLAG_SUMMER) is expected_summer
+    await coord.async_shutdown()
 
 
 def _make_synthetic_columns(

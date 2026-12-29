@@ -131,8 +131,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         ],
     )
     flows = {**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 6.25, "kantoor": 2.75}
-    coord.flow_rates_l_min = dict(flows)
-    coord.engine.update_flow_rates(flows)
+    coord._twin.update_flow_rates(flows)
     coord.engine.zone_runtime("wk").set_params(
         dataclasses.replace(
             priors.DAY1_PRIORS_WK, c_floor_wh_k=7123.5, h_loss_w_k=52.25

@@ -1,14 +1,14 @@
 """Multi-rate Home Assistant coordinator for BetonBatterij.
 
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle,
-timers, UI mutators, presence sync, snapshot assembly, 5-minute window commits,
-and locks while delegating 1-minute execution to `execution_runner.py`,
-receding-horizon planning to `planning_runner.py`, and twin maintenance to
-`maintenance.py`. Flat coordinator/runner lock hierarchy (no nested
-coordinator or runner locks; only the leaf
-`BetonBatterijPersistence._save_lock` is acquired beneath `_calibration_lock`
-during maintenance flushes):
-`_calibration_lock` (via `calibration_session()`) serializes maintenance jobs
+timers, UI mutators, presence sync, snapshot assembly, and coordinator locks
+while delegating Layer-1 twin state/storage/5-minute ticks to `twin_runtime.py`,
+1-minute execution to `execution_runner.py`, receding-horizon planning to
+`planning_runner.py`, and twin maintenance to `maintenance.py`. Flat
+coordinator/runner lock hierarchy (no nested coordinator or runner locks; only
+the leaf `BetonBatterijPersistence._save_lock` is acquired beneath
+`TwinRuntime._lock` during maintenance flushes):
+`TwinRuntime._lock` (via `maintenance_session()`) serializes maintenance jobs
 while live 5-minute ticks skip without clearing the accumulator when it is held
 or requested; `_export_lock` serializes diagnostic file exports;
 `_shutdown_lock` guards idempotent teardown; and `ExecutionRunner`,
@@ -23,13 +23,12 @@ import functools
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
@@ -81,11 +80,7 @@ from ..domain.control_contracts import (
     default_zone_profiles,
 )
 from ..domain.physics import building, solar_weather
-from ..domain.twin import engine as twin_engine
-from ..telemetry import accumulator, accumulator_core, row_utils
-from ..telemetry.telemetry_db import TelemetryStorageError
 from . import (
-    clock,
     execution_runner,
     forecast_fetcher,
     ha_actuator,
@@ -94,9 +89,15 @@ from . import (
     persistence,
     planning_runner,
     status_formatting,
+    twin_runtime,
     watchdog,
 )
 from .snapshot import CoordinatorSnapshot
+
+if TYPE_CHECKING:
+    from ..domain.twin import engine as twin_engine
+    from ..telemetry.telemetry_db import HATelemetryStore
+    from . import clock
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -156,18 +157,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     Flat coordinator/runner lock hierarchy (no nested coordinator or runner
     locks; plus ``_shutdown_lock``):
-    - ``_calibration_lock``: Serializes cold-start backfill, 3-phase MAP
-      calibration, 14-day evaluation refresh, parameter rollback, and Day-1
-      reset (``maintenance.py`` via ``calibration_session()``). Live 5-minute
-      ticks check ``_calibration_lock.locked()`` and ``_calibration_waiters``
-      before advancing ``clock_guard`` or closing ``accumulator``, skipping
-      cleanly when maintenance holds or awaits the lock and otherwise holding
-      ``_calibration_lock`` across window application and SQLite append.
-      ``async_shutdown()`` awaits ``_5m_tick_done`` to drain an in-flight
-      5-minute commit without waiting for calibration.
     - ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
 
     Component-owned locks:
+    - ``TwinRuntime._lock`` (in ``twin_runtime.py``): Serializes cold-start
+      backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
+      rollback, and Day-1 reset (``maintenance.py`` via
+      ``maintenance_session()``). Live 5-minute ticks check ``_lock.locked()``
+      and ``_maintenance_waiters`` before advancing ``clock_guard`` or closing
+      ``accumulator``, skipping cleanly when maintenance holds or awaits the
+      lock and otherwise holding ``_lock`` across window application and SQLite
+      append. ``async_shutdown()`` calls ``async_drain_5m_tick()`` to drain an
+      in-flight 5-minute commit without waiting for maintenance.
     - ``ExecutionRunner._lock`` (in ``execution_runner.py``): Serializes
       1-minute / 5 s drain ticks, ``async_set_active_control``, MHI-clearing
       overrides (via ``_async_serialized_ui_edit``), and shutdown drain. Stays
@@ -183,7 +184,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
       writes to ``betonbatterij.runtime_state``.
     - ``BetonBatterijPersistence._save_lock`` (pure leaf in ``persistence.py``,
       always acquired outside ``ExecutionRunner._lock``; may be acquired beneath
-      ``_calibration_lock`` during maintenance flushes): Serializes writes to
+      ``TwinRuntime._lock`` during maintenance flushes): Serializes writes to
       ``betonbatterij.state`` and ``betonbatterij.episode_bank``.
     """
 
@@ -207,7 +208,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._backfill_task: asyncio.Task[Any] | None = None
         self._last_now_utc: int | None = None
         options = entry.options or {}
-        self.flow_rates_l_min = _extract_flow_rates_from_options(options)
+        initial_flow_rates = _extract_flow_rates_from_options(options)
 
         ha_config = hass.config
         raw_lat = primitives.parse_finite_float(ha_config.latitude)
@@ -218,25 +219,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             if isinstance(raw_tz, str) and raw_tz.strip()
             else building.TIMEZONE_NAME
         )
-        self.engine = twin_engine.DigitalTwinEngine(
-            flow_rates_l_min=self.flow_rates_l_min,
+        self._twin = twin_runtime.TwinRuntime(
+            hass,
+            flow_rates_l_min=initial_flow_rates,
             latitude_deg=raw_lat if raw_lat not in (None, 0.0) else None,
             longitude_deg=raw_lon if raw_lon not in (None, 0.0) else None,
-        )
-
-        self.clock_guard = clock.ClockJumpGuard()
-        self.persistence = persistence.BetonBatterijPersistence(hass)
-        self.telemetry_store = self.persistence.telemetry_store
-        self.entities = house_config.HOUSE_ENTITIES
-        self.room_sensors = dict(house_config.ROOM_SENSORS)
-        self.accumulator = accumulator.HAWindowAccumulator(
-            hass, self.entities, self.room_sensors
+            entities=house_config.HOUSE_ENTITIES,
+            room_sensors=house_config.ROOM_SENSORS,
         )
         self.local_config_loaded = False
         self.has_persisted_auto_cal_pref = False
         self.auto_calibrate_enabled = True
         self.fit_sensor_generation = 0
-        self.last_raw_row: dict[str, float | int] = {}
 
         self.runtime_store = persistence.RuntimeStateStore(hass)
         self.runtime_state: RuntimePersistenceState = RuntimePersistenceState(
@@ -264,10 +258,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         )
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
-        self._calibration_lock = asyncio.Lock()
-        self._calibration_waiters: int = 0
-        self._5m_tick_done: asyncio.Event = asyncio.Event()
-        self._5m_tick_done.set()
         self._export_lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
@@ -282,22 +272,47 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._shutdown_completed: bool = False
         self._plan_tick_queued: bool = False
 
-    # --- Package Interface (`maintenance.py`) ---
+    # --- Delegated Read-Only Twin State & Package Interface ---
 
     @property
-    def calibration_lock(self) -> asyncio.Lock:
-        """Lock serializing backfill, calibration, 14d evaluation, and 5m ticks."""
-        return self._calibration_lock
+    def engine(self) -> twin_engine.DigitalTwinEngine:
+        """Active digital-twin engine owned by `TwinRuntime`."""
+        return self._twin.engine
 
-    @asynccontextmanager
-    async def calibration_session(self) -> AsyncIterator[None]:
-        """Acquire `_calibration_lock` with waiter priority over live 5m ticks."""
-        self._calibration_waiters += 1
-        try:
-            async with self._calibration_lock:
-                yield
-        finally:
-            self._calibration_waiters -= 1
+    @property
+    def telemetry_store(self) -> HATelemetryStore:
+        """SQLite-backed 5-minute telemetry store owned by `TwinRuntime`."""
+        return self._twin.telemetry_store
+
+    @property
+    def clock_guard(self) -> clock.ClockJumpGuard:
+        """Wall-clock jump guard owned by `TwinRuntime`."""
+        return self._twin.clock_guard
+
+    @property
+    def last_raw_row(self) -> dict[str, float | int]:
+        """Most recently persisted or restored raw 5-minute telemetry row."""
+        return self._twin.last_raw_row
+
+    @property
+    def flow_rates_l_min(self) -> dict[str, float]:
+        """Current hydraulic group flow rates in L/min."""
+        return self._twin.flow_rates_l_min
+
+    @property
+    def entities(self) -> house_config.HouseEntityConfig:
+        """Configured Home Assistant entity IDs and PV geometry."""
+        return self._twin.entities
+
+    @property
+    def room_sensors(self) -> dict[str, house_config.RoomSensorConfig]:
+        """Configured room temperature/humidity sensor definitions."""
+        return self._twin.room_sensors
+
+    @property
+    def twin(self) -> twin_runtime.TwinRuntime:
+        """Transitional package interface for `maintenance.py`."""
+        return self._twin
 
     @property
     def export_lock(self) -> asyncio.Lock:
@@ -392,11 +407,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         if replan and self._is_setup_done:
             self._schedule_debounced_plan_tick()
         self._notify_listeners()
-
-    def replace_engine(self, new_engine: twin_engine.DigitalTwinEngine) -> None:
-        """Atomically swap the active digital-twin engine instance."""
-        new_engine.ensure_param_epoch_gt(self.engine.param_epoch)
-        self.engine = new_engine
 
     # --- Snapshot Publishing & Internal Async Helpers ---
 
@@ -680,8 +690,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 loaded_room_sensors,
                 loaded_ok,
             ) = await self.async_run_in_executor(_load_local_house_config, config_path)
-            self.entities = loaded_entities
-            self.room_sensors = loaded_room_sensors
             self.local_config_loaded = loaded_ok
             if self.local_config_loaded:
                 _LOGGER.info("Loaded local config from %s", config_path)
@@ -691,8 +699,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                     config_path,
                 )
         except (OSError, ValueError) as err:
-            self.entities = house_config.HOUSE_ENTITIES
-            self.room_sensors = dict(house_config.ROOM_SENSORS)
+            loaded_entities = house_config.HOUSE_ENTITIES
+            loaded_room_sensors = dict(house_config.ROOM_SENSORS)
             self.local_config_loaded = False
             _LOGGER.warning(
                 "Failed loading local config %s (%s); using defaults",
@@ -700,84 +708,23 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 err,
             )
 
-        self.accumulator.configure(self.entities, self.room_sensors)
+        self._twin.configure_entities(loaded_entities, loaded_room_sensors)
         self._planner.set_entities(self.entities)
         self._executor.set_entities(self.entities)
         self.watchdog_manager.entities = self.entities
         self.watchdog_manager.room_sensors = dict(self.room_sensors)
-        self.engine.update_pv_geometry(
-            self.entities.pv_forecast_peak_kwp,
-            self.entities.pv_forecast_tilt_deg,
-            self.entities.pv_forecast_azimuth_deg,
-        )
 
-    @staticmethod
-    def _restore_engine_state_sync(
-        staging_engine: twin_engine.DigitalTwinEngine,
-        engine_dict: Mapping[str, Any],
-    ) -> twin_engine.DigitalTwinEngine:
-        staging_engine.load_state_dict(engine_dict)
-        staging_engine.episode_bank.to_dict()
-        return staging_engine
-
-    async def _async_restore_layer1_state(self) -> int:
-        (
-            state_payload,
-            episodes_payload,
-            _telemetry_stats,
-            latest_row,
-        ) = await self.persistence.async_load_all()
+    async def _async_restore_layer1_state(self) -> None:
+        restore = await self._twin.async_restore_layer1()
         if self.is_shut_down():
-            return 0
-        if latest_row is not None:
-            self.last_raw_row = latest_row
-        if isinstance(state_payload, Mapping):
-            saved_ts_utc = int(state_payload.get("last_ts_utc", 0) or 0)
-            engine_dict: dict[str, Any] = dict(state_payload.get("engine") or {})
-        else:
-            saved_ts_utc = 0
-            engine_dict = {}
+            return
         if (
-            isinstance(state_payload, Mapping)
-            and "auto_calibrate_enabled" in state_payload
+            restore.has_persisted_auto_cal_pref
+            and restore.auto_calibrate_enabled is not None
         ):
-            self.auto_calibrate_enabled = bool(state_payload["auto_calibrate_enabled"])
+            self.auto_calibrate_enabled = restore.auto_calibrate_enabled
             self.has_persisted_auto_cal_pref = True
-        if (
-            isinstance(episodes_payload, Mapping)
-            and episodes_payload.get("episode_bank") is not None
-        ):
-            engine_dict["episode_bank"] = episodes_payload["episode_bank"]
-        if engine_dict:
-            staging_engine = twin_engine.DigitalTwinEngine(
-                flow_rates_l_min=dict(self.flow_rates_l_min),
-                latitude_deg=self.engine.latitude_deg,
-                longitude_deg=self.engine.longitude_deg,
-                pv_peak_kwp=self.engine.pv_peak_kwp,
-                pv_tilt_deg=self.engine.pv_tilt_deg,
-                pv_azimuth_deg=self.engine.pv_azimuth_deg,
-            )
-            try:
-                restored_engine: twin_engine.DigitalTwinEngine = (
-                    await self.async_run_in_executor(
-                        self._restore_engine_state_sync,
-                        staging_engine,
-                        engine_dict,
-                    )
-                )
-            except Exception as err:
-                _LOGGER.warning(
-                    "Failed restoring engine state; continuing with priors: %s", err
-                )
-            else:
-                if self.is_shut_down():
-                    return saved_ts_utc
-                self.replace_engine(restored_engine)
-        if self.is_shut_down():
-            return saved_ts_utc
-        self.engine.update_flow_rates(self.flow_rates_l_min)
-        self._layer1_restored = True
-        return saved_ts_utc
+        self._layer1_restored = restore.layer1_restored
 
     async def _async_restore_runtime_state(self, now_utc: int, t_mono: float) -> None:
         loaded_runtime = await self.runtime_store.async_load()
@@ -896,18 +843,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_load_local_config()
         if self.is_shut_down():
             return
-        saved_ts_utc = await self._async_restore_layer1_state()
+        await self._async_restore_layer1_state()
         if self.is_shut_down():
             return
 
         t_mono = time.monotonic()
         now_utc = int(dt_util.utcnow().timestamp())
         self._last_now_utc = now_utc
-        self.clock_guard = clock.ClockJumpGuard(
-            saved_wall_utc=max(saved_ts_utc, self.telemetry_store.latest_ts_utc),
-            t_mono_start=t_mono,
-        )
-        self.accumulator.start()
+        self._twin.start_accumulator()
 
         await self._async_restore_runtime_state(now_utc, t_mono)
         if self.is_shut_down():
@@ -1232,119 +1175,38 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     # --- Timescale 2: 5-Minute Digital Twin Tick ---
 
-    async def _async_apply_closed_window(
-        self,
-        closed: accumulator_core.WindowCloseResult,
-        step_dt_s: float,
-    ) -> dict[str, float | int] | None:
-        if self.is_shut_down():
-            return None
-        raw_row = closed.raw_row
-        if step_dt_s > 330.0:
-            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
-        floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
-        effective_mode = self._resolve_effective_mode(
-            wp_cooling_active=floor_cooling_flag
-        )
-        if effective_mode.effective_mode is SystemMode.ZOMER:
-            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
-        outputs = self.engine.process_5m_window(
-            raw_row,
-            temp_changed_wk=closed.temp_changed_wk,
-            hum_changed_wk=closed.hum_changed_wk,
-            stale_wk=closed.stale_wk,
-            temp_changed_kt=closed.temp_changed_kt,
-            hum_changed_kt=closed.hum_changed_kt,
-            stale_kt=closed.stale_kt,
-            dt_s=step_dt_s,
-        )
-        row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
-        self.last_raw_row = raw_row
-        try:
-            await self.telemetry_store.async_append_row(raw_row)
-        except TelemetryStorageError as err:
-            _LOGGER.warning(
-                "Failed persisting 5m telemetry row (ts=%d) to SQLite: %s",
-                int(raw_row.get("ts_utc", 0) or 0),
-                err,
-            )
-        return raw_row
-
     async def _async_on_5m_tick(self, now: datetime) -> None:
         if self.is_shut_down():
             return
-        if self._calibration_lock.locked() or self._calibration_waiters > 0:
-            _LOGGER.debug(
-                "Skipping 5m tick while calibration/maintenance lock is active"
+        result = await self._twin.async_run_5m_tick(
+            now,
+            is_summer_mode=self.runtime_state.mode.system_mode is SystemMode.ZOMER,
+        )
+        if result is None or self.is_shut_down():
+            return
+        ts_utc, raw_row = result
+        t_dak_c = primitives.parse_finite_float(raw_row.get("t_out_dak_c"))
+        t_weather_c = primitives.parse_finite_float(raw_row.get("t_out_weather_c"))
+        t_hm_c = primitives.parse_finite_float(raw_row.get("t_out_hm_c"))
+        if t_dak_c is not None or t_weather_c is not None or t_hm_c is not None:
+            t_out_c = solar_weather.select_outdoor_temp(
+                ts_utc=ts_utc,
+                t_dak_c=t_dak_c,
+                t_weather_c=t_weather_c,
+                t_hm_ema_c=t_hm_c,
+                lat_deg=self.engine.latitude_deg,
+                lon_deg=self.engine.longitude_deg,
             )
-            return
-        async with self._calibration_lock:
-            self._5m_tick_done.clear()
-            try:
-                t_mono = time.monotonic()
-                aligned_utc = round(now.timestamp() / const.DT_STEP_S) * const.DT_STEP_S
-                accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
-                    aligned_utc, t_mono
+            current_quarter_utc = (ts_utc // const.DT_PLAN_S) * const.DT_PLAN_S
+            new_ring = mode_controller.update_t_out_72h_ring(
+                self.runtime_state.mode.t_out_72h_ring,
+                current_quarter_utc,
+                t_out_c,
+            )
+            if new_ring != self.runtime_state.mode.t_out_72h_ring:
+                self._replace_mode(
+                    replace(self.runtime_state.mode, t_out_72h_ring=new_ring)
                 )
-                if not accepted:
-                    self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-                    _LOGGER.warning(
-                        "ClockJumpGuard skipped 5m tick (wall=%d, last=%d)",
-                        ts_utc,
-                        self.clock_guard.last_accepted_utc,
-                    )
-                    return
-                closed_window = self.accumulator.close_window(
-                    ts_utc=ts_utc, t_mono=t_mono
-                )
-                prev_ts_utc = max(
-                    self.telemetry_store.latest_ts_utc,
-                    int(self.last_raw_row.get("ts_utc", 0) or 0),
-                )
-                if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
-                    elapsed_utc_s = ts_utc - prev_ts_utc
-                    step_dt_s = (
-                        float(const.DT_STEP_S)
-                        if elapsed_utc_s <= 330
-                        else float(elapsed_utc_s)
-                    )
-                elif dt_mono <= 330.0:
-                    step_dt_s = float(const.DT_STEP_S)
-                elif dt_mono <= const.MAX_RESTART_BRIDGE_GAP_S:
-                    step_dt_s = float(round(dt_mono))
-                else:
-                    step_dt_s = dt_mono
-
-                raw_row = await self._async_apply_closed_window(
-                    closed_window, step_dt_s
-                )
-            finally:
-                self._5m_tick_done.set()
-        if self.is_shut_down():
-            return
-        if raw_row is not None:
-            t_dak_c = primitives.parse_finite_float(raw_row.get("t_out_dak_c"))
-            t_weather_c = primitives.parse_finite_float(raw_row.get("t_out_weather_c"))
-            t_hm_c = primitives.parse_finite_float(raw_row.get("t_out_hm_c"))
-            if t_dak_c is not None or t_weather_c is not None or t_hm_c is not None:
-                t_out_c = solar_weather.select_outdoor_temp(
-                    ts_utc=ts_utc,
-                    t_dak_c=t_dak_c,
-                    t_weather_c=t_weather_c,
-                    t_hm_ema_c=t_hm_c,
-                    lat_deg=self.engine.latitude_deg,
-                    lon_deg=self.engine.longitude_deg,
-                )
-                current_quarter_utc = (ts_utc // const.DT_PLAN_S) * const.DT_PLAN_S
-                new_ring = mode_controller.update_t_out_72h_ring(
-                    self.runtime_state.mode.t_out_72h_ring,
-                    current_quarter_utc,
-                    t_out_c,
-                )
-                if new_ring != self.runtime_state.mode.t_out_72h_ring:
-                    self._replace_mode(
-                        replace(self.runtime_state.mode, t_out_72h_ring=new_ring)
-                    )
         self._notify_listeners()
         if self.runtime_store.is_dirty and not self.is_shut_down():
             await self.async_persist_runtime_state()
@@ -1741,13 +1603,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self._async_serialized_ui_edit(_clear, delay_s=0.5)
 
     def _apply_flows(self, flows: Mapping[str, float]) -> None:
-        self.flow_rates_l_min = {
-            group_key: float(
-                flows.get(group_key, const.DEFAULT_FLOW_RATES_L_MIN[group_key])
-            )
-            for group_key in const.ALL_HYDRAULIC_GROUPS
-        }
-        self.engine.update_flow_rates(self.flow_rates_l_min)
+        self._twin.update_flow_rates(flows)
 
     async def async_reload_options(self, options: Mapping[str, Any]) -> None:
         """Reload flows, `UserPlannerOptions`, and optional Jeroen.nl API key."""
@@ -1801,13 +1657,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def _async_on_6h_maintenance(self, _now: datetime) -> None:
         if self.is_shut_down():
             return
-        try:
-            await self.telemetry_store.async_prune_old_rows()
-        except TelemetryStorageError as err:
-            _LOGGER.warning(
-                "Failed pruning old SQLite telemetry rows during 6h maintenance: %s",
-                err,
-            )
+        await self._twin.async_prune_old_rows()
         if self.is_shut_down():
             return
         await maintenance.async_refresh_14d_eval(self, flush=True)
@@ -1874,17 +1724,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     async def async_flush_storage(self) -> None:
         """Capture and persist engine state & episode bank atomically."""
-        last_ts_utc = max(
-            self.clock_guard.last_accepted_utc, self.telemetry_store.latest_ts_utc
-        )
-        auto_cal = self.auto_calibrate_enabled
-        engine_state, episode_bank = persistence.capture_engine_snapshot(self.engine)
-        await self.persistence.async_save_snapshot(
-            last_ts_utc=last_ts_utc,
-            auto_calibrate_enabled=auto_cal,
-            engine_state=engine_state,
-            episode_bank=episode_bank,
-        )
+        await self._twin.async_flush(auto_calibrate_enabled=self.auto_calibrate_enabled)
 
     async def _async_on_ha_stop(self, _event: Event) -> None:
         self._named_unsubs.pop("stop", None)
@@ -1948,10 +1788,10 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         """Cancel timers/tasks, drain in-flight execution, snapshot, then flush."""
         self._is_shut_down = True
         self._planner.close()
+        self._twin.mark_closing()
         async with self._shutdown_lock:
             if self._shutdown_completed:
                 return
-            self.accumulator.stop()
             while self._unsubs:
                 self._unsubs.pop()()
             for unsub in list(self._named_unsubs.values()):
@@ -1967,8 +1807,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 layer1_restored = self._layer1_restored
                 runtime_restored = self._runtime_restored
 
-            # Drain an in-flight 5-minute window commit without waiting for calibration.
-            await self._5m_tick_done.wait()
+            # Drain an in-flight 5-minute window commit without waiting for maintenance.
+            await self._twin.async_drain_5m_tick()
 
             async def _safe(coro: Awaitable[Any], label: str) -> None:
                 try:
