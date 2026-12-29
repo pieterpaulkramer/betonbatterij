@@ -2,7 +2,8 @@
 
 Validates serialized atomic twin persistence (`BetonBatterijPersistence._save_lock`),
 shutdown
-draining of in-flight Phase 2->3 post-apply dispatch confirmation, `_execution_lock`
+draining of in-flight Phase 2->3 post-apply dispatch confirmation,
+`ExecutionRunner._lock`
 serialization for `active_control` toggles, auto-calibrate updates, and MHI
 override clears, non-blocking multi-rate interleaving during blocked actuator
 I/O and planning, partial-startup storage safety, bounded shutdown, off-loop
@@ -724,7 +725,7 @@ async def test_inflight_execution_confirm_on_shutdown_or_cancel(
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(exec_task, timeout=1.0)
             assert coord.mhi_guard.last_sent_cmd is None
-            assert coord._execution_lock.locked() is False
+            assert coord._executor.is_running is False
             checked = coord.runtime_state
 
     assert checked.overrides.mhi_last_sent_cmd is None
@@ -739,17 +740,17 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
     _hass, coord = await _setup_live_coord(now_utc)
     async with _TaskScope() as scope:
         events: list[str] = []
-        orig_confirm = coord._confirm_dispatch
+        orig_confirm = coord._executor.confirm_dispatch
 
         def _tracked_confirm(
             plan: cc.ActuatorStepPlan,
             report: cc.DispatchReport,
             confirm_mono: float,
-        ) -> None:
+        ) -> bool:
             events.append("confirm")
-            orig_confirm(plan, report, confirm_mono)
+            return orig_confirm(plan, report, confirm_mono)
 
-        monkeypatch.setattr(coord, "_confirm_dispatch", _tracked_confirm)
+        monkeypatch.setattr(coord._executor, "confirm_dispatch", _tracked_confirm)
         apply_entered, allow_apply = _gate_actuator_apply(
             monkeypatch,
             coord,
@@ -852,15 +853,18 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
     async with _TaskScope() as scope:
         valves_entered, valves_release = asyncio.Event(), scope.event()
         confirm_snapshots: list[tuple[cc.DispatchOutcome, float]] = []
-        orig_confirm, orig_call = coord._confirm_dispatch, hass.services.async_call
+        orig_confirm, orig_call = (
+            coord._executor.confirm_dispatch,
+            hass.services.async_call,
+        )
 
         def _spy_confirm(
             plan: cc.ActuatorStepPlan,
             report: cc.DispatchReport,
             confirm_mono: float,
-        ) -> None:
+        ) -> bool:
             confirm_snapshots.append((report.mhi_ac, confirm_mono))
-            orig_confirm(plan, report, confirm_mono)
+            return orig_confirm(plan, report, confirm_mono)
 
         async def _gated_call(
             domain: str,
@@ -877,7 +881,7 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
                 await valves_release.wait()
             return await orig_call(domain, service, service_data, **kwargs)
 
-        monkeypatch.setattr(coord, "_confirm_dispatch", _spy_confirm)
+        monkeypatch.setattr(coord._executor, "confirm_dispatch", _spy_confirm)
         monkeypatch.setattr(hass.services, "async_call", _gated_call)
 
         exec_task = scope.spawn(
@@ -949,7 +953,7 @@ async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
         )
         await _wait_thread(plan_entered)
         assert watchdog_calls == 0
-        assert coord._execution_lock.locked() is True
+        assert coord._executor.is_running is True
         assert coord._planner.is_running is True
 
         t0 = time.monotonic()
@@ -2136,3 +2140,77 @@ async def test_failed_background_task_logs_warning_once_with_traceback(
             await asyncio.sleep(0)
 
     _assert_single_warning_with_traceback(caplog, "boom_bg_task")
+
+
+@pytest.mark.anyio
+async def test_execution_session_rejects_reuse_after_exit() -> None:
+    """Reusing an expired `ExecutionSession` outside `async with` raises."""
+    now_utc = _now_utc(60)
+    _hass, coord = await _setup_live_coord(now_utc)
+    watchdog_result, bundle = coord._read_bundle(now_utc, 1000.0)
+    ctx = coord._build_execution_context(
+        now_utc, 1000.0, coord.runtime_state, watchdog_result, bundle
+    )
+    async with coord._executor.session() as exec_session:
+        prepared = exec_session.prepare_tick(ctx)
+
+    with pytest.raises(RuntimeError, match="no longer active"):
+        exec_session.prepare_tick(ctx)
+    with pytest.raises(RuntimeError, match="no longer active"):
+        await exec_session.async_apply(prepared)
+    with pytest.raises(RuntimeError, match="no longer active"):
+        exec_session.project_mhi_last_sent_cmd(
+            coord.runtime_state.overrides, active_control=True
+        )
+    with pytest.raises(RuntimeError, match="no longer active"):
+        exec_session.pause_control(coord.runtime_state)
+    with pytest.raises(RuntimeError, match="no longer active"):
+        exec_session.resume_control(
+            coord.runtime_state, utc_now=now_utc, t_mono=1000.0, bundle=bundle
+        )
+    with pytest.raises(RuntimeError, match="no longer active"):
+        exec_session.clear_mhi_override(coord.runtime_state.overrides)
+
+
+@pytest.mark.anyio
+async def test_concurrent_wk_override_survives_post_apply_mhi_confirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-kantoor zone override during Phase 2 is kept across MHI confirm."""
+    now_utc = _now_utc(60)
+    _hass, coord = await _setup_live_coord(now_utc)
+
+    async with _TaskScope() as scope:
+        apply_entered, allow_apply = _gate_actuator_apply(
+            monkeypatch,
+            coord,
+            scope,
+            mhi_outcome=cc.DispatchOutcome.SUCCEEDED,
+        )
+        exec_task = scope.spawn(
+            coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
+        )
+        await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
+        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
+        assert coord.last_step_plan is not None
+        expected_cmd = coord.last_step_plan.mhi_ac_cmd
+        assert expected_cmd is not None
+
+        # Non-kantoor edit skips ExecutionRunner's lock while async_apply awaits.
+        await asyncio.wait_for(
+            coord.async_set_zone_override(cc.ZoneKey.WK, 22.0), timeout=1.0
+        )
+        allow_apply.set()
+        await asyncio.wait_for(exec_task, timeout=1.0)
+
+    assert coord.mhi_guard.last_sent_cmd == expected_cmd
+    assert coord.runtime_state.overrides.mhi_last_sent_cmd == expected_cmd
+    wk_overrides = [
+        ov
+        for ov in coord.runtime_state.overrides.zone_overrides
+        if ov.zone_key is cc.ZoneKey.WK
+    ]
+    assert len(wk_overrides) == 1
+    assert isinstance(wk_overrides[0], cc.ManualTempOverride)
+    assert wk_overrides[0].target_temp_c == pytest.approx(22.0)

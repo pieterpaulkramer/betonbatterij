@@ -6,7 +6,7 @@
 JSON persistence, and physical actuator services to the `telemetry/` historian
 layer and the pure-Python `domain/` layer.
 
-- **Owns (11 modules):** Multi-rate coordinator scheduling (`1 min` execution,
+- **Owns (12 modules):** Multi-rate coordinator scheduling (`1 min` execution,
   `5 min` twin tick, `15 min` planning, `6 h` evaluation & SQLite retention
   pruning, weekly calibration), wall-clock jump guarding, live O(1) HA state
   reads, 4-store persistence orchestration (3 `.storage` JSON stores +
@@ -29,7 +29,7 @@ tests supply lightweight stubs via `tests/_ha_stubs.py`).
 
 ______________________________________________________________________
 
-## 2. Subsystems Overview (11 Modules)
+## 2. Subsystems Overview (12 Modules)
 
 - **Live state, forecasts & watchdog (`ha_reader.py`, `forecast_fetcher.py`,
   `watchdog.py`, `clock.py`):** `ha_reader.py` is a pure leaf module (zero
@@ -39,19 +39,22 @@ ______________________________________________________________________
   15-minute bare-EPEX forecast overlay with HTTP `403`/`429` handling and key
   redaction, `weather`, `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP
   jump guarding, and resolution-aware sensor staleness/Repairs detection.
-- **Orchestration & persistence (`coordinator.py`, `planning_runner.py`,
-  `persistence.py`, `snapshot.py`, `status_formatting.py`):** Multi-rate
-  scheduling (`1 min` / `5 s` drain / `5 min` / `15 min`, delegating pure 1-min
-  intent patching and runtime expiry pruning to `domain/control/`),
-  callback-free Timescale-3 receding-horizon planning runner
-  (`planning_runner.py` with `PlanningRunner.session()`, optimistic input
-  versioning, stale forecast-cache reconciliation, lockout recovery replan
-  detection, and last-plan outputs while debounce timers and task spawning stay
-  on `coordinator.py`), frozen `CoordinatorSnapshot` publishing to HA platforms
-  (exposing `primary_activity`, `secondary_activity`, and `execution_details`
-  with `harvest_zones` on the Hub status sensor, plus `BUFFER_HARVEST` display
-  on harvesting zone `climate` entities), and 4-store persistence (`.storage`
-  JSON stores `betonbatterij.state`, `betonbatterij.episode_bank`,
+- **Orchestration & persistence (`coordinator.py`, `execution_runner.py`,
+  `planning_runner.py`, `persistence.py`, `snapshot.py`,
+  `status_formatting.py`):** Multi-rate scheduling (`1 min` / `5 s` drain /
+  `5 min` / `15 min`), callback-free Timescale-1 execution runner
+  (`execution_runner.py` with `ExecutionRunner.session()`, scoped
+  `ExecutionSession`, deferred live restore, post-apply dispatch confirmation,
+  KPI/mode stepping, and MHI-override clearing), callback-free Timescale-3
+  receding-horizon planning runner (`planning_runner.py` with
+  `PlanningRunner.session()`, optimistic input versioning, stale forecast-cache
+  reconciliation, lockout recovery replan detection, and last-plan outputs while
+  debounce timers and task spawning stay on `coordinator.py`), frozen
+  `CoordinatorSnapshot` publishing to HA platforms (exposing `primary_activity`,
+  `secondary_activity`, and `execution_details` with `harvest_zones` on the Hub
+  status sensor, plus `BUFFER_HARVEST` display on harvesting zone `climate`
+  entities), and 4-store persistence (`.storage` JSON stores
+  `betonbatterij.state`, `betonbatterij.episode_bank`,
   `betonbatterij.runtime_state`, plus delegation to `HATelemetryStore` in
   `telemetry/telemetry_db.py`).
 - **Actuation & maintenance (`ha_actuator.py`, `maintenance.py`):** Single-point
@@ -65,13 +68,14 @@ ______________________________________________________________________
 ## 3. Concurrency & Executor Discipline
 
 - **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
-  `coordinator.py`: 4 coordinator locks (`_calibration_lock` R1 ->
-  `_execution_lock` R2; `_calibration_lock` R1 -> leaf `_window_apply_lock`;
-  standalone leaf `_export_lock`; plus `_shutdown_lock`) and 3 component-owned
-  locks (`PlanningRunner._lock` at R2 in `planning_runner.py`, ordered under
-  `_calibration_lock` R1 and independent of `_execution_lock`; plus leaf locks
-  `RuntimeStateStore._save_lock` and `BetonBatterijPersistence._save_lock` in
-  `persistence.py`, always acquired outside `_execution_lock`).
+  `coordinator.py`: 3 coordinator locks (`_calibration_lock` R1 -> leaf
+  `_window_apply_lock`; standalone leaf `_export_lock`; plus `_shutdown_lock`)
+  and 4 component-owned locks (`ExecutionRunner._lock` at R2 in
+  `execution_runner.py` and `PlanningRunner._lock` at R2 in
+  `planning_runner.py`, both ordered under `_calibration_lock` R1 and
+  independent of each other; plus leaf locks `RuntimeStateStore._save_lock` and
+  `BetonBatterijPersistence._save_lock` in `persistence.py`, always acquired
+  outside `ExecutionRunner._lock`).
 - **Executor-offloaded CPU & SQLite I/O (`persistence.py`, `planning_runner.py`,
   `maintenance.py`, `coordinator.py`, plus `telemetry/telemetry_db.py`):**
   - `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`,
@@ -90,8 +94,9 @@ ______________________________________________________________________
 - **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True` and calls
   `self._planner.close()`, cancels registered timers and background startup
   tasks (allowing any in-flight `5 s` pump-drain follow-up to finish), drains
-  `_execution_lock` and `_window_apply_lock` before snapshotting runtime state,
-  and flushes dirty `.storage` JSON stores.
+  `ExecutionRunner._lock` (via `self._executor.session()`) and
+  `_window_apply_lock` before snapshotting runtime state, and flushes dirty
+  `.storage` JSON stores.
 
 ______________________________________________________________________
 

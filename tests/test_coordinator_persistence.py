@@ -412,7 +412,7 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
     assert coord.runtime_state.active_control is False
 
     coord.last_control_intent = make_populated_snapshot(coord, now_utc).control_intent
-    coord._pending_clear_ac_override = True
+    coord._executor._pending_clear_ac_override = True
     executor_before = coord.hp_executor.export_persistence(
         utc_now=now_utc, mono_now=1000.0
     )
@@ -443,7 +443,7 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
     assert coord.runtime_state.overrides == ov_before
     assert coord.mhi_guard.last_sent_cmd is None
     assert coord.mhi_guard.override_until_utc is None
-    assert coord._pending_clear_ac_override is True
+    assert coord._executor._pending_clear_ac_override is True
     assert coord.data is not None
     assert coord.data.active_control is False
     assert coord.data.status_summary_nl.startswith("[Sturing uit] ")
@@ -617,7 +617,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
         ),
     )
     coord.last_step_plan = make_populated_snapshot(coord, now_utc).step_plan
-    coord._pending_clear_ac_override = True
+    coord._executor._pending_clear_ac_override = True
     drain_cancelled = False
 
     def _cancel_drain() -> None:
@@ -636,7 +636,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     assert coord._named_unsubs.get("plan_debounce") is not None
     cancel_debounce(coord)
     assert coord.last_step_plan is None
-    assert coord._pending_clear_ac_override is False
+    assert coord._executor._pending_clear_ac_override is False
     ex_paused = coord.runtime_state.execution
     assert ex_paused.wp_currently_running is False
     assert ex_paused.run_started_utc is None
@@ -668,10 +668,10 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
         },
         last_reported=ts_dt,
     )
-    coord._pending_clear_ac_override = True
+    coord._executor._pending_clear_ac_override = True
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
-    assert coord._pending_clear_ac_override is False
+    assert coord._executor._pending_clear_ac_override is False
     assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
     assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
     assert coord.mhi_guard.last_sent_cmd is None
@@ -1050,17 +1050,17 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
             manual_summer_lock=False,
         ),
     )
-    coord._wk_cold_streak_s = 0
-    coord._last_exec_mono = None
+    coord._executor._wk_cold_streak_s = 0
+    coord._executor._last_exec_mono = None
 
     await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    assert coord._wk_cold_streak_s == 60
+    assert coord._executor._wk_cold_streak_s == 60
 
     await coord.async_run_execution_tick(now_utc=now_utc + 72 * 3600, mono_now=1060.0)
-    assert coord._wk_cold_streak_s == 120
+    assert coord._executor._wk_cold_streak_s == 120
 
     await coord.async_run_execution_tick(now_utc=now_utc - 24 * 3600, mono_now=1120.0)
-    assert coord._wk_cold_streak_s == 180
+    assert coord._executor._wk_cold_streak_s == 180
     await coord.async_shutdown()
 
     # Verify manual_summer_exit_utc & mhi_last_sent_cmd survive save/reload into boot.
