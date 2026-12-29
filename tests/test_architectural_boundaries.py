@@ -524,8 +524,8 @@ def test_telemetry_and_runtime_layer_boundaries(
     assert direction_violations == []
     assert _find_import_cycles(telemetry_graph) == []
 
-    # 3. Acyclic runtime/ DAG + pure leaf runtime/ha_reader.py (zero intra-runtime
-    # imports, including under TYPE_CHECKING).
+    # 3. Acyclic runtime/ DAG (including TYPE_CHECKING imports) + pure leaf
+    # runtime/ha_reader.py and coordinator/runner isolation invariants.
     runtime_py = sorted(
         p
         for p in runtime_dir.rglob("*.py")
@@ -537,7 +537,6 @@ def test_telemetry_and_runtime_layer_boundaries(
     }
     runtime_pkg = "custom_components.betonbatterij.runtime"
     runtime_graph: dict[str, set[str]] = {}
-    ha_reader_intra_deps: set[str] | None = None
 
     for py_file in runtime_py:
         mod_id = ".".join(py_file.relative_to(runtime_dir).with_suffix("").parts)
@@ -547,23 +546,17 @@ def test_telemetry_and_runtime_layer_boundaries(
             mod_id,
             known_runtime_ids,
             runtime_pkg,
-            include_type_checking=False,
+            include_type_checking=True,
         )
         intra_runtime_deps.discard(mod_id)
         runtime_graph[mod_id] = intra_runtime_deps
-        if mod_id == "ha_reader":
-            all_ha_reader_deps = _extract_intra_domain_deps(
-                tree,
-                mod_id,
-                known_runtime_ids,
-                runtime_pkg,
-                include_type_checking=True,
-            )
-            all_ha_reader_deps.discard(mod_id)
-            ha_reader_intra_deps = all_ha_reader_deps
 
     assert _find_import_cycles(runtime_graph) == []
-    assert ha_reader_intra_deps == set()
+    assert runtime_graph["ha_reader"] == set()
+    assert "coordinator" not in runtime_graph["maintenance"]
+    assert runtime_graph["twin_runtime"].isdisjoint(
+        {"coordinator", "maintenance", "planning_runner", "execution_runner"}
+    )
 
     # 4. Top-level integration/platform modules: zero telemetry/ or twin/ imports and
     # strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
@@ -637,8 +630,6 @@ def _check_non_actuator_async_call(node: ast.Call, rel: str) -> str | None:
         node.args[1] if len(node.args) >= 2 else kw_map.get("service")
     )
     if rel == "runtime/coordinator.py" and dom_val in ("input_boolean", "logbook"):
-        return None
-    if rel == "runtime/maintenance.py" and (dom_val, svc_val) == ("logbook", "log"):
         return None
     if rel == "runtime/forecast_fetcher.py":
         ret_resp = kw_map.get("return_response")

@@ -18,7 +18,7 @@ BetonBatterij is structured as a strict acyclic DAG across five layers:
 ```mermaid
 flowchart TD
     ha_ui["HA Root & 8 Platforms (16 modules incl. entity.py — 0 telemetry & 0 domain/twin imports; runtime allowlist: coordinator, snapshot, status_formatting)"]
-    runtime["runtime/ (12 modules: coordinator, execution_runner, planning_runner, ha_reader, ha_actuator, forecast_fetcher, watchdog, maintenance, persistence, clock, snapshot, status_formatting)"]
+    runtime["runtime/ (13 modules: coordinator, twin_runtime, execution_runner, planning_runner, ha_reader, ha_actuator, forecast_fetcher, watchdog, maintenance, persistence, clock, snapshot, status_formatting)"]
     telemetry["telemetry/ (6 modules: row_utils, accumulator_core, accumulator, backfill, telemetry_db, telemetry_export)"]
     domain["domain/ (42 modules: 6 leafs + physics/ 4 + forecast/ 4 + control/ 8 + planner/ 9 + twin/ 11)"]
     root_cfg["Root Config Leaf (const.py, house_config.py — 0 domain imports)"]
@@ -55,14 +55,17 @@ stdlib with zero `domain/` imports.)*
   exclusively inside `telemetry/telemetry_db.py` (wrapped behind
   `TelemetryStorageError`). See [`telemetry/README.md`](telemetry/README.md).
 - **Acyclic `runtime/` DAG, pure leaf `ha_reader.py`, & root/platform
-  allowlist:** Intra-package imports inside `runtime/` (12 modules) form a
+  allowlist:** Intra-package imports inside `runtime/` (13 modules) form a
   strictly acyclic DAG, `runtime/ha_reader.py` is a pure leaf with zero
-  intra-`runtime/` imports (even under `TYPE_CHECKING`), and top-level
+  intra-`runtime/` imports (even under `TYPE_CHECKING`),
+  `runtime/maintenance.py` has zero `coordinator` imports (even under
+  `TYPE_CHECKING`), `runtime/twin_runtime.py` is isolated from `coordinator`,
+  `maintenance`, `planning_runner`, and `execution_runner`, and top-level
   `custom_components/betonbatterij/*.py` root/platform modules may import from
   `runtime/` exclusively from `{"coordinator", "snapshot", "status_formatting"}`
-  (never directly from `execution_runner`, `planning_runner`, `ha_reader`,
-  `ha_actuator`, `watchdog`, `persistence`, `maintenance`, `forecast_fetcher`,
-  or `clock`). See [`runtime/README.md`](runtime/README.md).
+  (never directly from `twin_runtime`, `execution_runner`, `planning_runner`,
+  `ha_reader`, `ha_actuator`, `watchdog`, `persistence`, `maintenance`,
+  `forecast_fetcher`, or `clock`). See [`runtime/README.md`](runtime/README.md).
 - **Isolated `house_config.py`:** Pure Python stdlib module with AST-enforced
   zero `domain/` imports. Owns only placeholder entity IDs, room-sensor
   definitions, and local JSON override loading; fixed physical building

@@ -1,19 +1,14 @@
 """Multi-rate Home Assistant coordinator for BetonBatterij.
 
 Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle,
-timers, UI mutators, presence sync, snapshot assembly, and coordinator locks
-while delegating Layer-1 twin state/storage/5-minute ticks to `twin_runtime.py`,
-1-minute execution to `execution_runner.py`, receding-horizon planning to
-`planning_runner.py`, and twin maintenance to `maintenance.py`. Flat
-coordinator/runner lock hierarchy (no nested coordinator or runner locks; only
-the leaf `BetonBatterijPersistence._save_lock` is acquired beneath
-`TwinRuntime._lock` during maintenance flushes):
-`TwinRuntime._lock` (via `maintenance_session()`) serializes maintenance jobs
-while live 5-minute ticks skip without clearing the accumulator when it is held
-or requested; `_export_lock` serializes diagnostic file exports;
-`_shutdown_lock` guards idempotent teardown; and `ExecutionRunner`,
-`PlanningRunner`, `RuntimeStateStore`, and `BetonBatterijPersistence`
-encapsulate their own private `_lock` / `_save_lock` component-owned locks.
+timers, UI mutators, presence sync, snapshot assembly, and logbook activity
+entries while delegating Layer-1 twin state/storage/5-minute ticks to
+`twin_runtime.py`, 1-minute execution to `execution_runner.py`,
+receding-horizon planning to `planning_runner.py`, and twin maintenance to
+`maintenance.py`. Zero domain locks live on the coordinator (only
+`_shutdown_lock`, which guards idempotent teardown while running component
+drains and flushes); all six component-owned locks are strictly flat and never
+nested with one another.
 """
 
 from __future__ import annotations
@@ -155,20 +150,20 @@ def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Flat coordinator/runner lock hierarchy (no nested coordinator or runner
-    locks; plus ``_shutdown_lock``):
-    - ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
+    Owns zero domain locks (only ``_shutdown_lock`` for idempotent teardown).
 
-    Component-owned locks:
+    Component-owned locks (flat; no nested coordinator or runner locks):
     - ``TwinRuntime._lock`` (in ``twin_runtime.py``): Serializes cold-start
       backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
-      rollback, and Day-1 reset (``maintenance.py`` via
+      rollback, and Day-1 reset (``MaintenanceRunner`` via
       ``maintenance_session()``). Live 5-minute ticks check ``_lock.locked()``
       and ``_maintenance_waiters`` before advancing ``clock_guard`` or closing
       ``accumulator``, skipping cleanly when maintenance holds or awaits the
       lock and otherwise holding ``_lock`` across window application and SQLite
       append. ``async_shutdown()`` calls ``async_drain_5m_tick()`` to drain an
       in-flight 5-minute commit without waiting for maintenance.
+    - ``MaintenanceRunner._export_lock`` (leaf in ``maintenance.py``):
+      Serializes diagnostic CSV/JSON exports to disk.
     - ``ExecutionRunner._lock`` (in ``execution_runner.py``): Serializes
       1-minute / 5 s drain ticks, ``async_set_active_control``, MHI-clearing
       overrides (via ``_async_serialized_ui_edit``), and shutdown drain. Stays
@@ -183,9 +178,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
       acquired outside ``ExecutionRunner._lock``): Serializes coalesced atomic
       writes to ``betonbatterij.runtime_state``.
     - ``BetonBatterijPersistence._save_lock`` (pure leaf in ``persistence.py``,
-      always acquired outside ``ExecutionRunner._lock``; may be acquired beneath
-      ``TwinRuntime._lock`` during maintenance flushes): Serializes writes to
-      ``betonbatterij.state`` and ``betonbatterij.episode_bank``.
+      always acquired outside ``ExecutionRunner._lock`` and
+      ``TwinRuntime._lock``): Serializes writes to ``betonbatterij.state`` and
+      ``betonbatterij.episode_bank``.
     """
 
     config_entry: ConfigEntry
@@ -253,12 +248,12 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.planner_options,
             tz_name=self.tz_name,
         )
+        self._maintenance = maintenance.MaintenanceRunner(hass, self._twin)
         self.watchdog_manager = watchdog.WatchdogManager(
             hass, self.entities, self.room_sensors
         )
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
-        self._export_lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -272,7 +267,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._shutdown_completed: bool = False
         self._plan_tick_queued: bool = False
 
-    # --- Delegated Read-Only Twin State & Package Interface ---
+    # --- Delegated Read-Only Twin State ---
 
     @property
     def engine(self) -> twin_engine.DigitalTwinEngine:
@@ -308,16 +303,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def room_sensors(self) -> dict[str, house_config.RoomSensorConfig]:
         """Configured room temperature/humidity sensor definitions."""
         return self._twin.room_sensors
-
-    @property
-    def twin(self) -> twin_runtime.TwinRuntime:
-        """Transitional package interface for `maintenance.py`."""
-        return self._twin
-
-    @property
-    def export_lock(self) -> asyncio.Lock:
-        """Leaf lock serializing diagnostic CSV/JSON file exports."""
-        return self._export_lock
 
     @property
     def forecast_fetcher(self) -> forecast_fetcher.ForecastFetcher:
@@ -745,7 +730,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def _async_setup_telemetry_and_eval_tasks(self) -> None:
         if self.telemetry_store.row_count == 0:
             backfill_task = self._spawn_background_task(
-                maintenance.async_run_cold_start_maintenance(self),
+                self._async_run_cold_start_backfill(),
                 f"{const.DOMAIN}_cold_start_backfill",
             )
             self._backfill_task = backfill_task
@@ -765,7 +750,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self.fit_sensor_generation += 1
         else:
             self._spawn_background_task(
-                maintenance.async_refresh_14d_eval(self, flush=False),
+                self._async_refresh_14d_eval(flush_requested=False),
                 f"{const.DOMAIN}_initial_eval_refresh",
             )
 
@@ -1654,13 +1639,87 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     # --- Twin Maintenance Delegation (`maintenance.py`) & Storage / Shutdown ---
 
+    async def _async_log_activity(self, message: str, *, entity_id: str) -> None:
+        """Record a concise activity entry in Home Assistant's Logbook."""
+        _LOGGER.info("BetonBatterij activity: %s", message)
+        services = self.hass.services
+        if not services.has_service("logbook", "log"):
+            return
+        try:
+            await services.async_call(
+                "logbook",
+                "log",
+                {
+                    "name": "BetonBatterij",
+                    "message": message,
+                    "entity_id": entity_id,
+                    "domain": const.DOMAIN,
+                },
+                blocking=False,
+            )
+        except Exception as err:
+            _LOGGER.debug("Skipping logbook activity entry: %s", err)
+
+    async def _async_finish_maintenance(
+        self,
+        *,
+        fit_updated: bool,
+        replan_needed: bool = False,
+        should_flush: bool = False,
+        activity_message: str | None = None,
+        activity_entity_id: str | None = None,
+    ) -> None:
+        if fit_updated:
+            self.publish_fit_update(replan=replan_needed)
+        if should_flush and not self.is_shut_down():
+            await self.async_flush_storage()
+        if activity_message is not None and activity_entity_id is not None:
+            await self._async_log_activity(
+                activity_message, entity_id=activity_entity_id
+            )
+
+    async def _async_run_cold_start_backfill(self) -> int:
+        result = await self._maintenance.async_run_cold_start_backfill()
+        await self._async_finish_maintenance(
+            fit_updated=result.fit_updated,
+            should_flush=result.should_flush,
+        )
+        return result.rows_added
+
+    async def _async_refresh_14d_eval(self, *, flush_requested: bool) -> None:
+        result = await self._maintenance.async_refresh_14d_eval(
+            flush_requested=flush_requested
+        )
+        await self._async_finish_maintenance(
+            fit_updated=result.fit_updated,
+            should_flush=result.should_flush,
+        )
+
+    async def _async_run_calibration(
+        self,
+        *,
+        mode: Literal["manual", "auto_weekly"],
+        inhibit_reason: str | None = None,
+    ) -> dict[str, Any]:
+        result = await self._maintenance.async_run_calibration(
+            mode=mode, inhibit_reason=inhibit_reason
+        )
+        await self._async_finish_maintenance(
+            fit_updated=result.fit_updated,
+            replan_needed=result.replan_needed,
+            should_flush=result.should_flush,
+            activity_message=result.activity_message,
+            activity_entity_id=result.activity_entity_id,
+        )
+        return result.outcome
+
     async def _async_on_6h_maintenance(self, _now: datetime) -> None:
         if self.is_shut_down():
             return
         await self._twin.async_prune_old_rows()
         if self.is_shut_down():
             return
-        await maintenance.async_refresh_14d_eval(self, flush=True)
+        await self._async_refresh_14d_eval(flush_requested=True)
 
     async def _async_on_weekly_calibration_slot(self, now: datetime) -> None:
         if dt_util.as_local(now).weekday() == 6 and self.auto_calibrate_enabled:
@@ -1671,8 +1730,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 or effective_mode.cooling_active
                 else None
             )
-            await maintenance.async_run_calibration_job(
-                self, mode="auto_weekly", inhibit_reason=inhibit_reason
+            await self._async_run_calibration(
+                mode="auto_weekly", inhibit_reason=inhibit_reason
             )
 
     async def async_set_auto_calibrate(
@@ -1687,21 +1746,36 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     async def async_trigger_manual_calibration(self) -> dict[str, Any]:
         """Run manual MAP calibration in executor and refresh fit sensors."""
-        return await maintenance.async_run_calibration_job(self, mode="manual")
+        return await self._async_run_calibration(mode="manual")
 
     async def async_trigger_rollback(self) -> bool:
         """Restore previous parameter snapshot with unlocked 14d evaluation."""
-        return await maintenance.async_run_rollback(self)
+        result = await self._maintenance.async_run_rollback()
+        await self._async_finish_maintenance(
+            fit_updated=result.fit_updated,
+            replan_needed=result.replan_needed,
+            should_flush=result.should_flush,
+            activity_message=result.activity_message,
+            activity_entity_id=result.activity_entity_id,
+        )
+        return result.applied
 
     async def async_trigger_reset(self) -> None:
         """Reset parameters to Day-1 priors with unlocked 14d evaluation."""
-        await maintenance.async_run_reset(self)
+        result = await self._maintenance.async_run_reset()
+        await self._async_finish_maintenance(
+            fit_updated=result.fit_updated,
+            replan_needed=result.replan_needed,
+            should_flush=result.should_flush,
+            activity_message=result.activity_message,
+            activity_entity_id=result.activity_entity_id,
+        )
 
     async def async_trigger_export_csv(
         self, export_dir: str = const.EXPORT_DIR_DEFAULT
     ) -> tuple[str, str]:
         """Export `telemetry_5m.csv` and `fit_report.json` off the event loop."""
-        return await maintenance.async_run_csv_export(self, export_dir=export_dir)
+        return await self._maintenance.async_run_csv_export(export_dir=export_dir)
 
     async def async_get_telemetry_snapshot(
         self,
@@ -1711,8 +1785,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         include_episode_bank: bool = True,
     ) -> dict[str, Any]:
         """Return a PII-free, compressed RingBuffer + engine snapshot off-loop."""
-        return await maintenance.async_build_telemetry_snapshot(
-            self,
+        return await self._maintenance.async_build_telemetry_snapshot(
             days=days,
             include_lts=include_lts,
             include_episode_bank=include_episode_bank,
@@ -1789,6 +1862,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self._is_shut_down = True
         self._planner.close()
         self._twin.mark_closing()
+        self._maintenance.close()
         async with self._shutdown_lock:
             if self._shutdown_completed:
                 return

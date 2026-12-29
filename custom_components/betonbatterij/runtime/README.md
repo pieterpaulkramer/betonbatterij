@@ -65,26 +65,29 @@ ______________________________________________________________________
   `telemetry/telemetry_db.py`).
 - **Actuation & maintenance (`ha_actuator.py`, `maintenance.py`):** Single-point
   physical `hass.services.async_call` writer (`ActuatorAdapter` with four
-  physical barriers), and off-loop calibration, backfill orchestration, 14-day
-  hindcast refresh, and diagnostic export/snapshot job coordination (delegating
-  storage and wire codecs to `telemetry/`).
+  physical barriers), and `MaintenanceRunner` (owning `_export_lock` and
+  `_closed`, speaking strictly to `TwinRuntime` + `HomeAssistant` with zero
+  `coordinator` imports and zero `hass.services.async_call` calls) for off-loop
+  calibration, backfill orchestration, 14-day hindcast refresh, and diagnostic
+  export/snapshot job coordination (returning frozen outcome dataclasses while
+  `coordinator.py` runs publish -> flush -> logbook, and delegating storage and
+  wire codecs to `telemetry/`).
 
 ______________________________________________________________________
 
 ## 3. Concurrency & Executor Discipline
 
 - **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
-  `coordinator.py`: flat coordinator/runner hierarchy with no nested coordinator
-  or runner locks (only the pure leaf `BetonBatterijPersistence._save_lock` is
-  acquired beneath `TwinRuntime._lock` during maintenance flushes).
-  `TwinRuntime` owns `_lock` (acquired by `maintenance.py` via
-  `maintenance_session()` with waiter priority; live 5-minute ticks skip without
-  clearing the accumulator while it is held or requested), while coordinator
-  retains `_export_lock` and `_shutdown_lock` alongside the other 4
-  component-owned locks (`ExecutionRunner._lock` in `execution_runner.py`,
-  `PlanningRunner._lock` in `planning_runner.py`,
+  `coordinator.py`: `BetonBatterijCoordinator` owns zero domain locks (only
+  `_shutdown_lock`, which guards idempotent teardown while `async_shutdown()`
+  runs component drains and flushes beneath it). All 6 component-owned locks are
+  strictly flat and never nested with one another: `TwinRuntime._lock` (acquired
+  by `MaintenanceRunner` via `maintenance_session()` with waiter priority; live
+  5-minute ticks skip without clearing the accumulator while it is held or
+  requested), `MaintenanceRunner._export_lock` (leaf), `ExecutionRunner._lock`
+  in `execution_runner.py`, `PlanningRunner._lock` in `planning_runner.py`,
   `RuntimeStateStore._save_lock`, and `BetonBatterijPersistence._save_lock` in
-  `persistence.py`).
+  `persistence.py`.
 - **Executor-offloaded CPU & SQLite I/O (`persistence.py`, `twin_runtime.py`,
   `planning_runner.py`, `maintenance.py`, `coordinator.py`, plus
   `telemetry/telemetry_db.py`):**
@@ -104,14 +107,14 @@ ______________________________________________________________________
     `compute_calibration_plan()`, 14-day hindcast, export/snapshot encoding, and
     `run_planning_pipeline()`) runs off the event loop.
 - **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True` and calls
-  `self._planner.close()` and `self._twin.mark_closing()` before acquiring
-  `_shutdown_lock`, cancels registered timers and background startup tasks
-  (allowing any in-flight `5 s` pump-drain follow-up to finish), drains
-  `ExecutionRunner._lock` (via `self._executor.session()`) and awaits
-  `self._twin.async_drain_5m_tick()` (draining any in-flight 5-minute commit
-  without waiting for maintenance) before snapshotting runtime state, and
-  flushes dirty `.storage` JSON stores (`TwinRuntime.async_flush()`
-  intentionally runs even after `mark_closing()`).
+  `self._planner.close()`, `self._twin.mark_closing()`, and
+  `self._maintenance.close()` before acquiring `_shutdown_lock`, cancels
+  registered timers and background startup tasks (allowing any in-flight `5 s`
+  pump-drain follow-up to finish), drains `ExecutionRunner._lock` (via
+  `self._executor.session()`) and awaits `self._twin.async_drain_5m_tick()`
+  (draining any in-flight 5-minute commit without waiting for maintenance)
+  before snapshotting runtime state, and flushes dirty `.storage` JSON stores
+  (`TwinRuntime.async_flush()` intentionally runs even after `mark_closing()`).
 
 ______________________________________________________________________
 

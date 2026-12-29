@@ -1579,9 +1579,7 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
         assert "episode_bank" not in coord.engine.to_state_dict(
             include_episode_bank=False
         )
-        snapshot = await maintenance.async_build_telemetry_snapshot(
-            coord, include_episode_bank=False
-        )
+        snapshot = await coord.async_get_telemetry_snapshot(include_episode_bank=False)
         assert snapshot["episode_bank"] is None
         assert snapshot["filters"]["include_episode_bank"] is False
 
@@ -1947,16 +1945,12 @@ async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
         monkeypatch.setattr(
             maintenance, "_export_from_snapshot_sync", _gated_export_sync
         )
-        exp1 = scope.spawn(
-            maintenance.async_run_csv_export(coord, export_dir=str(tmp_path))
-        )
+        exp1 = scope.spawn(coord.async_trigger_export_csv(export_dir=str(tmp_path)))
         await _wait_thread(first_entered)
 
-        exp2 = scope.spawn(
-            maintenance.async_run_csv_export(coord, export_dir=str(tmp_path))
-        )
+        exp2 = scope.spawn(coord.async_trigger_export_csv(export_dir=str(tmp_path)))
         await _yield_loop()
-        assert coord.export_lock.locked() is True
+        assert coord._maintenance._export_lock.locked() is True
         assert exp2.done() is False
         assert max_in_flight == 1
 
@@ -1976,7 +1970,7 @@ async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
     monkeypatch.setattr(os, "replace", _boom_replace)
     fail_dir = tmp_path / "fail_export"
     with pytest.raises(OSError, match="simulated replace failure"):
-        await maintenance.async_run_csv_export(coord, export_dir=str(fail_dir))
+        await coord.async_trigger_export_csv(export_dir=str(fail_dir))
     assert _tmp_files(fail_dir) == []
 
 

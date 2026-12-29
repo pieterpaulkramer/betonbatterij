@@ -546,7 +546,7 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         make_ringbuffer_row(1_763_670_000, idx=0)
     )
 
-    await maintenance.async_refresh_14d_eval(coord, flush=False)
+    await coord._async_refresh_14d_eval(flush_requested=False)
 
     assert stub_eng.captured_ctx is not None
     assert math.isclose(
@@ -590,8 +590,13 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     assert "kantoor: geaccepteerd (0.58 -> 0.37 °C)" in msg
     assert "COP: 10 CV / 8 SWW (RMSE 0.49)" in msg
 
+    events: list[str] = []
+
+    def _record_logbook(_data: Any) -> None:
+        events.append("logbook")
+
     hass_logbook = FakeHass()
-    hass_logbook.services.register("logbook", "log", lambda _data: None)
+    hass_logbook.services.register("logbook", "log", _record_logbook)
 
     class _CalEngineStub:
         def __init__(self) -> None:
@@ -637,15 +642,23 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
     _hass, _entry, coord = make_coordinator(hass_logbook)
     coord._twin._engine = _CalEngineStub()  # type: ignore[assignment]
     orig_publish = coord.publish_fit_update
+    orig_flush = coord.async_flush_storage
 
     def _spy_publish(*, replan: bool = False) -> None:
+        events.append("publish")
         replan_flags.append(replan)
         orig_publish(replan=replan)
 
+    async def _spy_flush() -> None:
+        events.append("flush")
+        await orig_flush()
+
     coord.publish_fit_update = _spy_publish  # type: ignore[method-assign]
+    coord.async_flush_storage = _spy_flush  # type: ignore[method-assign]
     await coord.async_trigger_manual_calibration()
 
     assert replan_flags == [True]
+    assert events == ["publish", "flush", "logbook"]
     logged = hass_logbook.services.calls
     assert len(logged) == 1
     assert logged[0][0] == "logbook"
@@ -890,7 +903,7 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
 
     monkeypatch.setattr(maintenance, "async_fetch_recorder_backfill_data", _fake_fetch)
 
-    added = await maintenance.async_run_cold_start_maintenance(coord)
+    added = await coord._async_run_cold_start_backfill()
     assert added == 2
     assert coord.engine is not orig_engine
     assert coord.telemetry_store.row_count == 2
@@ -920,9 +933,7 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     )
     monkeypatch.setattr(maintenance, "reconstruct_backfill_rows", _reconstruct_gated)
 
-    bf_shutdown_task = asyncio.create_task(
-        maintenance.async_run_cold_start_maintenance(coord2)
-    )
+    bf_shutdown_task = asyncio.create_task(coord2._async_run_cold_start_backfill())
     try:
         assert await asyncio.get_running_loop().run_in_executor(
             None, reconstruct_started.wait, 5.0
@@ -940,6 +951,7 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
 
     assert result_aborted == 0
     assert coord2.is_shut_down() is True
+    assert coord2._maintenance.is_closed() is True
     db_path2 = coord2.telemetry_store.db_path
     assert db_path2 is not None
     with contextlib.closing(sqlite3.connect(str(db_path2))) as raw_conn2:
@@ -1001,9 +1013,7 @@ async def test_cold_start_backfill_waits_for_inflight_5m_tick_and_aborts_if_popu
     bf_task: asyncio.Task[int] | None = None
     try:
         await asyncio.wait_for(append_entered.wait(), timeout=5.0)
-        bf_task = asyncio.create_task(
-            maintenance.async_run_cold_start_maintenance(coord)
-        )
+        bf_task = asyncio.create_task(coord._async_run_cold_start_backfill())
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         # Backfill waits behind the active 5m tick on `TwinRuntime._lock`.
@@ -1168,12 +1178,17 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
 
     eval_flushes: list[bool] = []
 
-    async def _spy_refresh_eval(_coord: Any, *, flush: bool = False) -> None:
-        eval_flushes.append(flush)
+    async def _spy_refresh_eval(
+        *, flush_requested: bool = False
+    ) -> maintenance.EvalRefreshOutcome:
+        eval_flushes.append(flush_requested)
+        return maintenance.EvalRefreshOutcome(fit_updated=False, should_flush=False)
 
     with monkeypatch.context() as mp_prune:
         mp_prune.setattr(coord.telemetry_store, "async_prune_old_rows", _fail_prune)
-        mp_prune.setattr(maintenance, "async_refresh_14d_eval", _spy_refresh_eval)
+        mp_prune.setattr(
+            coord._maintenance, "async_refresh_14d_eval", _spy_refresh_eval
+        )
         caplog.clear()
         with caplog.at_level(logging.WARNING):
             await coord._async_on_6h_maintenance(datetime.fromtimestamp(t2, tz=UTC))
@@ -1188,12 +1203,12 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
 
     # 4. Export & telemetry snapshot reject already shut-down coordinators cleanly.
     with pytest.raises(ServiceValidationError) as exc_csv:
-        await maintenance.async_run_csv_export(coord, str(tmp_path / "export_shut"))
+        await coord.async_trigger_export_csv(str(tmp_path / "export_shut"))
     assert exc_csv.value.translation_domain == DOMAIN
     assert exc_csv.value.translation_key == "entry_not_loaded"
 
     with pytest.raises(ServiceValidationError) as exc_snap:
-        await maintenance.async_build_telemetry_snapshot(coord)
+        await coord.async_get_telemetry_snapshot()
     assert exc_snap.value.translation_domain == DOMAIN
     assert exc_snap.value.translation_key == "entry_not_loaded"
 
@@ -1375,11 +1390,9 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
     try:
         await asyncio.wait_for(append_entered.wait(), timeout=5.0)
         if operation == "calibration":
-            maint_task = asyncio.create_task(
-                maintenance.async_run_calibration_job(coord, mode="manual")
-            )
+            maint_task = asyncio.create_task(coord.async_trigger_manual_calibration())
         else:
-            maint_task = asyncio.create_task(maintenance.async_run_rollback(coord))
+            maint_task = asyncio.create_task(coord.async_trigger_rollback())
 
         await asyncio.sleep(0)
         await asyncio.sleep(0)
