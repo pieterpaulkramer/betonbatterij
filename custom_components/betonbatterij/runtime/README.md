@@ -68,14 +68,16 @@ ______________________________________________________________________
 ## 3. Concurrency & Executor Discipline
 
 - **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
-  `coordinator.py`: 3 coordinator locks (`_calibration_lock` R1 -> leaf
-  `_window_apply_lock`; standalone leaf `_export_lock`; plus `_shutdown_lock`)
-  and 4 component-owned locks (`ExecutionRunner._lock` at R2 in
-  `execution_runner.py` and `PlanningRunner._lock` at R2 in
-  `planning_runner.py`, both ordered under `_calibration_lock` R1 and
-  independent of each other; plus leaf locks `RuntimeStateStore._save_lock` and
-  `BetonBatterijPersistence._save_lock` in `persistence.py`, always acquired
-  outside `ExecutionRunner._lock`).
+  `coordinator.py`: flat coordinator/runner hierarchy with no nested coordinator
+  or runner locks (only the pure leaf `BetonBatterijPersistence._save_lock` is
+  acquired beneath `_calibration_lock` during maintenance flushes). Coordinator
+  owns `_calibration_lock` (acquired by `maintenance.py` via
+  `calibration_session()` with waiter priority; live 5-minute ticks skip without
+  clearing the accumulator while it is held or requested), `_export_lock`, and
+  `_shutdown_lock`, plus 4 component-owned locks (`ExecutionRunner._lock` in
+  `execution_runner.py`, `PlanningRunner._lock` in `planning_runner.py`,
+  `RuntimeStateStore._save_lock`, and `BetonBatterijPersistence._save_lock` in
+  `persistence.py`).
 - **Executor-offloaded CPU & SQLite I/O (`persistence.py`, `planning_runner.py`,
   `maintenance.py`, `coordinator.py`, plus `telemetry/telemetry_db.py`):**
   - `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`,
@@ -96,9 +98,10 @@ ______________________________________________________________________
 - **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True` and calls
   `self._planner.close()`, cancels registered timers and background startup
   tasks (allowing any in-flight `5 s` pump-drain follow-up to finish), drains
-  `ExecutionRunner._lock` (via `self._executor.session()`) and
-  `_window_apply_lock` before snapshotting runtime state, and flushes dirty
-  `.storage` JSON stores.
+  `ExecutionRunner._lock` (via `self._executor.session()`) and awaits
+  `_5m_tick_done` (draining any in-flight 5-minute commit without waiting for
+  calibration) before snapshotting runtime state, and flushes dirty `.storage`
+  JSON stores.
 
 ______________________________________________________________________
 

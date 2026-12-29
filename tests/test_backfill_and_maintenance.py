@@ -8,6 +8,7 @@ import logging
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -376,8 +377,10 @@ async def test_backfill_does_not_call_hass_states_get_from_executor_thread(
 
 
 @pytest.mark.anyio
-async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> None:
-    """Calibration offloads solver to executor & replays concurrent live rows."""
+async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick() -> (
+    None
+):
+    """Calibration offloads solver to executor while skipping concurrent 5m ticks."""
     real_eng_for_snaps = DigitalTwinEngine()
 
     class _DelayedThreePhaseEngine:
@@ -389,7 +392,7 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
             self.context_calls = 0
             self.solver_input_ts: list[int] = []
             self.solver_modes: list[str] = []
-            self.applied_recent_ts: list[int] = []
+            self.applied_recent_is_none: bool | None = None
             self.applied_plans: list[Mapping[str, Any]] = []
 
         def capture_calibration_context(self) -> dict[str, Any]:
@@ -419,10 +422,10 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
         def apply_calibration_plan(
             self,
             plan: Any,
-            recent_columns: Mapping[str, Sequence[float | int]],
+            recent_columns: Mapping[str, Sequence[float | int]] | None = None,
         ) -> dict[str, Any]:
             self.applied_plans.append(vars(plan))
-            self.applied_recent_ts = [int(ts) for ts in recent_columns["ts_utc"]]
+            self.applied_recent_is_none = recent_columns is None
             return {
                 "accepted_any": True,
                 "accepted_wk": True,
@@ -462,7 +465,13 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
         assert coord._calibration_lock.locked() is True
         assert cal_task.done() is False
 
-        # Simulate a live 5-minute tick appending while calibration runs off-loop
+        # A live 5m tick arriving while calibration holds `_calibration_lock` skips.
+        skipped_ts = t0 + 3 * DT_STEP_S
+        await coord._async_on_5m_tick(datetime.fromtimestamp(skipped_ts, tz=UTC))
+        assert coord.telemetry_store.row_count == 3
+        assert cal_task.done() is False
+
+        # Direct store append simulates an external write (no SQLite re-read on apply).
         ts_live_tick = t0 + 3 * DT_STEP_S
         await coord.telemetry_store.async_append_row(
             make_ringbuffer_row(ts_live_tick, idx=3)
@@ -481,12 +490,7 @@ async def test_manual_calibration_offloads_solver_and_replays_live_rows() -> Non
     assert outcome["accepted_wk"] is True
     assert outcome["accepted_kantoor"] is True
     assert fake_engine.solver_input_ts == [t0, t0 + DT_STEP_S, t0 + 2 * DT_STEP_S]
-    assert fake_engine.applied_recent_ts == [
-        t0,
-        t0 + DT_STEP_S,
-        t0 + 2 * DT_STEP_S,
-        ts_live_tick,
-    ]
+    assert fake_engine.applied_recent_is_none is True
     assert coord.fit_sensor_generation == 1
     assert coord.data is not None
     assert coord.data.ringbuffer_rows == 4
@@ -613,7 +617,7 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             return SimpleNamespace(ok=True, accepted_any=True)
 
         def apply_calibration_plan(
-            self, _plan: Any, _recent_cols: Any
+            self, _plan: Any, _recent_cols: Any = None
         ) -> dict[str, Any]:
             return {
                 "accepted_any": True,
@@ -870,76 +874,31 @@ def _make_sample_backfill_data(base_ts: int) -> tuple[int, RecorderBackfillData]
 
 
 @pytest.mark.anyio
-async def test_cold_start_maintenance_live_tick_race_and_shutdown_guard(
+async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Backfill overwrites cold rows, replays live ticks, and guards shutdown."""
+    """Backfill commits reconstructed rows directly and aborts safely on shutdown."""
     raw_start_ts = 1_765_000_200
     backfill_end_ts, backfill_payload = _make_sample_backfill_data(raw_start_ts)
-    live_ts_1 = backfill_end_ts + DT_STEP_S
-    live_ts_2 = backfill_end_ts + 2 * DT_STEP_S
 
-    # Part 1: Concurrent live ticks at backfill_end_ts, +300 s, & +600 s (mid-staging).
+    # Part 1: Direct commit swaps engine, updates `last_raw_row`, and updates stats.
     _hass, _entry, coord = make_coordinator(use_thread_executor=True)
-    cold_overlap_row = {
-        **make_ringbuffer_row(backfill_end_ts, idx=10),
-        "t_floor_wk_c": 99.0,
-    }
-    live_row_1 = {
-        **make_ringbuffer_row(live_ts_1, idx=11),
-        "t_floor_wk_c": 88.0,
-    }
-    live_row_2 = {
-        **make_ringbuffer_row(live_ts_2, idx=12),
-        "t_floor_wk_c": 77.0,
-    }
+    orig_engine = coord.engine
 
     async def _fake_fetch(**_kwargs: Any) -> RecorderBackfillData:
-        await coord.telemetry_store.async_append_row(cold_overlap_row)
-        await coord.telemetry_store.async_append_row(live_row_1)
-        coord.last_raw_row = dict(live_row_1)
         return backfill_payload
 
-    orig_refresh_14d = DigitalTwinEngine.refresh_14d_evaluation
-    injected_mid_commit = False
-
-    def _inject_mid_commit_live_tick(
-        self_eng: DigitalTwinEngine, columns: Mapping[str, Sequence[float | int]]
-    ) -> Any:
-        nonlocal injected_mid_commit
-        if not injected_mid_commit:
-            injected_mid_commit = True
-            coord.telemetry_store.database.append_row(live_row_2)
-        return orig_refresh_14d(self_eng, columns)
-
     monkeypatch.setattr(maintenance, "async_fetch_recorder_backfill_data", _fake_fetch)
-    monkeypatch.setattr(
-        DigitalTwinEngine, "refresh_14d_evaluation", _inject_mid_commit_live_tick
-    )
 
     added = await maintenance.async_run_cold_start_maintenance(coord)
     assert added == 2
-    assert injected_mid_commit is True
+    assert coord.engine is not orig_engine
+    assert coord.telemetry_store.row_count == 2
+    assert int(coord.last_raw_row["ts_utc"]) == backfill_end_ts
+    assert coord.clock_guard.last_accepted_utc == backfill_end_ts
 
     cols = await coord.telemetry_store.async_get_columns()
-    assert cols["ts_utc"] == [
-        raw_start_ts + DT_STEP_S,
-        backfill_end_ts,
-        live_ts_1,
-        live_ts_2,
-    ]
-    row_by_ts = {
-        int(ts): float(cols["t_floor_wk_c"][idx])
-        for idx, ts in enumerate(cols["ts_utc"])
-    }
-    # Cold-engine overlap row & both live ticks must carry replayed warm outputs.
-    assert math.isfinite(row_by_ts[backfill_end_ts])
-    assert abs(row_by_ts[backfill_end_ts] - 99.0) > 10.0
-    assert math.isfinite(row_by_ts[live_ts_1])
-    assert abs(row_by_ts[live_ts_1] - 88.0) > 10.0
-    assert math.isfinite(row_by_ts[live_ts_2])
-    assert abs(row_by_ts[live_ts_2] - 77.0) > 10.0
-    assert int(coord.last_raw_row["ts_utc"]) == live_ts_2
+    assert cols["ts_utc"] == [raw_start_ts + DT_STEP_S, backfill_end_ts]
 
     # Part 2: Shutdown mid-backfill before commit aborts with 0 rows written.
     _hass2, _entry2, coord2 = make_coordinator(use_thread_executor=True)
@@ -991,97 +950,53 @@ async def test_cold_start_maintenance_live_tick_race_and_shutdown_guard(
 
 
 @pytest.mark.anyio
-async def test_cold_start_backfill_waits_for_inflight_window_apply_lock(
+async def test_cold_start_backfill_waits_for_inflight_5m_tick_and_aborts_if_populated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`window_apply_lock` drains in-flight 5m commits before backfill commits."""
+    """Backfill waits on an in-flight 5m tick and aborts if populated."""
     raw_start_ts = 1_765_100_200
-    backfill_end_ts, backfill_data = _make_sample_backfill_data(raw_start_ts)
-    inflight_ts = backfill_end_ts + DT_STEP_S
+    _backfill_end_ts, _backfill_data = _make_sample_backfill_data(raw_start_ts)
+    inflight_ts = 1_765_101_000
+    skipped_ts = inflight_ts + DT_STEP_S
 
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    _hass, _entry, coord = make_coordinator(use_thread_executor=True, seed_house=True)
+    coord.accumulator.start()
     order: list[str] = []
     append_entered = asyncio.Event()
     allow_append = asyncio.Event()
-    staging_done = asyncio.Event()
-
-    orig_process = coord.engine.process_5m_window
-
-    def _cold_sentinel_process(
-        raw_row: dict[str, Any], **kwargs: Any
-    ) -> dict[str, float]:
-        out = orig_process(raw_row, **kwargs)
-        return {**out, "t_floor_wk_c": 99.0}
+    fetch_called = False
+    replace_called = False
 
     orig_append_row = coord.telemetry_store.async_append_row
 
     async def _gated_append_row(row: Mapping[str, float | int | None]) -> Any:
-        order.append("append_entered")
+        order.append(f"append_entered:{int(row['ts_utc'] or 0)}")
         append_entered.set()
         await allow_append.wait()
         stats = await orig_append_row(row)
-        order.append("append_committed")
+        order.append(f"append_committed:{int(row['ts_utc'] or 0)}")
         return stats
-
-    orig_refresh_14d = DigitalTwinEngine.refresh_14d_evaluation
-
-    def _tracked_refresh_14d(
-        self_eng: DigitalTwinEngine, columns: Mapping[str, Sequence[float | int]]
-    ) -> Any:
-        res = orig_refresh_14d(self_eng, columns)
-        order.append("staging_eval")
-        return res
-
-    orig_commit = maintenance._commit_backfill_and_replay_live
-
-    def _tracked_commit(
-        *args: Any, **kwargs: Any
-    ) -> tuple[int, dict[str, float | int]]:
-        order.append("commit_backfill")
-        return orig_commit(*args, **kwargs)
 
     orig_replace_engine = coord.replace_engine
 
     def _tracked_replace_engine(new_engine: DigitalTwinEngine) -> None:
-        order.append("replace_engine")
+        nonlocal replace_called
+        replace_called = True
         orig_replace_engine(new_engine)
 
-    orig_run_in_executor = coord.async_run_in_executor
+    async def _unexpected_fetch(**_kwargs: Any) -> RecorderBackfillData:
+        nonlocal fetch_called
+        fetch_called = True
+        return _backfill_data
 
-    async def _tracked_run_in_executor(fn: Callable[..., Any], *args: Any) -> Any:
-        res = await orig_run_in_executor(fn, *args)
-        if getattr(fn, "__name__", "") == "_reconstruct_in_staging":
-            staging_done.set()
-        return res
-
-    async def _fake_fetch(**_kwargs: Any) -> RecorderBackfillData:
-        return backfill_data
-
-    monkeypatch.setattr(coord.engine, "process_5m_window", _cold_sentinel_process)
     monkeypatch.setattr(coord.telemetry_store, "async_append_row", _gated_append_row)
-    monkeypatch.setattr(
-        DigitalTwinEngine, "refresh_14d_evaluation", _tracked_refresh_14d
-    )
-    monkeypatch.setattr(
-        maintenance, "_commit_backfill_and_replay_live", _tracked_commit
-    )
     monkeypatch.setattr(coord, "replace_engine", _tracked_replace_engine)
-    monkeypatch.setattr(coord, "async_run_in_executor", _tracked_run_in_executor)
-    monkeypatch.setattr(maintenance, "async_fetch_recorder_backfill_data", _fake_fetch)
-
-    closed_win = WindowCloseResult(
-        raw_row=make_ringbuffer_row(inflight_ts, idx=5),
-        temp_changed_wk=True,
-        hum_changed_wk=False,
-        stale_wk=False,
-        temp_changed_kt=True,
-        hum_changed_kt=False,
-        stale_kt=False,
-        dt_s=float(DT_STEP_S),
+    monkeypatch.setattr(
+        maintenance, "async_fetch_recorder_backfill_data", _unexpected_fetch
     )
 
     tick_task = asyncio.create_task(
-        coord._async_apply_closed_window(closed_win, float(DT_STEP_S))
+        coord._async_on_5m_tick(datetime.fromtimestamp(inflight_ts, tz=UTC))
     )
     bf_task: asyncio.Task[int] | None = None
     try:
@@ -1089,14 +1004,36 @@ async def test_cold_start_backfill_waits_for_inflight_window_apply_lock(
         bf_task = asyncio.create_task(
             maintenance.async_run_cold_start_maintenance(coord)
         )
-        await asyncio.wait_for(staging_done.wait(), timeout=5.0)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        # Backfill must wait on `window_apply_lock` until the in-flight append commits.
+        # Backfill waits behind the active 5m tick on `_calibration_lock`.
         assert bf_task.done() is False
-        assert "staging_eval" in order
-        assert "commit_backfill" not in order
-        assert "replace_engine" not in order
+        assert coord._calibration_waiters == 1
+        assert fetch_called is False
+        assert replace_called is False
+
+        # A second 5m tick arriving while backfill is waiting skips cleanly.
+        close_calls = 0
+        orig_close = coord.accumulator.close_window
+
+        def _spy_close(*args: Any, **kwargs: Any) -> Any:
+            nonlocal close_calls
+            close_calls += 1
+            return orig_close(*args, **kwargs)
+
+        monkeypatch.setattr(coord.accumulator, "close_window", _spy_close)
+        coord.accumulator.core.ingest_state(
+            entity_id=coord.room_sensors["wk"].temp_entity_id,
+            state_str="22.3",
+            attributes={},
+            t_mono=time.monotonic(),
+            last_changed_utc=float(inflight_ts + 60),
+            last_reported_utc=float(inflight_ts + 60),
+        )
+        await coord._async_on_5m_tick(datetime.fromtimestamp(skipped_ts, tz=UTC))
+        assert close_calls == 0
+        assert coord.clock_guard.last_accepted_utc == inflight_ts
+        assert order == [f"append_entered:{inflight_ts}"]
 
         allow_append.set()
         await asyncio.wait_for(tick_task, timeout=5.0)
@@ -1110,21 +1047,18 @@ async def test_cold_start_backfill_waits_for_inflight_window_apply_lock(
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await pending
 
-    assert added == 2
+    assert added == 0
+    assert fetch_called is False
+    assert replace_called is False
+    assert coord._calibration_waiters == 0
+    assert coord.telemetry_store.row_count == 1
     assert order == [
-        "append_entered",
-        "staging_eval",
-        "append_committed",
-        "commit_backfill",
-        "replace_engine",
+        f"append_entered:{inflight_ts}",
+        f"append_committed:{inflight_ts}",
     ]
     cols = await coord.telemetry_store.async_get_columns()
-    assert cols["ts_utc"] == [raw_start_ts + DT_STEP_S, backfill_end_ts, inflight_ts]
-    t_floor_inflight = float(cols["t_floor_wk_c"][-1])
-    assert math.isfinite(t_floor_inflight)
-    assert abs(t_floor_inflight - 99.0) > 10.0
+    assert cols["ts_utc"] == [inflight_ts]
     assert int(coord.last_raw_row["ts_utc"]) == inflight_ts
-    assert abs(float(coord.last_raw_row["t_floor_wk_c"]) - 99.0) > 10.0
 
 
 @pytest.mark.anyio
@@ -1333,48 +1267,64 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["calibration", "rollback"])
-async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_lock(
+async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
     operation: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Calibration & rollback drain `_window_apply_lock` before 48h read."""
+    """Calibration & rollback wait on an in-flight 5m tick with no extra 48h read."""
     t0 = 1_765_300_200
     inflight_ts = t0 + DT_STEP_S
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    _hass, _entry, coord = make_coordinator(use_thread_executor=True, seed_house=True)
+    coord.accumulator.start()
     await coord.telemetry_store.async_append_row(make_ringbuffer_row(t0, idx=0))
 
     order: list[str] = []
-    received_ts: list[int] = []
+    solver_ts: list[int] = []
+    apply_extra_cols: list[Any] = []
     append_entered = asyncio.Event()
     allow_append = asyncio.Event()
-    executor_done = asyncio.Event()
 
     if operation == "calibration":
-        monkeypatch.setattr(
-            coord.engine,
-            "compute_calibration_plan",
-            lambda _cols, _ctx, _mode, *, inhibit_reason=None: (  # noqa: ARG005
-                SimpleNamespace(accepted_any=True)
-            ),
-        )
+
+        def _spy_compute(
+            cols: Mapping[str, Sequence[float | int]],
+            _ctx: Any,
+            _mode: str,
+            *,
+            inhibit_reason: str | None = None,
+        ) -> Any:
+            _ = inhibit_reason
+            order.append("compute")
+            solver_ts.extend(int(ts) for ts in cols["ts_utc"])
+            return SimpleNamespace(accepted_any=True)
 
         def _spy_apply_plan(
-            _plan: Any, recent_columns: Mapping[str, Sequence[float | int]] | None
+            _plan: Any,
+            recent_columns: Mapping[str, Sequence[float | int]] | None = None,
         ) -> dict[str, Any]:
-            assert recent_columns is not None
-            received_ts.extend(int(ts) for ts in recent_columns["ts_utc"])
+            apply_extra_cols.append(recent_columns)
             return {
                 "accepted_any": True,
                 "accepted_wk": True,
                 "accepted_kantoor": True,
             }
 
+        monkeypatch.setattr(coord.engine, "compute_calibration_plan", _spy_compute)
         monkeypatch.setattr(coord.engine, "apply_calibration_plan", _spy_apply_plan)
     else:
-        if operation == "rollback":
-            coord.engine.snapshot_stack.append(
-                coord.engine._capture_snapshot(reason="lock_test")
-            )
+        coord.engine.snapshot_stack.append(
+            coord.engine._capture_snapshot(reason="lock_test")
+        )
+        orig_compute_replay = DigitalTwinEngine.compute_48h_replay
+
+        def _spy_compute_replay(
+            cols: Mapping[str, Sequence[float | int]],
+            ctx: Any,
+        ) -> Any:
+            order.append("compute")
+            solver_ts.extend(int(ts) for ts in cols["ts_utc"])
+            return orig_compute_replay(cols, ctx)
+
         orig_apply_replay = coord.engine.apply_48h_replay
 
         def _spy_apply_replay(
@@ -1382,10 +1332,14 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
             *,
             catchup_columns: Mapping[str, Sequence[float | int]] | None = None,
         ) -> None:
-            assert catchup_columns is not None
-            received_ts.extend(int(ts) for ts in catchup_columns["ts_utc"])
+            apply_extra_cols.append(catchup_columns)
             orig_apply_replay(replay, catchup_columns=catchup_columns)
 
+        monkeypatch.setattr(
+            DigitalTwinEngine,
+            "compute_48h_replay",
+            staticmethod(_spy_compute_replay),
+        )
         monkeypatch.setattr(coord.engine, "apply_48h_replay", _spy_apply_replay)
 
     orig_append_row = coord.telemetry_store.async_append_row
@@ -1398,38 +1352,14 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
         order.append("append_committed")
         return stats
 
-    orig_get_columns = coord.telemetry_store.async_get_columns
-
-    async def _tracked_get_columns(*args: Any, **kwargs: Any) -> Any:
-        order.append("get_columns")
-        return await orig_get_columns(*args, **kwargs)
-
-    orig_run_in_executor = coord.async_run_in_executor
-
-    async def _tracked_run_in_executor(fn: Callable[..., Any], *args: Any) -> Any:
-        res = await orig_run_in_executor(fn, *args)
-        executor_done.set()
-        return res
+    async def _forbid_get_columns(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Unexpected extra 48h SQLite re-read under lock")
 
     monkeypatch.setattr(coord.telemetry_store, "async_append_row", _gated_append_row)
-    monkeypatch.setattr(
-        coord.telemetry_store, "async_get_columns", _tracked_get_columns
-    )
-    monkeypatch.setattr(coord, "async_run_in_executor", _tracked_run_in_executor)
-
-    closed_win = WindowCloseResult(
-        raw_row=make_ringbuffer_row(inflight_ts, idx=1),
-        temp_changed_wk=True,
-        hum_changed_wk=False,
-        stale_wk=False,
-        temp_changed_kt=True,
-        hum_changed_kt=False,
-        stale_kt=False,
-        dt_s=float(DT_STEP_S),
-    )
+    monkeypatch.setattr(coord.telemetry_store, "async_get_columns", _forbid_get_columns)
 
     tick_task = asyncio.create_task(
-        coord._async_apply_closed_window(closed_win, float(DT_STEP_S))
+        coord._async_on_5m_tick(datetime.fromtimestamp(inflight_ts, tz=UTC))
     )
     maint_task: asyncio.Task[Any] | None = None
     try:
@@ -1441,11 +1371,10 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
         else:
             maint_task = asyncio.create_task(maintenance.async_run_rollback(coord))
 
-        await asyncio.wait_for(executor_done.wait(), timeout=5.0)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert maint_task.done() is False
-        assert "get_columns" not in order
+        assert "compute" not in order
 
         allow_append.set()
         await asyncio.wait_for(tick_task, timeout=5.0)
@@ -1459,20 +1388,24 @@ async def test_calibration_and_param_mutation_wait_for_inflight_window_apply_loc
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await pending
 
-    assert order == ["append_entered", "append_committed", "get_columns"]
-    assert received_ts == [t0, inflight_ts]
+    assert order == ["append_entered", "append_committed", "compute"]
+    assert solver_ts == [t0, inflight_ts]
+    assert apply_extra_cols == [None]
 
 
 @pytest.mark.anyio
-async def test_shutdown_drains_inflight_window_apply_before_flush(
+async def test_shutdown_drains_inflight_5m_tick_before_flush(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """`async_shutdown()` drains `_window_apply_lock` before Layer-1 flush."""
-    inflight_ts = 1_765_400_300
+    """`async_shutdown()` drains `_5m_tick_done` before Layer-1 flush."""
+    inflight_ts = 1_765_400_400
     hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _hass, _entry, coord = make_coordinator(hass, entry_id="shut_drain")
+    _hass, _entry, coord = make_coordinator(
+        hass, entry_id="shut_drain", seed_house=True
+    )
+    coord.accumulator.start()
     await coord.telemetry_store.async_initialize()
     coord._layer1_restored = True
 
@@ -1507,20 +1440,9 @@ async def test_shutdown_drains_inflight_window_apply_before_flush(
     monkeypatch.setattr(coord, "_async_drain_background_tasks", _tracked_drain_bg)
     monkeypatch.setattr(coord, "async_flush_storage", _tracked_flush)
 
-    closed_win = WindowCloseResult(
-        raw_row=make_ringbuffer_row(inflight_ts, idx=3),
-        temp_changed_wk=True,
-        hum_changed_wk=False,
-        stale_wk=False,
-        temp_changed_kt=True,
-        hum_changed_kt=False,
-        stale_kt=False,
-        dt_s=float(DT_STEP_S),
-    )
-
     caplog.clear()
     tick_task = asyncio.create_task(
-        coord._async_apply_closed_window(closed_win, float(DT_STEP_S))
+        coord._async_on_5m_tick(datetime.fromtimestamp(inflight_ts, tz=UTC))
     )
     shut_task: asyncio.Task[None] | None = None
     try:
@@ -1557,3 +1479,68 @@ async def test_shutdown_drains_inflight_window_apply_before_flush(
             ).fetchall()
         ]
     assert stored_ts == [inflight_ts]
+
+
+@pytest.mark.anyio
+async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
+    tmp_path: Path,
+) -> None:
+    """Skipped 5m ticks keep accumulator data; shutdown skips waiting on calibration."""
+    t0 = 1_765_500_300
+    t1 = t0 + DT_STEP_S
+    t2 = t1 + DT_STEP_S
+
+    hass = FakeHass(tmp_path=tmp_path / "skip", use_thread_executor=True)
+    _hass, _entry, coord = make_coordinator(hass, entry_id="skip_cal", seed_house=True)
+    coord.accumulator.start()
+    await coord.telemetry_store.async_initialize()
+
+    await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+    assert coord.telemetry_store.row_count == 1
+    assert coord.clock_guard.last_accepted_utc == t0
+
+    wk_entity = coord.room_sensors["wk"].temp_entity_id
+    coord.accumulator.core.ingest_state(
+        entity_id=wk_entity,
+        state_str="21.75",
+        attributes={},
+        t_mono=time.monotonic(),
+        last_changed_utc=float(t0 + 60),
+        last_reported_utc=float(t0 + 60),
+    )
+
+    async with coord.calibration_session():
+        await coord._async_on_5m_tick(datetime.fromtimestamp(t1, tz=UTC))
+        assert coord.telemetry_store.row_count == 1
+        assert coord.clock_guard.last_accepted_utc == t0
+        # Shutdown does not wait for an active calibration lock.
+        await asyncio.wait_for(coord.async_shutdown(), timeout=1.0)
+        assert coord.calibration_lock.locked() is True
+
+    # On a fresh coordinator, the next tick after skipping closes with dt=600 s
+    # and preserves the sensor sample recorded before the skipped tick.
+    hass2 = FakeHass(tmp_path=tmp_path / "resume", use_thread_executor=True)
+    _hass2, _entry2, coord2 = make_coordinator(
+        hass2, entry_id="resume_cal", seed_house=True
+    )
+    coord2.accumulator.start()
+    await coord2.telemetry_store.async_initialize()
+    await coord2._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+    coord2.accumulator.core.ingest_state(
+        entity_id=coord2.room_sensors["wk"].temp_entity_id,
+        state_str="21.75",
+        attributes={},
+        t_mono=time.monotonic(),
+        last_changed_utc=float(t0 + 60),
+        last_reported_utc=float(t0 + 60),
+    )
+    async with coord2.calibration_session():
+        await coord2._async_on_5m_tick(datetime.fromtimestamp(t1, tz=UTC))
+    assert coord2.telemetry_store.row_count == 1
+
+    await coord2._async_on_5m_tick(datetime.fromtimestamp(t2, tz=UTC))
+    cols = await coord2.telemetry_store.async_get_columns(10)
+    assert [int(ts) for ts in cols["ts_utc"]] == [t0, t2]
+    assert bool(int(cols["flags"][1]) & FLAG_GAP_BRIDGED) is True
+    assert cols["t_air_wk_c"][1] == pytest.approx(21.75)
+    await coord2.async_shutdown()

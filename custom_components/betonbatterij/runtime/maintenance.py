@@ -1,10 +1,11 @@
 """Digital Twin maintenance jobs extracted from `BetonBatterijCoordinator`.
 
-Owns cold-start backfill (serialized under outermost `calibration_lock`),
+Owns cold-start backfill (serialized under `calibration_session()`),
 3-phase MAP calibration with direct `inhibit_reason`, 14-day hindcast
 evaluation refresh, rollback/reset, and isolated CSV/JSON diagnostics export.
 All SQLite telemetry reads, calibration, evaluation, and export run off the
-event loop.
+event loop. Live 5-minute ticks are skipped while maintenance holds or awaits
+`_calibration_lock`, so no live catch-up replay or nested lock is needed.
 """
 
 from __future__ import annotations
@@ -33,12 +34,10 @@ from ..domain.contracts import (
     ZoneEvaluationReport,
 )
 from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine, Replay48hResult
-from ..domain.twin.evaluation import SPINUP_48H_STEPS
 from ..telemetry.backfill import (
     async_fetch_recorder_backfill_data,
     reconstruct_backfill_rows,
 )
-from ..telemetry.row_utils import apply_engine_outputs_to_row
 from ..telemetry.telemetry_export import (
     encode_telemetry_snapshot,
     export_engine_diagnostics,
@@ -46,7 +45,6 @@ from ..telemetry.telemetry_export import (
 from .persistence import capture_engine_snapshot
 
 if TYPE_CHECKING:
-    from ..telemetry.telemetry_db import TelemetryDatabase
     from .coordinator import BetonBatterijCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -172,32 +170,6 @@ async def _async_log_activity(
         _LOGGER.debug("Skipping logbook activity entry: %s", err)
 
 
-def _replay_rows_into_engine(
-    engine: DigitalTwinEngine,
-    columns: Mapping[str, Sequence[float | int]],
-) -> list[dict[str, float | int]]:
-    """Step `engine` through chronological rows in `columns` and return updated rows."""
-    ts_col = columns.get("ts_utc", ())
-    updated_rows: list[dict[str, float | int]] = []
-    for row_index, ts_val in enumerate(ts_col):
-        live_row: dict[str, float | int] = {
-            col_name: col_values[row_index]
-            for col_name, col_values in columns.items()
-            if row_index < len(col_values)
-        }
-        try:
-            outputs = engine.process_5m_window(live_row)
-            apply_engine_outputs_to_row(live_row, outputs, engine=engine)
-        except Exception as err:
-            _LOGGER.debug(
-                "Skipping live row replay at ts=%d: %s",
-                int(ts_val),
-                err,
-            )
-        updated_rows.append(live_row)
-    return updated_rows
-
-
 def _rows_to_columns(
     rows: Sequence[Mapping[str, float | int]],
 ) -> dict[str, list[float | int]]:
@@ -211,27 +183,6 @@ def _rows_to_columns(
     return columns
 
 
-def _commit_backfill_and_replay_live(
-    telemetry_db: TelemetryDatabase,
-    staging_engine: DigitalTwinEngine,
-    reconstructed_rows: Sequence[dict[str, float | int]],
-) -> tuple[int, dict[str, float | int]]:
-    """Replay any newer live ticks and commit all backfill rows in one step."""
-    replayed_latest_row = max(reconstructed_rows, key=lambda row: int(row["ts_utc"]))
-    replayed_latest_ts = int(replayed_latest_row["ts_utc"])
-    live_columns = telemetry_db.get_columns(
-        RINGBUFFER_ROWS, min_ts_utc=replayed_latest_ts + 1
-    )
-    rows_to_write: list[dict[str, float | int]] = list(reconstructed_rows)
-    if live_columns.get("ts_utc"):
-        updated_rows = _replay_rows_into_engine(staging_engine, live_columns)
-        rows_to_write.extend(updated_rows)
-        replayed_latest_row = updated_rows[-1]
-        replayed_latest_ts = int(replayed_latest_row["ts_utc"])
-    telemetry_db.append_rows(rows_to_write)
-    return replayed_latest_ts, replayed_latest_row
-
-
 def _finalize_backfill_engine_swap(
     coordinator: BetonBatterijCoordinator,
     staging_engine: DigitalTwinEngine,
@@ -239,7 +190,6 @@ def _finalize_backfill_engine_swap(
     backfilled_rows: int,
     latest_ts_utc: int,
     latest_row: dict[str, float | int],
-    existing_last_ts: int,
 ) -> None:
     _LOGGER.info(
         "BetonBatterij cold-start backfill completed: %d 5-minute rows reconstructed.",
@@ -249,8 +199,7 @@ def _finalize_backfill_engine_swap(
     coordinator.replace_engine(staging_engine)
     if latest_ts_utc > 0:
         coordinator.clock_guard.record_bridged_utc(latest_ts_utc, time.monotonic())
-    if latest_ts_utc >= existing_last_ts:
-        coordinator.last_raw_row = latest_row
+    coordinator.last_raw_row = latest_row
 
 
 def _shutdown_calibration_outcome() -> dict[str, Any]:
@@ -264,8 +213,8 @@ def _shutdown_calibration_outcome() -> dict[str, Any]:
 async def async_run_cold_start_maintenance(
     coordinator: BetonBatterijCoordinator,
 ) -> int:
-    """Run cold-start backfill under outermost `calibration_lock`."""
-    async with coordinator.calibration_lock:
+    """Run cold-start backfill under `calibration_session()`."""
+    async with coordinator.calibration_session():
         if coordinator.is_shut_down() or coordinator.telemetry_store.row_count > 0:
             return 0
 
@@ -324,27 +273,20 @@ async def async_run_cold_start_maintenance(
 
         backfilled_rows = len(reconstructed_rows)
         telemetry_db = coordinator.telemetry_store.database
-
-        # Commit SQLite rows, replay any newer live ticks, and swap the warm
-        # engine atomically under `window_apply_lock`.
-        async with coordinator.window_apply_lock:
-            if coordinator.is_shut_down():
-                return 0
-            existing_last_ts = int(coordinator.last_raw_row.get("ts_utc", 0) or 0)
-            latest_ts_utc, latest_row = await coordinator.async_run_in_executor(
-                _commit_backfill_and_replay_live,
-                telemetry_db,
-                staging_engine,
-                reconstructed_rows,
-            )
-            _finalize_backfill_engine_swap(
-                coordinator,
-                staging_engine,
-                backfilled_rows=backfilled_rows,
-                latest_ts_utc=latest_ts_utc,
-                latest_row=latest_row,
-                existing_last_ts=existing_last_ts,
-            )
+        await coordinator.async_run_in_executor(
+            telemetry_db.append_rows, reconstructed_rows
+        )
+        if coordinator.is_shut_down():
+            return backfilled_rows
+        latest_row = max(reconstructed_rows, key=lambda row: int(row["ts_utc"]))
+        latest_ts_utc = int(latest_row["ts_utc"])
+        _finalize_backfill_engine_swap(
+            coordinator,
+            staging_engine,
+            backfilled_rows=backfilled_rows,
+            latest_ts_utc=latest_ts_utc,
+            latest_row=latest_row,
+        )
 
         coordinator.publish_fit_update()
         if not coordinator.is_shut_down():
@@ -356,7 +298,7 @@ async def async_refresh_14d_eval(
     coordinator: BetonBatterijCoordinator, *, flush: bool = False
 ) -> None:
     """Refresh 14-day hindcast evaluation reports off the event loop."""
-    async with coordinator.calibration_lock:
+    async with coordinator.calibration_session():
         if coordinator.is_shut_down() or (
             coordinator.telemetry_store.row_count == 0 and not flush
         ):
@@ -405,7 +347,7 @@ async def async_run_calibration_job(
     inhibit_reason: str | None = None,
 ) -> dict[str, Any]:
     """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
-    async with coordinator.calibration_lock:
+    async with coordinator.calibration_session():
         if coordinator.is_shut_down():
             return _shutdown_calibration_outcome()
         if mode == "auto_weekly" and coordinator.telemetry_store.row_count == 0:
@@ -442,24 +384,9 @@ async def async_run_calibration_job(
         if coordinator.is_shut_down():
             return _shutdown_calibration_outcome()
 
-        if calibration_result.accepted_any:
-            async with coordinator.window_apply_lock:
-                if coordinator.is_shut_down():
-                    return _shutdown_calibration_outcome()
-                recent_columns: (
-                    Mapping[str, Sequence[float | int]] | None
-                ) = await coordinator.telemetry_store.async_get_columns(
-                    SPINUP_48H_STEPS
-                )
-                if coordinator.is_shut_down():
-                    return _shutdown_calibration_outcome()
-                outcome: dict[str, Any] = coordinator.engine.apply_calibration_plan(
-                    calibration_result, recent_columns
-                )
-        else:
-            outcome = coordinator.engine.apply_calibration_plan(
-                calibration_result, None
-            )
+        outcome: dict[str, Any] = coordinator.engine.apply_calibration_plan(
+            calibration_result
+        )
 
         raw_cop_diag = coordinator.engine.cop_diagnostics
         cop_diag: dict[str, Any] | None = (
@@ -491,7 +418,7 @@ async def _async_param_mutation(
     *,
     operation: Literal["rollback", "reset"],
 ) -> bool:
-    async with coordinator.calibration_lock:
+    async with coordinator.calibration_session():
         if coordinator.is_shut_down():
             return False
         if operation == "rollback" and not coordinator.engine.rollback_parameters(
@@ -534,18 +461,7 @@ async def _async_param_mutation(
         if coordinator.is_shut_down():
             return False
         if replay_48h is not None and coordinator.engine.param_epoch == param_epoch:
-            async with coordinator.window_apply_lock:
-                if coordinator.is_shut_down():
-                    return False
-                catchup_columns = await coordinator.telemetry_store.async_get_columns(
-                    SPINUP_48H_STEPS
-                )
-                if coordinator.is_shut_down():
-                    return False
-                if coordinator.engine.param_epoch == param_epoch:
-                    coordinator.engine.apply_48h_replay(
-                        replay_48h, catchup_columns=catchup_columns
-                    )
+            coordinator.engine.apply_48h_replay(replay_48h)
         if report_wk is not None and report_kt is not None:
             coordinator.engine.apply_14d_evaluation_reports(
                 report_wk,

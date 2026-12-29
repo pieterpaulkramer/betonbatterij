@@ -4,12 +4,16 @@ Thin `DataUpdateCoordinator[CoordinatorSnapshot]` orchestrator owning lifecycle,
 timers, UI mutators, presence sync, snapshot assembly, 5-minute window commits,
 and locks while delegating 1-minute execution to `execution_runner.py`,
 receding-horizon planning to `planning_runner.py`, and twin maintenance to
-`maintenance.py`. Lock hierarchy: `_calibration_lock` (R1) >
-`{PlanningRunner._lock, ExecutionRunner._lock}` (R2); coordinator leaf locks
-`_window_apply_lock` and `_export_lock` serialize 5-minute window writes and
-diagnostic file exports, while `ExecutionRunner`, `PlanningRunner`,
-`RuntimeStateStore`, and `BetonBatterijPersistence` encapsulate their own
-private `_lock` / `_save_lock` component-owned locks.
+`maintenance.py`. Flat coordinator/runner lock hierarchy (no nested
+coordinator or runner locks; only the leaf
+`BetonBatterijPersistence._save_lock` is acquired beneath `_calibration_lock`
+during maintenance flushes):
+`_calibration_lock` (via `calibration_session()`) serializes maintenance jobs
+while live 5-minute ticks skip without clearing the accumulator when it is held
+or requested; `_export_lock` serializes diagnostic file exports;
+`_shutdown_lock` guards idempotent teardown; and `ExecutionRunner`,
+`PlanningRunner`, `RuntimeStateStore`, and `BetonBatterijPersistence`
+encapsulate their own private `_lock` / `_save_lock` component-owned locks.
 """
 
 from __future__ import annotations
@@ -19,7 +23,8 @@ import functools
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -149,32 +154,36 @@ def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     """Central multi-rate coordinator for BetonBatterij.
 
-    Three-lock hierarchy on coordinator (strict acquisition order, no global
-    processing lock; plus ``_shutdown_lock``):
-    - R1 ``_calibration_lock``: Outermost batch lock serializing cold-start
-      backfill, 3-phase MAP calibration, 14-day evaluation refresh, parameter
-      rollback, and Day-1 reset (``maintenance.py``).
-    - Leaf ``_window_apply_lock``: Serializes 5-minute window application and
-      SQLite row persistence against cold-start backfill finalization
-      (``_calibration_lock`` > ``_window_apply_lock``).
-    - Leaf ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
+    Flat coordinator/runner lock hierarchy (no nested coordinator or runner
+    locks; plus ``_shutdown_lock``):
+    - ``_calibration_lock``: Serializes cold-start backfill, 3-phase MAP
+      calibration, 14-day evaluation refresh, parameter rollback, and Day-1
+      reset (``maintenance.py`` via ``calibration_session()``). Live 5-minute
+      ticks check ``_calibration_lock.locked()`` and ``_calibration_waiters``
+      before advancing ``clock_guard`` or closing ``accumulator``, skipping
+      cleanly when maintenance holds or awaits the lock and otherwise holding
+      ``_calibration_lock`` across window application and SQLite append.
+      ``async_shutdown()`` awaits ``_5m_tick_done`` to drain an in-flight
+      5-minute commit without waiting for calibration.
+    - ``_export_lock``: Serializes diagnostic CSV/JSON exports to disk.
 
     Component-owned locks:
-    - ``ExecutionRunner._lock`` (R2 in ``execution_runner.py``): Serializes
+    - ``ExecutionRunner._lock`` (in ``execution_runner.py``): Serializes
       1-minute / 5 s drain ticks, ``async_set_active_control``, MHI-clearing
       overrides (via ``_async_serialized_ui_edit``), and shutdown drain. Stays
       held across ``ActuatorAdapter.async_apply`` (bounded by the 20 s budget)
       and post-apply dispatch confirmation; non-conflicting UI edits skip it, and
       ``reconcile_repairs()`` / ``async_persist_runtime_state()`` run outside
       it so disk I/O never blocks execution.
-    - ``PlanningRunner._lock`` (R2 in ``planning_runner.py``): Serializes
+    - ``PlanningRunner._lock`` (in ``planning_runner.py``): Serializes
       15-minute receding-horizon planning ticks. Independent of
       ``ExecutionRunner._lock`` — never nested with it.
     - ``RuntimeStateStore._save_lock`` (leaf in ``persistence.py``, always
       acquired outside ``ExecutionRunner._lock``): Serializes coalesced atomic
       writes to ``betonbatterij.runtime_state``.
-    - ``BetonBatterijPersistence._save_lock`` (leaf in ``persistence.py``,
-      always acquired outside ``ExecutionRunner._lock``): Serializes writes to
+    - ``BetonBatterijPersistence._save_lock`` (pure leaf in ``persistence.py``,
+      always acquired outside ``ExecutionRunner._lock``; may be acquired beneath
+      ``_calibration_lock`` during maintenance flushes): Serializes writes to
       ``betonbatterij.state`` and ``betonbatterij.episode_bank``.
     """
 
@@ -256,7 +265,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         self.last_live_zones: dict[ZoneKey, ZoneLiveState] = {}
 
         self._calibration_lock = asyncio.Lock()
-        self._window_apply_lock = asyncio.Lock()
+        self._calibration_waiters: int = 0
+        self._5m_tick_done: asyncio.Event = asyncio.Event()
+        self._5m_tick_done.set()
         self._export_lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
@@ -275,13 +286,18 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     @property
     def calibration_lock(self) -> asyncio.Lock:
-        """Outermost lock serializing backfill, calibration, and 14d evaluation."""
+        """Lock serializing backfill, calibration, 14d evaluation, and 5m ticks."""
         return self._calibration_lock
 
-    @property
-    def window_apply_lock(self) -> asyncio.Lock:
-        """Leaf lock serializing 5m window commits against backfill finalization."""
-        return self._window_apply_lock
+    @asynccontextmanager
+    async def calibration_session(self) -> AsyncIterator[None]:
+        """Acquire `_calibration_lock` with waiter priority over live 5m ticks."""
+        self._calibration_waiters += 1
+        try:
+            async with self._calibration_lock:
+                yield
+        finally:
+            self._calibration_waiters -= 1
 
     @property
     def export_lock(self) -> asyncio.Lock:
@@ -1221,74 +1237,89 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         closed: accumulator_core.WindowCloseResult,
         step_dt_s: float,
     ) -> dict[str, float | int] | None:
-        async with self._window_apply_lock:
-            if self.is_shut_down():
-                return None
-            raw_row = closed.raw_row
-            if step_dt_s > 330.0:
-                raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
-            floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
-            effective_mode = self._resolve_effective_mode(
-                wp_cooling_active=floor_cooling_flag
+        if self.is_shut_down():
+            return None
+        raw_row = closed.raw_row
+        if step_dt_s > 330.0:
+            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_GAP_BRIDGED
+        floor_cooling_flag = bool(int(raw_row["flags"]) & const.FLAG_FLOOR_COOL)
+        effective_mode = self._resolve_effective_mode(
+            wp_cooling_active=floor_cooling_flag
+        )
+        if effective_mode.effective_mode is SystemMode.ZOMER:
+            raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
+        outputs = self.engine.process_5m_window(
+            raw_row,
+            temp_changed_wk=closed.temp_changed_wk,
+            hum_changed_wk=closed.hum_changed_wk,
+            stale_wk=closed.stale_wk,
+            temp_changed_kt=closed.temp_changed_kt,
+            hum_changed_kt=closed.hum_changed_kt,
+            stale_kt=closed.stale_kt,
+            dt_s=step_dt_s,
+        )
+        row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
+        self.last_raw_row = raw_row
+        try:
+            await self.telemetry_store.async_append_row(raw_row)
+        except TelemetryStorageError as err:
+            _LOGGER.warning(
+                "Failed persisting 5m telemetry row (ts=%d) to SQLite: %s",
+                int(raw_row.get("ts_utc", 0) or 0),
+                err,
             )
-            if effective_mode.effective_mode is SystemMode.ZOMER:
-                raw_row["flags"] = int(raw_row["flags"]) | const.FLAG_SUMMER
-            outputs = self.engine.process_5m_window(
-                raw_row,
-                temp_changed_wk=closed.temp_changed_wk,
-                hum_changed_wk=closed.hum_changed_wk,
-                stale_wk=closed.stale_wk,
-                temp_changed_kt=closed.temp_changed_kt,
-                hum_changed_kt=closed.hum_changed_kt,
-                stale_kt=closed.stale_kt,
-                dt_s=step_dt_s,
-            )
-            row_utils.apply_engine_outputs_to_row(raw_row, outputs, engine=self.engine)
-            self.last_raw_row = raw_row
-            try:
-                await self.telemetry_store.async_append_row(raw_row)
-            except TelemetryStorageError as err:
-                _LOGGER.warning(
-                    "Failed persisting 5m telemetry row (ts=%d) to SQLite: %s",
-                    int(raw_row.get("ts_utc", 0) or 0),
-                    err,
-                )
-            return raw_row
+        return raw_row
 
     async def _async_on_5m_tick(self, now: datetime) -> None:
         if self.is_shut_down():
             return
-        t_mono = time.monotonic()
-        aligned_utc = round(now.timestamp() / const.DT_STEP_S) * const.DT_STEP_S
-        accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
-            aligned_utc, t_mono
-        )
-        if not accepted:
-            self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-            _LOGGER.warning(
-                "ClockJumpGuard skipped 5m tick (wall=%d, last=%d)",
-                ts_utc,
-                self.clock_guard.last_accepted_utc,
+        if self._calibration_lock.locked() or self._calibration_waiters > 0:
+            _LOGGER.debug(
+                "Skipping 5m tick while calibration/maintenance lock is active"
             )
             return
-        closed_window = self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
-        prev_ts_utc = max(
-            self.telemetry_store.latest_ts_utc,
-            int(self.last_raw_row.get("ts_utc", 0) or 0),
-        )
-        if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
-            elapsed_utc_s = ts_utc - prev_ts_utc
-            step_dt_s = (
-                float(const.DT_STEP_S) if elapsed_utc_s <= 330 else float(elapsed_utc_s)
-            )
-        elif dt_mono <= 330.0:
-            step_dt_s = float(const.DT_STEP_S)
-        elif dt_mono <= const.MAX_RESTART_BRIDGE_GAP_S:
-            step_dt_s = float(round(dt_mono))
-        else:
-            step_dt_s = dt_mono
+        async with self._calibration_lock:
+            self._5m_tick_done.clear()
+            try:
+                t_mono = time.monotonic()
+                aligned_utc = round(now.timestamp() / const.DT_STEP_S) * const.DT_STEP_S
+                accepted, ts_utc, dt_mono = self.clock_guard.check_and_advance(
+                    aligned_utc, t_mono
+                )
+                if not accepted:
+                    self.accumulator.close_window(ts_utc=ts_utc, t_mono=t_mono)
+                    _LOGGER.warning(
+                        "ClockJumpGuard skipped 5m tick (wall=%d, last=%d)",
+                        ts_utc,
+                        self.clock_guard.last_accepted_utc,
+                    )
+                    return
+                closed_window = self.accumulator.close_window(
+                    ts_utc=ts_utc, t_mono=t_mono
+                )
+                prev_ts_utc = max(
+                    self.telemetry_store.latest_ts_utc,
+                    int(self.last_raw_row.get("ts_utc", 0) or 0),
+                )
+                if prev_ts_utc > 0 and ts_utc > prev_ts_utc:
+                    elapsed_utc_s = ts_utc - prev_ts_utc
+                    step_dt_s = (
+                        float(const.DT_STEP_S)
+                        if elapsed_utc_s <= 330
+                        else float(elapsed_utc_s)
+                    )
+                elif dt_mono <= 330.0:
+                    step_dt_s = float(const.DT_STEP_S)
+                elif dt_mono <= const.MAX_RESTART_BRIDGE_GAP_S:
+                    step_dt_s = float(round(dt_mono))
+                else:
+                    step_dt_s = dt_mono
 
-        raw_row = await self._async_apply_closed_window(closed_window, step_dt_s)
+                raw_row = await self._async_apply_closed_window(
+                    closed_window, step_dt_s
+                )
+            finally:
+                self._5m_tick_done.set()
         if self.is_shut_down():
             return
         if raw_row is not None:
@@ -1936,9 +1967,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 layer1_restored = self._layer1_restored
                 runtime_restored = self._runtime_restored
 
-            # Drain any in-flight 5-minute window write before flushing/closing DB.
-            async with self._window_apply_lock:
-                pass
+            # Drain an in-flight 5-minute window commit without waiting for calibration.
+            await self._5m_tick_done.wait()
 
             async def _safe(coro: Awaitable[Any], label: str) -> None:
                 try:
