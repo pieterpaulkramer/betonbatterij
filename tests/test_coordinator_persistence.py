@@ -1103,7 +1103,6 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
         rh_out_pct=80.0,
         rh_source="default",
         p_pv_forecast_w=0.0,
-        solar_source="clear_sky_cloud_fallback",
         cloud_cover_frac=0.5,
     )
     coord._planner.last_horizon = cc.HorizonForecast(

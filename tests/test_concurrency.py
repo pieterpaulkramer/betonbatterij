@@ -458,9 +458,9 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
         (ts1, True),
         (ts2, False),
     ]
-    assert [d["engine"]["flow_rates_l_min"]["wk"] for d in saved_docs] == pytest.approx(
-        [4.5, 6.5]
-    )
+    assert [
+        d["engine"]["hydraulics"]["flow_rates_l_min"]["wk"] for d in saved_docs
+    ] == pytest.approx([4.5, 6.5])
 
 
 @pytest.mark.anyio
@@ -1518,7 +1518,9 @@ async def test_partial_startup_failure_preserves_persisted_stores(
         assert reloaded_l1 is not None
         assert reloaded_l1["last_ts_utc"] == _NOW_UTC - 600
         assert reloaded_l1["auto_calibrate_enabled"] is False
-        assert reloaded_l1["engine"]["flow_rates_l_min"]["wk"] == pytest.approx(5.5)
+        assert reloaded_l1["engine"]["hydraulics"]["flow_rates_l_min"][
+            "wk"
+        ] == pytest.approx(5.5)
 
     reloaded_rt = await orig_rt_load(persistence.RuntimeStateStore(hass))
     assert reloaded_rt.active_control is True

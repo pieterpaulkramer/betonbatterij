@@ -19,7 +19,6 @@ from .. import (
 from ..control_contracts import (
     DT_PLAN_S,
     ForecastCacheSnapshot,
-    SolarSource,
 )
 from ..physics import solar_geometry
 
@@ -95,7 +94,7 @@ def resolve_solar_series(
     pv_peak_kwp: float,
     pv_tilt_deg: float,
     pv_azimuth_deg: float,
-) -> tuple[list[float], list[SolarSource]]:
+) -> list[float]:
     """Scales `solar_wh_by_ts` via `solar_period_s` with cloud fallback."""
     effective_period_s = int(solar_period_s) if solar_period_s > 0 else 3600
 
@@ -165,7 +164,6 @@ def resolve_solar_series(
                     )
 
     pv_power_series_w: list[float] = []
-    solar_source_series: list[SolarSource] = []
     for slot_index, slot_ts_utc in enumerate(slot_timestamps_utc):
         slot_mid_ts_utc = time_utils.quarter_midpoint_utc(slot_ts_utc)
         pv_power_w = quarter_power_by_ts.get(slot_ts_utc)
@@ -187,7 +185,6 @@ def resolve_solar_series(
 
         if pv_power_w is not None:
             pv_power_series_w.append(max(0.0, pv_power_w))
-            solar_source_series.append("forecast_solar")
         else:
             fallback_pv_w = kasten_czeplak_pv_fallback_w(
                 slot_mid_ts_utc,
@@ -199,8 +196,7 @@ def resolve_solar_series(
                 pv_azimuth_deg=pv_azimuth_deg,
             )
             pv_power_series_w.append(fallback_pv_w)
-            solar_source_series.append("clear_sky_cloud_fallback")
-    return pv_power_series_w, solar_source_series
+    return pv_power_series_w
 
 
 def merge_solar_cache(

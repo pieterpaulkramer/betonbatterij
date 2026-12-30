@@ -399,7 +399,7 @@ def test_load_house_config_defaults_example_and_override(tmp_path: Path) -> None
                 "pre_swap_temp_entity_id": "sensor.old_werkkamer_temp",
                 "swap_timestamp_utc": 1_760_000_000,
             },
-            "kamer_1e_zuid": "sensor.shorthand_zuid_temp",
+            "kamer_1e_zuid": {"temp_entity_id": "sensor.shorthand_zuid_temp"},
         },
     }
     override_path.write_text(json.dumps(override_payload), encoding="utf-8")
@@ -448,6 +448,11 @@ def test_load_house_config_defaults_example_and_override(tmp_path: Path) -> None
             "bad_pre.json",
             '{"room_sensors": {"wk": {"pre_swap_temp_entity_id": false}}}',
             r"room_sensors\.wk\.pre_swap_temp_entity_id",
+        ),
+        (
+            "bad_shorthand.json",
+            '{"room_sensors": {"kamer_1e_zuid": "sensor.shorthand_zuid_temp"}}',
+            r"Invalid room_sensors entry for 'kamer_1e_zuid'",
         ),
     ):
         bad_path = tmp_path / filename

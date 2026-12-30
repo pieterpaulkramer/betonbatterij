@@ -530,8 +530,6 @@ def check_seasonal_calibration_gate(
         t_dak = _opt_col_temp(columns, "t_out_dak_c", k)
         t_wea = _opt_col_temp(columns, "t_out_weather_c", k)
         t_hm = _opt_col_temp(columns, "t_out_hm_c", k)
-        if t_dak is None and t_wea is None and t_hm is None:
-            t_dak = _opt_col_temp(columns, "t_out_c", k)
         hm_ema = primitives.update_hm_ema(hm_ema, t_hm)
         t_sum += solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
@@ -637,7 +635,6 @@ def _make_rejected_outcome(
         mode=mode,
         ts_utc=ts_now,
         params_old=current_params,
-        params_map_raw=current_params,
         params_candidate=current_params,
         params_applied=current_params,
         posterior_std={k: active_bounds[k].prior_std for k in param_names},
@@ -1311,7 +1308,6 @@ def calibrate_zone(  # noqa: PLR0913
         mode=mode,
         ts_utc=ts_now,
         params_old=current_params,
-        params_map_raw=params_map_raw,
         params_candidate=params_candidate,
         params_applied=params_applied,
         posterior_std=post_std_dict,

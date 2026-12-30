@@ -72,7 +72,6 @@ def _make_engine(
     eng = engine_mod.DigitalTwinEngine(flow_rates_l_min=flow_rates_l_min)
     if params_wk is not None:
         eng.zone_runtime("wk").set_params(params_wk)
-        eng._k_hx_by_group_w_k["wk"] = params_wk.k_hx_w_k
         eng.hydraulics.update_k_hx({"wk": params_wk.k_hx_w_k})
     wk_est = eng.zone_runtime("wk").estimator
     wk_est.state = contracts.ThermalState(
@@ -153,7 +152,6 @@ def _make_request(
             rh_out_pct=float(rh[k]) if isinstance(rh, Sequence) else float(rh),
             rh_source="forecast",
             p_pv_forecast_w=float(pv[k]) if isinstance(pv, Sequence) else float(pv),
-            solar_source="forecast_solar",
             cloud_cover_frac=0.5,
         )
         for k in range(n_slots)
@@ -544,7 +542,6 @@ def test_flat_price_nighttime_preheat_via_schedule_projection() -> None:
             rh_out_pct=80.0,
             rh_source="forecast",
             p_pv_forecast_w=0.0,
-            solar_source="forecast_solar",
             cloud_cover_frac=0.5,
         )
         for k in range(n)
@@ -1215,8 +1212,8 @@ def test_compiled_plan_context_reuse_objective_consistency_and_zoh_exactness() -
     assert [(s.wp_active, s.t_sup_c) for s in plan_cached.slots] == [
         (s.wp_active, s.t_sup_c) for s in plan_fresh.slots
     ]
-    assert plan_fresh.candidates_evaluated > 0
-    assert plan_cached.candidates_evaluated == plan_fresh.candidates_evaluated
+    assert plan_cached.objective == plan_fresh.objective
+    assert plan_cached.slots == plan_fresh.slots
 
     # Additive objective consistency with `slot_cost_ct`.
     assert sum(s.slot_cost_ct for s in plan_fresh.slots) - (
@@ -1233,7 +1230,6 @@ def test_compiled_plan_context_reuse_objective_consistency_and_zoh_exactness() -
             req.exog_wk[k],
             actuator=contracts.ActuatorStepInput(q_fh_w=ps.q_fh_wk_w),
             dt_s=900.0,
-            step_index=k + 1,
         )
         st_ref = rw.state
         max_diff = max(
@@ -1493,7 +1489,9 @@ def test_context_and_hysteresis_invalidate_on_goal_or_fallback_change() -> None:
 
     # Flipping True -> False MUST also recompile context and drop hysteresis.
     req_back_flat = replace(req_flat, previous_plan=plan_live)
-    assert block_search._resolve_context(eng, req_back_flat, ctx_live) is not ctx_live
+    ctx_back_flat = block_search._resolve_context(eng, req_back_flat, ctx_live)
+    assert ctx_back_flat is not ctx_live
+    assert ctx_back_flat.has_live_epex_prices is False
     plan_back = block_search.plan_blocks(eng, req_back_flat, precompiled=ctx_live)
     assert plan_back.hysteresis_kept_previous is False
     assert plan_back.has_live_epex_prices is False

@@ -686,12 +686,7 @@ def _latest_zone_calibration_summary(
     for item in reversed(history):
         if acc_key not in item:
             continue
-        ev_str = str(item.get("event") or "")
-        mode_val = item.get("mode") or (
-            ev_str.removeprefix("calibration_")
-            if ev_str.startswith("calibration_")
-            else ev_str
-        )
+        mode_val = item.get("mode")
         summary: dict[str, Any] = primitives.to_jsonable(
             {
                 "accepted": item.get(acc_key),
@@ -740,7 +735,6 @@ class _ThermalTwinBase:
         exog: contracts.ExogenousStepInput,
         actuator: contracts.ActuatorStepInput | None = None,
         dt_s: float = 300.0,
-        step_index: int = 0,
     ) -> contracts.SimulationStepResult:
         """Executes one side-effect-free forward ZOH step from `state`."""
         ps = self._planning_snapshot()
@@ -783,17 +777,11 @@ class _ThermalTwinBase:
         t_surf = zoh_kalman.estimate_zone_surface_temp(
             zone, st_next.t_air_c, st_next.t_floor_c, params
         )
-        q_fl_to_air = (st_next.t_floor_c - st_next.t_air_c) * (
-            1000.0 / params.r_fh_k_kw
-        )
         return contracts.SimulationStepResult(
-            step_index=step_index,
             state=st_next,
             t_surface_est_c=t_surf,
             q_fh_applied_w=q_fh,
             q_ac_applied_w=q_ac,
-            q_floor_to_air_w=q_fl_to_air,
-            q_shell_loss_w=params.h_loss_w_k * (st_next.t_air_c - exog.t_out_c),
         )
 
     def compile_horizon_stepper(
@@ -842,7 +830,6 @@ class _ThermalTwinBase:
                 )
             )
         return contracts.CompiledHorizonStepper(
-            n_steps=len(rows),
             dt_s=step_s,
             params=params,
             k_hx_eff_w_k=float(params.k_hx_w_k) * float(ps.gamma_cal),
@@ -863,27 +850,23 @@ class _ThermalTwinBase:
         zsnap = ps.snap_wk if zone == "wk" else ps.snap_kt
         st0 = initial_state if initial_state is not None else zsnap.state
         if not exog_forecast:
-            return contracts.CoastEstimate(0, st0.t_air_c, st0.t_air_c)
+            return contracts.CoastEstimate(0, st0.t_air_c)
 
         t_air_seq, _, _ = ps.compile_horizon_stepper(
             zone, exog_forecast, dt_s=dt_s
         ).rollout_passive(st0)
         step_min = max(1, round(dt_s / 60.0))
         peak_air = st0.t_air_c
-        min_air = st0.t_air_c
         coast_min: int | None = 0 if st0.t_air_c < floor_temp_min_air_c else None
         for idx, t_air in enumerate(t_air_seq):
             if t_air > peak_air:
                 peak_air = t_air
-            if t_air < min_air:
-                min_air = t_air
             if coast_min is None and t_air < floor_temp_min_air_c:
                 coast_min = idx * step_min
         return contracts.CoastEstimate(
             coast_duration_min=(
                 coast_min if coast_min is not None else len(exog_forecast) * step_min
             ),
-            min_t_air_horizon_c=min_air,
             peak_t_air_overshoot_c=peak_air,
         )
 
@@ -908,22 +891,14 @@ class _ThermalTwinBase:
             return contracts.PreheatEstimate(
                 reachable=True,
                 lead_time_min=0,
-                predicted_t_air_end_c=st.t_air_c,
-                predicted_t_floor_end_c=st.t_floor_c,
-                total_thermal_energy_kwh=0.0,
             )
         if not exog_forecast:
             return contracts.PreheatEstimate(
                 reachable=False,
                 lead_time_min=0,
-                predicted_t_air_end_c=st.t_air_c,
-                predicted_t_floor_end_c=st.t_floor_c,
-                total_thermal_energy_kwh=0.0,
             )
 
         step_min = max(1, round(dt_s / 60.0))
-        dt_h = dt_s / 3600.0
-        energy_kwh = 0.0
         for idx, exog in enumerate(exog_forecast):
             t_surf_now = zoh_kalman.estimate_zone_surface_temp(
                 zone, st.t_air_c, st.t_floor_c, params
@@ -935,25 +910,16 @@ class _ThermalTwinBase:
                 u_eff=u_eff,
                 p_el_ac_w=p_el_ac_w if zone == "kantoor" else 0.0,
             )
-            res = self._simulate_step(
-                zone, st, exog, actuator=act, dt_s=dt_s, step_index=idx + 1
-            )
+            res = self._simulate_step(zone, st, exog, actuator=act, dt_s=dt_s)
             st = res.state
-            energy_kwh += (res.q_fh_applied_w + res.q_ac_applied_w) * dt_h / 1000.0
             if st.t_air_c >= target_temp_c:
                 return contracts.PreheatEstimate(
                     reachable=True,
                     lead_time_min=(idx + 1) * step_min,
-                    predicted_t_air_end_c=st.t_air_c,
-                    predicted_t_floor_end_c=st.t_floor_c,
-                    total_thermal_energy_kwh=energy_kwh,
                 )
         return contracts.PreheatEstimate(
             reachable=False,
             lead_time_min=len(exog_forecast) * step_min,
-            predicted_t_air_end_c=st.t_air_c,
-            predicted_t_floor_end_c=st.t_floor_c,
-            total_thermal_energy_kwh=energy_kwh,
         )
 
     def tcap_min_thermal_power_w(self, t_out_c: float, t_sup_c: float) -> float:
@@ -1120,23 +1086,18 @@ class DigitalTwinEngine(_ThermalTwinBase):
             and 0.0 <= float(pv_azimuth_deg) <= 360.0
             else building.PV_AZIMUTH_DEG
         )
-        self._flow_rates_l_min: dict[str, float] = dict(const.DEFAULT_FLOW_RATES_L_MIN)
-        if flow_rates_l_min:
-            for k, v in flow_rates_l_min.items():
-                self._flow_rates_l_min[str(k)] = float(v)
-
-        self._k_hx_by_group_w_k: dict[str, float] = _scaled_day1_k_hx_by_group(
-            self._flow_rates_l_min
+        self.hydraulics: hydraulics.HydraulicModel = hydraulics.HydraulicModel(
+            flow_rates_l_min=flow_rates_l_min,
+            buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
         )
         p_wk = dataclasses.replace(
             priors.DAY1_PRIORS_WK,
-            k_hx_w_k=self._k_hx_by_group_w_k["wk"],
+            k_hx_w_k=self.hydraulics.k_hx_by_group_w_k["wk"],
         )
         p_kt = dataclasses.replace(
             priors.DAY1_PRIORS_KT,
-            k_hx_w_k=self._k_hx_by_group_w_k["kantoor"],
+            k_hx_w_k=self.hydraulics.k_hx_by_group_w_k["kantoor"],
         )
-        self._buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS
 
         self._zones: dict[contracts.ZoneId, ZoneRuntime] = {
             "wk": ZoneRuntime(
@@ -1157,11 +1118,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
             ),
         }
 
-        self.hydraulics: hydraulics.HydraulicModel = hydraulics.HydraulicModel(
-            flow_rates_l_min=self._flow_rates_l_min,
-            k_hx_by_group_w_k=self._k_hx_by_group_w_k,
-            buffer_offsets=self._buffer_offsets,
-        )
         self.cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS
         self.episode_bank: episode_bank_mod.SeasonalEpisodeBank = (
             episode_bank_mod.SeasonalEpisodeBank()
@@ -1204,7 +1160,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     @property
     def buffer_offsets(self) -> contracts.BufferSensorOffsets:
         """Active calibrated 1-Wire buffer tank sensor offsets [°C]."""
-        return self._buffer_offsets
+        return self.hydraulics.buffer_offsets
 
     @property
     def pv_geometry(self) -> contracts.PvGeometry:
@@ -1415,22 +1371,18 @@ class DigitalTwinEngine(_ThermalTwinBase):
             lat_deg=self.latitude_deg,
             lon_deg=self.longitude_deg,
         )
-        if parsed.has_preproj_solar:
-            i_sol_wk = parsed.i_sol_wk_preproj_wm2
-            i_sol_kt = parsed.i_sol_kt_preproj_wm2
-        else:
-            i_wk_raw, i_kt_raw, _, _ = solar_weather.project_solar_irradiance(
-                ts_utc=ts_utc,
-                p_pv_w=parsed.p_pv_w,
-                p_pv_forecast_w=parsed.p_pv_forecast_w,
-                epex_eur_kwh=parsed.epex_eur_kwh,
-                screen_small_pos=parsed.screen_small_pos,
-                screen_large_pos=parsed.screen_large_pos,
-                pv_stale=bool(fl & const.FLAG_PV_FALLBACK),
-                site_geometry=self.site_geometry,
-            )
-            i_sol_wk = max(0.0, i_wk_raw)
-            i_sol_kt = max(0.0, i_kt_raw)
+        i_wk_raw, i_kt_raw, _, _ = solar_weather.project_solar_irradiance(
+            ts_utc=ts_utc,
+            p_pv_w=parsed.p_pv_w,
+            p_pv_forecast_w=parsed.p_pv_forecast_w,
+            epex_eur_kwh=parsed.epex_eur_kwh,
+            screen_small_pos=parsed.screen_small_pos,
+            screen_large_pos=parsed.screen_large_pos,
+            pv_stale=bool(fl & const.FLAG_PV_FALLBACK),
+            site_geometry=self.site_geometry,
+        )
+        i_sol_wk = max(0.0, i_wk_raw)
+        i_sol_kt = max(0.0, i_kt_raw)
 
         max_gap = const.MAX_RESTART_BRIDGE_GAP_S
         q_int_kt, q_ac_kt = solar_weather.compute_internal_and_ac_loads_kt(
@@ -1451,7 +1403,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
             ts_utc=ts_utc,
         )
         t_dn_wk = building.T_GROUND_MEAN_C
-        t_top_cal = parsed.t_buf_top_end_c + self._buffer_offsets.buf_top_offset_c
+        t_top_cal = (
+            parsed.t_buf_top_end_c + self.hydraulics.buffer_offsets.buf_top_offset_c
+        )
 
         # Build ex_base_wk before hydraulics.step so cold-start can initialize
         # t_floor first, then add hyd_res.q_leak_1e_to_wk_w afterwards.
@@ -1667,7 +1621,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
         if replay is None:
             return
 
-        self._k_hx_by_group_w_k = dict(replay.k_hx_by_group_w_k)
         self.hydraulics = replay.hydraulics_model
         for zone in _ZONE_IDS:
             z_res = replay.zone_results.get(zone)
@@ -1738,8 +1691,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
         return ParameterSnapshot(
             ts_utc=int(self._last_ts_utc),
             reason=reason,
-            k_hx_by_group_w_k=self._k_hx_by_group_w_k,
-            buffer_offsets=self._buffer_offsets,
+            k_hx_by_group_w_k=self.hydraulics.k_hx_by_group_w_k,
+            buffer_offsets=self.hydraulics.buffer_offsets,
             cop_params=self.cop_params,
             wk=zone_snaps["wk"],
             kantoor=zone_snaps["kantoor"],
@@ -1747,7 +1700,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
     def _apply_snapshot(self, snap: ParameterSnapshot) -> None:
         """Restores active parameters and fit diagnostics from `snap`."""
-        k_hx_map = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
+        k_hx_map = _scaled_day1_k_hx_by_group(self.hydraulics.flow_rates_l_min)
         k_hx_map.update(snap.k_hx_by_group_w_k)
 
         for zone in _ZONE_IDS:
@@ -1761,11 +1714,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
             rt.bound_warnings = list(z_snap.bound_warnings)
             k_hx_map[zone] = params.k_hx_w_k
 
-        self._k_hx_by_group_w_k = k_hx_map
-        self._buffer_offsets = snap.buffer_offsets
         self.cop_params = snap.cop_params
-        self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
-        self.hydraulics.update_buffer_offsets(self._buffer_offsets)
+        self.hydraulics.update_k_hx(k_hx_map)
+        self.hydraulics.update_buffer_offsets(snap.buffer_offsets)
 
     def capture_calibration_context(self) -> CalibrationContext:
         """Captures an isolated `< 1 ms` `CalibrationContext` under lock."""
@@ -1773,9 +1724,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
             param_epoch=int(self._param_epoch),
             params_wk=self._zones["wk"].params,
             params_kantoor=self._zones["kantoor"].params,
-            flow_rates_l_min=self._flow_rates_l_min,
-            k_hx_by_group_w_k=self._k_hx_by_group_w_k,
-            buffer_offsets=self._buffer_offsets,
+            flow_rates_l_min=self.hydraulics.flow_rates_l_min,
+            k_hx_by_group_w_k=self.hydraulics.k_hx_by_group_w_k,
+            buffer_offsets=self.hydraulics.buffer_offsets,
             cop_params=self.cop_params,
             episode_bank=self.episode_bank.clone(),
             site_geometry=self.site_geometry,
@@ -2033,6 +1984,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         if plan.pre_snap is not None:
             self.snapshot_stack.append(plan.pre_snap)
 
+        k_hx_updates: dict[str, float] = {}
         outcomes: dict[contracts.ZoneId, contracts.CalibrationZoneOutcome] = {
             "wk": out_wk,
             "kantoor": out_kt,
@@ -2043,19 +1995,19 @@ class DigitalTwinEngine(_ThermalTwinBase):
             rt = self._zones[zone]
             rt.set_params(outcome.params_applied)
             rt.apply_outcome_diagnostics(outcome)
-            self._k_hx_by_group_w_k[zone] = outcome.params_applied.k_hx_w_k
+            k_hx_updates[zone] = outcome.params_applied.k_hx_w_k
             if zone == "wk" and "gang" in plan.next_k_hx:
-                self._k_hx_by_group_w_k["gang"] = float(plan.next_k_hx["gang"])
+                k_hx_updates["gang"] = float(plan.next_k_hx["gang"])
 
         if plan.cop_changed and plan.new_cop is not None:
             self.cop_params = plan.new_cop
         if (
             out_wk.accepted or out_kt.accepted
         ) and plan.next_buffer_offsets is not None:
-            self._buffer_offsets = plan.next_buffer_offsets
+            self.hydraulics.update_buffer_offsets(plan.next_buffer_offsets)
 
-        self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
-        self.hydraulics.update_buffer_offsets(self._buffer_offsets)
+        if k_hx_updates:
+            self.hydraulics.update_k_hx(k_hx_updates)
         self._param_epoch += 1
 
     def apply_calibration_plan(
@@ -2072,7 +2024,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 "accepted_kantoor": False,
                 "reason": plan.reason or "Empty telemetry history.",
                 "cop_params": self.cop_params,
-                "buffer_offsets": self._buffer_offsets,
+                "buffer_offsets": self.hydraulics.buffer_offsets,
                 "snapshot_depth": len(self.snapshot_stack),
             }
 
@@ -2139,7 +2091,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "outcome_wk": out_wk,
             "outcome_kantoor": out_kt,
             "cop_params": self.cop_params,
-            "buffer_offsets": self._buffer_offsets,
+            "buffer_offsets": self.hydraulics.buffer_offsets,
             "snapshot_depth": len(self.snapshot_stack),
         }
 
@@ -2181,20 +2133,19 @@ class DigitalTwinEngine(_ThermalTwinBase):
         """Pushes active set onto stack and restores Day-1 priors."""
         self.snapshot_stack.append(self._capture_snapshot(reason="pre_reset"))
 
-        self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
+        k_hx_day1 = _scaled_day1_k_hx_by_group(self.hydraulics.flow_rates_l_min)
         for zone in _ZONE_IDS:
             rt = self._zones[zone]
             rt.set_params(
                 dataclasses.replace(
                     _day1_priors_for_zone(zone),
-                    k_hx_w_k=self._k_hx_by_group_w_k[zone],
+                    k_hx_w_k=k_hx_day1[zone],
                 )
             )
             rt.reset_fit_diagnostics()
-        self._buffer_offsets = priors.DAY1_BUFFER_OFFSETS
         self.cop_params = priors.DAY1_COP_PARAMS
-        self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
-        self.hydraulics.update_buffer_offsets(self._buffer_offsets)
+        self.hydraulics.update_k_hx(k_hx_day1)
+        self.hydraulics.update_buffer_offsets(priors.DAY1_BUFFER_OFFSETS)
         self._param_epoch += 1
         self._refresh_cached_snapshots()
 
@@ -2226,10 +2177,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
             columns,
             self._zones["wk"].params,
             self._zones["kantoor"].params,
-            self._flow_rates_l_min,
-            self._k_hx_by_group_w_k,
+            self.hydraulics.flow_rates_l_min,
+            self.hydraulics.k_hx_by_group_w_k,
             site_geometry=self.site_geometry,
-            buffer_offsets=self._buffer_offsets,
+            buffer_offsets=self.hydraulics.buffer_offsets,
         )
 
     def apply_14d_evaluation_reports(
@@ -2297,11 +2248,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 "n_rows": n_rows,
                 "ts_start_utc": int(ts_seq[0]) if n_rows > 0 else None,
                 "ts_end_utc": int(ts_seq[-1]) if n_rows > 0 else None,
-                "corrupt_chunks_recovered": 0,
             },
-            "flow_weights_l_min": dict(self._flow_rates_l_min),
-            "k_hx_by_group_w_k": dict(self._k_hx_by_group_w_k),
-            "buffer_offsets": self._buffer_offsets.to_dict(),
+            "flow_weights_l_min": dict(self.hydraulics.flow_rates_l_min),
+            "k_hx_by_group_w_k": dict(self.hydraulics.k_hx_by_group_w_k),
+            "buffer_offsets": self.hydraulics.buffer_offsets.to_dict(),
             "zones": zones_payload,
             "cop_model": {
                 "parameters_active": self.cop_params.to_dict(),
@@ -2320,7 +2270,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         return cop_calibration.predict_live_expected_cop_from_row(
             self.cop_params,
             raw_row,
-            buffer_offsets=self._buffer_offsets,
+            buffer_offsets=self.hydraulics.buffer_offsets,
             lat_deg=self.latitude_deg,
             lon_deg=self.longitude_deg,
         )
@@ -2358,10 +2308,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
         return {
             "rmse_6h_c": rmse_val,
-            "params": snap.params,
             "parameters_active": primitives.to_jsonable(snap.params.to_dict()),
             "parameters_day1_prior": primitives.to_jsonable(day1_priors.to_dict()),
-            "eval_report": report,
             "overall_6h": overall_dict,
             "regime_rmses": regime_dict,
             "fisher_1sigma_std": primitives.to_jsonable(dict(rt.posterior_std)),
@@ -2372,9 +2320,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "bound_warnings": list(rt.bound_warnings),
             "last_calibration": _latest_zone_calibration_summary(
                 self.calibration_history, zone
-            ),
-            "recent_calibration_history": primitives.to_jsonable(
-                list(self.calibration_history[-8:])
             ),
         }
 
@@ -2402,7 +2347,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             wk.params,
             kt.params,
             self.cop_params,
-            self._buffer_offsets,
+            self.hydraulics.buffer_offsets,
             self.hydraulics.gamma_cal,
         )
         snap = self._cached_planning_snapshot
@@ -2412,10 +2357,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
             snap_wk=self._build_snapshot("wk"),
             snap_kt=self._build_snapshot("kantoor"),
             cop_params=self.cop_params,
-            buffer_offsets=self._buffer_offsets,
+            buffer_offsets=self.hydraulics.buffer_offsets,
             param_epoch=int(self._param_epoch),
             gamma_cal=float(self.hydraulics.gamma_cal),
-            flow_rates_l_min=self._flow_rates_l_min,
+            flow_rates_l_min=self.hydraulics.flow_rates_l_min,
             k_hx_by_group_w_k=self.hydraulics.k_hx_by_group_w_k,
             t_floor_proxy_c=self.hydraulics.t_floor_proxy_c,
             interfloor_cache=self._interfloor_cache,
@@ -2453,14 +2398,14 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates manifold rotameter flow rates [L/min] from HA OptionsFlow."""
-        for k, v in flow_rates_l_min.items():
-            self._flow_rates_l_min[str(k)] = float(v)
-        self.hydraulics.update_flow_rates(self._flow_rates_l_min)
-        self._k_hx_by_group_w_k = dict(self.hydraulics.k_hx_by_group_w_k)
+        self.hydraulics.update_flow_rates(flow_rates_l_min)
         for zone in _ZONE_IDS:
             rt = self._zones[zone]
             rt.set_params(
-                dataclasses.replace(rt.params, k_hx_w_k=self._k_hx_by_group_w_k[zone])
+                dataclasses.replace(
+                    rt.params,
+                    k_hx_w_k=self.hydraulics.k_hx_by_group_w_k[zone],
+                )
             )
         self._param_epoch += 1
         self._refresh_cached_snapshots()
@@ -2477,9 +2422,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 k: [float(v[0]), int(v[1])] for k, v in self._interfloor_cache.items()
             },
             "desk_state_kantoor": dict(self._desk_state_kantoor),
-            "flow_rates_l_min": dict(self._flow_rates_l_min),
-            "k_hx_by_group_w_k": dict(self._k_hx_by_group_w_k),
-            "buffer_offsets": self._buffer_offsets.to_dict(),
             "hydraulics": self.hydraulics.to_dict(),
             "cop_params": self.cop_params.to_dict(),
             "cop_diagnostics": dict(self.cop_diagnostics),
@@ -2507,7 +2449,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         return sanitized
 
     def _load_telemetry(self, data: Mapping[str, Any]) -> None:
-        """Restores scalar telemetry caches, rotameter flows, and group `K_hx`."""
+        """Restores scalar telemetry caches and interfloor/desk state."""
         ts_raw = data.get("last_ts_utc")
         if primitives.is_finite_float(ts_raw):
             self._last_ts_utc = int(ts_raw)
@@ -2533,16 +2475,9 @@ class DigitalTwinEngine(_ThermalTwinBase):
         if isinstance(raw_desk, Mapping):
             self._desk_state_kantoor = dict(raw_desk)
 
-        flow_map = _parse_finite_float_map(data.get("flow_rates_l_min"))
-        if flow_map is not None:
-            self._flow_rates_l_min.update(flow_map)
-
-        khx_map = _parse_finite_float_map(data.get("k_hx_by_group_w_k"))
-        if khx_map is not None:
-            self._k_hx_by_group_w_k.update(khx_map)
-
     def _load_zones(self, data: Mapping[str, Any]) -> None:
         """Restores per-zone parameters, estimators, hindcasts, and diagnostics."""
+        k_hx_zone_overrides: dict[str, float] = {}
         for zone in _ZONE_IDS:
             rt = self._zones[zone]
             raw_params = data.get(f"params_{zone}")
@@ -2554,7 +2489,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                     ),
                 )
                 rt.params = params
-                self._k_hx_by_group_w_k[zone] = params.k_hx_w_k
+                k_hx_zone_overrides[zone] = params.k_hx_w_k
 
             raw_est = data.get(f"estimator_{zone}")
             if isinstance(raw_est, Mapping):
@@ -2592,36 +2527,20 @@ class DigitalTwinEngine(_ThermalTwinBase):
             if bw_list is not None:
                 rt.bound_warnings = bw_list
 
+        if k_hx_zone_overrides:
+            self.hydraulics.update_k_hx(k_hx_zone_overrides)
+
     def load_state_dict(self, data: Mapping[str, Any]) -> None:
         """Restores complete engine state from `betonbatterij.state` dict."""
         if not data:
             return
         self._load_telemetry(data)
-        self._load_zones(data)
 
         raw_hyd = data.get("hydraulics")
-        if "buffer_offsets" in data:
-            self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
-                data.get("buffer_offsets"), defaults=priors.DAY1_BUFFER_OFFSETS
-            )
-        elif isinstance(raw_hyd, Mapping) and isinstance(
-            raw_hyd.get("buffer_offsets"), Mapping
-        ):
-            self._buffer_offsets = contracts.BufferSensorOffsets.from_dict(
-                raw_hyd.get("buffer_offsets"), defaults=priors.DAY1_BUFFER_OFFSETS
-            )
-
         if isinstance(raw_hyd, Mapping):
-            self.hydraulics = hydraulics.HydraulicModel.from_dict(
-                raw_hyd,
-                flow_rates_l_min=self._flow_rates_l_min,
-                k_hx_by_group_w_k=self._k_hx_by_group_w_k,
-                buffer_offsets=self._buffer_offsets,
-            )
-        else:
-            self.hydraulics.update_flow_rates(self._flow_rates_l_min)
-            self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
-            self.hydraulics.update_buffer_offsets(self._buffer_offsets)
+            self.hydraulics = hydraulics.HydraulicModel.from_dict(raw_hyd)
+
+        self._load_zones(data)
 
         if "cop_params" in data:
             self.cop_params = contracts.CopParameters.from_dict(
@@ -2645,7 +2564,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
             self.snapshot_stack = collections.deque(
                 (
                     ParameterSnapshot.from_dict(
-                        snap, default_flow_rates_l_min=self._flow_rates_l_min
+                        snap,
+                        default_flow_rates_l_min=self.hydraulics.flow_rates_l_min,
                     )
                     for snap in raw_stack[-SNAPSHOT_STACK_MAX_DEPTH:]
                     if isinstance(snap, Mapping)

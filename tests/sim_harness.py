@@ -1189,8 +1189,8 @@ class SimulatedHousePlant:
             elif guests_active and 1200 <= minute_of_day < 1215:
                 q_draw_w = 5600.0  # ~1.4 kWh extra guest evening shower
 
-        dt_loss_c = dhw_planner.DHW_STANDBY_LOSS_C_PER_H * dt_h
-        dt_heat_c = (q_dhw_wp_w + q_sonoff_w - q_draw_w) * dt_h / dhw_planner.C_DHW_WH_K
+        dt_loss_c = primitives.DHW_STANDBY_LOSS_C_PER_H * dt_h
+        dt_heat_c = (q_dhw_wp_w + q_sonoff_w - q_draw_w) * dt_h / primitives.C_DHW_WH_K
         self.t_dhw_mean_c = max(
             18.0, min(68.0, self.t_dhw_mean_c + dt_heat_c - dt_loss_c)
         )

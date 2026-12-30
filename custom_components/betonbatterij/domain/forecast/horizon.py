@@ -25,7 +25,6 @@ from ..control_contracts import (
     OptimizationGoal,
     PriceResolution,
     PriceSource,
-    SolarSource,
     WeatherAnchor,
     WeeklySchedule,
 )
@@ -164,7 +163,6 @@ def _assemble_forecast_slots(
     resolved_weather: Sequence[weather.InterpolatedWeather | None],
     outdoor_temp_series_c: Sequence[float],
     pv_power_series_w: Sequence[float],
-    solar_source_series: Sequence[SolarSource],
     resolved_prices: prices.ResolvedHorizonPrices,
 ) -> tuple[ForecastSlot, ...]:
     forecast_slots: list[ForecastSlot] = []
@@ -198,7 +196,6 @@ def _assemble_forecast_slots(
                 rh_out_pct=humidity_pct,
                 rh_source=humidity_source,
                 p_pv_forecast_w=pv_power_series_w[slot_index],
-                solar_source=solar_source_series[slot_index],
                 cloud_cover_frac=cloud_cover_frac,
                 price_source=slot_price_source,
             )
@@ -270,7 +267,7 @@ def build_horizon_forecast(
             t_out_live_c=t_out_live_c,
         )
     )
-    pv_power_series_w, solar_source_series = solar.resolve_solar_series(
+    pv_power_series_w = solar.resolve_solar_series(
         slot_grid_utc,
         cloud_cover_series,
         cache.solar_wh_by_ts,
@@ -286,7 +283,6 @@ def build_horizon_forecast(
         resolved_weather,
         outdoor_temp_series_c,
         pv_power_series_w,
-        solar_source_series,
         resolved_prices,
     )
 

@@ -180,7 +180,9 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         replayed.get_zone_snapshot("wk").params
         == coord.engine.zone_runtime("wk").params
     )
-    assert replayed.to_state_dict()["flow_rates_l_min"]["wk"] == pytest.approx(6.25)
+    assert replayed.to_state_dict()["hydraulics"]["flow_rates_l_min"][
+        "wk"
+    ] == pytest.approx(6.25)
     assert (
         sum(
             1 for ep in replayed.episode_bank.get_episodes("wk") if ep.regime == "night"

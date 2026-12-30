@@ -253,7 +253,6 @@ class TestHydraulicsPlanningBridge:
         # Engine facade forwards Regime-2 mixing cleanly and matches snapshot.
         eng = engine.DigitalTwinEngine(flow_rates_l_min=flows_24)
         eng.hydraulics.update_k_hx(khx_750)
-        eng._k_hx_by_group_w_k.update(khx_750)
         eng.zone_runtime("wk").set_params(
             dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=250.0)
         )
@@ -295,7 +294,6 @@ class TestDefensiveCopiesAndPlanningSnapshot:
             buf_top_offset_c=-0.15,
             buf_bot_offset_c=-0.40,
         )
-        eng._buffer_offsets = buf_offsets
         eng.hydraulics.update_buffer_offsets(buf_offsets)
         eng.zone_runtime("wk").estimator.state = contracts.ThermalState(
             20.1, 22.4, 45.0
@@ -360,7 +358,7 @@ class TestDefensiveCopiesAndPlanningSnapshot:
             eta_carnot_dhw=0.25,
             delta_p_wp_bias_w=200.0,
         )
-        eng._buffer_offsets = contracts.BufferSensorOffsets(1.2, -1.2)
+        eng.hydraulics.update_buffer_offsets(contracts.BufferSensorOffsets(1.2, -1.2))
         eng.hydraulics.gamma_cal = 1.24
         eng.hydraulics.t_floor_proxy_c["badkamer"] = 28.5
         eng.zone_runtime("kantoor").set_params(
@@ -681,9 +679,7 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
             st = init_st
             for idx, ex in enumerate(exog_seq):
                 act = acts[idx] if acts is not None else None
-                res = eng._simulate_step(
-                    zone, st, ex, actuator=act, dt_s=dt_s, step_index=idx + 1
-                )
+                res = eng._simulate_step(zone, st, ex, actuator=act, dt_s=dt_s)
                 out.append(res)
                 st = res.state
             return out
@@ -691,7 +687,6 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
         for dt_s in (900.0, 300.0):
             stepper_wk = eng.compile_horizon_stepper("wk", exog_wk, dt_s=dt_s)
             assert stepper_wk == snap.compile_horizon_stepper("wk", exog_wk, dt_s=dt_s)
-            assert stepper_wk.n_steps == len(exog_wk)
             assert stepper_wk.dt_s == dt_s
             assert stepper_wk.k_hx_eff_w_k == pytest.approx(
                 eng.get_zone_snapshot("wk").params.k_hx_w_k * 1.11,
@@ -775,7 +770,6 @@ class TestCompiledStepperCopGridHydraulicsAndPoa:
 
         # 3. Empty horizon compiles cleanly.
         empty_stepper = eng.compile_horizon_stepper("wk", [], dt_s=900.0)
-        assert empty_stepper.n_steps == 0
         assert empty_stepper.rollout_passive(init_wk) == ((), (), ())
 
     def test_predict_cop_cv_grid_matches_predict_cop_cv_11_t_sup_values(
@@ -1280,25 +1274,25 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
             "switch.slpk_lus_2",
         )
 
-        # 3. Explicit JSON `zone_valves` overrides (entities.zone_valves +
-        #    top-level zone_valves precedence, string & deduplicated list).
+        # 3. Canonical `entities.zone_valves` overrides (string & deduplicated
+        #    list); legacy top-level `zone_valves` key is ignored.
         override_cfg = tmp_path / "zone_valves_override.json"
         override_cfg.write_text(
             json.dumps(
                 {
                     "entities": {
                         "zone_valves": {
-                            "slaapkamer": ["switch.ent_a", "switch.ent_b"],
-                            "kantoor": "switch.kantoor_ent",
+                            "slaapkamer": [
+                                "switch.ent_a",
+                                "switch.ent_b",
+                                "switch.ent_a",
+                            ],
+                            "badkamer": "switch.badkamer_ent",
                         },
                     },
                     "zone_valves": {
-                        "slaapkamer": [
-                            "switch.top_1",
-                            "switch.top_2",
-                            "switch.top_1",
-                        ],
-                        "badkamer": "switch.badkamer_top",
+                        "slaapkamer": "switch.ignored_legacy",
+                        "kantoor": "switch.ignored_legacy_kt",
                     },
                 }
             ),
@@ -1306,18 +1300,20 @@ class TestFoundationLeavesAndHouseConfigZoneValves:
         )
         ent_ovr, _ = house_config.load_house_config(override_cfg)
         assert ent_ovr.zone_valves["slaapkamer"] == (
-            "switch.top_1",
-            "switch.top_2",
+            "switch.ent_a",
+            "switch.ent_b",
         )
-        assert ent_ovr.zone_valves["badkamer"] == ("switch.badkamer_top",)
-        assert ent_ovr.zone_valves["kantoor"] == ("switch.kantoor_ent",)
+        assert ent_ovr.zone_valves["badkamer"] == ("switch.badkamer_ent",)
+        assert ent_ovr.zone_valves["kantoor"] == (
+            house_config.HOUSE_ENTITIES.valve_kantoor,
+        )
 
-        # 5. Invalid `zone_valves` payloads raise ValueError.
+        # 4. Invalid `entities.zone_valves` payloads raise ValueError.
         bad_payloads: tuple[dict[str, Any], ...] = (
-            {"zone_valves": {"slaapkamer": []}},
-            {"zone_valves": {"slaapkamer": ""}},
-            {"zone_valves": {"slaapkamer": 123}},
-            {"zone_valves": ["not", "an", "object"]},
+            {"entities": {"zone_valves": {"slaapkamer": []}}},
+            {"entities": {"zone_valves": {"slaapkamer": ""}}},
+            {"entities": {"zone_valves": {"slaapkamer": 123}}},
+            {"entities": {"zone_valves": ["not", "an", "object"]}},
         )
         for bad_payload in bad_payloads:
             bad_file = tmp_path / "bad_zv.json"

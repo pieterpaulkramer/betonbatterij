@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Literal
 
 from . import (
     contracts,
@@ -26,7 +26,6 @@ ZoneArchetype = zones.ZoneArchetype
 ManifoldNodeId = zones.ManifoldNodeId
 ZONE_REGISTRY = zones.ZONE_REGISTRY
 CANONICAL_ZONE_KEYS = zones.CANONICAL_ZONE_KEYS
-EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 compute_next_2300_local_utc = time_utils.compute_next_2300_local_utc
 to_jsonable = primitives.to_jsonable
 
@@ -44,7 +43,6 @@ WpOperatingModeCommand = Literal["heat_only", "dhw_only"]
 PriceResolution = Literal["quarter", "hour_expanded"]
 PriceSource = Literal["epex_settled", "jeroen_forecast", "flat_fallback"]
 RhSource = Literal["forecast", "condition_fallback", "default"]
-SolarSource = Literal["forecast_solar", "clear_sky_cloud_fallback"]
 FanModeLiteral = Literal["quiet", "low", "medium"]
 HvacActionLiteral = Literal["off", "idle", "heating", "preheating"]
 DhwActionKind = Literal[
@@ -419,7 +417,6 @@ class ForecastSlot:
     rh_out_pct: float
     rh_source: RhSource
     p_pv_forecast_w: float
-    solar_source: SolarSource
     cloud_cover_frac: float
     price_source: PriceSource = "epex_settled"
 
@@ -440,11 +437,6 @@ class ForecastCacheSnapshot:
     solar_period_s: int = 3600
     solar_fetched_utc: int | None = None
     schedules_by_entity: Mapping[str, WeeklySchedule] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serializes the forecast cache to JSON-safe primitives."""
-        payload: dict[str, Any] = primitives.to_jsonable(self)
-        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,11 +558,6 @@ class UserPlannerOptions:
             return max(0.0, float(profile.flex_margin_c))
         return float(ZONE_REGISTRY[zone_key].default_flex_margin_c)
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serializes options to JSON-safe primitives."""
-        payload: dict[str, Any] = primitives.to_jsonable(self)
-        return payload
-
 
 @dataclass(frozen=True, slots=True)
 class PlanRequest:
@@ -642,7 +629,6 @@ class PlanSlot:
     predicted_t_buf_c: float
     q_fh_wk_w: float
     e_th_wp_kwh: float
-    e_el_total_kwh: float
     slot_cost_ct: float
     eff_heat_ct_kwh: float = 0.0
     legionella_planned: bool = False
@@ -656,7 +642,6 @@ class DayPlan:
     mode: EffectiveModeSnapshot
     param_epoch: int
     hysteresis_kept_previous: bool
-    candidates_evaluated: int
     compute_time_ms: float
     objective: ObjectiveBreakdown
     blocks: tuple[HeatingBlock, ...]
@@ -969,11 +954,6 @@ class RuntimePersistenceState:
     )
     forecast_cache: ForecastCacheSnapshot | None = None
     kpi: KpiState = field(default_factory=KpiState)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serializes runtime state to `allow_nan=False`-safe JSON."""
-        payload: dict[str, Any] = primitives.to_jsonable(self)
-        return payload
 
 
 AC_PREHEAT_SIM_DT_S: float = 300.0

@@ -500,7 +500,6 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
 async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
     """Verify 6h evaluation forwards full context including calibrated `gang`."""
     base_eng = DigitalTwinEngine()
-    base_eng._k_hx_by_group_w_k["gang"] = 142.5
     base_eng.hydraulics.update_k_hx({"gang": 142.5})
 
     class _PureEvalEngineStub:

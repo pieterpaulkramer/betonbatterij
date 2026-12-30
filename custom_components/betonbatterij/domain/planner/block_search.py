@@ -725,7 +725,6 @@ def _build_empty_day_plan(
         mode=request.mode,
         param_epoch=param_epoch,
         hysteresis_kept_previous=False,
-        candidates_evaluated=0,
         compute_time_ms=round((time.perf_counter() - start_perf_s) * 1000.0, 3),
         objective=ObjectiveBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         blocks=(),
@@ -835,7 +834,6 @@ def _build_day_plan(
     request: PlanRequest,
     context: CompiledPlanContext,
     winner_eval: CandidateEval,
-    candidates_evaluated: int,
     start_perf_s: float,
     *,
     kept_previous_plan: bool,
@@ -859,7 +857,6 @@ def _build_day_plan(
         mode=request.mode,
         param_epoch=context.param_epoch,
         hysteresis_kept_previous=kept_previous_plan,
-        candidates_evaluated=candidates_evaluated,
         compute_time_ms=round((time.perf_counter() - start_perf_s) * 1000.0, 3),
         objective=dataclasses.replace(
             winner_eval.objective,
@@ -880,7 +877,7 @@ def _select_winner(
     evaluator: RolloutEvaluator,
     *,
     is_boost_now: bool,
-) -> tuple[CandidateEval, bool, ReasonCode | None, int]:
+) -> tuple[CandidateEval, bool, ReasonCode | None]:
     valid_evals = [ev for ev in evaluated.values() if ev.valid]
     if valid_evals:
         imm = (
@@ -888,7 +885,7 @@ def _select_winner(
             if is_boost_now
             else []
         )
-        return min(imm or valid_evals, key=lambda ev: ev.rank_key()), True, None, 0
+        return min(imm or valid_evals, key=lambda ev: ev.rank_key()), True, None
 
     idle_eval = evaluator.evaluate((), r_run_ov=0, check_sink_ov=False)
     best_fallback = min((*evaluated.values(), idle_eval), key=lambda ev: ev.rank_key())
@@ -897,7 +894,7 @@ def _select_winner(
         if any(not ev.upper_guardrails_ok for ev in evaluated.values())
         else ReasonCode.WAITING_FOR_SINK
     )
-    return best_fallback, False, reason, 1
+    return best_fallback, False, reason
 
 
 def _apply_hysteresis(
@@ -1012,7 +1009,6 @@ def plan_blocks(
             request,
             context,
             summer_eval,
-            1,
             start_perf_s,
             kept_previous_plan=False,
             is_feasible=True,
@@ -1058,17 +1054,15 @@ def plan_blocks(
     )
 
     evaluated: dict[ScheduleBlocks, CandidateEval] = {baseline_blocks: baseline_eval}
-    candidates_evaluated = 1
     has_valid = baseline_eval.valid
 
     def _evaluate(
         blocks: ScheduleBlocks, *, full: bool = False
     ) -> CandidateEval | None:
-        nonlocal candidates_evaluated, has_valid
+        nonlocal has_valid
         cached = evaluated.get(blocks)
         if cached is not None:
             return cached
-        candidates_evaluated += 1
         ev = (
             evaluator.evaluate_if_feasible(blocks)
             if has_valid and not full
@@ -1096,7 +1090,7 @@ def plan_blocks(
     _run_stage2_local_search(
         evaluated, generator, _evaluate, r_run, is_boost_now=is_boost_now
     )
-    best_eval, is_feasible, infeasible_reason, extra_evals = _select_winner(
+    best_eval, is_feasible, infeasible_reason = _select_winner(
         evaluated, evaluator, is_boost_now=is_boost_now
     )
     winner_eval, kept_prev = _apply_hysteresis(
@@ -1120,7 +1114,6 @@ def plan_blocks(
         request,
         context,
         final_eval,
-        candidates_evaluated + extra_evals,
         start_perf_s,
         kept_previous_plan=kept_prev,
         is_feasible=is_feasible,

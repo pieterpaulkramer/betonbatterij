@@ -282,7 +282,7 @@ class RuntimeStateStore:
         state_fp = persisted_runtime_fingerprint(state)
         self._inflight_fp = state_fp
         try:
-            await self._store.async_save(to_jsonable(state.to_dict()))
+            await self._store.async_save(to_jsonable(state))
         except BaseException:
             self._dirty = True
             raise

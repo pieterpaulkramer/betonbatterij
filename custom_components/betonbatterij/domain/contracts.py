@@ -315,13 +315,10 @@ class ActuatorStepInput:
 class SimulationStepResult:
     """Result of one side-effect-free forward ZOH simulation step."""
 
-    step_index: int
     state: ThermalState
     t_surface_est_c: float
     q_fh_applied_w: float
     q_ac_applied_w: float
-    q_floor_to_air_w: float
-    q_shell_loss_w: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,9 +327,6 @@ class PreheatEstimate:
 
     reachable: bool
     lead_time_min: int
-    predicted_t_air_end_c: float
-    predicted_t_floor_end_c: float
-    total_thermal_energy_kwh: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,7 +334,6 @@ class CoastEstimate:
     """Passive coasting and slab overshoot estimate at `Q_fh = 0`."""
 
     coast_duration_min: int
-    min_t_air_horizon_c: float
     peak_t_air_overshoot_c: float
 
 
@@ -354,14 +347,12 @@ class CompiledHorizonStepper:
     `zoh_kalman.py` or hardcoding internal `B_d` column layouts.
 
     Attributes:
-        n_steps: Number of compiled horizon steps.
         dt_s: Uniform step duration in seconds.
         params: Active immutable `ZoneParameters` for the compiled zone.
         k_hx_eff_w_k: Effective gamma-calibrated pipe conductance [W/K].
         gamma_surface: Clamped PVC floor-surface divider ratio [-].
     """
 
-    n_steps: int
     dt_s: float
     params: ZoneParameters
     k_hx_eff_w_k: float
@@ -419,8 +410,8 @@ class CompiledHorizonStepper:
             initial_state: Starting `ThermalState` `[T_air, T_floor, d_est]`.
 
         Returns:
-            Tuple `(t_air_c, t_floor_c, d_est_w)` of equal-length `n_steps`
-            tuples containing end-of-slot states.
+            Tuple `(t_air_c, t_floor_c, d_est_w)` of equal-length tuples
+            containing end-of-slot states across all compiled horizon steps.
         """
         t_air = float(initial_state.t_air_c)
         t_floor = float(initial_state.t_floor_c)
@@ -478,7 +469,6 @@ class CalibrationZoneOutcome:
     mode: Literal["manual", "auto_weekly"]
     ts_utc: int
     params_old: ZoneParameters
-    params_map_raw: ZoneParameters
     params_candidate: ZoneParameters
     params_applied: ZoneParameters
     posterior_std: dict[str, float]

@@ -491,7 +491,18 @@ def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
     assert pre_hybrid.reachable is True
     assert pre_hybrid.lead_time_min % 5 == 0
     assert pre_hybrid.lead_time_min < pre_floor.lead_time_min
-    assert pre_hybrid.predicted_t_air_end_c >= 19.5
+    st_check = st_cold_kt
+    for exog in fc_kt[: pre_hybrid.lead_time_min // 5]:
+        st_check = eng._simulate_step(
+            "kantoor",
+            st_check,
+            exog,
+            actuator=contracts.ActuatorStepInput(
+                t_supply_sec_c=35.0, u_eff=1.0, p_el_ac_w=550.0
+            ),
+            dt_s=300.0,
+        ).state
+    assert st_check.t_air_c >= 19.5
 
     # Side-effect-free check: snapshot must remain identical after simulations
     assert eng.get_zone_snapshot("wk") == snap_wk
@@ -523,6 +534,23 @@ def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
     eng3.load_state_dict(sanitized_none)
     assert eng3.get_zone_snapshot("wk").q_fh_now_w == 0.0
     assert eng3.get_zone_fit_diagnostics("wk")["posterior_std"] == {"r_fh_k_kw": 0.1}
+
+
+def test_load_state_dict_zone_khx_overrides_hydraulics() -> None:
+    """`params_{zone}.k_hx_w_k` overrides hydraulics while keeping other groups."""
+    eng = engine.DigitalTwinEngine()
+    conflict_state = eng.to_state_dict()
+    conflict_state["hydraulics"]["k_hx_by_group_w_k"]["wk"] = 111.0
+    conflict_state["hydraulics"]["k_hx_by_group_w_k"]["gang"] = 155.0
+    conflict_state["params_wk"] = {
+        **conflict_state["params_wk"],
+        "k_hx_w_k": 222.0,
+    }
+    eng_conflict = engine.DigitalTwinEngine()
+    eng_conflict.load_state_dict(conflict_state)
+    assert eng_conflict.hydraulics.k_hx_by_group_w_k["wk"] == pytest.approx(222.0)
+    assert eng_conflict.get_zone_snapshot("wk").params.k_hx_w_k == pytest.approx(222.0)
+    assert eng_conflict.hydraulics.k_hx_by_group_w_k["gang"] == pytest.approx(155.0)
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
@@ -809,15 +837,12 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     # 2. `export_engine_diagnostics` applies calibrated `buffer_offsets` to CSV columns
     eng_exp = engine.DigitalTwinEngine()
     eng_exp.zone_runtime("wk").set_params(true_wk)
-    eng_exp._k_hx_by_group_w_k["wk"] = true_wk.k_hx_w_k
-    eng_exp._buffer_offsets = cal_offsets
     eng_exp.hydraulics.update_k_hx({"wk": true_wk.k_hx_w_k})
     eng_exp.hydraulics.update_buffer_offsets(cal_offsets)
     short_ref = {k: v[:48] for k, v in cols.items() if k != "q_fh_wk_w"}
     short_shf = {k: v[:48] for k, v in cols_shifted.items()}
     eng_ref = engine.DigitalTwinEngine()
     eng_ref.zone_runtime("wk").set_params(true_wk)
-    eng_ref._k_hx_by_group_w_k["wk"] = true_wk.k_hx_w_k
     eng_ref.hydraulics.update_k_hx({"wk": true_wk.k_hx_w_k})
     csv_ref, _ = telemetry_export.export_engine_diagnostics(
         eng_ref, tmp_path / "ref", short_ref
@@ -863,7 +888,7 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     eng_10.snapshot_stack.append(
         engine.ParameterSnapshot.from_dict(
             legacy_snap_dict,
-            default_flow_rates_l_min=eng_10._flow_rates_l_min,
+            default_flow_rates_l_min=eng_10.hydraulics.flow_rates_l_min,
         )
     )
     assert eng_10.rollback_parameters() is True

@@ -1362,7 +1362,6 @@ def _fmt_day_plan(*, has_live_epex_prices: bool = True) -> cc.DayPlan:
         predicted_t_buf_c=28.0,
         q_fh_wk_w=1600.0,
         e_th_wp_kwh=0.9,
-        e_el_total_kwh=0.22,
         slot_cost_ct=3.1,
         eff_heat_ct_kwh=3.4,
     )
@@ -1371,7 +1370,6 @@ def _fmt_day_plan(*, has_live_epex_prices: bool = True) -> cc.DayPlan:
         mode=mode,
         param_epoch=1,
         hysteresis_kept_previous=False,
-        candidates_evaluated=1,
         compute_time_ms=1.0,
         objective=cc.ObjectiveBreakdown(
             total_ct=3.1,

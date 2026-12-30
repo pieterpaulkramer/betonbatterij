@@ -144,7 +144,6 @@ def _make_zone_outcome(
         mode="manual",
         ts_utc=1_760_000_000,
         params_old=params,
-        params_map_raw=params,
         params_candidate=params,
         params_applied=params,
         posterior_std={"h_loss_w_k": 1.0},
@@ -254,7 +253,7 @@ def test_synthetic_multiday_parameter_recovery_wk_and_kt() -> None:
     assert out_auto.accepted is True
     expected_h_loss = (
         0.80 * priors.DAY1_PRIORS_WK.h_loss_w_k
-        + 0.20 * out_auto.params_map_raw.h_loss_w_k
+        + 0.20 * out_wk.params_candidate.h_loss_w_k
     )
     assert math.isclose(
         out_auto.params_candidate.h_loss_w_k, expected_h_loss, abs_tol=1e-9
@@ -363,7 +362,7 @@ def test_seasonal_episode_bank_preserves_solar_excitation() -> None:
         episode_bank=None,
     )
     assert math.isclose(
-        out_no_bank.params_map_raw.a_sol_m2,
+        out_no_bank.params_candidate.a_sol_m2,
         priors.DAY1_PRIORS_WK.a_sol_m2,
         abs_tol=0.05,
     )
@@ -375,7 +374,7 @@ def test_seasonal_episode_bank_preserves_solar_excitation() -> None:
         mode="manual",
         episode_bank=bank_restored,
     )
-    assert abs(out_with_bank.params_map_raw.a_sol_m2 - 4.50) < 0.35
+    assert abs(out_with_bank.params_candidate.a_sol_m2 - 4.50) < 0.35
 
 
 def test_holdout_rejection_gate_when_candidate_degrades() -> None:
@@ -841,12 +840,12 @@ def test_freeze_unexcited_params_bound_warnings_khx_cap_and_heat_guard(
     )
     # Unexcited `eta_ac` & `a_sol_m2` stay frozen at current_params (`4.20` / `0.40`).
     assert math.isclose(
-        out_frozen.params_map_raw.eta_ac,
+        out_frozen.params_candidate.eta_ac,
         4.20,
         abs_tol=1e-9,
     )
     assert math.isclose(
-        out_frozen.params_map_raw.a_sol_m2,
+        out_frozen.params_candidate.a_sol_m2,
         priors.DAY1_PRIORS_KT.a_sol_m2,
         abs_tol=1e-9,
     )
@@ -1352,7 +1351,7 @@ def test_zero_holdout_windows_rejected_and_symmetric_ref_d_filtering(
     assert len(reconstruct_params) >= 3
     assert reconstruct_params[-2] == priors.DAY1_PRIORS_WK
     assert reconstruct_params[-1] == out.params_candidate
-    assert out.params_map_raw != priors.DAY1_PRIORS_WK
+    assert out.params_candidate != priors.DAY1_PRIORS_WK
 
 
 def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
@@ -1396,7 +1395,6 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
             mode="manual",
             ts_utc=1000,
             params_old=params,
-            params_map_raw=params,
             params_candidate=params,
             params_applied=params,
             posterior_std={"h_loss_w_k": std_val},
@@ -1433,7 +1431,7 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
         ),
         new_cop=priors.DAY1_COP_PARAMS,
         cop_diagnostics={},
-        next_k_hx=dict(eng._k_hx_by_group_w_k),
+        next_k_hx=dict(eng.hydraulics.k_hx_by_group_w_k),
         next_buffer_offsets=rej_buf,
         eval_wk=rep_wk,
         eval_kantoor=rep_kt,

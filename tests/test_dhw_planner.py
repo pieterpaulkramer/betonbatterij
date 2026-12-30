@@ -17,8 +17,10 @@ from typing import Any
 
 import pytest
 
-from custom_components.betonbatterij.domain import control_contracts as cc
-from custom_components.betonbatterij.domain import primitives
+from custom_components.betonbatterij.domain import (
+    control_contracts as cc,
+)
+from custom_components.betonbatterij.domain import primitives, time_utils
 from custom_components.betonbatterij.domain.control import sonoff_guard as sg
 from custom_components.betonbatterij.domain.planner import dhw_planner as dp
 from custom_components.betonbatterij.domain.planner import legionella_planner as lp
@@ -76,7 +78,6 @@ def _make_horizon(
             rh_out_pct=float(rhs[k]) if rhs is not None else default_rh,
             rh_source="forecast",
             p_pv_forecast_w=0.0,
-            solar_source="clear_sky_cloud_fallback",
             cloud_cover_frac=0.5,
         )
         for k in range(n_slots)
@@ -166,7 +167,6 @@ class _MockCvEvaluator:
                 predicted_t_buf_c=27.0,
                 q_fh_wk_w=1500.0 if idx in active else 0.0,
                 e_th_wp_kwh=0.8 if idx in active else 0.0,
-                e_el_total_kwh=0.2 if idx in active else 0.0,
                 slot_cost_ct=0.0,
             )
             for idx, sl in enumerate(self._forecast.slots)
@@ -176,7 +176,6 @@ class _MockCvEvaluator:
             mode=self._mode,
             param_epoch=1,
             hysteresis_kept_previous=False,
-            candidates_evaluated=1,
             compute_time_ms=0.2,
             objective=cc.ObjectiveBreakdown(
                 total_ct=total_ct,
@@ -530,19 +529,65 @@ def test_sonoff_guard_update_passive_dhw_streaks() -> None:
 # ============================================================================
 
 
+def _call_plan_dhw_and_cv(
+    *,
+    forecast: cc.HorizonForecast,
+    twin: _StubTwin,
+    dhw_live: cc.DhwLiveState,
+    dhw_rt: cc.DhwRuntimeState,
+    mode: cc.EffectiveModeSnapshot,
+    options: cc.UserPlannerOptions,
+    evaluate_cv: _MockCvEvaluator,
+    now_utc: int,
+    mode_state: cc.ModeState | None = None,
+    remaining_min_run_slots: int = 0,
+    previous_dhw_plan: cc.DhwPlan | None = None,
+    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+) -> dp.CombinedDhwCvPlan:
+    return dp.plan_dhw_and_cv(
+        forecast=forecast,
+        twin=twin,
+        dhw_live=dhw_live,
+        dhw_rt=dhw_rt,
+        mode=mode,
+        options=options,
+        evaluate_cv=evaluate_cv,
+        now_utc=now_utc,
+        mode_state=cc.ModeState() if mode_state is None else mode_state,
+        remaining_min_run_slots=remaining_min_run_slots,
+        previous_dhw_plan=previous_dhw_plan,
+        tz_name=tz_name,
+    )
+
+
 def test_dhw_operating_modes_and_tank_physics() -> None:
     """Verifies 1-node tank physics and DHW run duration estimates."""
-    assert dp.estimate_effective_tank_temp_c(
-        _dhw_live(t_top=50.0, t_bot=40.0)
+    live_strat = _dhw_live(t_top=50.0, t_bot=40.0)
+    assert primitives.resolve_dhw_effective_temp_c(
+        live_strat.t_top_c,
+        live_strat.t_bot_c,
+        live_strat.t_ntc_c,
+        top_fresh=live_strat.top_fresh,
+        ntc_fresh=live_strat.ntc_fresh,
     ) == pytest.approx(46.0)
-    assert dp.estimate_effective_tank_temp_c(
-        _dhw_live(t_top=50.0, t_bot=None)
+    live_no_bot = _dhw_live(t_top=50.0, t_bot=None)
+    assert primitives.resolve_dhw_effective_temp_c(
+        live_no_bot.t_top_c,
+        live_no_bot.t_bot_c,
+        live_no_bot.t_ntc_c,
+        top_fresh=live_no_bot.top_fresh,
+        ntc_fresh=live_no_bot.ntc_fresh,
     ) == pytest.approx(48.5)
-    assert dp.estimate_effective_tank_temp_c(
-        _dhw_live(t_top=50.0, top_fresh=False, t_ntc=43.0)
+    live_stale_top = _dhw_live(t_top=50.0, top_fresh=False, t_ntc=43.0)
+    assert primitives.resolve_dhw_effective_temp_c(
+        live_stale_top.t_top_c,
+        live_stale_top.t_bot_c,
+        live_stale_top.t_ntc_c,
+        top_fresh=live_stale_top.top_fresh,
+        ntc_fresh=live_stale_top.ntc_fresh,
     ) == pytest.approx(43.0)
-    assert dp.project_tank_temp_c(50.0, 6.0) == pytest.approx(48.02)
-    assert dp.project_tank_temp_c(21.0, 10.0) == pytest.approx(20.0)
+    assert primitives.project_tank_temp_c(50.0, 6.0) == pytest.approx(48.02)
+    assert primitives.project_tank_temp_c(21.0, 10.0) == pytest.approx(20.0)
     assert dp.estimate_dhw_run_slots(41.0, 52.0, 2.0)[0] == 4
     assert dp.estimate_dhw_run_slots(34.0, 52.0, 2.0)[0] == 6
     assert dp.estimate_dhw_run_slots(41.0, 56.0, 2.0)[0] == 6
@@ -561,7 +606,7 @@ def test_dhw_cold_tank_at_night_waits_for_cheap_afternoon_window() -> None:
     rt = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 12 * 3600)  # 28h cap = 18:00
     cv_ev = _MockCvEvaluator(forecast, preferred_block=(0, 4))
 
-    comb = dp.plan_dhw_and_cv(
+    comb = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=twin,
         dhw_live=live,
@@ -591,7 +636,7 @@ def test_dhw_panasonic_8k_force_pulse_and_offline_guest_backup() -> None:
     # End-to-end check inside plan_dhw_and_cv: immediate start at slot 0.
     t0 = _cet_ts(2026, 1, 12, 13, 0)
     forecast = _make_horizon(t0, 24, prices=[0.01] * 3 + [0.30] * 21)
-    comb = dp.plan_dhw_and_cv(
+    comb = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=_StubTwin(),
         dhw_live=_dhw_live(t_top=46.5, t_bot=44.0, t_ntc=46.0),
@@ -671,19 +716,26 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
     twin = _StubTwin()
     opts = cc.UserPlannerOptions()
 
-    # COP monotonicity, C0 continuity, -0.15 clamp, and shared helper parity.
-    assert dp.dhw_heat_price_ct_kwh(-0.05, 2.1) < dp.dhw_heat_price_ct_kwh(-0.05, 1.5)
-    assert dp.dhw_heat_price_ct_kwh(-0.05, 2.0) == pytest.approx(
+    # COP monotonicity, C0 continuity, and -0.15 clamp via shared helper.
+    assert planner_objective.effective_heat_price_ct_kwh(
+        -0.05, 2.1, cop_ref=primitives.DHW_COP_REF
+    ) < planner_objective.effective_heat_price_ct_kwh(
+        -0.05, 1.5, cop_ref=primitives.DHW_COP_REF
+    )
+    assert planner_objective.effective_heat_price_ct_kwh(
+        -1e-9, 2.0, cop_ref=primitives.DHW_COP_REF
+    ) == pytest.approx(
         planner_objective.effective_heat_price_ct_kwh(
-            -0.05, 2.0, cop_ref=dp.DHW_COP_REF
+            1e-9, 2.0, cop_ref=primitives.DHW_COP_REF
         ),
-        abs=1e-12,
+        abs=1e-6,
     )
-    assert dp.dhw_heat_price_ct_kwh(-1e-9, 2.0) == pytest.approx(
-        dp.dhw_heat_price_ct_kwh(1e-9, 2.0), abs=1e-6
-    )
-    assert dp.dhw_heat_price_ct_kwh(-0.40, 1.8) == pytest.approx(
-        dp.dhw_heat_price_ct_kwh(-0.15, 1.8)
+    assert planner_objective.effective_heat_price_ct_kwh(
+        -0.40, 1.8, cop_ref=primitives.DHW_COP_REF
+    ) == pytest.approx(
+        planner_objective.effective_heat_price_ct_kwh(
+            -0.15, 1.8, cop_ref=primitives.DHW_COP_REF
+        )
     )
 
     # Equal negative price (-0.05): warmer (+10 °C, 70% RH) beats cold (+1 °C, 92%).
@@ -693,7 +745,7 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
     rhs = [80.0] * 4 + [92.0] * 4 + [80.0] * 4 + [70.0] * 4 + [80.0] * 8
     f_neg = _make_horizon(t0, 24, prices=prices, t_outs=t_outs, rhs=rhs)
     live_44 = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)  # 4-slot run across window
-    comb_neg = dp.plan_dhw_and_cv(
+    comb_neg = _call_plan_dhw_and_cv(
         forecast=f_neg,
         twin=twin,
         dhw_live=live_44,
@@ -711,7 +763,7 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
     t_cap = _cet_ts(2026, 1, 11, 2, 0)
     last_done = t_cap - 24 * 3600
     f_cap = _make_horizon(t_cap, 96, prices=[0.30] * 60 + [0.01] * 36)
-    comb_cap = dp.plan_dhw_and_cv(
+    comb_cap = _call_plan_dhw_and_cv(
         forecast=f_cap,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -726,7 +778,7 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
     assert comb_cap.dhw_plan.max_interval_forced is False
 
     # Already > 28 h elapsed -> immediate forced start at slot 0.
-    comb_force = dp.plan_dhw_and_cv(
+    comb_force = _call_plan_dhw_and_cv(
         forecast=f_cap,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -742,7 +794,7 @@ def test_dhw_rolling_12_28h_window_and_cop_monotone_scoring() -> None:
 
     # Min interval (< 12 h) skips when horizon ends before t_min.
     f_short = _make_horizon(t_cap, 12, default_price=0.05)
-    comb_min = dp.plan_dhw_and_cv(
+    comb_min = _call_plan_dhw_and_cv(
         forecast=f_short,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -771,7 +823,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
 
     # Disjoint CV (slots 20..28): exactly 1 CV evaluation call!
     ev_fast = _MockCvEvaluator(forecast, preferred_block=(20, 28))
-    comb_fast = dp.plan_dhw_and_cv(
+    comb_fast = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=twin,
         dhw_live=live_44,
@@ -781,7 +833,6 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         evaluate_cv=ev_fast,
         now_utc=t0,
     )
-    assert comb_fast.cv_eval_calls == 1
     assert len(ev_fast.calls) == 1
     assert comb_fast.dhw_plan.block is not None
     assert comb_fast.dhw_plan.block.start_slot == 6
@@ -789,7 +840,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
 
     # Overlapping CV (slots 4..12) with +15 ct penalty: 1 + 2 = 3 calls, -> slot 12!
     ev_ov = _MockCvEvaluator(forecast, preferred_block=(4, 12), overlap_penalty_ct=15.0)
-    comb_ov = dp.plan_dhw_and_cv(
+    comb_ov = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=twin,
         dhw_live=live_44,
@@ -799,7 +850,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         evaluate_cv=ev_ov,
         now_utc=t0,
     )
-    assert comb_ov.cv_eval_calls == 3  # 1 unconstrained + max 2 masked re-evals
+    assert len(ev_ov.calls) == 3  # 1 unconstrained + max 2 masked re-evals
     assert comb_ov.dhw_plan.block is not None
     assert comb_ov.dhw_plan.block.start_slot == 12
     assert all(
@@ -809,7 +860,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     )
 
     # Dimension purity (ct vs eur): small +1.0 ct CV penalty keeps cheaper DHW slot 6!
-    comb_keep6 = dp.plan_dhw_and_cv(
+    comb_keep6 = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=twin,
         dhw_live=live_44,
@@ -835,7 +886,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         guest_mode_active=False,
         block=prev_blk,
     )
-    comb_hys = dp.plan_dhw_and_cv(
+    comb_hys = _call_plan_dhw_and_cv(
         forecast=forecast,
         twin=_StubTwin(fixed_cop_dhw=2.5),
         dhw_live=_dhw_live(t_top=45.5, t_bot=41.5, t_ntc=43.5),
@@ -859,7 +910,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
     # so both the 03:00 cheap night window and the 13:00 afternoon anchor are feasible.
     rt_night = cc.DhwRuntimeState(last_dhw_completed_utc=t_night - 14 * 3600)
     live_night = _dhw_live(t_top=46.0, t_bot=42.0, t_ntc=44.0)
-    comb_slim_night = dp.plan_dhw_and_cv(
+    comb_slim_night = _call_plan_dhw_and_cv(
         forecast=f_night,
         twin=twin,
         dhw_live=live_night,
@@ -879,7 +930,7 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         has_live_epex_prices=False,
         quality=cc.ForecastQuality.FALLBACK,
     )
-    comb_anchor_switch = dp.plan_dhw_and_cv(
+    comb_anchor_switch = _call_plan_dhw_and_cv(
         forecast=f_flat_night,
         twin=twin,
         dhw_live=live_night,
@@ -921,7 +972,7 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
         away_started_utc=away_start,
         vacation_return_utc=ret_10d,
     )
-    comb_vac = dp.plan_dhw_and_cv(
+    comb_vac = _call_plan_dhw_and_cv(
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=33.0, t_bot=30.0, t_ntc=32.0),
@@ -988,7 +1039,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     rt_ready = cc.DhwRuntimeState(last_dhw_completed_utc=t0 - 20 * 3600)
 
     # Active Tank -> hold_active_wp; skip_already_hot at >= target - 1 & streak >= 300s.
-    c_tank = dp.plan_dhw_and_cv(
+    c_tank = _call_plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(valve="Tank"),
@@ -1002,7 +1053,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     assert c_tank.dhw_plan.block is not None
     assert c_tank.dhw_plan.block.start_slot == 0
 
-    c_hot = dp.plan_dhw_and_cv(
+    c_hot = _call_plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(t_top=51.5, t_bot=49.0, t_ntc=51.0),
@@ -1015,7 +1066,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     assert c_hot.dhw_plan.action == "skip_already_hot"
 
     # Active CV min-run guard (3 remaining slots = 35 min left on 60 min min_run_s).
-    c_cvg = dp.plan_dhw_and_cv(
+    c_cvg = _call_plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -1030,7 +1081,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     assert c_cvg.dhw_plan.block.start_slot >= 3
 
     # AFWEZIG without return date -> both skip_away; ZOMER disables buffer harvest.
-    c_away = dp.plan_dhw_and_cv(
+    c_away = _call_plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -1044,7 +1095,7 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
     assert c_away.dhw_plan.action == "skip_away"
     assert c_away.legionella_plan.action == "skip_away"
 
-    c_zom = dp.plan_dhw_and_cv(
+    c_zom = _call_plan_dhw_and_cv(
         forecast=f48,
         twin=twin,
         dhw_live=_dhw_live(),
@@ -1113,7 +1164,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
         rhs=rhs,
         has_live_epex_prices=False,
     )
-    comb_cop = dp.plan_dhw_and_cv(
+    comb_cop = _call_plan_dhw_and_cv(
         forecast=f_varying,
         twin=twin,
         dhw_live=live,
@@ -1136,7 +1187,7 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
         has_live_epex_prices=False,
         quality=cc.ForecastQuality.FALLBACK,
     )
-    comb_anchor = dp.plan_dhw_and_cv(
+    comb_anchor = _call_plan_dhw_and_cv(
         forecast=f_flat,
         twin=twin,
         dhw_live=live,
@@ -1186,7 +1237,7 @@ def test_dhw_vacation_return_stratified_tank_avoids_preheat_deadlock() -> None:
     )
 
     # 1. Stratified tank: t_top=52.0, t_bot=35.0 -> effective=45.2 < 48.0, t_ref=52.0!
-    comb_strat = dp.plan_dhw_and_cv(
+    comb_strat = _call_plan_dhw_and_cv(
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=52.0, t_bot=35.0, t_ntc=51.5),
@@ -1205,7 +1256,7 @@ def test_dhw_vacation_return_stratified_tank_avoids_preheat_deadlock() -> None:
     assert comb_strat.legionella_plan.requires_wp_preheat_first is False
 
     # 2. WP DHW already completed in current vacation-return window even if t_top=46.5.
-    comb_done = dp.plan_dhw_and_cv(
+    comb_done = _call_plan_dhw_and_cv(
         forecast=f_vac,
         twin=twin,
         dhw_live=_dhw_live(t_top=46.5, t_bot=35.0, t_ntc=45.0),

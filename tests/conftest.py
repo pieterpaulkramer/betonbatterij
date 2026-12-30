@@ -915,7 +915,6 @@ def make_populated_snapshot(
             predicted_t_buf_c=28.0,
             q_fh_wk_w=1600.0 if k < 4 else 400.0,
             e_th_wp_kwh=0.9 if k < 4 else 0.0,
-            e_el_total_kwh=0.22 if k < 4 else 0.0,
             slot_cost_ct=3.1 if k < 4 else 0.0,
             eff_heat_ct_kwh=3.4,
             legionella_planned=(k == 12),
@@ -927,7 +926,6 @@ def make_populated_snapshot(
         mode=eff_mode,
         param_epoch=1,
         hysteresis_kept_previous=False,
-        candidates_evaluated=18,
         compute_time_ms=12.4,
         objective=cc.ObjectiveBreakdown(
             total_ct=120.0,

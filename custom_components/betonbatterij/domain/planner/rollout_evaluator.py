@@ -463,7 +463,6 @@ def _record_slot_telemetry(
                 predicted_t_buf_c=state.buffer_temp_c,
                 q_fh_wk_w=thermal.floor_heat_w,
                 e_th_wp_kwh=thermal.thermal_energy_kwh,
-                e_el_total_kwh=thermal.reported_electric_kwh,
                 slot_cost_ct=slot_cost_ct,
                 eff_heat_ct_kwh=planner_objective.effective_heat_price_ct_kwh(
                     price, thermal.slot_cop

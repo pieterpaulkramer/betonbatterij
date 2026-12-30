@@ -42,11 +42,7 @@ from . import (
     planner_objective,
 )
 
-C_DHW_WH_K: float = primitives.C_DHW_WH_K
-DHW_STANDBY_LOSS_C_PER_H: float = primitives.DHW_STANDBY_LOSS_C_PER_H
-DHW_COP_REF: float = primitives.DHW_COP_REF
 DHW_HYSTERESIS_BONUS_CT: float = -2.0
-DHW_MIN_INTERVAL_S: int = primitives.DHW_MIN_INTERVAL_S
 DHW_MAX_INTERVAL_S: int = 28 * 3600
 DHW_PANASONIC_HYSTERESIS_C: float = 8.0
 
@@ -68,10 +64,8 @@ class CombinedDhwCvPlan:
     day_plan: DayPlan
     dhw_plan: DhwPlan
     legionella_plan: LegionellaPlan
-    dhw_runtime: DhwRuntimeState
     guests_resolution: GuestsDhwResolution
     buffer_harvesting_allowed: bool
-    cv_eval_calls: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,32 +78,16 @@ class _DhwCandidate:
     est_cost_eur: float = 0.0
 
 
-def estimate_effective_tank_temp_c(dhw_live: DhwLiveState) -> float | None:
-    """Estimates 1-node tank temp [°C] (`0.6*top+0.4*bot` -> `top-1.5` -> `ntc`)."""
-    return primitives.resolve_dhw_effective_temp_c(
-        dhw_live.t_top_c,
-        dhw_live.t_bot_c,
-        dhw_live.t_ntc_c,
-        top_fresh=dhw_live.top_fresh,
-        ntc_fresh=dhw_live.ntc_fresh,
-    )
-
-
-def project_tank_temp_c(t_now_c: float, lead_hours: float) -> float:
-    """Projects tank temperature forward with `0.33 °C/h` standby loss."""
-    return primitives.project_tank_temp_c(t_now_c, lead_hours)
-
-
 def estimate_dhw_run_slots(
     t_start_c: float,
     t_target_c: float,
-    tap_margin_c: float = 2.0,
+    tap_margin_c: float,
 ) -> tuple[int, float]:
     """Estimates WP DHW duration (`3..6` slots) and thermal energy [kWh_th]."""
     start_temp_c = float(t_start_c)
     target_temp_c = float(t_target_c)
     margin_c = max(0.0, float(tap_margin_c))
-    tank_heat_cap_kwh_per_k = C_DHW_WH_K / 1000.0
+    tank_heat_cap_kwh_per_k = primitives.C_DHW_WH_K / 1000.0
 
     thermal_energy_kwh = tank_heat_cap_kwh_per_k * max(
         0.0, target_temp_c - start_temp_c + margin_c
@@ -127,15 +105,6 @@ def estimate_dhw_run_slots(
         )
     estimated_slots = math.ceil((compressor_phase_min + high_temp_finish_min) / 15.0)
     return max(3, min(6, estimated_slots)), thermal_energy_kwh
-
-
-def dhw_heat_price_ct_kwh(p_kaal_eur_kwh: float, cop_dhw: float) -> float:
-    """COP-monotone marginal DHW heat price [ct/kWh_th]."""
-    return planner_objective.effective_heat_price_ct_kwh(
-        float(p_kaal_eur_kwh),
-        float(cop_dhw),
-        cop_ref=DHW_COP_REF,
-    )
 
 
 def needs_dhw_force_pulse(
@@ -277,7 +246,9 @@ def _collect_and_score_dhw(
         if start_utc < earliest_start_utc:
             continue
         lead_hours = max(0.0, (start_utc - t0_utc) / 3600.0)
-        projected_start_temp_c = project_tank_temp_c(model_tank_temp_c, lead_hours)
+        projected_start_temp_c = primitives.project_tank_temp_c(
+            model_tank_temp_c, lead_hours
+        )
         run_slots, thermal_energy_kwh = estimate_dhw_run_slots(
             projected_start_temp_c, target_c, tap_margin_c
         )
@@ -309,7 +280,9 @@ def _collect_and_score_dhw(
         max_candidate_energy_kwh = max(
             candidate.thermal_energy_kwh for candidate in raw_candidates
         )
-        nominal_energy_kwh = max(max_candidate_energy_kwh, C_DHW_WH_K / 1000.0)
+        nominal_energy_kwh = max(
+            max_candidate_energy_kwh, primitives.C_DHW_WH_K / 1000.0
+        )
 
     scored_candidates: list[_DhwCandidate] = []
     for candidate in raw_candidates:
@@ -330,7 +303,11 @@ def _collect_and_score_dhw(
         )
         mean_heat_price_ct_kwh = (
             sum(
-                dhw_heat_price_ct_kwh(slot.p_kaal_eur_kwh, predicted_cop)
+                planner_objective.effective_heat_price_ct_kwh(
+                    float(slot.p_kaal_eur_kwh),
+                    predicted_cop,
+                    cop_ref=primitives.DHW_COP_REF,
+                )
                 for slot in block_slots
             )
             / slot_count
@@ -455,7 +432,9 @@ def _collect_standard_dhw_candidates(
         if last_dhw_completed_utc is not None
         else t0_utc - 20 * 3600
     )
-    earliest_start_utc = max(min_start_utc, last_completed_utc + DHW_MIN_INTERVAL_S)
+    earliest_start_utc = max(
+        min_start_utc, last_completed_utc + primitives.DHW_MIN_INTERVAL_S
+    )
     deadline_utc = last_completed_utc + DHW_MAX_INTERVAL_S
     if not forecast_slots:
         return [], earliest_start_utc, deadline_utc, False
@@ -496,7 +475,7 @@ def _select_dhw_and_cv_plan(
     previous_dhw_plan: DhwPlan | None,
     tz_name: str,
     use_afternoon_anchor: bool,
-) -> tuple[DayPlan, _DhwCandidate, int]:
+) -> tuple[DayPlan, _DhwCandidate]:
     if use_afternoon_anchor:
         target_anchor_utc = time_utils.next_local_anchor_utc(
             earliest_start_utc, 13, tz_name
@@ -528,7 +507,6 @@ def _select_dhw_and_cv_plan(
         )
 
     baseline_cv_plan = evaluate_cv(frozenset())
-    cv_eval_calls = 1
     baseline_cv_slots = {
         slot_idx
         for cv_block in baseline_cv_plan.blocks
@@ -560,13 +538,12 @@ def _select_dhw_and_cv_plan(
             ),
             best_candidate,
         )
-        return baseline_cv_plan, selected_candidate, cv_eval_calls
+        return baseline_cv_plan, selected_candidate
 
     overlap_evaluations = [
         (evaluate_cv(_block_slots(candidate.block)), candidate)
         for candidate in top_candidates[:2]
     ]
-    cv_eval_calls += len(overlap_evaluations)
 
     def _overlap_sort_key(
         pair: tuple[DayPlan, _DhwCandidate],
@@ -583,7 +560,7 @@ def _select_dhw_and_cv_plan(
     selected_cv_plan, selected_candidate = min(
         overlap_evaluations, key=_overlap_sort_key
     )
-    return selected_cv_plan, selected_candidate, cv_eval_calls
+    return selected_cv_plan, selected_candidate
 
 
 def plan_dhw_and_cv(  # noqa: PLR0913
@@ -596,31 +573,31 @@ def plan_dhw_and_cv(  # noqa: PLR0913
     options: UserPlannerOptions,
     evaluate_cv: Callable[[frozenset[int]], DayPlan],
     now_utc: int,
-    mode_state: ModeState | None = None,
-    remaining_min_run_slots: int = 0,
-    previous_dhw_plan: DhwPlan | None = None,
-    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+    mode_state: ModeState,
+    remaining_min_run_slots: int,
+    previous_dhw_plan: DhwPlan | None,
+    tz_name: str,
 ) -> CombinedDhwCvPlan:
     """1-pass (+ max 2 overlap re-evals) coupled CV, DHW & Legionella planner."""
-    resolved_mode_state = mode_state if mode_state is not None else ModeState()
     t0_utc = forecast.t0_utc if forecast.slots else now_utc - (now_utc % DT_PLAN_S)
 
     guests_resolution = resolve_guests_dhw_target(
         dhw_live,
-        guests_active=resolved_mode_state.guests_active,
-        guests_until_utc=resolved_mode_state.guests_until_utc,
+        guests_active=mode_state.guests_active,
+        guests_until_utc=mode_state.guests_until_utc,
         saved_dhw_target_c=dhw_rt.saved_dhw_target_c,
         options=options,
         now_utc=now_utc,
     )
-    updated_dhw_runtime = (
-        replace(dhw_rt, saved_dhw_target_c=guests_resolution.saved_dhw_target_c)
-        if guests_resolution.saved_dhw_target_c != dhw_rt.saved_dhw_target_c
-        else dhw_rt
-    )
 
     target_c = guests_resolution.effective_target_c
-    effective_tank_temp_c = estimate_effective_tank_temp_c(dhw_live)
+    effective_tank_temp_c = primitives.resolve_dhw_effective_temp_c(
+        dhw_live.t_top_c,
+        dhw_live.t_bot_c,
+        dhw_live.t_ntc_c,
+        top_fresh=dhw_live.top_fresh,
+        ntc_fresh=dhw_live.ntc_fresh,
+    )
     reference_tank_temp_c = primitives.resolve_dhw_ref_temp_c(
         dhw_live.t_top_c,
         dhw_live.t_ntc_c,
@@ -634,29 +611,26 @@ def plan_dhw_and_cv(  # noqa: PLR0913
     def _finish(
         dhw_plan: DhwPlan,
         day_plan: DayPlan,
-        cv_eval_calls: int,
     ) -> CombinedDhwCvPlan:
         legionella_plan = legionella_planner.plan_legionella(
             forecast=forecast,
             dhw_live=dhw_live,
-            dhw_rt=updated_dhw_runtime,
+            dhw_rt=dhw_rt,
             mode=mode,
             dhw_plan=dhw_plan,
             options=options,
             now_utc=now_utc,
-            mode_state=resolved_mode_state,
+            mode_state=mode_state,
             tz_name=tz_name,
         )
         return CombinedDhwCvPlan(
             day_plan=_annotate_day_plan_slots(day_plan, dhw_plan, legionella_plan),
             dhw_plan=dhw_plan,
             legionella_plan=legionella_plan,
-            dhw_runtime=updated_dhw_runtime,
             guests_resolution=guests_resolution,
             buffer_harvesting_allowed=(
                 mode.effective_mode is not SystemMode.ZOMER and not mode.cooling_active
             ),
-            cv_eval_calls=cv_eval_calls,
         )
 
     def _skip(
@@ -674,7 +648,7 @@ def plan_dhw_and_cv(  # noqa: PLR0913
             estimated_start_temp_c=effective_tank_temp_c,
             deadline_utc=deadline_utc,
         )
-        return _finish(skipped_dhw_plan, evaluate_cv(frozenset()), 1)
+        return _finish(skipped_dhw_plan, evaluate_cv(frozenset()))
 
     if dhw_live.threeway_valve == "Tank":
         remaining_slots, thermal_energy_kwh = estimate_dhw_run_slots(
@@ -693,18 +667,18 @@ def plan_dhw_and_cv(  # noqa: PLR0913
             estimated_start_temp_c=model_tank_temp_c,
             estimated_energy_th_kwh=thermal_energy_kwh,
         )
-        return _finish(active_dhw_plan, evaluate_cv(_block_slots(active_block)), 1)
+        return _finish(active_dhw_plan, evaluate_cv(_block_slots(active_block)))
     if mode.cooling_active:
         return _skip("skip_away", ReasonCode.WP_COOLING)
 
     is_vacation_mode = mode.effective_mode is SystemMode.AFWEZIG
-    vacation_return_utc = resolved_mode_state.vacation_return_utc
+    vacation_return_utc = mode_state.vacation_return_utc
     if is_vacation_mode and vacation_return_utc is None:
         return _skip("skip_away", ReasonCode.AWAY)
     if (
         reference_tank_temp_c is not None
         and reference_tank_temp_c >= target_c - primitives.DHW_HOT_SKIP_MARGIN_C
-        and updated_dhw_runtime.dhw_hot_streak_s >= primitives.DHW_HOT_SKIP_HOLD_S
+        and dhw_rt.dhw_hot_streak_s >= primitives.DHW_HOT_SKIP_HOLD_S
     ):
         return _skip("skip_already_hot", ReasonCode.DHW_SKIPPED_HOT)
 
@@ -716,9 +690,9 @@ def plan_dhw_and_cv(  # noqa: PLR0913
     max_interval_forced = False
     if is_vacation_mode and vacation_return_utc is not None:
         if (
-            updated_dhw_runtime.last_dhw_completed_utc is not None
-            and updated_dhw_runtime.last_dhw_completed_utc
-            >= vacation_return_utc - DHW_MIN_INTERVAL_S
+            dhw_rt.last_dhw_completed_utc is not None
+            and dhw_rt.last_dhw_completed_utc
+            >= vacation_return_utc - primitives.DHW_MIN_INTERVAL_S
         ):
             return _skip("skip_min_interval", ReasonCode.DHW_SKIPPED_INTERVAL)
         scored_candidates, earliest_start_utc, deadline_utc = (
@@ -729,8 +703,8 @@ def plan_dhw_and_cv(  # noqa: PLR0913
                 model_tank_temp_c=model_tank_temp_c,
                 target_c=target_c,
                 options=options,
-                dhw_runtime=updated_dhw_runtime,
-                mode_state=resolved_mode_state,
+                dhw_runtime=dhw_rt,
+                mode_state=mode_state,
                 vacation_return_utc=vacation_return_utc,
             )
         )
@@ -747,7 +721,7 @@ def plan_dhw_and_cv(  # noqa: PLR0913
             min_start_utc=min_start_utc,
             model_tank_temp_c=model_tank_temp_c,
             target_c=target_c,
-            last_dhw_completed_utc=updated_dhw_runtime.last_dhw_completed_utc,
+            last_dhw_completed_utc=dhw_rt.last_dhw_completed_utc,
         )
 
     if not scored_candidates:
@@ -759,7 +733,7 @@ def plan_dhw_and_cv(  # noqa: PLR0913
             deadline_utc,
         )
 
-    selected_cv_plan, selected_candidate, cv_eval_calls = _select_dhw_and_cv_plan(
+    selected_cv_plan, selected_candidate = _select_dhw_and_cv_plan(
         scored_candidates,
         earliest_start_utc=earliest_start_utc,
         evaluate_cv=evaluate_cv,
@@ -789,4 +763,4 @@ def plan_dhw_and_cv(  # noqa: PLR0913
         deadline_utc=deadline_utc,
         max_interval_forced=max_interval_forced,
     )
-    return _finish(dhw_plan, selected_cv_plan, cv_eval_calls)
+    return _finish(dhw_plan, selected_cv_plan)

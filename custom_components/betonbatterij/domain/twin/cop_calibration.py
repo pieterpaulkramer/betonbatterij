@@ -80,7 +80,6 @@ class _CopExtractContext:
     flags_col: Sequence[float | int] | None
     is_lts_row: Sequence[bool]
     missing_prim_th: Sequence[bool]
-    t_sup_key: str
     bias_ref_params: contracts.CopParameters
     dt_h: float
     lat_deg: float
@@ -431,10 +430,6 @@ def _step_outdoor_temp(
     lon_deg: float = building.LONGITUDE_DEG,
 ) -> float:
     """Resolves outdoor temperature at row `idx`."""
-    direct = _optional_float_at(columns, "t_out_c", idx)
-    if direct is not None:
-        return direct
-
     return solar_weather.select_outdoor_temp(
         ts_utc=ts_i,
         t_dak_c=_optional_float_at(columns, "t_out_dak_c", idx),
@@ -451,14 +446,7 @@ def _step_primary_th_w(
 ) -> float:
     """Resolves primary waterside thermal power [W] at row `idx`."""
     p_prim = _optional_float_at(columns, "p_prim_th_w", idx)
-    if p_prim is not None:
-        return p_prim
-    v_val = _optional_float_at(columns, "v_prim_l_min", idx)
-    t_out_val = _optional_float_at(columns, "t_wp_out_c", idx)
-    t_in_val = _optional_float_at(columns, "t_wp_in_c", idx)
-    if v_val is not None and t_out_val is not None and t_in_val is not None:
-        return building.WATER_POWER_FACTOR_W_PER_LMIN_K * v_val * (t_out_val - t_in_val)
-    return 0.0
+    return p_prim if p_prim is not None else 0.0
 
 
 def _row_flags_at(
@@ -532,7 +520,7 @@ def _extract_single_cv_run(
             )
         )
         if (fl_k & const.FLAG_DEFROST_WP) == 0:
-            sup_k = _optional_float_at(ctx.columns, ctx.t_sup_key, k)
+            sup_k = _optional_float_at(ctx.columns, "t_wp_out_c", k)
             if sup_k is not None:
                 t_sups.append(sup_k)
         rh_k = _optional_float_at(ctx.columns, "rh_out_pct", k)
@@ -586,14 +574,13 @@ def _find_dhw_run_end(ctx: _CopExtractContext, start_i: int) -> int:
 def _resolve_dhw_tank_temp(
     columns: Mapping[str, Sequence[float | int]],
     k: int,
-    t_sup_key: str,
 ) -> float:
     """Resolves DHW tank mean temperature [°C] at step `k`."""
     t_top = _optional_float_at(columns, "t_dhw_top_c", k)
     t_bot = _optional_float_at(columns, "t_dhw_bot_c", k)
     if t_top is not None:
         return 0.5 * (t_top + t_bot) if t_bot is not None else t_top
-    sup_k = _optional_float_at(columns, t_sup_key, k)
+    sup_k = _optional_float_at(columns, "t_wp_out_c", k)
     return (sup_k - 8.5) if sup_k is not None else 45.0
 
 
@@ -612,7 +599,7 @@ def _extract_single_dhw_run(
         f_k = float(ctx.f_comp[k]) if primitives.is_finite_float(ctx.f_comp[k]) else 0.0
         if f_k <= 5.0 and (fl_k & const.FLAG_DEFROST_WP) == 0:
             continue
-        t_tank = _resolve_dhw_tank_temp(ctx.columns, k, ctx.t_sup_key)
+        t_tank = _resolve_dhw_tank_temp(ctx.columns, k)
         if t_tank <= DHW_FIT_MAX_TEMP_C:
             comp_steps.append(k)
             dhw_temps.append(t_tank)
@@ -684,9 +671,6 @@ def _extract_cop_runs(
     if ts_col is not None:
         n = min(n, len(ts_col))
     flags_col = columns.get("flags")
-    t_sup_key = (
-        "t_wp_out_c" if columns.get("t_wp_out_c") is not None else "t_buf_top_end_c"
-    )
     is_lts_row, missing_prim_th = preprocessing.detect_lts_and_missing_prim_rows(
         columns
     )
@@ -699,7 +683,6 @@ def _extract_cop_runs(
         flags_col=flags_col,
         is_lts_row=is_lts_row,
         missing_prim_th=missing_prim_th,
-        t_sup_key=t_sup_key,
         bias_ref_params=bias_ref_params,
         dt_h=const.DT_STEP_S / 3600.0,
         lat_deg=lat_deg,

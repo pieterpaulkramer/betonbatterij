@@ -122,8 +122,6 @@ def _get_opt_float(raw: Mapping[str, object], key: str) -> float | None:
 
 
 def _parse_enum[E: StrEnum](raw: object, enum_cls: type[E], default: E) -> E:
-    if isinstance(raw, enum_cls):
-        return raw
     if isinstance(raw, str):
         try:
             return enum_cls(raw)
@@ -133,8 +131,6 @@ def _parse_enum[E: StrEnum](raw: object, enum_cls: type[E], default: E) -> E:
 
 
 def _parse_zone_key(raw: object) -> zones.ZoneKey | None:
-    if isinstance(raw, zones.ZoneKey):
-        return raw
     if isinstance(raw, str):
         try:
             return zones.ZoneKey(raw)
@@ -204,21 +200,18 @@ def _parse_hhmm(raw: object, *, is_end: bool = False) -> int | None:
 
 
 def _decode_time_block(raw: object) -> TimeBlock | None:
-    if isinstance(raw, TimeBlock):
-        start_min, end_min = int(raw.start_min), int(raw.end_min)
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        raw_start, raw_end = raw[0], raw[1]
+    elif isinstance(raw, Mapping):
+        raw_start = raw.get("start_min", raw.get("from"))
+        raw_end = raw.get("end_min", raw.get("to"))
     else:
-        if isinstance(raw, (list, tuple)) and len(raw) == 2:
-            raw_start, raw_end = raw[0], raw[1]
-        elif isinstance(raw, Mapping):
-            raw_start = raw.get("start_min", raw.get("from"))
-            raw_end = raw.get("end_min", raw.get("to"))
-        else:
-            return None
-        start_parsed = _parse_hhmm(raw_start)
-        end_parsed = _parse_hhmm(raw_end, is_end=True)
-        if start_parsed is None or end_parsed is None:
-            return None
-        start_min, end_min = start_parsed, end_parsed
+        return None
+    start_parsed = _parse_hhmm(raw_start)
+    end_parsed = _parse_hhmm(raw_end, is_end=True)
+    if start_parsed is None or end_parsed is None:
+        return None
+    start_min, end_min = start_parsed, end_parsed
     if end_min == 0 and start_min > 0:
         end_min = 1440
     if 0 <= start_min < end_min <= 1440:
@@ -249,8 +242,6 @@ def decode_weekly_schedule(raw: object) -> WeeklySchedule:
 
 
 def _decode_weather_anchor(raw: object) -> WeatherAnchor | None:
-    if isinstance(raw, WeatherAnchor):
-        return raw
     if not isinstance(raw, Mapping):
         return None
     ts_utc = _parse_int(raw.get("ts_utc"))
@@ -438,11 +429,6 @@ def decode_planner_options(
 
 
 def _decode_zone_override(raw: object) -> ZoneOverride | None:
-    if isinstance(
-        raw,
-        (ManualTempOverride, BoostOverride, ManualOffOverride),
-    ):
-        return raw
     if not isinstance(raw, Mapping):
         return None
     zone_key = _parse_zone_key(raw.get("zone_key"))
@@ -464,8 +450,6 @@ def _decode_zone_override(raw: object) -> ZoneOverride | None:
 
 
 def _decode_mhi_ac_command(raw: object) -> MhiAcCommand | None:
-    if isinstance(raw, MhiAcCommand):
-        return raw
     if not isinstance(raw, Mapping):
         return None
     raw_mode = raw.get("hvac_mode")

@@ -52,12 +52,9 @@ def row_float(
     raw_row: Mapping[str, Any],
     key: str,
     default: float = 0.0,
-    alt_key: str | None = None,
 ) -> float:
-    """Reads a finite float from `raw_row[key]` (or `alt_key`)."""
+    """Reads a finite float from `raw_row[key]`."""
     val = raw_row.get(key)
-    if val is None and alt_key is not None:
-        val = raw_row.get(alt_key)
     return float(val) if primitives.is_finite_float(val) else default
 
 
@@ -74,9 +71,6 @@ class RawStepParsed:
         t_weather_c: Optional meteorological outdoor temperature [°C].
         t_hm_c: Optional HeishaMon outdoor sensor [°C].
         v_wind_ms: Non-negative outdoor wind speed [m/s].
-        has_preproj_solar: True when pre-projected `i_sol_*` replace `p_pv_w`.
-        i_sol_wk_preproj_wm2: Pre-projected `wk` irradiance if provided [W/m²].
-        i_sol_kt_preproj_wm2: Pre-projected `kantoor` irradiance if provided [W/m²].
         p_pv_w: Measured PV inverter AC power [W] (NaN if explicitly `None`).
         p_pv_forecast_w: Forecast.Solar power estimate [W].
         epex_eur_kwh: Day-ahead electricity price [EUR/kWh].
@@ -116,9 +110,6 @@ class RawStepParsed:
     t_weather_c: float | None
     t_hm_c: float | None
     v_wind_ms: float
-    has_preproj_solar: bool
-    i_sol_wk_preproj_wm2: float
-    i_sol_kt_preproj_wm2: float
     p_pv_w: float
     p_pv_forecast_w: float
     epex_eur_kwh: float
@@ -184,31 +175,17 @@ def parse_raw_step(
     t_dak = primitives.opt_float(raw_row.get("t_out_dak_c"))
     t_wea = primitives.opt_float(raw_row.get("t_out_weather_c"))
     t_hm = primitives.opt_float(raw_row.get("t_out_hm_c"))
-    if t_dak is None and t_wea is None and t_hm is None:
-        t_dak = primitives.opt_float(raw_row.get("t_out_c"))
 
     v_wind = max(0.0, row_float(raw_row, "v_wind_ms", 3.0))
 
-    has_preproj_solar = (
-        "i_sol_wk_wm2" in raw_row
-        and "i_sol_kt_wm2" in raw_row
-        and "p_pv_w" not in raw_row
-    )
-    if has_preproj_solar:
-        i_sol_wk_pre = max(0.0, row_float(raw_row, "i_sol_wk_wm2", 0.0))
-        i_sol_kt_pre = max(0.0, row_float(raw_row, "i_sol_kt_wm2", 0.0))
-        p_pv = 0.0
+    if "p_pv_w" in raw_row:
+        raw_pv = raw_row["p_pv_w"]
+        p_pv = math.nan if raw_pv is None else float(raw_pv)
     else:
-        i_sol_wk_pre = 0.0
-        i_sol_kt_pre = 0.0
-        if "p_pv_w" in raw_row:
-            raw_pv = raw_row["p_pv_w"]
-            p_pv = math.nan if raw_pv is None else float(raw_pv)
-        else:
-            p_pv = 0.0
+        p_pv = 0.0
 
     t_wk = row_float(raw_row, "t_air_wk_c", default_t_wk)
-    t_kt = row_float(raw_row, "t_air_kantoor_c", default_t_kt, "t_air_kt_c")
+    t_kt = row_float(raw_row, "t_air_kantoor_c", default_t_kt)
     room_temps: dict[str, float | None] = {
         "wk": t_wk,
         "gang": t_wk - 0.8,
@@ -222,8 +199,8 @@ def parse_raw_step(
         "logeerkamer": primitives.opt_float(raw_row.get("t_air_logeerkamer_c")),
     }
 
-    u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0, "u_eff_wk")))
-    u_kt = min(1.0, max(0.0, row_float(raw_row, "u_eff_kantoor", 0.0, "u_eff_kt")))
+    u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0)))
+    u_kt = min(1.0, max(0.0, row_float(raw_row, "u_eff_kantoor", 0.0)))
     u_pump = min(1.0, max(0.0, row_float(raw_row, "u_pump_sec", 0.0)))
     u_valves: dict[str, float] = {
         "wk": u_bg,
@@ -253,9 +230,9 @@ def parse_raw_step(
     )
     wp_defrost = bool(raw_row.get("wp_defrost", bool(fl & const.FLAG_DEFROST_WP)))
 
-    t_top_e = row_float(raw_row, "t_buf_top_end_c", 22.0, "t_buf_top_c")
+    t_top_e = row_float(raw_row, "t_buf_top_end_c", 22.0)
     t_top_s = row_float(raw_row, "t_buf_top_start_c", t_top_e)
-    t_bot_e = row_float(raw_row, "t_buf_bot_end_c", t_top_e - 1.0, "t_buf_bot_c")
+    t_bot_e = row_float(raw_row, "t_buf_bot_end_c", t_top_e - 1.0)
     t_bot_s = row_float(raw_row, "t_buf_bot_start_c", t_bot_e)
 
     return RawStepParsed(
@@ -267,9 +244,6 @@ def parse_raw_step(
         t_weather_c=t_wea,
         t_hm_c=t_hm,
         v_wind_ms=v_wind,
-        has_preproj_solar=has_preproj_solar,
-        i_sol_wk_preproj_wm2=i_sol_wk_pre,
-        i_sol_kt_preproj_wm2=i_sol_kt_pre,
         p_pv_w=p_pv,
         p_pv_forecast_w=row_float(raw_row, "p_pv_forecast_w", 0.0),
         epex_eur_kwh=row_float(raw_row, "epex_eur_kwh", 0.20),
@@ -658,12 +632,9 @@ def _prep_float_col(
     n: int,
     key: str,
     default: float,
-    alt_key: str | None = None,
 ) -> list[float]:
     """Extracts a clean `n`-element float list from `columns[key]`."""
     seq = columns.get(key)
-    if seq is None and alt_key is not None:
-        seq = columns.get(alt_key)
     if seq is None:
         return [default] * n
     out = [default] * n
@@ -680,12 +651,9 @@ def _prep_float_col_fallback(
     key: str,
     fb_arr: Sequence[float],
     offset: float = 0.0,
-    alt_key: str | None = None,
 ) -> list[float]:
     """Extracts a clean float list falling back elementwise to `fb_arr + offset`."""
     seq = columns.get(key)
-    if seq is None and alt_key is not None:
-        seq = columns.get(alt_key)
     if seq is None:
         return list(fb_arr) if offset == 0.0 else [v + offset for v in fb_arr]
     m_len = len(seq)
@@ -730,8 +698,6 @@ class _HydraulicsBaseSeries:
     u_eff_kt: Sequence[float]
     p_prim_th_w: Sequence[float]
     f_comp_hz: Sequence[float]
-    fallback_buf_top_c: Sequence[float] | None = None
-    fallback_buf_top_offset_c: float = 0.0
 
 
 @dataclasses.dataclass(slots=True)
@@ -789,21 +755,10 @@ def _run_hydraulics_pass(
     u_logeer_col = _prep_float_col(columns, n, "u_eff_logeerkamer", 0.0)
     v_prim_raw = _prep_float_col(columns, n, "v_prim_l_min", 0.0)
 
-    if (
-        base.fallback_buf_top_c is not None
-        and "t_buf_top_end_c" not in columns
-        and "t_buf_top_c" not in columns
-    ):
-        t_top_e_col = [
-            v - base.fallback_buf_top_offset_c for v in base.fallback_buf_top_c
-        ]
-    else:
-        t_top_e_col = _prep_float_col(
-            columns, n, "t_buf_top_end_c", 22.0, "t_buf_top_c"
-        )
+    t_top_e_col = _prep_float_col(columns, n, "t_buf_top_end_c", 22.0)
     t_top_s_col = _prep_float_col_fallback(columns, n, "t_buf_top_start_c", t_top_e_col)
     t_bot_e_col = _prep_float_col_fallback(
-        columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0, "t_buf_bot_c"
+        columns, n, "t_buf_bot_end_c", t_top_e_col, -1.0
     )
     t_bot_s_col = _prep_float_col_fallback(columns, n, "t_buf_bot_start_c", t_bot_e_col)
     buf_top_off = buffer_offsets.buf_top_offset_c
@@ -997,26 +952,13 @@ def _extract_weather_and_solar_series(
     t_dak_seq = columns.get("t_out_dak_c")
     t_wea_seq = columns.get("t_out_weather_c")
     t_hm_seq = columns.get("t_out_hm_c")
-    t_out_direct_seq = columns.get("t_out_c")
     pv_seq = columns.get("p_pv_w")
-    has_preproj_sol = (
-        "i_sol_wk_wm2" in columns and "i_sol_kt_wm2" in columns and pv_seq is None
-    )
 
     v_wind_raw = _prep_float_col(columns, n, "v_wind_ms", 3.0)
     pv_fc_raw = _prep_float_col(columns, n, "p_pv_forecast_w", 0.0)
     epex_raw = _prep_float_col(columns, n, "epex_eur_kwh", 0.20)
     scr_s_raw = _prep_float_col(columns, n, "screen_small_pos", 100.0)
     scr_l_raw = _prep_float_col(columns, n, "screen_large_pos", 100.0)
-    i_wk_in = (
-        _prep_float_col(columns, n, "i_sol_wk_wm2", 0.0) if has_preproj_sol else []
-    )
-    i_kt_in = (
-        _prep_float_col(columns, n, "i_sol_kt_wm2", 0.0) if has_preproj_sol else []
-    )
-    tau_scr_in = (
-        _prep_float_col(columns, n, "tau_screen_wk", 1.0) if has_preproj_sol else []
-    )
     default_flags = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     hm_ema_c: float | None = None
 
@@ -1054,14 +996,6 @@ def _extract_weather_and_solar_series(
             if t_hm_seq is not None and k < len(t_hm_seq)
             else None
         )
-        if (
-            t_dak is None
-            and t_wea is None
-            and t_hm is None
-            and t_out_direct_seq is not None
-            and k < len(t_out_direct_seq)
-        ):
-            t_dak = primitives.opt_float(t_out_direct_seq[k])
         hm_ema_c = primitives.update_hm_ema(hm_ema_c, t_hm)
         t_out_c[k] = solar_weather.select_outdoor_temp(
             ts_utc=ts_k,
@@ -1074,26 +1008,18 @@ def _extract_weather_and_solar_series(
         v_wind_ms[k] = max(0.0, v_wind_raw[k])
 
         pv_fb_flag = bool(fl_k & const.FLAG_PV_FALLBACK)
-        if has_preproj_sol:
-            i_wk, i_kt, tau_scr, pv_fb = (
-                i_wk_in[k],
-                i_kt_in[k],
-                tau_scr_in[k],
-                pv_fb_flag,
-            )
-        else:
-            raw_pv = pv_seq[k] if pv_seq is not None and k < len(pv_seq) else 0.0
-            p_pv_k = math.nan if raw_pv is None else float(raw_pv)
-            i_wk, i_kt, tau_scr, pv_fb = solar_weather.project_solar_irradiance(
-                ts_utc=ts_k,
-                p_pv_w=p_pv_k,
-                p_pv_forecast_w=pv_fc_raw[k],
-                epex_eur_kwh=epex_raw[k],
-                screen_small_pos=scr_s_raw[k],
-                screen_large_pos=scr_l_raw[k],
-                pv_stale=pv_fb_flag,
-                site_geometry=site_geometry,
-            )
+        raw_pv = pv_seq[k] if pv_seq is not None and k < len(pv_seq) else 0.0
+        p_pv_k = math.nan if raw_pv is None else float(raw_pv)
+        i_wk, i_kt, tau_scr, pv_fb = solar_weather.project_solar_irradiance(
+            ts_utc=ts_k,
+            p_pv_w=p_pv_k,
+            p_pv_forecast_w=pv_fc_raw[k],
+            epex_eur_kwh=epex_raw[k],
+            screen_small_pos=scr_s_raw[k],
+            screen_large_pos=scr_l_raw[k],
+            pv_stale=pv_fb_flag,
+            site_geometry=site_geometry,
+        )
         i_sol_wk_wm2[k] = max(0.0, i_wk)
         i_sol_kt_wm2[k] = max(0.0, i_kt)
         tau_screen_wk[k] = tau_scr
@@ -1239,14 +1165,12 @@ def preprocess_history_columns(
 
     ws = _extract_weather_and_solar_series(columns, ts_seq, lat_deg, lon_deg, pv)
     t_air_wk_c = _prep_float_col(columns, n, "t_air_wk_c", 19.5)
-    t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0, "t_air_kt_c")
+    t_air_kt_c = _prep_float_col(columns, n, "t_air_kantoor_c", 19.0)
     u_eff_wk = [
-        min(1.0, max(0.0, v))
-        for v in _prep_float_col(columns, n, "u_eff_bg", 0.0, "u_eff_wk")
+        min(1.0, max(0.0, v)) for v in _prep_float_col(columns, n, "u_eff_bg", 0.0)
     ]
     u_eff_kt = [
-        min(1.0, max(0.0, v))
-        for v in _prep_float_col(columns, n, "u_eff_kantoor", 0.0, "u_eff_kt")
+        min(1.0, max(0.0, v)) for v in _prep_float_col(columns, n, "u_eff_kantoor", 0.0)
     ]
     u_pump_sec = [
         min(1.0, max(0.0, v)) for v in _prep_float_col(columns, n, "u_pump_sec", 0.0)
@@ -1354,16 +1278,9 @@ def recompute_history_for_khx(
             buf_bot_offset_c=base_hist.buf_bot_offset_c,
         )
     )
-    khx_matches = (
-        all(
-            abs(a - b) <= 1e-9
-            for a, b in zip(base_hist.hyd_k_hx_by_group, khx_tuple, strict=True)
-        )
-        if len(base_hist.hyd_k_hx_by_group) == len(khx_tuple)
-        else (
-            abs(base_hist.hyd_k_hx_wk - float(k_hx_map["wk"])) <= 1e-9
-            and abs(base_hist.hyd_k_hx_kt - float(k_hx_map["kantoor"])) <= 1e-9
-        )
+    khx_matches = all(
+        abs(a - b) <= 1e-9
+        for a, b in zip(base_hist.hyd_k_hx_by_group, khx_tuple, strict=True)
     )
     if (
         khx_matches
@@ -1386,8 +1303,6 @@ def recompute_history_for_khx(
             u_eff_kt=base_hist.u_eff_kt,
             p_prim_th_w=base_hist.p_prim_th_w,
             f_comp_hz=base_hist.f_comp_hz,
-            fallback_buf_top_c=base_hist.t_buf_top_c,
-            fallback_buf_top_offset_c=base_hist.buf_top_offset_c,
         ),
         flows,
         k_hx_map,

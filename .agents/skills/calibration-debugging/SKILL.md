@@ -72,7 +72,8 @@ Top-level keys under `service_response`:
   little-endian), `crc32` (of compressed gzip bytes), `data_gzip_b64`
 - `flow_rates_l_min`: active manifold rotameter flow rates
 - `engine_state`: serialized `DigitalTwinEngine` state (active parameters,
-  `k_hx_by_group_w_k`, `buffer_offsets`, posterior memory, calibration history)
+  `hydraulics` with `flow_rates_l_min`/`k_hx_by_group_w_k`/`buffer_offsets`,
+  posterior memory, calibration history)
 - `episode_bank`: `encoding: "json_gzip_b64"`, `crc32` (of compressed gzip
   bytes), `data_gzip_b64`
 

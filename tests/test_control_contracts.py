@@ -274,7 +274,7 @@ def test_weekly_schedule_decode_active_intervals_and_forecast_cache() -> None:
     assert cache.schedules_by_entity["schedule.woonkamer"] == ws
 
     # Strict JSON round-trip of ForecastCacheSnapshot and invalid int filtering.
-    cache_json = json.loads(json.dumps(cache.to_dict(), allow_nan=False))
+    cache_json = json.loads(json.dumps(cc.to_jsonable(cache), allow_nan=False))
     assert state_codec.decode_forecast_cache(cache_json) == cache
     bad_meta = state_codec.decode_forecast_cache(
         {
@@ -408,9 +408,6 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
             return contracts.PreheatEstimate(
                 reachable=self.reachable,
                 lead_time_min=self.lead_min,
-                predicted_t_air_end_c=float(kwargs["target_temp_c"]),
-                predicted_t_floor_end_c=20.0,
-                total_thermal_energy_kwh=0.5,
             )
 
     exog_slots = tuple(contracts.ExogenousStepInput(t_out_c=float(i)) for i in range(6))
@@ -477,7 +474,6 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
         predicted_t_buf_c=30.0,
         q_fh_wk_w=2400.0,
         e_th_wp_kwh=0.95,
-        e_el_total_kwh=0.23,
         slot_cost_ct=1.5,
     )
     day_plan = cc.DayPlan(
@@ -485,7 +481,6 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
         mode=mode,
         param_epoch=1,
         hysteresis_kept_previous=False,
-        candidates_evaluated=120,
         compute_time_ms=14.2,
         objective=cc.ObjectiveBreakdown(12.5, 15.0, 1.0, 0.5, 5.0, 9.0, 3.8),
         blocks=(cc.HeatingBlock(start_slot=0, end_slot=8, t_sup_c=30),),
@@ -602,7 +597,7 @@ def test_decode_planner_options_flex_margin_clamping_and_goal_fallback() -> None
     assert custom.eeprom_daily_cap == 1
     assert custom.summer_enter_72h_c == pytest.approx(16.5)
 
-    json.dumps(custom.to_dict(), allow_nan=False)
+    json.dumps(cc.to_jsonable(custom), allow_nan=False)
 
     for raw_goal, expected_goal in (
         ("kwh", cc.OptimizationGoal.KWH),
@@ -691,7 +686,7 @@ def test_runtime_persistence_roundtrip_nan_sanitization_and_failsafe() -> None:
             last_valid_epex_weighted_ct_kwh=float("inf"),
         ),
     )
-    sanitized_json = json.dumps(rt_nonfinite.to_dict(), allow_nan=False)
+    sanitized_json = json.dumps(cc.to_jsonable(rt_nonfinite), allow_nan=False)
     rt_clean = state_codec.decode_runtime_state(json.loads(sanitized_json))
     assert rt_clean.active_control is True
     assert rt_clean.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
@@ -949,7 +944,9 @@ def test_version_parity_house_config_compat_and_safety_invariants(
         json.dumps(
             {
                 "entities": {"buf_top_temp": "sensor.custom_buf_top"},
-                "room_sensors": {"werkkamer_1e": "sensor.custom_wk1e_temp"},
+                "room_sensors": {
+                    "werkkamer_1e": {"temp_entity_id": "sensor.custom_wk1e_temp"}
+                },
             }
         ),
         encoding="utf-8",

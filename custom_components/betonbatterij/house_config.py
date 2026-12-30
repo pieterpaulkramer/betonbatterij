@@ -374,7 +374,7 @@ def _parse_single_entity_override(
 def _parse_entity_overrides(
     payload: Mapping[str, object], cfg_path: Path
 ) -> dict[str, Any]:
-    """Parse `entities` and `zone_valves` override sections from JSON payload."""
+    """Parse `entities` override section from JSON payload."""
     entity_overrides: dict[str, Any] = {}
     merged_zone_valves: dict[str, tuple[str, ...]] = {}
     raw_entities = payload.get("entities")
@@ -406,13 +406,6 @@ def _parse_entity_overrides(
             if should_set:
                 entity_overrides[field_name] = parsed_val
 
-    raw_zone_valves = payload.get("zone_valves")
-    if raw_zone_valves is not None:
-        merged_zone_valves.update(
-            _parse_zone_valves_overrides(
-                raw_zone_valves, f"'zone_valves' in {cfg_path}"
-            )
-        )
     if merged_zone_valves:
         entity_overrides["zone_valves_overrides"] = tuple(merged_zone_valves.items())
     return entity_overrides
@@ -425,12 +418,6 @@ def _parse_room_sensor_override(
     cfg_path: Path,
 ) -> RoomSensorConfig:
     """Validate and merge one `room_sensors` override entry."""
-    if isinstance(room_val, str) and room_val.strip():
-        return (
-            replace(base_cfg, temp_entity_id=room_val.strip())
-            if base_cfg is not None
-            else RoomSensorConfig(temp_entity_id=room_val.strip())
-        )
     if not isinstance(room_val, Mapping):
         raise ValueError(f"Invalid room_sensors entry for '{room_key}' in {cfg_path}")
 

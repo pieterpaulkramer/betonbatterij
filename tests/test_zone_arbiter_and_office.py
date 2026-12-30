@@ -220,7 +220,6 @@ def _make_twin(
     """Builds a real `DigitalTwinEngine` snapshot wrapped in `_SpyTwin`."""
     eng = engine.DigitalTwinEngine(flow_rates_l_min=dict(LIVE_24L_FLOWS))
     day1_khx = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
-    eng._k_hx_by_group_w_k.update(day1_khx)
     eng.hydraulics.update_k_hx(day1_khx)
     eng.zone_runtime("wk").set_params(
         dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=day1_khx["wk"])

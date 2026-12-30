@@ -307,7 +307,7 @@ def compute_interfloor_boundaries(
     1st-floor peer averages during longer dropouts.
 
     Args:
-        room_temps_c: Mapping from room name (or `t_air_<room>_c`) to [°C].
+        room_temps_c: Mapping from room name to [°C].
         last_valid_cache: Optional cache mapping room name to
             `(last_temp_c, last_ts_utc)`.
         ts_utc: Current Unix timestamp in seconds (UTC).
@@ -324,8 +324,6 @@ def compute_interfloor_boundaries(
 
     for room in _ALL_1E_ROOMS:
         raw_val = room_temps_c.get(room)
-        if not primitives.is_finite_float(raw_val):
-            raw_val = room_temps_c.get(f"t_air_{room}_c")
 
         if primitives.is_finite_float(raw_val):
             val = float(raw_val)

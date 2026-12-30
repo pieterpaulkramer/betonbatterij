@@ -245,7 +245,7 @@ def test_mode_controller_manual_exit_cooldown_and_72h_hysteresis() -> None:
 
     # Round-trip through RuntimePersistenceState JSON (simulating HA restart).
     rt_before = cc.RuntimePersistenceState(active_control=True, mode=st_after_exit)
-    payload = json.loads(json.dumps(rt_before.to_dict(), allow_nan=False))
+    payload = json.loads(json.dumps(cc.to_jsonable(rt_before), allow_nan=False))
     rt_after = state_codec.decode_runtime_state(payload)
     assert rt_after.mode.manual_summer_exit_utc == t0 + 10
     st_after_exit = rt_after.mode
@@ -464,7 +464,6 @@ def test_forecast_bridge_per_source_fallbacks_and_kwh_goal() -> None:
     assert hf_no_epex.slots[0].t_out_c == pytest.approx(2.0)  # live start-anchor
     assert hf_no_epex.slots[4].t_out_c == pytest.approx(3.5625)  # live interpolated
     assert hf_no_epex.slots[48].t_out_c == pytest.approx(9.0)  # live 12h anchor
-    assert hf_no_epex.slots[0].solar_source == "forecast_solar"
     assert hf_no_epex.slots[0].p_pv_forecast_w == pytest.approx(1000.0)
 
     hf_3 = forecast_horizon.build_horizon_forecast(
@@ -606,7 +605,6 @@ def test_forecast_bridge_solar_period_scaling_and_cloud_fallback() -> None:
     )
     hf_900 = forecast_horizon.build_horizon_forecast(cache_900, now_utc=t_sunrise)
     for k in range(4):
-        assert hf_900.slots[k].solar_source == "forecast_solar"
         assert hf_900.slots[k].p_pv_forecast_w == pytest.approx(1000.0, abs=1e-9)
 
     # 2. solar_period_s=3600 (1h Wh bucket): 1000 Wh across 4 rising sunrise quarters
@@ -926,7 +924,6 @@ def test_project_horizon_exogenous_screen_decay_7200_10800s_and_clip_d_init() ->
             75.0,
             "forecast",
             4000.0,
-            "forecast_solar",
             0.1,
         )
         for k in range(14)
@@ -1174,9 +1171,7 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
     horizon = cc.HorizonForecast(
         t0_utc=t_2100,
         slots=tuple(
-            cc.ForecastSlot(
-                ts, 0.10, 5.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
-            )
+            cc.ForecastSlot(ts, 0.10, 5.0, 3.0, 80.0, "forecast", 0.0, 0.5)
             for ts in grid
         ),
         quality=cc.ForecastQuality.SHORT_HORIZON,
@@ -1253,9 +1248,7 @@ def test_schedule_projection_wk_boost_and_downward_override_isolation() -> None:
     night_horizon = cc.HorizonForecast(
         t0_utc=t_0100,
         slots=tuple(
-            cc.ForecastSlot(
-                ts, 0.10, 3.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
-            )
+            cc.ForecastSlot(ts, 0.10, 3.0, 3.0, 80.0, "forecast", 0.0, 0.5)
             for ts in night_grid
         ),
         quality=cc.ForecastQuality.FALLBACK,
@@ -1294,9 +1287,7 @@ def test_schedule_projection_vacation_preheat_and_werkkamer_1e_leads() -> None:
     horizon = cc.HorizonForecast(
         t0_utc=t_now,
         slots=tuple(
-            cc.ForecastSlot(
-                ts, 0.10, 2.0, 3.0, 80.0, "forecast", 0.0, "forecast_solar", 0.5
-            )
+            cc.ForecastSlot(ts, 0.10, 2.0, 3.0, 80.0, "forecast", 0.0, 0.5)
             for ts in grid
         ),
         quality=cc.ForecastQuality.FULL,
@@ -2094,6 +2085,10 @@ def test_closed_loop_pre14_jeroen_overlay_shifts_cv_and_dhw_to_tomorrow_valley()
                 snap, replace(base_req, dhw_reserved_slots=dhw_slots)
             ),
             now_utc=t0,
+            mode_state=cc.ModeState(),
+            remaining_min_run_slots=0,
+            previous_dhw_plan=None,
+            tz_name=time_utils.DEFAULT_TZ_NAME,
         )
         return hf, cv_standalone, combined
 
