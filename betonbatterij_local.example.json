@@ -1,6 +1,7 @@
 {
   "entities": {
     "presence_boolean": "input_boolean.aanwezig",
+    "wp_heatpump_state_switch": "switch.panasonic_heat_pump_main_heatpump_state",
     "wp_z1_climate": "climate.panasonic_heat_pump_main_z1_temp",
     "wp_z1_cooling_climate": "climate.panasonic_heat_pump_main_z1_temp_cooling",
     "wp_operating_mode": "select.panasonic_heat_pump_main_operating_mode_state",

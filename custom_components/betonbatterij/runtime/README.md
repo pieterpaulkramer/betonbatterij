@@ -2,155 +2,178 @@
 
 ## 1. Purpose & Layer Boundary
 
-`runtime/` connects Home Assistant event streams, forecast services, `.storage`
+`runtime/` bridges Home Assistant event streams, forecast services, `.storage`
 JSON persistence, and physical actuator services to the `telemetry/` historian
 layer and the pure-Python `domain/` layer.
 
-- **Owns (13 modules):** Multi-rate coordinator scheduling (`1 min` execution,
-  `5 min` twin tick, `15 min` planning, `6 h` evaluation & SQLite retention
-  pruning, weekly calibration), wall-clock jump guarding, live O(1) HA state
-  reads, 4-store persistence orchestration (3 `.storage` JSON stores +
-  `/config/betonbatterij.db` via `telemetry/`), forecast service fetching,
-  staleness/Repairs watchdog, off-loop maintenance jobs, frozen UI snapshots &
-  status formatting, and single-point physical actuator dispatch.
+- **Owns:**
+  - **Multi-rate scheduling:** `1 min` execution (with dynamic follow-up drain
+    ticks when `step_plan.follow_up_delay_s > 0`), `5 min` twin tick, `15 min`
+    planning, `6 h` retention pruning & 14-day evaluation refresh, and a Sunday
+    `03:15` local calibration slot.
+  - **HA I/O & health:** Live O(1) HA state reads, forecast fetching, wall-clock
+    jump guarding, staleness/Repairs watchdog, and single-point physical
+    actuator dispatch.
+  - **State & UI:** Persistence orchestration across 3 `.storage` JSON stores
+    plus SQLite (via `telemetry/`), off-loop maintenance jobs, frozen UI
+    snapshots, and Dutch status formatting.
 - **Does NOT own:** Sub-5-minute telemetry aggregation, Recorder/LTS backfill,
   SQLite storage, or CSV/JSON/snapshot wire codecs — those live in
-  [`../telemetry/README.md`](../telemetry/README.md). Thermal RC discretization,
-  Kalman/LM math, Carnot COP curves, block search, and heat-pump executor logic
-  live in `domain/`.
+  [`../telemetry/README.md`](../telemetry/README.md). Thermal physics, Kalman/LM
+  math, COP curves, block search, and executor logic live in
+  [`../domain/README.md`](../domain/README.md).
 
-`runtime/__init__.py` has zero eager barrel exports, intra-package imports form
-a strictly acyclic DAG with `ha_reader.py` as a pure leaf (zero intra-`runtime/`
-imports, even under `TYPE_CHECKING`), and top-level root/platform modules
-(`custom_components/betonbatterij/*.py`) may import from `runtime/` exclusively
-from `{"coordinator", "snapshot", "status_formatting"}`. Legacy `_ha_compat.py`
-has been removed (HA modules import `homeassistant.*` directly; offline unit
-tests supply lightweight stubs via `tests/_ha_stubs.py`).
+`runtime/__init__.py` has zero barrel exports. Intra-package imports form a
+strictly acyclic DAG (including `TYPE_CHECKING` imports), with `ha_reader.py` as
+a pure leaf (zero intra-`runtime/` imports). Top-level
+`custom_components/betonbatterij/*.py` modules may import from `runtime/` only
+from `{"coordinator", "snapshot", "status_formatting"}`.
 
 ______________________________________________________________________
 
-## 2. Subsystems Overview (13 Modules)
+## 2. Core Entrypoints & Data Flow
 
-- **Live state, forecasts & watchdog (`ha_reader.py`, `forecast_fetcher.py`,
-  `watchdog.py`, `clock.py`):** `ha_reader.py` is a pure leaf module (zero
-  intra-`runtime/` imports) and the single-point `.states` reader for `runtime/`
-  and root/platform modules (single-pass O(1) live telemetry reads); paired with
-  concurrent rate-limited service fetching (`energyzero`, optional `jeroen.nl`
-  15-minute bare-EPEX forecast overlay with HTTP `403`/`429` handling and key
-  redaction, `weather`, `forecast_solar` \<= 1x/h, `schedule`, `workday`), NTP
-  jump guarding, and resolution-aware sensor staleness/Repairs detection.
-- **Orchestration & persistence (`coordinator.py`, `twin_runtime.py`,
-  `execution_runner.py`, `planning_runner.py`, `persistence.py`, `snapshot.py`,
-  `status_formatting.py`):** Multi-rate scheduling (`1 min` / `5 s` drain /
-  `5 min` / `15 min`), callback-free Layer-1 digital-twin runtime
-  (`twin_runtime.py` owning `engine`, `persistence`, `telemetry_store`,
-  `accumulator`, `clock_guard`, `last_raw_row`, `flow_rates_l_min`, `entities`,
-  `room_sensors`, `_lock` + `_maintenance_waiters` behind
-  `maintenance_session()` and scoped `TwinMaintenanceSession`, `_5m_tick_done`
-  managed by `async_run_5m_tick()` / awaited by `async_drain_5m_tick()`, and
-  `TwinRestoreResult` returned by `async_restore_layer1()`), callback-free
-  Timescale-1 execution runner (`execution_runner.py` with
-  `ExecutionRunner.session()`, scoped `ExecutionSession`, deferred live restore,
-  post-apply dispatch confirmation, KPI/mode stepping, and MHI-override
-  clearing), callback-free Timescale-3 receding-horizon planning runner
-  (`planning_runner.py` with `PlanningRunner.session()`, optimistic input
-  versioning, stale forecast-cache reconciliation, lockout recovery replan
-  detection, and last-plan outputs while debounce timers and task spawning stay
-  on `coordinator.py`), frozen `CoordinatorSnapshot` publishing to HA platforms
-  (exposing `primary_activity`, `secondary_activity`, and `execution_details`
-  with `harvest_zones` on the Hub status sensor, plus `BUFFER_HARVEST` display
-  on harvesting zone `climate` entities), and 4-store persistence (`.storage`
-  JSON stores `betonbatterij.state`, `betonbatterij.episode_bank`,
-  `betonbatterij.runtime_state`, plus delegation to `HATelemetryStore` in
-  `telemetry/telemetry_db.py`).
-- **Actuation & maintenance (`ha_actuator.py`, `maintenance.py`):** Single-point
-  physical `hass.services.async_call` writer (`ActuatorAdapter` with four
-  physical barriers), and `MaintenanceRunner` (owning `_export_lock` and
-  `_closed`, speaking strictly to `TwinRuntime` + `HomeAssistant` with zero
-  `coordinator` imports and zero `hass.services.async_call` calls) for off-loop
-  calibration, backfill orchestration, 14-day hindcast refresh, and diagnostic
-  export/snapshot job coordination (returning frozen outcome dataclasses while
-  `coordinator.py` runs publish -> flush -> logbook, and delegating storage and
-  wire codecs to `telemetry/`).
+```mermaid
+flowchart LR
+    ha_in["HA States & Services"] --> reader["ha_reader.py & forecast_fetcher.py"]
+    reader --> coord["coordinator.py"]
+    coord --> twin["twin_runtime.py (5m tick & Digital Twin stores)"]
+    coord --> exec_r["execution_runner.py (1m / drain loop)"]
+    coord --> plan_r["planning_runner.py (15m horizon)"]
+    coord --> maint["maintenance.py (backfill, calibration, exports)"]
+    maint --> twin
+    exec_r --> act["ha_actuator.py (single write gate)"]
+    coord --> snap["snapshot.py & status_formatting.py"]
+    snap --> ui["HA Platforms"]
+```
+
+- **Orchestration (`coordinator.py`):** A thin
+  `DataUpdateCoordinator[CoordinatorSnapshot]` manages lifecycle, timers,
+  presence sync, UI mutators, debounced replans, logbook entries, and Repairs
+  reconciliation. It registers UTC `1 min`, `5 min`, and `15 min` ticks
+  alongside local `00:15`/`06:15`/`12:15`/`18:15` maintenance callbacks. A daily
+  local `03:15` callback checks the calibration slot, running calibration only
+  on Sundays when `auto_calibrate_enabled` is true and the system is not in
+  summer/cooling.
+- **Isolated runners (`twin_runtime.py`, `execution_runner.py`,
+  `planning_runner.py`, `maintenance.py`):**
+  - `TwinRuntime` owns Digital Twin state (`DigitalTwinEngine`,
+    `BetonBatterijPersistence`, `HATelemetryStore`, `HAWindowAccumulator`,
+    `ClockJumpGuard`, and entity/flow config) and skips live 5-minute ticks
+    cleanly whenever maintenance holds or awaits its lock.
+  - `ExecutionRunner` serializes 1-minute and follow-up drain cycles,
+    active-control toggles, and MHI-override clears behind a scoped `session()`,
+    including deferred boot live-restore and post-apply dispatch confirmation.
+  - `PlanningRunner` serializes receding-horizon planning behind a scoped
+    `session()` with optimistic input versioning (discarding stale in-flight
+    plans), stale forecast-cache reconciliation, and one-shot lockout-recovery
+    replan detection.
+  - `MaintenanceRunner` talks strictly to `TwinRuntime` and `HomeAssistant`
+    (zero `coordinator` imports, zero `hass.services.async_call` calls) and runs
+    jobs off the event loop: cold-start backfill, 3-phase MAP calibration,
+    14-day hindcast refresh, parameter rollback/reset, diagnostic export, and
+    snapshot encoding. It returns frozen outcomes so the coordinator can
+    sequence UI publish, store flush, and logbook writes.
+- **HA I/O & health (`ha_reader.py`, `forecast_fetcher.py`, `watchdog.py`,
+  `clock.py`):**
+  - `ha_reader.py` performs single-pass O(1) live state reads.
+  - `forecast_fetcher.py` runs concurrent rate-limited polling: `energyzero`
+    (with `incl_vat=False`, `price_type="market"`, and quarter→hour fallback),
+    optional `jeroen.nl` 15-minute bare-EPEX forecast overlay (with HTTP
+    `403`/`429` handling and API-key redaction), `weather` (`<= 1x/50m`),
+    `forecast_solar` (`<= 1x/h`), `schedule` (`<= 1x/h`), and `workday`.
+  - `watchdog.py` tracks resolution-aware sensor staleness with frozen-sensor
+    latching and 5 HA Repairs fault classes.
+  - `clock.py` guards against NTP and pre-NTP wall-clock jumps using monotonic
+    elapsed time.
+- **Persistence & UI projection (`persistence.py`, `snapshot.py`,
+  `status_formatting.py`):**
+  - Persistence coordinates SQLite (via `HATelemetryStore`) alongside 3 atomic
+    `.storage` JSON stores: `betonbatterij.state`, `betonbatterij.episode_bank`,
+    and `betonbatterij.runtime_state` (v2). The runtime state store fails safe
+    to `active_control=False` whenever it is missing, corrupt, or
+    version-mismatched. To avoid unnecessary disk writes on routine 1-minute
+    ticks, `RuntimeStateStore` fingerprints persisted fields with quantized DHW
+    streaks and omits `t_out_72h_ring`.
+  - For UI projection, `CoordinatorSnapshot` exposes frozen state to the
+    platforms while `status_formatting.py` owns all Dutch status strings and
+    `BUFFER_HARVEST` display rules.
 
 ______________________________________________________________________
 
-## 3. Concurrency & Executor Discipline
+## 3. Concurrency, Off-Loop Work & Shutdown
 
-- **Lock hierarchy:** Documented directly on `BetonBatterijCoordinator` in
-  `coordinator.py`: `BetonBatterijCoordinator` owns zero domain locks (only
-  `_shutdown_lock`, which guards idempotent teardown while `async_shutdown()`
-  runs component drains and flushes beneath it). All 6 component-owned locks are
-  strictly flat and never nested with one another: `TwinRuntime._lock` (acquired
-  by `MaintenanceRunner` via `maintenance_session()` with waiter priority; live
-  5-minute ticks skip without clearing the accumulator while it is held or
-  requested), `MaintenanceRunner._export_lock` (leaf), `ExecutionRunner._lock`
-  in `execution_runner.py`, `PlanningRunner._lock` in `planning_runner.py`,
-  `RuntimeStateStore._save_lock`, and `BetonBatterijPersistence._save_lock` in
-  `persistence.py`.
-- **Executor-offloaded CPU & SQLite I/O (`persistence.py`, `twin_runtime.py`,
-  `planning_runner.py`, `maintenance.py`, `coordinator.py`, plus
-  `telemetry/telemetry_db.py`):**
-  - `BetonBatterijPersistence.async_load_all()` loads `state`, `episode_bank`,
-    and `HATelemetryStore.async_initialize()` concurrently via
-    `asyncio.gather()`, validating/evolving the SQLite schema and reading
-    startup `TelemetryStats` + latest row off the event loop.
-  - Live 5-minute ticks persist via `HATelemetryStore.async_append_row()`, flush
-    non-critical dirty `runtime_state` (critical/UI saves remain immediate), and
-    flag elapsed intervals > `330 s` with `FLAG_GAP_BRIDGED` (bridging restart
-    gaps without a boot-time synthetic write). 6-hour maintenance prunes via
-    `HATelemetryStore.async_prune_old_rows()`, catching `TelemetryStorageError`
-    so transient SQLite lock contention never aborts the live control loop. See
-    [`../telemetry/README.md`](../telemetry/README.md) for SQLite connection,
-    WAL, schema-evolution, and corruption-quarantine invariants.
-  - Heavy domain work (`get_columns(RINGBUFFER_ROWS)`, 48 h replay,
-    `compute_calibration_plan()`, 14-day hindcast, export/snapshot encoding, and
-    `run_planning_pipeline()`) runs off the event loop.
-- **Prompt shutdown:** `async_shutdown()` sets `_is_shut_down = True` and calls
-  `self._planner.close()`, `self._twin.mark_closing()`, and
-  `self._maintenance.close()` before acquiring `_shutdown_lock`, cancels
-  registered timers and background startup tasks (allowing any in-flight `5 s`
-  pump-drain follow-up to finish), drains `ExecutionRunner._lock` (via
-  `self._executor.session()`) and awaits `self._twin.async_drain_5m_tick()`
-  (draining any in-flight 5-minute commit without waiting for maintenance)
-  before snapshotting runtime state, and flushes dirty `.storage` JSON stores
-  (`TwinRuntime.async_flush()` intentionally runs even after `mark_closing()`).
+- **Flat lock hierarchy:** `BetonBatterijCoordinator` owns zero domain locks
+  (only `_shutdown_lock` for idempotent teardown). Component-owned locks are
+  strictly flat and never nested with one another:
+  - `TwinRuntime._lock` — acquired by `MaintenanceRunner` with waiter priority;
+    live 5-minute ticks skip without closing the accumulator when held or
+    awaited.
+  - `MaintenanceRunner._export_lock` — leaf lock serializing diagnostic disk
+    exports.
+  - `ExecutionRunner._lock` — held across `ActuatorAdapter.async_apply` (bounded
+    by its 20 s apply budget) and post-apply confirmation; Repairs
+    reconciliation and runtime persistence run outside it.
+  - `PlanningRunner._lock` — independent of `ExecutionRunner._lock`.
+  - `RuntimeStateStore._save_lock` & `BetonBatterijPersistence._save_lock` —
+    leaf locks in `persistence.py`, always acquired outside runner/twin locks.
+- **Executor-offloaded I/O & CPU:**
+  - *Startup:* Loads `state`, `episode_bank`, and SQLite initialization
+    concurrently via `asyncio.gather()`.
+  - *Live ticks & pruning:* Live 5-minute ticks append rows off-loop, mark
+    elapsed intervals `> 330 s` with `FLAG_GAP_BRIDGED` (bridging restart gaps
+    without synthetic boot writes), and log-and-continue on
+    `TelemetryStorageError`. Six-hour pruning similarly tolerates transient
+    SQLite lock contention.
+  - *Heavy domain jobs:* History reads, 48 h replay, calibration, 14-day
+    hindcast, planning pipeline, exports, and snapshot encoding all run in HA's
+    executor.
+- **Prompt shutdown:** `async_shutdown()` executes in order:
+  1. Marks the coordinator, planner, twin, and maintenance runner closing before
+     acquiring `_shutdown_lock`.
+  1. Cancels timers and background tasks (allowing an active drain follow-up
+     task to finish within the timeout).
+  1. Drains any in-flight execution session and 5-minute commit without waiting
+     for maintenance.
+  1. Snapshots runtime state and flushes dirty stores
+     (`TwinRuntime.async_flush()` intentionally remains allowed after closing).
+  1. Clears stale Repairs issues.
 
 ______________________________________________________________________
 
 ## 4. Key Operational Invariants
 
 - **Single-point `.states` reader (`ha_reader.py`):** AST-enforced pure leaf
-  inside `runtime/` (zero intra-`runtime/` imports, even under `TYPE_CHECKING`)
-  and the exclusive `.states` reader across `runtime/` and top-level
-  `custom_components/betonbatterij/*.py` root/platform modules (outside
-  `runtime/`, only the two lower-layer historian modules
-  `telemetry/accumulator.py` and `telemetry/backfill.py` read `.states`).
-- **Single-point physical `hass.services.async_call` writer & 4 physical
-  barriers (`ha_actuator.py`):**
-  `ActuatorAdapter.async_apply(..., active_control=False)` performs strictly 0
-  HA service calls. Under `active_control=True`, Panasonic/HeishaMon on/off and
-  operating mode are driven directly via `wp_heatpump_state_switch`
-  (soft-standby, keeping Bi-bloc `anti_freeze_mode` enabled) and
-  `wp_operating_mode` (`Heat only` / `DHW only`, never `Heat+DHW`), while Z1
-  `climate` and DHW `water_heater` are used only for `set_temperature`.
-  `wp_z1_target_cmd` is hard clamped to `[24, 34] °C`, `hp_off` executes in the
-  initial safety-shutdown step (`sonoff_off` -> `hp_off` -> `pump_off`), ordered
-  heat-pump buckets (`dhw_start`, `dhw_safe`, `z1_heat`) dispatch fail-fast on
-  the first failed call, and four sequential barriers protect the hardware:
-  1. **Barrier 1 (`sonoff_off` -> `dhw_start`):** Aborts WP DHW start if turning
-     off the 2.8 kW Sonoff failed (Phase-2 breaker mutex).
-  1. **Barrier 2 (`pump_off` -> `valves_close`):** Aborts valve closures if the
-     EC pump failed to stop or still runs with no remaining open flow path.
-  1. **Barrier 3 (`valves_open` -> `pump_on`):** Aborts EC pump start if opening
-     valves failed and no online valve is already open.
-  1. **Barrier 4 (`dhw_safe` -> `z1_heat`, `dhw_safe`/`hp_off` ->
-     `sonoff_on`):** `dhw_safe` contains `select_option("Heat only")`
-     (dispatched fail-fast) and blocks `z1_heat` (preventing unintended
-     `DHW only` / `Heat+DHW`) if normalizing the operating mode fails, while
-     `sonoff_on` (Phase-2 mutex) is blocked if either `dhw_safe` or `hp_off`
-     failed. `dhw_target` (`water_heater.set_temperature`) runs in its own
-     non-blocking bucket right after `dhw_safe` so a failed target write never
-     blocks `z1_heat` or `sonoff_on`.
+  inside `runtime/` and the sole `.states` reader across `runtime/` and
+  top-level integration/platform modules. Outside `runtime/`, only
+  `telemetry/accumulator.py` and `telemetry/backfill.py` read `.states`.
+
+- **Single-point actuator writer & 4 physical barriers (`ha_actuator.py`):**
+  When `active_control=False`, `ActuatorAdapter.async_apply()` performs zero HA
+  service calls. When `active_control=True`, calls obey a `15 s` per-call
+  timeout within a `20 s` overall apply budget, `wp_z1_target_cmd` is hard
+  clamped to `[24, 34] °C`, and Panasonic/HeishaMon on/off and operating mode
+  use `wp_heatpump_state_switch` and `wp_operating_mode` (`Heat only` /
+  `DHW only`, never `Heat+DHW`). Ordered heat-pump buckets (`dhw_start`,
+  `dhw_safe`, `z1_heat`) dispatch fail-fast. After initial safety shutdowns
+  (`sonoff_off` → `hp_off` → `pump_off`), four barriers protect hardware:
+
+  1. **Barrier 1 (`sonoff_off` → `dhw_start`):** Blocks WP DHW start if the 2.8
+     kW Sonoff failed to turn off (Phase-2 breaker mutex with the 3 kW WP backup
+     heater).
+  1. **Barrier 2 (`pump_off` → `valves_close`):** Blocks closing valves if the
+     EC pump failed to stop, or is still running with either no remaining open
+     flow path or `desired.ec_pump_on` false (prevents deadheading).
+  1. **Barrier 3 (`valves_open` → `pump_on`):** Blocks starting the EC pump if
+     opening valves failed and no online valve is already open.
+  1. **Barrier 4 (`dhw_safe` → `z1_heat`, `dhw_safe`/`hp_off` → `sonoff_on`):**
+     Blocks Z1 heating (preventing unintended `DHW only` / `Heat+DHW`) if
+     switching back to `Heat only` failed, and blocks energizing the Sonoff
+     (Phase-2 mutex) if either `dhw_safe` or `hp_off` failed.
+
+  Right after `dhw_safe`, `dhw_target` (`water_heater.set_temperature`) runs in
+  its own non-blocking bucket so a failed target write never blocks `z1_heat` or
+  `sonoff_on`.
+
 - **SQLite & raw column parity:** Documented in
   [`../telemetry/README.md`](../telemetry/README.md).

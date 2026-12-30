@@ -1,82 +1,89 @@
 # Domain Control Layer (`custom_components/betonbatterij/domain/control/`)
 
-*Scope: User-facing behavior (modes, comfort rules, hardware safety limits,
-hybrid office, legionella) lives in local `features/`. This guide covers only
-the **code-level architecture, reconciliation layers, and non-obvious
-invariants** not described there.*
+*Scope: User-facing control behavior (modes, comfort rules, hardware safety
+limits, hybrid office, legionella) lives in local `features/`. This guide covers
+the **code-level architecture, reconciliation layers, guards, and non-obvious
+invariants**.*
 
-## 1. Two Call Contexts & Strict Execution Ordering
+`domain/control/` turns planned targets and live telemetry into safe hardware
+actions across two cadences — 15-minute waterside/hybrid arbitration and
+1-minute actuator reconciliation — without touching `domain/twin/`,
+`domain/forecast/`, or `domain/planner/`.
 
-The 8 modules in `domain/control/` have **zero `domain/twin/` imports** (fixed
-physical constants come from `domain/physics/building.py` and default buffer
-sensor offsets from `contracts.BufferSensorOffsets()`), and serve two distinct
-cadences:
+## 1. Two Call Contexts & Layer Boundaries
 
-1. **Planning-time arbitration** (called by
-   `domain/planner/planning_pipeline.py` every 15 min): `mode_controller` (also
-   owning `prune_expired_runtime()` across both the 1-minute and 15-minute
-   cadences) -> `zone_arbiter.arbitrate()` ->
-   `hybrid_office.evaluate_hybrid_office()`
-   - **Strict ordering invariant:** `zone_arbiter` is strictly waterside and
-     never mutates AC state. `hybrid_office` **must** run after `zone_arbiter`
-     because it reads `ZoneArbitrationResult` to decide whether ground-floor CV
-     makes `FLOOR_PIGGYBACK` available for the attic office.
-1. **Real-time 1-minute execution** (`execution_pipeline.py` — also owning
+Modules in `domain/control/` have **zero `domain/twin/`, `domain/forecast/`, or
+`domain/planner/` imports**, enforced by AST checks in
+[`tests/test_architectural_boundaries.py`](../../../../tests/test_architectural_boundaries.py).
+Fixed physical constants come from `domain/physics/building.py` (such as
+`WAX_VALVE_OPEN_TIME_S = 228.0`), and default buffer sensor offsets come from
+`contracts.BufferSensorOffsets()`. Two distinct cadences call into this package:
+
+1. **Planning-time arbitration** (invoked by
+   `domain/planner/planning_pipeline.py` every 15 min): runs `mode_controller`
+   (which also owns `prune_expired_runtime()` across both cadences), then
+   `zone_arbiter.arbitrate()`, and finally
+   `hybrid_office.evaluate_hybrid_office()`.
+   - **Strict ordering invariant:** `zone_arbiter` handles only waterside valves
+     and never mutates AC state. `hybrid_office` **must** run after
+     `zone_arbiter` because it reads `cv_active_for_zones` to decide whether
+     ground-floor CV enables `FLOOR_PIGGYBACK`.
+1. **Real-time 1-minute execution** (`execution_pipeline.py`, which also owns
    `build_startup_hold_intent()`, `patch_1m_intent()`, and
-   `resolve_active_cv_state()` alongside `step_domain_execution()`):
+   `resolve_active_cv_state()`):
    - Evaluates `sonoff_guard` **first** (`tank_completed=False`) so its Phase-2
      mutex output (`defer_planned_dhw`) reaches `HpExecutor.step()`.
-   - Runs `mhi_ac_guard.step()` and `hp_executor.step()` on the same
-     `ControlIntent` and `ExecutionTelemetry`.
+   - Runs `mhi_ac_guard.step()` (for the `MHI` Mitsubishi Heavy Industries
+     split-AC) and `hp_executor.step()` against the same `ControlIntent` and
+     `ExecutionTelemetry`.
    - Re-evaluates `sonoff_guard` with `tank_completed=True` **only after**
-     `executor.step()` confirms DHW finished (`executor.dhw_just_completed`, or
-     `tank_just_completed` without a `PrimaryActivity` veto: `DEFROST_HOLD`,
-     `SAFE_HOLD`, or `COOLING_PASSTHROUGH`).
+     `executor.step()` confirms completion (`executor.dhw_just_completed`, or
+     `tank_just_completed` without a Layer-1 veto: `DEFROST_HOLD`, `SAFE_HOLD`,
+     or `COOLING_PASSTHROUGH`).
+   - Calls `patch_1m_intent()` to apply watchdog lockouts and summer/cooling
+     stops immediately while preserving user-initiated AC non-heating modes
+     (`"cool"`, `"dry"`, `"fan_only"`).
 
 ## 2. `ActuatorStepPlan` Contract (`None`-Semantics)
 
 `step_domain_execution()` returns a single idempotent `ActuatorStepPlan` to
-`runtime/ha_actuator.py`:
+[`runtime/ha_actuator.py`](../../runtime/README.md), separating desired
+diagnostic targets from actual per-tick dispatch deltas:
 
-- **`None` means "do not write / no-op"** (zero HA service call) on every
-  optional command field (`wp_heatpump_cmd`, `wp_z1_target_cmd`,
+- **`None` means "do not write / no-op"** (zero Home Assistant service call) on
+  optional command fields (`wp_heatpump_cmd`, `wp_z1_target_cmd`,
   `wp_operating_mode_cmd`, `wp_dhw_target_cmd`, `ec_pump_cmd`, `sonoff_cmd`,
   `mhi_ac_cmd`); **`wp_force_dhw_cmd`** is a `bool` where `False` is a no-op.
-- **`valve_cmds` is a sparse diff map:** only valves whose state must change
-  appear in the dict.
-- **`follow_up_delay_s`:** When non-`None` (e.g. `<= 5 s`, then `2 s` retries
-  during `SecondaryActivity.DRAINING`), tells `coordinator.py` to schedule a
-  one-shot follow-up execution tick rather than waiting a full minute before
-  closing valves.
-- **`primary_activity`, `secondary_activity`, and `harvest_zones`:** Carry the
-  decoupled primary/secondary loop status and active buffer-harvesting zones to
-  `runtime/status_formatting.py` (`execution_details`) and zone `climate`
-  entities (`ReasonCode.BUFFER_HARVEST`).
-- **`desired` vs. `*_cmd`:** `desired` captures the logical target state for
-  telemetry/diagnostics; `*_cmd` holds only the deltas that must actually be
-  dispatched this tick.
-- **`eeprom_blocked_demand`:** `True` only when the rolling 24 h EEPROM cap
-  genuinely blocks a requested CV or planned DHW start (never set when demand is
-  already blocked by PVC, offline manifolds, cooldown, or a post-DHW latch /
-  retry backoff).
+- **`valve_cmds` is a sparse diff map:** Only valves whose state must change
+  appear.
+- **`follow_up_delay_s`:** During `SecondaryActivity.DRAINING`, schedules a
+  short one-shot execution tick (`max(0.5, 5.0 - elapsed)` before `5 s`, then
+  `2.0 s` retries up to `10 s`) instead of waiting a full minute before closing
+  departing valves.
+- **`primary_activity`, `secondary_activity`, and `harvest_zones`:** Report
+  decoupled primary/secondary loop status and active harvesting zones to
+  UI/status formatters (`harvest_zones` clears while draining).
+- **`desired` vs. `*_cmd`:** `desired` holds the logical target state for
+  telemetry and diagnostics, whereas `*_cmd` holds only the deltas to dispatch
+  this tick.
+- **`eeprom_blocked_demand`:** Is `True` only when the rolling 24 h EEPROM cap
+  blocks a requested CV start (outside frost-guard, PVC-trip, or cooldown) or a
+  planned `DHW` start.
 
 ## 3. Hydraulic Decoupling & 3-Layer `HpExecutor` (`hp_executor.py`, `hp_guards.py`)
 
-### Why Secondary Buffer Harvesting Coexists with `Room XOR Tank`
+The 200 L parallel buffer physically decouples the **primary loop** (the
+`Panasonic Aquarea T-CAP` heat pump plus 3-way valve enforcing `Room XOR Tank`)
+from the **secondary loop** (15 W EC pump plus floor manifolds). While the
+primary loop heats `DHW` (`PrimaryActivity.DHW`), cools down (`COOLDOWN`), or
+sits `IDLE`, the secondary loop can run `Buffer-Harvesting`
+(`SecondaryActivity.BUFFER_HARVEST`) into safe floor loops without violating
+`Room XOR Tank`.
 
-The 200 L parallel buffer physically decouples the **primary loop** (heat pump
-and 3-way valve switching between `Room` and `Tank`) from the **secondary loop**
-(15 W EC pump and floor manifolds). `Room XOR Tank` applies to the primary heat
-pump; while the primary loop heats the DHW tank (`PrimaryActivity.DHW`), is in
-`PrimaryActivity.COOLDOWN`, or sits `PrimaryActivity.IDLE`, the secondary loop
-may still harvest residual buffer heat (`SecondaryActivity.BUFFER_HARVEST`) into
-safe floor loops without violating `Room XOR Tank`.
-
-### 3-Layer Goal- and World-Driven Reconciliation
-
-Instead of a coupled monolithic transition table, `HpExecutor.step()` reconciles
-live `ExecutionTelemetry` against `ControlIntent` across three strictly ordered
-layers every tick:
+Every tick, `HpExecutor.step()` reconciles live `ExecutionTelemetry` against
+`ControlIntent` across three strictly ordered internal stages inside
+`HpExecutor` (the labels `Layer 1`–`Layer 3` below are internal to
+`HpExecutor.step()`):
 
 ```mermaid
 flowchart TD
@@ -90,213 +97,215 @@ flowchart TD
     l3 --> out["ActuatorStepPlan (PrimaryActivity + SecondaryActivity + harvest_zones)"]
 ```
 
-1. **Layer 1 — Global Safety Vetoes (`_evaluate_global_vetoes`):** Evaluated
-   every tick before Layers 2A/2B/3; any active veto exits immediately with
-   `SecondaryActivity.HOLD`:
-   - **Priority-0 Defrost (`PrimaryActivity.DEFROST_HOLD`):** Freezes Z1 writes,
-     holds current valves/pump safe, and enforces a `300 s`
-     (`DEFROST_RECOVERY_S`) recovery window after defrost ends (shifting any
-     active Start-Kick or pre-Tank DHW start-timeout clock forward across the
-     pause).
-   - **Cooling Passthrough (`PrimaryActivity.COOLING_PASSTHROUGH`):** When WP
-     `Cool` mode is active, clears CV, DHW, exercise, drain, and active harvest
-     state so native cooling runs unimpeded.
-   - **Safe Hold (`PrimaryActivity.SAFE_HOLD`):** Triggered on HeishaMon outage,
-     unavailable heat-pump or operating-mode state (`wp_heatpump_on is None` or
-     `wp_operating_mode is None`), or `wp_heating_mode != "direct"` (in
-     compensation-curve mode, Z1 writes shift the curve `-5..+5` instead of
-     setting `°C`). Refuses routine writes, **except** when HeishaMon is online,
-     `wp_heatpump_on` is known, and `wk` trips the PVC surface cap
-     (`>= max_surface_temp_c + 0.1 °C` immediately or `> max_surface_temp_c` for
-     2 consecutive ticks), in which case it issues an emergency
-     `wp_heatpump_cmd=False` stop (`is_stop_or_safety=True`).
-1. **Layer 2A — Primary Heat-Pump Reconciler (`_reconcile_primary`):** Drives
-   the primary circuit directly from intent and telemetry via the two orthogonal
-   Panasonic/HeishaMon registers (`wp_heatpump_state_switch` soft-standby,
-   keeping Bi-bloc `anti_freeze_mode` enabled, and `wp_operating_mode`
-   `Heat only` / `DHW only`; `climate` and `water_heater` are used only for
-   `set_temperature` and state reads), emitting `PrimaryActivity`:
-   - **DHW (`DHW`):** Enforces universal `DHW only` (`Room XOR Tank` inside the
-     heat pump itself; BetonBatterij never writes `Heat+DHW`). Starts planned
-     DHW (respecting Phase-2 Sonoff mutex `defer_planned_dhw`, CV `min_run_s`,
-     and `min_off_s`) in two ordered steps: first
-     `wp_operating_mode_cmd="dhw_only"`, then `wp_heatpump_cmd=True` once
-     `TOP4 == "DHW only"` is confirmed. Dispatches `wp_force_dhw_cmd` only once
-     live `wp_heatpump_on is True` and `TOP4 == "DHW only"` — immediately when
-     `ControlIntent.dhw_force_pulse=True`, or automatically as a fallback after
-     `300 s` (`DHW_FORCE_PULSE_INTERVAL_S`) waiting on `"Room"` (retried every
-     `300 s`). Exits DHW via `wp_heatpump_cmd=False` when the 3-way valve
-     returns to `"Room"` after seeing `"Tank"` (stamping
-     `_dhw_completed_intent_utc` and `dhw_just_completed`), when intent cancels,
-     or after `900 s` (`DHW_START_TIMEOUT_S`) without seeing `"Tank"` (stamping
-     `_dhw_completed_intent_utc` and `1800 s` `DHW_RETRY_BACKOFF_S` without
-     false completion). Whenever `wp_heatpump_cmd=False` is emitted on a tick,
-     `HpExecutor` does not start CV on that same tick.
-   - **CV Start-Kick & Safe Step-Down (`WAITING_VALVES` / `CV_START_KICK` /
-     `CV_HEATING`):** Enforces `min_off_s` (bypassed by frost guard) and waits
-     until at least one requested online valve is open `>= 228 s`
-     (`WAITING_VALVES`). Whenever `TOP4` is not `"Heat only"`, `WAITING_VALVES`
-     (even when valves are already preopened `>= 228 s`) and active CV retries
-     (`_step_start_kick`, `_step_active_cv`) emit
-     `wp_operating_mode_cmd="heat_only"` and wait 1 tick for MQTT `Heat only`
-     confirmation before emitting `wp_heatpump_cmd=True` (never combining mode
-     switch and heat-pump start on the same tick). In `runtime/ha_actuator.py`,
-     ordered heat-pump buckets (`dhw_start`, `dhw_safe`, `z1_heat`) dispatch
-     fail-fast on the first failed call, `hp_off` turns off
-     `wp_heatpump_state_switch`, and `dhw_safe` contains
-     `select_option("Heat only")` behind Barrier 4 (`dhw_safe -> z1_heat`
-     preventing unintended `DHW only` / `Heat+DHW`, and `dhw_safe` or `hp_off`
-     -> `sonoff_on`), while `wp_dhw_target_cmd` dispatches right after in its
-     own non-blocking `dhw_target` bucket. On warm-inlet starts
-     (`f_comp < 15 Hz` and `T_inlet > target - 3.0 °C`), **Start-Kick** lifts Z1
-     to `min(t_max, max(t_min, t_goal, ceil(T_inlet + 3.5)))` until
-     `f_comp >= 15 Hz` holds for `120 s` (`900 s` timeout). During `CV_HEATING`,
-     **Safe Step-Down** reduces Z1 by `1 °C` at most every `300 s` only when
-     `T_outlet <= applied + 0.50 °C`.
-   - **Cooldown / Idle (`COOLDOWN` / `IDLE`):** Sets `wp_heatpump_cmd=False`
-     (soft-standby), leaving the dormant operating mode (`TOP4`) untouched to
-     avoid unnecessary EEPROM writes; reports `COOLDOWN` until `min_off_s`
-     expires.
-1. **Layer 2B — Secondary Delivery Reconciler (`_reconcile_secondary`,
-   `BufferHarvestGuard`):**
-   - **CV Flow:** Whenever Layer 2A wants CV valves (`WAITING_VALVES`,
-     `CV_START_KICK`, `CV_HEATING`), clears active buffer harvesting (and clears
-     harvest cooldown once CV runs/kicks) and targets the CV zones.
-   - **200 L Buffer Harvesting (`BUFFER_HARVEST`):** Supports both **post-CV
-     continuation** (draining into demanding and already-open safe zones) and
-     **cold-start harvesting** (from `IDLE`, during `COOLDOWN`, or concurrently
-     during primary `DHW` — strictly into demanding safe zones). Uses per-zone
-     effective reference `max(T_floor_ref, T_air)` where `T_floor_ref` comes
-     from `resolve_zone_floor_ref_c()` (`t_floor_wk_c` / `t_floor_kt_c` ->
-     `t_floor_proxies_c` -> `T_air + 1.0 °C`), filters out offline,
-     stale/locked-out, PVC-capped `wk`, and overheated
-     (`>= max(comfort, display) + effective_flex_margin_c`, using
-     `ZoneIntent.flex_margin_c` when present so guest rooms without active
-     guests stay at `0.0 °C`, falling back to
-     `options.zone_flex_margin_c(zone_key)`), while active-CV / Start-Kick
-     emergency sink checks enforce a `1.5 °C` minimum floor
-     (`CV_EMERGENCY_OVERHEAT_MARGIN_C`) so `min_run_s` is never aborted on
-     `flex_margin_c = 0.0` zones, and evaluates calibrated `T_buf_top` with a
-     Schmitt trigger: **`22.0 °C` cold-start floor**
-     (`BUFFER_HARVEST_MIN_START_TEMP_C`) plus **`+2.5 °C` start margin** on cold
-     starts, **`+1.5 °C` stop margin** (without cold-start floor cutoff) with
-     **`60 s` low-ΔT debounce**, **`+0.2 °C` room demand hysteresis**
-     (`BUFFER_HARVEST_ROOM_HYST_C`), **`30 min` (`1800 s`) max duration**, and
-     **`25 min` (`1500 s`) anti-oscillation cooldown** on cold-start that is
-     **cleared whenever CV runs**.
-   - **Weekly Summer Exercise (`SUMMER_EXERCISE`):** In `ZOMER` (outside `DHW`)
-     every 7 days (`604,800 s`), preopens all online valves (`240 s`) then runs
-     the EC pump (`300 s`).
-   - **Idle (`IDLE`):** Requests pump off and all valves closed.
-1. **Layer 3 — Universal Hydraulic Sequencer (`_reconcile_hydraulics`):** Single
-   enforcement point shared by CV, buffer harvesting, and summer exercise so the
-   EC pump never deadheads against closed wax valves:
-   - **`228 s` wax-valve preopen (`VALVE_PREOPEN_S`):** Holds the EC pump off
-     (`SecondaryActivity.PREOPENING`, or `SUMMER_EXERCISE` during exercise
-     preopen) until at least one desired valve has been open `>= 228 s`.
-   - **`228 s` hot-swap overlap (`_select_overlap_valve`):** When flow targets
-     switch while the EC pump is already running and no new target valve is
-     preopened yet, holds one safe already-open valve open during preopen —
-     **never holding PVC-tripped `wk`** (forces a pump-stop drain instead so
-     over-temperature water is isolated).
-   - **`5 s` / `10 s` pump-stop drain (`_step_drain`):** Stops the EC pump
-     (`SecondaryActivity.DRAINING`), schedules rapid `follow_up_delay_s`
-     (`<= 5 s`, then `2 s` retries), and waits `>= 5 s` with
-     `ec_pump_on is False` confirmed (or `10 s` max wait) before closing
-     departing valves.
+### Layer 1: Global Safety Vetoes (`_evaluate_global_vetoes`)
 
-### Non-Obvious Executor & Guard Mechanics (`hp_executor.py`, `hp_guards.py`)
+Any active Layer-1 veto exits immediately with `SecondaryActivity.HOLD`:
 
-- **DHW re-trigger latch & timeout backoff (`_dhw_completed_intent_utc`,
-  `DHW_RETRY_BACKOFF_S`):** Because the planner runs every 15 min while the
-  executor runs every 1 min, a finished DHW cycle stamps `intent.generated_utc`
-  so the executor does not immediately re-trigger DHW before a fresh intent
-  arrives. A `900 s` (`DHW_START_TIMEOUT_S`) start timeout additionally imposes
-  an `1800 s` (`DHW_RETRY_BACKOFF_S`) monotonic retry backoff (cleared when
-  `dhw_run_requested` drops or a `"Tank"` cycle completes) so consecutive
-  15-minute intents cannot immediately burn EEPROM writes or starve CV.
-- **Self-healing reconciliation & EEPROM cap (`EepromBudget`,
-  `DHW_FORCE_PULSE_INTERVAL_S`, `eeprom_blocked_demand`):** Because `HpExecutor`
-  reconciles directly against live telemetry every 1 minute, transient HA
-  valve/pump/HP/DHW service failures self-heal on the next tick without
-  transactional rollback state. `wp_force_dhw_cmd` is only sent once live
-  `wp_heatpump_on is True` and `TOP4 == "DHW only"`, using a `300 s`
-  (`DHW_FORCE_PULSE_INTERVAL_S`) auto-fallback and retry throttle while the
-  3-way valve remains `"Room"`. Routine EEPROM writes are capped at
-  `eeprom_daily_cap` per rolling 24 h; safety and shutoff commands bypass the
-  cap, and `eeprom_blocked_demand=True` signals when the cap blocks a requested
-  CV or planned DHW start from idle.
-- **Conservative `±60 s` NTP restart anchors (`hp_guards.py`):** Persisted
-  timestamps are UTC epochs, while runtime guards use `time.monotonic()`. On
-  restart, minimum-duration guards (`min_run`, `min_off`, defrost recovery,
-  harvest cooldown) **subtract** `60 s` from reconstructed elapsed time (never
-  ending a guard prematurely), while maximum-duration guards (harvest `30 min`
-  cap) **add** `60 s` (never overshooting a limit) to absorb NTP clock skew.
+- **Defrost (`DEFROST_HOLD`):** Freezes Z1 writes, keeps valves and pump safe,
+  and enforces a `300 s` (`DEFROST_RECOVERY_S`) post-defrost recovery window.
+  During defrost plus recovery, it shifts any active `Start-Kick` or pre-Tank
+  `DHW` start-timeout clock forward so defrost time does not trigger false
+  timeouts.
+- **Cooling Passthrough (`COOLING_PASSTHROUGH`):** Clears CV, `DHW`, exercise,
+  drain, and active harvest state so native heat-pump cooling runs unimpeded.
+- **Safe Hold (`SAFE_HOLD`):** Activates when `HeishaMon` is offline,
+  `wp_heatpump_on is None`, `wp_operating_mode is None`, or
+  `wp_heating_mode != "direct"` (in compensation-curve mode, Z1 writes shift the
+  curve instead of setting `°C`). It refuses routine writes, **except** an
+  emergency PVC shutoff (`wp_heatpump_cmd=False`, `is_stop_or_safety=True`) when
+  `HeishaMon` is online, `wp_heatpump_on` is known, and `wk` trips
+  `>= max_surface_temp_c + 0.1 °C` immediately or `> max_surface_temp_c` for 2
+  consecutive ticks.
 
-## 4. Waterside Arbitration & Solo Sink-Gate (`zone_arbiter.py`)
+### Layer 2A: Primary Heat-Pump Reconciler (`_reconcile_primary`)
 
-- **Unified per-zone `flex_margin_c`:** Every zone carries a single configurable
-  flex margin (`ZoneProfile.flex_margin_c` / `ZoneSpec.default_flex_margin_c`,
-  with `0.0 °C` disabling flex participation). The same margin governs both solo
-  Sink-Gate headroom (`ANTI_SHORT_CYCLE_SINK`, Schmitt hysteresis
-  `min(0.20, 0.5 * flex_margin_c)`) and `BufferHarvestGuard` overheat caps
-  (`ZoneIntent.flex_margin_c`, falling back to
-  `options.zone_flex_margin_c(zone_key)`). For `wk`, the flex anchor is
-  `t_comfort_day_c` (falling back to `t_set_c` in `AFWEZIG` outside
-  `VACATION_PREHEAT`); all other zones anchor on `t_set_c`.
-- **Planned CV path (strict setpoint semantics):** When the planner schedules CV
-  (`wp_cv_planned` with active `wk`), `zone_arbiter` opens `wk` plus only
-  actively demanding, preheating, or hybrid-office floor-piggyback zones; no
-  unconditional bathroom overheat bonus opens during planned CV runs.
-- **Manifold-first 3-step Sink-Gate:** When no CV is planned, `zone_arbiter`
-  classifies upper zones into urgent, waiting, and office-piggyback buckets and
-  escalates thermal sink capacity across three steps before allowing the 9 kW
-  compressor (`>= tcap_min_thermal_power_w`, ~3.5 kW) to start:
-  1. **Demand bundle:** Urgent + waiting upper zones + office floor piggyback at
-     `initial_supply_c`.
-  1. **Same-manifold flex:** Eligible `ANTI_SHORT_CYCLE_SINK` zones on already
-     active manifolds (`active_manifolds`), sweeping candidate `T_sup`
-     (`26..28 °C`, or up to `t_sup_max_c` when `wk` is urgent).
-  1. **Other-manifold flex:** Remaining eligible `ANTI_SHORT_CYCLE_SINK` zones
-     on other manifolds (including `wk`, additionally guarded by
-     `t_surface_est_c < max_surface_temp_c - 0.40 °C`), sweeping candidate
-     `T_sup` from the lowest candidate upward.
-- **Frost bypass & deferral:** Any zone below `15.0 °C` (`FROST_GUARD`) bypasses
-  Sink-Gate deferral with the Step-3 valve set at the highest candidate `T_sup`;
-  otherwise insufficient sink defers urgent zones (`DEFERRED_NO_SINK`) and
-  waiting zones (`WAITING_FOR_PRIMARY`).
+Layer 2A drives two orthogonal `Panasonic Aquarea T-CAP` / `HeishaMon`
+registers: `wp_heatpump_state_switch` (soft-standby, keeping anti-freeze active)
+and `wp_operating_mode` (`"heat_only"` or `"dhw_only"` — never `"Heat+DHW"`):
 
-## 5. `MhiAcGuard` & `sonoff_guard` Internals
+- **`DHW` (`DHW`):** Starts planned `DHW` (respecting `defer_planned_dhw`,
+  `sonoff_heater_on is not True`, retry backoff/latch, CV `min_run_s` outside
+  `Start-Kick`, and `min_off_s`) across two separate ticks: first
+  `wp_operating_mode_cmd="dhw_only"`, then `wp_heatpump_cmd=True` once
+  `TOP4 == "DHW only"` is confirmed. Once `wp_heatpump_on is True`,
+  `TOP4 == "DHW only"`, and `threeway_valve != "Tank"`, it emits
+  `wp_force_dhw_cmd` — immediately if `dhw_force_pulse=True`, or as an
+  auto-fallback after `300 s` (`DHW_FORCE_PULSE_INTERVAL_S`) on `"Room"`
+  (throttled to every `300 s`).
+  - *Exit & target writes:* `DHW` exits on `"Room"` after seeing `"Tank"`
+    (setting `dhw_just_completed` and latching `intent.generated_utc`), on
+    cancellation, or after `900 s` (`DHW_START_TIMEOUT_S`) without `"Tank"`
+    (latching intent and setting `1800 s` `DHW_RETRY_BACKOFF_S` without false
+    completion). Pending `wp_dhw_target_cmd` writes run only when
+    `threeway_valve != "Tank"`, and CV cannot start on any tick that emits
+    `wp_heatpump_cmd=False`.
+- **CV (`WAITING_VALVES` / `CV_START_KICK` / `CV_HEATING`):** Enforces
+  `min_off_s` (bypassed by frost guard) and waits until at least one requested
+  online valve is preopened `>= 228 s`. Whenever `TOP4 != "Heat only"`, it emits
+  `wp_operating_mode_cmd="heat_only"` and waits 1 tick for confirmation before
+  `wp_heatpump_cmd=True` (never combining mode switch and start on one tick; see
+  [`runtime/README.md`](../../runtime/README.md) for `ha_actuator.py`'s dispatch
+  barriers including Barrier 4 `dhw_safe -> z1_heat` / `sonoff_on`).
+  - *`Start-Kick` & `Safe Step-Down`:* On warm-inlet starts (`f_comp < 15 Hz`
+    and `T_inlet > target - 3.0 °C`, falling back to calibrated `t_buf_bot` if
+    `wp_inlet_temp_c` is missing), `Start-Kick` lifts Z1 to
+    `min(t_max, max(t_min, t_goal, ceil(T_inlet + 3.5)))` until
+    `f_comp >= 15 Hz` holds for `120 s` (`900 s` timeout). During `CV_HEATING`,
+    `Safe Step-Down` lowers Z1 by `1 °C` at most every `300 s` only when
+    `T_outlet <= applied + 0.50 °C` (bypassing `eeprom_min_interval_s` during
+    post-kick step-down). Active CV exits on PVC trip, loss of any safe CV sink
+    (`min_overheat_margin_c = 1.5 °C`), or `not cv_run_requested` once
+    `min_run_s` has elapsed.
+- **Cooldown / Idle (`COOLDOWN` / `IDLE`):** Sets `wp_heatpump_cmd=False`
+  without rewriting dormant `TOP4`, saving EEPROM write cycles.
+
+### Layer 2B: Secondary Delivery Reconciler (`_reconcile_secondary`, `BufferHarvestGuard`)
+
+- **CV Flow:** Clears active harvesting and resets harvest cooldown once CV runs
+  or kicks.
+- **200 L `Buffer-Harvesting` (`BUFFER_HARVEST`):** Supports **post-CV
+  continuation** (demanding plus already-open safe zones) and **cold-start
+  harvesting** (from `IDLE`, `COOLDOWN`, or concurrent primary `DHW` — demanding
+  safe zones only). It evaluates calibrated `T_buf_top` against
+  `max(T_floor_ref, T_air)`, where `T_floor_ref` resolves `t_floor_wk_c` /
+  `t_floor_kt_c` -> `t_floor_proxies_c` -> `T_air + 1.0 °C`, and filters out
+  offline manifolds, `STALE_LOCKOUT`/blocked reasons, PVC-capped `wk`, and
+  overheated rooms (`>= max(comfort, display) + effective_flex_margin_c`, taking
+  `ZoneIntent.flex_margin_c` when finite or else
+  `options.zone_flex_margin_c(zone_key)`).
+  - *Thresholds & limits:* Cold-start requires `>= 22.0 °C` floor and
+    `>= ref + 2.5 °C`; stop and post-CV hold down to `> ref + 1.5 °C` (with no
+    `22.0 °C` floor) using `60 s` per-zone low-ΔT debounce. Room demand
+    hysteresis is `+0.20 °C`, maximum duration is `30 min` (`1800 s`), and
+    cold-start cooldown is `25 min` (`1500 s`, cleared when CV runs/kicks).
+- **Weekly Summer Exercise (`SUMMER_EXERCISE`):** In `ZOMER` (outside `DHW`),
+  every 7 days (`604,800 s`), preopens all online valves (`240 s`) and then runs
+  the EC pump (`300 s`).
+- **Idle (`IDLE`):** Turns the pump off and closes all valves.
+
+### Layer 3: Universal Hydraulic Sequencer (`_reconcile_hydraulics`)
+
+CV, `Buffer-Harvesting`, and summer exercise share Layer 3 so the EC pump never
+deadheads against closed wax valves:
+
+- **`228 s` wax-valve preopen (`VALVE_PREOPEN_S`):** Holds the pump off until at
+  least one desired valve has been open `>= 228 s`.
+- **`228 s` hot-swap overlap (`_select_overlap_valve`):** When flow targets
+  switch while the pump is running and no new valve is preopened yet, holds one
+  safe already-open valve open (preferring `wk` if safe, else oldest preopened;
+  **never holds PVC-tripped `wk`**).
+- **`5 s` / `10 s` pump-stop drain (`_step_drain`):** Stops the pump
+  (`DRAINING`), clears `harvest_zones`, emits short `follow_up_delay_s`, and
+  waits `>= 5 s` with `ec_pump_on is False` confirmed (or `10 s` max wait)
+  before closing departing valves.
+
+### Non-Obvious Executor & Guard Mechanics
+
+- **DHW re-trigger latch & timeout backoff:** Because the planner ticks every 15
+  min while the executor ticks every 1 min, finishing or timing out `DHW`
+  latches `intent.generated_utc` (`_dhw_completed_intent_utc`) so stale intents
+  cannot immediately re-trigger `DHW`. A `900 s` pre-Tank timeout also adds an
+  `1800 s` monotonic retry backoff (`DHW_RETRY_BACKOFF_S`).
+- **EEPROM budget (`EepromBudget`):** Caps routine mainboard writes at
+  `eeprom_daily_cap` per rolling 24 h (warning at `80 %`); stop/safety commands
+  bypass the cap.
+- **Conservative `±60 s` NTP restart anchors (`hp_guards.py`):** On restart,
+  minimum-duration guards (`min_run`, `min_off`, defrost recovery, harvest
+  cooldown) **subtract `60 s`** from elapsed time so they never end early, while
+  maximum-duration guards (harvest `30 min` cap) **add `60 s`** so they never
+  overshoot.
+- **Self-healing reconciliation:** Transient Home Assistant service failures
+  self-heal on the next 1-minute tick directly from live telemetry without
+  transactional rollback state.
+
+## 4. Mode Controller & Waterside Arbitration (`mode_controller.py`, `zone_arbiter.py`)
+
+- **72-hour summer hysteresis (`mode_controller.py`):** Maintains a rolling ring
+  (`192..288` samples, i.e., `48..72 h` minimum history for auto-summer). Active
+  `wp_cooling_active` forces effective mode `ZOMER`. Leaving `ZOMER` manually
+  (or via `30 min` living-room deficit / `< 15.0 °C` emergency unlock on
+  `manual_summer_lock`) stamps `manual_summer_exit_utc` to block auto-reentry
+  for `24 h` (cleared earlier if the 72 h mean drops below `summer_exit_72h_c`).
+- **Unified per-zone `flex_margin_c`:** One configurable margin per zone
+  (`0.0 °C` disables flex participation) governs both solo `Sink-Gate` headroom
+  (`ANTI_SHORT_CYCLE_SINK`, Schmitt hysteresis `min(0.20, 0.5 * flex_margin_c)`)
+  and `BufferHarvestGuard` overheat caps. For `wk`, the flex anchor is always
+  `zone_demand.t_comfort_day_c` (which `schedule_projection` sets to daytime or
+  return comfort); all other zones anchor on `t_set_c`.
+- **During active `DHW` (`dhw_active_now`):** Closes all CV valves
+  (`WAITING_FOR_PRIMARY` + `DHW_ACTIVE` when below effective target, else `OFF`
+  \+ `ON_TARGET`) and never forces the heat pump (`Room XOR Tank`).
+- **Planned CV path:** When `wp_cv_planned` is active with `wk`, opens `wk` plus
+  only actively demanding, preheating, or hybrid-office floor-piggyback zones
+  (no unconditional bathroom overheat bonus).
+- **Manifold-first 3-step `Sink-Gate`:** When no CV run is planned, `Sink-Gate`
+  protects the 9 kW compressor (`>= tcap_min_thermal_power_w`) from
+  short-cycling into a single small room:
+  1. **Demand bundle:** Bundles urgent plus waiting upper zones and office floor
+     piggyback at
+     `initial_supply_c = clamp(round(max_urgent_floor + 7 + min(3, max(0, (max_urgent_deficit - 0.6) * 3))), min_sup, max_sup)`.
+  1. **Same-manifold flex:** Adds eligible `ANTI_SHORT_CYCLE_SINK` zones on
+     `active_manifolds` and sweeps candidate `T_sup` (`26..30 °C`, or up to
+     `t_sup_max_c` when `wk` is urgent).
+  1. **Other-manifold flex:** Adds remaining eligible flex zones on other
+     manifolds (including `wk`, additionally guarded by
+     `t_surface_est_c < max_surface_temp_c - 0.40 °C`) and sweeps `T_sup`
+     upward.
+- **Frost bypass & deferral:** Any zone `< 15.0 °C` (`FROST_GUARD`) bypasses
+  `Sink-Gate` deferral by running Step 3 at the highest candidate `T_sup` (for
+  `HYBRIDE_KANTOOR`, hydronic frost guard is suppressed while
+  `office_ac_available` is `True`). Otherwise, insufficient sink emits
+  `DEFERRED_NO_SINK` for urgent zones and `WAITING_FOR_PRIMARY` for waiting
+  zones.
+
+## 5. `hybrid_office`, `MhiAcGuard` & `sonoff_guard`
+
+### Hybrid Attic Office (`hybrid_office.py`)
+
+`hybrid_office.py` coordinates the attic `MHI` split-AC and floor loop across 4
+`OfficeMode` states (`OFF`, `FLOOR_PIGGYBACK`, `AC_PREHEAT`, `AC_MAINTAIN`).
+When ground-floor CV makes `floor_heat_available=True`, it prefers floor-only
+`FLOOR_PIGGYBACK` and keeps the AC off. Otherwise, it runs twin-driven
+`AC_PREHEAT` (`estimate_office_ac_preheat_lead_time_min()`, `[15, 60] min`,
+`"medium"` fan) before active blocks/returns or on cold boosts, and
+`AC_MAINTAIN` (`"quiet"`/`"low"` fan hysteresis over `[0.3, 0.5] °C`). It
+protects the `15.0 -> 15.5 °C` frost floor via quiet `AC_MAINTAIN` when AC is
+available, while respecting active defrost vetoes and `MHI` manual overrides
+(which still allow floor piggyback).
 
 ### `MhiAcGuard` (`mhi_ac_guard.py`)
 
-- **`sent_mono: float | None`:** `None` indicates an adopted/restored state with
-  **no active echo-grace window**; a monotonic timestamp starts the `15 s`
-  `MHI_ECHO_GRACE_S` window during which stale ESPHome/HA state echoes are
-  ignored instead of being misclassified as a manual IR remote override.
-- **`_reacquire_pending` anti-relatch:** When a user override expires or is
-  cleared (`clear_override=True`), this flag suppresses IR-override detection
-  until the AC confirms the new BetonBatterij command — preventing the previous
-  IR state still sitting on the bus from immediately re-latching an override.
+- **`sent_mono: float | None`:** `None` marks adopted or restored state with no
+  active echo-grace window. A monotonic timestamp starts the `15 s`
+  `MHI_ECHO_GRACE_S` window so stale ESPHome/HA echoes are not misclassified as
+  manual IR remote overrides (`3 h` / `HARDWARE_OVERRIDE_DURATION_S`, `0.25 °C`
+  temp tolerance, case-normalized `fan_mode`).
+- **`_reacquire_pending` anti-relatch:** Set when an override expires or is
+  cleared so live IR state sitting on the bus does not immediately re-latch a
+  new override. It clears when live state reports `"off"`, matches desired
+  state, `send_command` is `False`, or `confirm_dispatch(SUCCEEDED)` records a
+  new command.
 - **Post-apply confirmation (`confirm_dispatch()`):** `step()` never mutates
-  `_last_sent_cmd` or `_sent_mono` before dispatch; `confirm_dispatch()` commits
-  the command on `DispatchOutcome.SUCCEEDED`, leaves prior confirmed state
-  untouched on `NOT_ATTEMPTED`/`FAILED_CLEAN`, and clears `_last_sent_cmd` /
-  `_observed_mode` with a `15 s` echo-grace hold (`_reacquire_pending=True`) on
-  `UNCERTAIN`.
+  `_last_sent_cmd` or `_sent_mono` before dispatch. `SUCCEEDED` commits the
+  command, `NOT_ATTEMPTED`/`FAILED_CLEAN` leave confirmed state untouched, and
+  `UNCERTAIN` clears `_last_sent_cmd` / `_observed_mode` with a `15 s` grace
+  hold (`_reacquire_pending=True`).
 
 ### `sonoff_guard` (`sonoff_guard.py`)
 
-- **Phase-1 vs. Phase-2 mutex:** Phase-1 lives in `domain/planner/` (schedules
-  legionella and WP DHW into disjoint slots). Phase-2 lives here in the 1-minute
-  loop: active WP `Tank`/backup-heater immediately forces Sonoff OFF, while an
-  active Sonoff sets `defer_planned_dhw=True` so the executor waits at least one
-  tick for relay off-confirmation before starting WP DHW.
-- **Ownership (`owned_by_bb`) & session latch:** Manual/external Sonoff runs
-  (e.g. negative-price boost) are preserved unless WP `Tank` safety forces a
-  cutoff. Once a managed run hits `cutoff_c`, `legionella_session_latched` holds
-  it OFF across the hysteresis band so the relay cannot chatter.
-- **Deadband freeze `[59.5, 60.0) °C`:** The `>= 60 °C` streak counter
-  increments at `>= 60.0 °C`, resets strictly below `59.5 °C`, and **freezes**
-  inside `[59.5, 60.0) °C` to prevent single-bit sensor noise near `60 °C` from
-  wiping out an almost-complete 15-minute sterilization streak.
+- **Phase-1 vs. Phase-2 mutex:** Phase-1 scheduling lives in `domain/planner/`
+  (disjoint slots), whereas Phase-2 enforcement runs every minute here. An
+  active heat pump on `Tank` or internal backup heater immediately forces
+  `Sonoff` OFF, while an active `Sonoff` sets `defer_planned_dhw=True` so
+  heat-pump `DHW` waits at least one tick for relay off-confirmation.
+- **Ownership (`owned_by_bb`) & session latch:** External or manual `Sonoff`
+  runs stay untouched unless `Tank` or backup-heater safety cuts them off. Once
+  a managed run hits `cutoff_c` (default `62.0 °C`),
+  `legionella_session_latched` holds it OFF across the `2.0 K` hysteresis band.
+  Stale or missing tank temperature turns off managed runs and defers planned
+  `DHW` if an external run is live.
+- **Streaks & deadband freeze `[59.5, 60.0) °C`:** The `>= 60.0 °C`
+  sterilization streak (`900 s` / 15 min) increments at `>= 60.0 °C`, resets
+  strictly below `59.5 °C`, and **freezes** inside `[59.5, 60.0) °C` so sensor
+  jitter near `60 °C` does not wipe out progress. Hot-skip streak requires
+  `300 s` within `1.0 °C` of target (`DHW_HOT_SKIP_MARGIN_C`).
