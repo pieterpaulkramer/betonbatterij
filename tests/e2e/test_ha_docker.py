@@ -26,8 +26,8 @@ from typing import Any
 import pytest
 
 from custom_components.betonbatterij import const
-from custom_components.betonbatterij.telemetry import telemetry_export
 from local_ha_test.scripts import ha_client, mock_house
+from tests._snapshot_decoder import decode_telemetry_snapshot
 from tests.e2e import conftest
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -739,7 +739,7 @@ def test_telemetry_snapshot_action(
         else raw_resp
     )
     assert isinstance(payload, dict)
-    decoded = telemetry_export.decode_telemetry_snapshot(payload)
+    decoded = decode_telemetry_snapshot(payload)
     assert decoded["integration_version"] == const.VERSION
     assert set(decoded["columns"].keys()) == set(const.RINGBUFFER_ALL_COLS)
     assert "wk" in decoded["flow_rates_l_min"]
@@ -758,7 +758,7 @@ def test_telemetry_snapshot_action(
         if isinstance(raw_filtered, dict)
         else raw_filtered
     )
-    dec_filtered = telemetry_export.decode_telemetry_snapshot(filtered_payload)
+    dec_filtered = decode_telemetry_snapshot(filtered_payload)
     assert dec_filtered["episode_bank"] is None
     assert dec_filtered["filters"] == {
         "days": 7,

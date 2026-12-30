@@ -28,6 +28,7 @@ from custom_components.betonbatterij.domain.twin import (
 from custom_components.betonbatterij.runtime import coordinator as coord_mod
 from custom_components.betonbatterij.runtime import maintenance
 from custom_components.betonbatterij.telemetry import telemetry_export
+from tests._snapshot_decoder import decode_telemetry_snapshot
 from tests.conftest import FakeHass, make_entry
 
 
@@ -112,7 +113,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
     # Empty RingBuffer round-trip first.
     empty_resp = await _call_snapshot(hass)
-    empty_dec = telemetry_export.decode_telemetry_snapshot(
+    empty_dec = decode_telemetry_snapshot(
         json.loads(json.dumps(empty_resp, allow_nan=False))
     )
     assert empty_dec["ringbuffer_meta"]["row_count"] == 0
@@ -137,7 +138,9 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
             priors.DAY1_PRIORS_WK, c_floor_wh_k=7123.5, h_loss_w_k=52.25
         )
     )
-    ep_cols = await coord.telemetry_store.async_get_columns(20)
+    ep_cols = await hass.async_add_executor_job(
+        coord.telemetry_store.database.get_columns, 20
+    )
     coord.engine.episode_bank._buckets["wk"]["night"].append(
         episode_bank.StoredEpisode(
             zone="wk",
@@ -155,13 +158,13 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
 
     # Full default snapshot: strict JSON + bit-exact float32 & NaN check.
     resp = await _call_snapshot(hass)
-    dec = telemetry_export.decode_telemetry_snapshot(
-        json.loads(json.dumps(resp, allow_nan=False))
-    )
+    dec = decode_telemetry_snapshot(json.loads(json.dumps(resp, allow_nan=False)))
     assert dec["ringbuffer_meta"]["row_count"] == total
     assert dec["ringbuffer_meta"]["lts_row_count"] == n_lts
     assert dec["ringbuffer_meta"]["raw_row_count"] == n_raw
-    expected = await coord.telemetry_store.async_get_columns(const.RINGBUFFER_ROWS)
+    expected = await hass.async_add_executor_job(
+        coord.telemetry_store.database.get_columns, const.RINGBUFFER_ROWS
+    )
     for col in const.RINGBUFFER_INT_COLS:
         assert dec["columns"][col] == expected[col]
     for col in const.RINGBUFFER_FLOAT_COLS:
@@ -191,13 +194,13 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     )
 
     # Filter permutations: include_lts=False, days=2, include_episode_bank=False.
-    dec_raw = telemetry_export.decode_telemetry_snapshot(
+    dec_raw = decode_telemetry_snapshot(
         await _call_snapshot(hass, {"include_lts": False})
     )
     assert dec_raw["ringbuffer_meta"]["row_count"] == n_raw
     assert dec_raw["ringbuffer_meta"]["lts_row_count"] == 0
 
-    dec_2d = telemetry_export.decode_telemetry_snapshot(
+    dec_2d = decode_telemetry_snapshot(
         await _call_snapshot(hass, {"days": 2, "include_episode_bank": False})
     )
     assert dec_2d["ringbuffer_meta"]["row_count"] == 2 * const.STEPS_PER_DAY
@@ -209,7 +212,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         coord.telemetry_store.database.append_rows,
         [_make_row(gap_base + g * const.DT_STEP_S, idx=g) for g in range(10)],
     )
-    dec_gap = telemetry_export.decode_telemetry_snapshot(
+    dec_gap = decode_telemetry_snapshot(
         await _call_snapshot(hass, {"days": 1, "include_episode_bank": False})
     )
     assert dec_gap["ringbuffer_meta"]["row_count"] == 10
@@ -277,7 +280,7 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
         episode_bank={"buckets": {"wk": {"night": [{"unique_id": secrets[3]}]}}},
         captured_at_utc=1_795_000_500,
     )
-    decoded = telemetry_export.decode_telemetry_snapshot(encoded)
+    decoded = decode_telemetry_snapshot(encoded)
     combined = json.dumps(encoded, allow_nan=False) + json.dumps(
         decoded, allow_nan=False
     )
@@ -286,9 +289,9 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
 
     # Corruption guards.
     with pytest.raises(ValueError, match="schema_version"):
-        telemetry_export.decode_telemetry_snapshot({**encoded, "schema_version": 99})
+        decode_telemetry_snapshot({**encoded, "schema_version": 99})
     with pytest.raises(ValueError, match="CRC32 mismatch"):
-        telemetry_export.decode_telemetry_snapshot(
+        decode_telemetry_snapshot(
             {
                 **encoded,
                 "ringbuffer": {
@@ -298,7 +301,7 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
             }
         )
     with pytest.raises(ValueError, match="CRC32 mismatch on episode_bank"):
-        telemetry_export.decode_telemetry_snapshot(
+        decode_telemetry_snapshot(
             {
                 **encoded,
                 "episode_bank": {

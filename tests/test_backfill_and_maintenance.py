@@ -832,9 +832,9 @@ async def test_6h_maintenance_prunes_rows_older_than_90_days() -> None:
     )
 
     assert coord.telemetry_store.row_count == 3
-    assert coord.telemetry_store.oldest_ts_utc == cutoff_ts
+    assert coord.telemetry_store.stats.oldest_ts_utc == cutoff_ts
     assert coord.telemetry_store.latest_ts_utc == latest_ts
-    cols = await coord.telemetry_store.async_get_columns()
+    cols = await hass.async_add_executor_job(coord.telemetry_store.database.get_columns)
     assert cols["ts_utc"] == [cutoff_ts, latest_ts - DT_STEP_S, latest_ts]
 
 
@@ -911,7 +911,9 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     assert int(coord.last_raw_row["ts_utc"]) == backfill_end_ts
     assert coord.clock_guard.last_accepted_utc == backfill_end_ts
 
-    cols = await coord.telemetry_store.async_get_columns()
+    cols = await _hass.async_add_executor_job(
+        coord.telemetry_store.database.get_columns
+    )
     assert cols["ts_utc"] == [raw_start_ts + DT_STEP_S, backfill_end_ts]
 
     # Part 2: Shutdown mid-backfill before commit aborts with 0 rows written.
@@ -953,8 +955,7 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     assert result_aborted == 0
     assert coord2.is_shut_down() is True
     assert coord2._maintenance.is_closed() is True
-    db_path2 = coord2.telemetry_store.db_path
-    assert db_path2 is not None
+    db_path2 = Path(_hass2.config.path(TELEMETRY_DB_FILENAME))
     with contextlib.closing(sqlite3.connect(str(db_path2))) as raw_conn2:
         row_cnt = raw_conn2.execute(
             f"SELECT COUNT(*) FROM {TELEMETRY_DB_TABLE}"
@@ -1067,7 +1068,9 @@ async def test_cold_start_backfill_waits_for_inflight_5m_tick_and_aborts_if_popu
         f"append_entered:{inflight_ts}",
         f"append_committed:{inflight_ts}",
     ]
-    cols = await coord.telemetry_store.async_get_columns()
+    cols = await _hass.async_add_executor_job(
+        coord.telemetry_store.database.get_columns
+    )
     assert cols["ts_utc"] == [inflight_ts]
     assert int(coord.last_raw_row["ts_utc"]) == inflight_ts
 
@@ -1286,7 +1289,9 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
     assert coord2.clock_guard.last_accepted_utc == now_utc
     assert coord2.telemetry_store.row_count == 2
 
-    cols = await coord2.telemetry_store.async_get_columns()
+    cols = await hass2.async_add_executor_job(
+        coord2.telemetry_store.database.get_columns
+    )
     assert cols["ts_utc"] == [prev_ts, now_utc]
     assert bool(int(cols["flags"][0]) & FLAG_GAP_BRIDGED) is False
     assert bool(int(cols["flags"][1]) & FLAG_GAP_BRIDGED) is True
@@ -1381,11 +1386,20 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
         order.append("append_committed")
         return stats
 
-    async def _forbid_get_columns(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("Unexpected extra 48h SQLite re-read under lock")
+    get_columns_calls = 0
+    orig_get_columns = coord.telemetry_store.database.get_columns
+
+    def _counting_get_columns(*args: Any, **kwargs: Any) -> Any:
+        nonlocal get_columns_calls
+        get_columns_calls += 1
+        if get_columns_calls > 1:
+            raise AssertionError("Unexpected extra 48h SQLite re-read under lock")
+        return orig_get_columns(*args, **kwargs)
 
     monkeypatch.setattr(coord.telemetry_store, "async_append_row", _gated_append_row)
-    monkeypatch.setattr(coord.telemetry_store, "async_get_columns", _forbid_get_columns)
+    monkeypatch.setattr(
+        coord.telemetry_store.database, "get_columns", _counting_get_columns
+    )
 
     tick_task = asyncio.create_task(
         coord._async_on_5m_tick(datetime.fromtimestamp(inflight_ts, tz=UTC))
@@ -1418,6 +1432,7 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
     assert order == ["append_entered", "append_committed", "compute"]
     assert solver_ts == [t0, inflight_ts]
     assert apply_extra_cols == [None]
+    assert get_columns_calls == 1
 
 
 @pytest.mark.anyio
@@ -1496,9 +1511,9 @@ async def test_shutdown_drains_inflight_5m_tick_before_flush(
 
     assert order == ["append_entered", "append_committed", "flush_storage"]
     assert "Failed persisting 5m telemetry row" not in caplog.text
-    with contextlib.closing(sqlite3.connect(str(coord.telemetry_store.db_path))) as (
-        raw_conn
-    ):
+    with contextlib.closing(
+        sqlite3.connect(str(Path(hass.config.path(TELEMETRY_DB_FILENAME))))
+    ) as raw_conn:
         stored_ts = [
             int(row[0])
             for row in raw_conn.execute(
@@ -1566,7 +1581,9 @@ async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
     assert coord2.telemetry_store.row_count == 1
 
     await coord2._async_on_5m_tick(datetime.fromtimestamp(t2, tz=UTC))
-    cols = await coord2.telemetry_store.async_get_columns(10)
+    cols = await hass2.async_add_executor_job(
+        coord2.telemetry_store.database.get_columns, 10
+    )
     assert [int(ts) for ts in cols["ts_utc"]] == [t0, t2]
     assert bool(int(cols["flags"][1]) & FLAG_GAP_BRIDGED) is True
     assert cols["t_air_wk_c"][1] == pytest.approx(21.75)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import sqlite3
@@ -20,7 +21,6 @@ from custom_components.betonbatterij.const import (
     FLAG_VALID_WK,
     FLAG_Z1_OFF_HARVEST,
     RINGBUFFER_ALL_COLS,
-    RINGBUFFER_FLOAT_COLS,
     RINGBUFFER_ROWS,
     TELEMETRY_DB_FILENAME,
     TELEMETRY_DB_TABLE,
@@ -506,7 +506,6 @@ def test_clock_jump_guard_ntp_immunity() -> None:
 def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> None:
     """SQLite DB enforces 60-col schema, NULL<->NaN coercion, & chronological slices."""
     empty_db = TelemetryDatabase(tmp_path / "empty_init.db")
-    assert empty_db.db_path == tmp_path / "empty_init.db"
     init_stats, init_latest = empty_db.initialize()
     assert init_stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
     assert init_latest is None
@@ -539,7 +538,6 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
     # File-backed DB verifies WAL journal mode, empty prune, & raw SQL NULL storage.
     db_path = tmp_path / TELEMETRY_DB_FILENAME
     db = TelemetryDatabase(db_path)
-    assert db.db_path == db_path
     db.initialize()
     assert db.prune_old_rows() == 0
     with contextlib.closing(sqlite3.connect(str(db_path))) as mode_conn:
@@ -580,7 +578,7 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
     db.append_rows(filler_rows)
 
     assert db.row_count == 10
-    assert db.oldest_ts_utc == base_ts
+    assert db.stats.oldest_ts_utc == base_ts
     assert db.latest_ts_utc == base_ts + 9 * DT_STEP_S
 
     all_cols = db.get_columns(max_rows=RINGBUFFER_ROWS)
@@ -598,7 +596,7 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
         assert math.isnan(float(all_cols[null_col][0]))
     assert math.isclose(float(all_cols["t_wp_out_c"][0]), 31.25, abs_tol=1e-9)
 
-    # Chronological slicing with max_rows, min_ts_utc, max_ts_utc, & max_rows=1.
+    # Chronological slicing with max_rows, max_ts_utc, & max_rows=1.
     tail1 = db.get_columns(max_rows=1)
     assert tail1["ts_utc"] == [base_ts + 9 * DT_STEP_S]
     assert tail1["t_floor_wk_c"] == pytest.approx([29.0])
@@ -606,7 +604,6 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
 
     bounded = db.get_columns(
         max_rows=3,
-        min_ts_utc=base_ts + 2 * DT_STEP_S,
         max_ts_utc=base_ts + 6 * DT_STEP_S,
     )
     assert bounded["ts_utc"] == [
@@ -670,7 +667,7 @@ def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
     # 90-day retention pruning removes strictly older rows and keeps cutoff_90d+.
     assert db.prune_old_rows(TELEMETRY_RETENTION_DAYS) == 2
     assert db.row_count == 3
-    assert db.oldest_ts_utc == cutoff_90d
+    assert db.stats.oldest_ts_utc == cutoff_90d
     assert db.latest_ts_utc == latest_ts
 
     with pytest.raises(ValueError, match="retention_days must be positive"):
@@ -732,7 +729,6 @@ async def test_ha_telemetry_store_async_lifecycle_off_loop(tmp_path: Path) -> No
     db_path = tmp_path / TELEMETRY_DB_FILENAME
     store = HATelemetryStore(hass, db_path)
 
-    assert store.db_path == db_path
     stats0, latest0 = await store.async_initialize()
     assert stats0 == TelemetryStats()
     assert latest0 is None
@@ -754,17 +750,21 @@ async def test_ha_telemetry_store_async_lifecycle_off_loop(tmp_path: Path) -> No
     )
     assert inserted == 3
     assert store.row_count == 3
-    assert store.oldest_ts_utc == stale_ts
+    assert store.stats.oldest_ts_utc == stale_ts
 
-    cols = await store.async_get_columns(
-        max_rows=10, min_ts_utc=latest_ts - DT_STEP_S, max_ts_utc=latest_ts
+    cols = await hass.async_add_executor_job(
+        functools.partial(store.database.get_columns, 10, max_ts_utc=latest_ts)
     )
-    assert cols["ts_utc"] == [latest_ts - DT_STEP_S, latest_ts]
+    assert cols["ts_utc"] == [
+        stale_ts,
+        latest_ts - DT_STEP_S,
+        latest_ts,
+    ]
 
     pruned = await store.async_prune_old_rows(TELEMETRY_RETENTION_DAYS)
     assert pruned == 1
     assert store.row_count == 2
-    assert store.oldest_ts_utc == latest_ts - DT_STEP_S
+    assert store.stats.oldest_ts_utc == latest_ts - DT_STEP_S
 
 
 def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
@@ -937,11 +937,8 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
     assert len(list(rep_dir.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))) == 1
 
 
-def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
-    tmp_path: Path,
-) -> None:
-    """Empty strings from SQLite Web decode cleanly; schema evolution ignores case."""
-    # Part 1: SQLite Web clearing cells to `""` must not raise ValueError.
+def test_telemetry_db_empty_string_cells(tmp_path: Path) -> None:
+    """Empty strings cleared from SQLite Web decode cleanly without ValueError."""
     db_path = tmp_path / "empty_cells.db"
     ts_val = 1_769_500_300
     db = TelemetryDatabase(db_path)
@@ -965,41 +962,3 @@ def test_telemetry_db_empty_string_cells_and_case_insensitive_schema(
     cols = db_reopen.get_columns()
     assert cols["flags"] == [0]
     assert math.isnan(float(cols["t_air_wk_c"][0]))
-
-    # Part 2: Mixed-case `T_AIR_WK_C` + 3 omitted columns evolve via ALTER TABLE.
-    mixed_path = tmp_path / "mixed_case.db"
-    omitted_cols = RINGBUFFER_FLOAT_COLS[-3:]
-    col_defs: list[str] = [
-        "ts_utc INTEGER PRIMARY KEY",
-        "flags INTEGER NOT NULL DEFAULT 0",
-    ]
-    for col in RINGBUFFER_FLOAT_COLS[:-3]:
-        col_name = "T_AIR_WK_C" if col == "t_air_wk_c" else col
-        col_defs.append(f"{col_name} REAL")
-
-    with contextlib.closing(sqlite3.connect(str(mixed_path))) as raw_conn, raw_conn:
-        raw_conn.execute(f"CREATE TABLE {TELEMETRY_DB_TABLE} ({', '.join(col_defs)})")
-        raw_conn.execute(
-            f"INSERT INTO {TELEMETRY_DB_TABLE} (ts_utc, flags, T_AIR_WK_C) "
-            "VALUES (?, ?, ?)",
-            (ts_val, FLAG_VALID_WK, 20.75),
-        )
-
-    db_mixed = TelemetryDatabase(mixed_path)
-    stats_m, latest_m = db_mixed.initialize()
-    assert stats_m == TelemetryStats(
-        row_count=1, oldest_ts_utc=ts_val, latest_ts_utc=ts_val
-    )
-    assert latest_m is not None
-    assert math.isclose(float(latest_m["t_air_wk_c"]), 20.75, abs_tol=1e-9)
-    for added_col in omitted_cols:
-        assert math.isnan(float(latest_m[added_col]))
-
-    with contextlib.closing(sqlite3.connect(str(mixed_path))) as raw_conn:
-        lower_cols = {
-            str(info[1]).lower()
-            for info in raw_conn.execute(
-                f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
-            ).fetchall()
-        }
-    assert lower_cols == {c.lower() for c in RINGBUFFER_ALL_COLS}

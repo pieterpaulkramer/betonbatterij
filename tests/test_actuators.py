@@ -22,6 +22,19 @@ from tests.conftest import (
     seed_house_states,
 )
 
+_DHW_SONOFF_ON = cc.DhwLiveState(
+    t_top_c=48.0,
+    t_bot_c=44.0,
+    t_ntc_c=47.0,
+    top_fresh=True,
+    ntc_fresh=True,
+    threeway_valve="Room",
+    heishamon_dhw_target_c=52.0,
+    sonoff_heater_on=True,
+    wp_internal_heater_on=False,
+    sonoff_power_w=0.0,
+)
+
 
 @pytest.mark.anyio
 async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> None:
@@ -37,7 +50,7 @@ async def test_actuator_adapter_active_control_gate_and_dhw_dispatch_order() -> 
         ts_utc=now_utc,
         wp_heatpump_on=False,
         wp_operating_mode="Heat only",
-        sonoff_heater_on=True,
+        dhw=_DHW_SONOFF_ON,
         ec_pump_on=False,
     )
     plan_dhw = cc.ActuatorStepPlan(
@@ -182,7 +195,7 @@ async def test_actuator_adapter_all_four_hard_dependency_barriers() -> None:
     # Barrier 1: Sonoff turn_off fails -> abort WP DHW start (2.8+3 kW fuse mutex).
     failed1, calls1 = await _apply_step(
         primary_activity=cc.PrimaryActivity.DHW,
-        tel=make_telemetry(sonoff_heater_on=True, wp_heatpump_on=False),
+        tel=make_telemetry(dhw=_DHW_SONOFF_ON, wp_heatpump_on=False),
         fail_on=("switch", "turn_off", e.sonoff_dhw_heater_switch),
         sonoff_cmd=False,
         wp_operating_mode_cmd="dhw_only",
@@ -589,7 +602,7 @@ async def test_actuator_adapter_dispatch_report_mhi_partial_timeout_cancel(
                 desired=make_desired(sonoff_heater_on=False),
                 sonoff_cmd=False,
             ),
-            live_telemetry=make_telemetry(ts_utc=now_utc, sonoff_heater_on=True),
+            live_telemetry=make_telemetry(ts_utc=now_utc, dhw=_DHW_SONOFF_ON),
             report=wp_report,
             active_control=True,
         )

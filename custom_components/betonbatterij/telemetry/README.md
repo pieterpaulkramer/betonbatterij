@@ -43,9 +43,9 @@ integrator into SQLite, which feeds diagnostic exports and telemetry snapshots:
 - **SQLite storage (`telemetry_db.py`):** `TelemetryDatabase` (wrapped for HA
   executor dispatch by `HATelemetryStore`) serves as the single source of truth
   on disk with no duplicate in-memory row buffer.
-- **Exports & wire codec (`telemetry_export.py`):** Exports write Syncthing-safe
-  `telemetry_5m.csv` and `fit_report.json` atomically (`.tmp` → `flush()` →
-  `fsync()` → `os.replace()`). This module also encodes and decodes redacted
+- **Exports & snapshot encoder (`telemetry_export.py`):** Exports write
+  Syncthing-safe `telemetry_5m.csv` and `fit_report.json` atomically (`.tmp` →
+  `flush()` → `fsync()` → `os.replace()`). This module also encodes redacted
   gzip+base64 columnar snapshots (`columnar_le_u32_f32_gzip_b64` plus
   `json_gzip_b64` episode bank) for `betonbatterij.get_telemetry_snapshot`.
 
@@ -60,14 +60,14 @@ ______________________________________________________________________
   holding that lock so external SQLite tools, `VACUUM`, and Home Assistant
   backups avoid stale handles and lock contention. Event-loop code reads cached
   `TelemetryStats` (`row_count`, `oldest_ts_utc`, `latest_ts_utc`) in O(1).
-- **Schema evolution & 90-day retention:** Table `telemetry` stores the
-  canonical schema from `const.py` (`ts_utc INTEGER PRIMARY KEY`,
-  `flags INTEGER`, and float columns mapping `NaN` ↔ SQL `NULL`). At startup,
-  `TelemetryDatabase` runs `PRAGMA quick_check` and case-insensitive additive
-  `ALTER TABLE telemetry ADD COLUMN` evolution for any missing columns. During
-  6-hour maintenance, `HATelemetryStore.async_prune_old_rows()` calls
-  `prune_old_rows()` to delete rows older than `TELEMETRY_RETENTION_DAYS` (`90`
-  days) relative to the **newest stored row** (`stats.latest_ts_utc`).
+- **Schema & 90-day retention:** Table `telemetry` stores the canonical schema
+  from `const.py` (`ts_utc INTEGER PRIMARY KEY`, `flags INTEGER`, and float
+  columns mapping `NaN` ↔ SQL `NULL`). At startup, `TelemetryDatabase` runs
+  `PRAGMA quick_check` and `CREATE TABLE IF NOT EXISTS` (column changes require
+  a manual reset or migration). During 6-hour maintenance,
+  `HATelemetryStore.async_prune_old_rows()` calls `prune_old_rows()` to delete
+  rows older than `TELEMETRY_RETENTION_DAYS` (`90` days) relative to the
+  **newest stored row** (`stats.latest_ts_utc`).
 - **Corruption quarantine & error boundary:** On `SQLITE_CORRUPT`,
   `SQLITE_NOTADB`, or a failed `PRAGMA quick_check`, sidecars (`-wal`, `-shm`,
   `-journal`) are quarantined to `.corrupt.<ts>` before the main database file

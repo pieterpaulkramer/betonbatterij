@@ -894,8 +894,7 @@ async def test_diagnostics_schema_parity_redaction_and_json_strictness() -> None
     assert rb_diag["row_count"] == 0
     assert rb_diag["oldest_ts_utc"] == 0
     assert rb_diag["latest_ts_utc"] == 0
-    db_path = coord.telemetry_store.db_path
-    assert db_path is not None
+    db_path = Path(coord.hass.config.path(const.TELEMETRY_DB_FILENAME))
     assert str(db_path) not in serialized
     assert db_path.parent.name not in serialized
     assert diag_pop["layer2a"]["active_control"] is False

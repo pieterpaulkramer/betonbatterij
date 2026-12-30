@@ -36,6 +36,7 @@ from ..domain.control_contracts import (
     ValveIntentKind,
     default_zone_profiles,
 )
+from ..domain.physics import building
 from ..domain.planner import planning_pipeline
 from . import forecast_fetcher, ha_reader, watchdog
 
@@ -116,12 +117,27 @@ class PlanningRunner:
         """Initialize the forecast fetcher, private lock, and empty plan state."""
         self._hass = hass
         self._tz_name = tz_name
+        ha_config = hass.config
+        config_lat = primitives.parse_finite_float(ha_config.latitude)
+        config_lon = primitives.parse_finite_float(ha_config.longitude)
+        if lat_deg is not None:
+            self._lat_deg: float = float(lat_deg)
+        elif config_lat is not None:
+            self._lat_deg = config_lat
+        else:
+            self._lat_deg = building.LATITUDE_DEG
+
+        if lon_deg is not None:
+            self._lon_deg: float = float(lon_deg)
+        elif config_lon is not None:
+            self._lon_deg = config_lon
+        else:
+            self._lon_deg = building.LONGITUDE_DEG
+
         self.forecast_fetcher = forecast_fetcher.ForecastFetcher(
             hass,
             entities,
             tz_name=tz_name,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
             jeroen_api_key=jeroen_api_key,
         )
         self.last_plan: planning_pipeline.PlanningPipelineOutput | None = None
@@ -347,8 +363,8 @@ class PlanningRunner:
             previous_dhw_plan=self.last_dhw_plan,
             bypass_hysteresis=bool(bypass_hysteresis)
             or self.forecast_fetcher.last_epex_newly_covered_tomorrow,
-            lat_deg=self.forecast_fetcher.lat_deg,
-            lon_deg=self.forecast_fetcher.lon_deg,
+            lat_deg=self._lat_deg,
+            lon_deg=self._lon_deg,
             ac_available=ctx.bundle.telemetry.ac_hvac_mode is not None,
             tz_name=self._tz_name,
         )

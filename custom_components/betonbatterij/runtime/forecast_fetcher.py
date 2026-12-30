@@ -56,7 +56,7 @@ EPEX_RETRY_BACKOFF_S: tuple[int, ...] = (30, 120, 300)
 JEROEN_PRICE_FORECAST_URL: str = "https://jeroen.nl/api/dynamische-energieprijzen/v2/"
 JEROEN_RETRY_BACKOFF_S: tuple[int, ...] = (1800, 3600)
 JEROEN_RATE_LIMIT_MAX_RESET_S: int = 48 * 3600
-DEFAULT_SERVICE_TIMEOUT_S: float = 15.0
+_SERVICE_TIMEOUT_S: float = 15.0
 SOLAR_QUERY_HORIZON_HOURS: int = 48
 
 _KEY_QUERY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
@@ -72,15 +72,9 @@ class JeroenFetchOutcome:
 
 
 __all__ = [
-    "DEFAULT_SERVICE_TIMEOUT_S",
-    "EPEX_RETRY_BACKOFF_S",
-    "FORECAST_SOLAR_MIN_POLL_S",
     "JEROEN_PRICE_FORECAST_URL",
     "JEROEN_RETRY_BACKOFF_S",
-    "SCHEDULES_MIN_POLL_S",
-    "WEATHER_MIN_POLL_S",
     "ForecastFetcher",
-    "JeroenFetchOutcome",
 ]
 
 
@@ -348,43 +342,22 @@ class ForecastFetcher:
         hass: HomeAssistant,
         entities: HouseEntityConfig = HOUSE_ENTITIES,
         *,
-        service_timeout_s: float = DEFAULT_SERVICE_TIMEOUT_S,
         tz_name: str | None = None,
-        lat_deg: float | None = None,
-        lon_deg: float | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         jeroen_api_key: str | None = None,
     ) -> None:
         """Initialize the forecast fetcher with HA config and monotonic clock."""
         self.hass = hass
         self.entities = entities
-        self.service_timeout_s = max(1.0, float(service_timeout_s))
         self._monotonic = monotonic
 
-        ha_config = hass.config
-        config_tz = ha_config.time_zone
+        config_tz = hass.config.time_zone
         if isinstance(tz_name, str) and tz_name.strip():
             self.tz_name: str = tz_name.strip()
         elif isinstance(config_tz, str) and config_tz.strip():
             self.tz_name = config_tz.strip()
         else:
             self.tz_name = building.TIMEZONE_NAME
-
-        config_lat = primitives.parse_finite_float(ha_config.latitude)
-        config_lon = primitives.parse_finite_float(ha_config.longitude)
-        if lat_deg is not None:
-            self.lat_deg: float = float(lat_deg)
-        elif config_lat is not None:
-            self.lat_deg = config_lat
-        else:
-            self.lat_deg = building.LATITUDE_DEG
-
-        if lon_deg is not None:
-            self.lon_deg: float = float(lon_deg)
-        elif config_lon is not None:
-            self.lon_deg = config_lon
-        else:
-            self.lon_deg = building.LONGITUDE_DEG
 
         self._last_solar_poll_mono: float | None = None
         self._last_weather_poll_mono: float | None = None
@@ -421,7 +394,7 @@ class ForecastFetcher:
         """Perform an async HTTP GET via HA's shared aiohttp ClientSession."""
         session = async_get_clientsession(self.hass)
         async with (
-            asyncio.timeout(self.service_timeout_s),
+            asyncio.timeout(_SERVICE_TIMEOUT_S),
             session.get(url, params=dict(params)) as resp,
         ):
             status = int(resp.status)
@@ -460,7 +433,7 @@ class ForecastFetcher:
             self.hass.services.async_call(
                 domain, service, data, blocking=True, return_response=True
             ),
-            timeout=self.service_timeout_s,
+            timeout=_SERVICE_TIMEOUT_S,
         )
 
     def read_workday_today(self) -> bool | None:

@@ -10,8 +10,8 @@ sensor paths share a single `DeadbandThrottle` helper.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, is_dataclass
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,17 +48,6 @@ HEARTBEAT_THROTTLE_S: float = 300.0
 def _round_to_precision(value: float, precision: int) -> int | float:
     """Round a finite float to `precision` decimals (or `int` when `<= 0`)."""
     return round(value) if precision <= 0 else round(value, precision)
-
-
-def _to_plain_dict(obj: object) -> dict[str, Any]:
-    """Convert a dataclass or mapping into an `orjson`-safe plain `dict`."""
-    if obj is None:
-        return {}
-    if (is_dataclass(obj) and not isinstance(obj, type)) or isinstance(obj, Mapping):
-        sanitized = primitives.to_jsonable(obj)
-        if isinstance(sanitized, dict):
-            return sanitized
-    return {}
 
 
 class DeadbandThrottle:
@@ -380,20 +369,16 @@ class BetonBatterijZoneFitSensor(BetonBatterijEntity, SensorEntity):
             return
         self._last_fit_gen = fit_generation
 
-        fit_summary = _to_plain_dict(
-            self.coordinator.engine.get_zone_fit_summary(self._zone)
-        )
+        fit_summary = self.coordinator.engine.get_zone_fit_summary(self._zone)
         attributes: dict[str, Any] = {
-            section_key: dict(fit_summary.get(section_key) or {})
+            section_key: fit_summary.get(section_key) or {}
             for section_key in self._DICT_KEYS
         }
-        attributes["fisher_1sigma_std"] = dict(
-            fit_summary.get("fisher_1sigma_std") or {}
-        )
-        attributes["collinearity_warnings"] = list(
+        attributes["fisher_1sigma_std"] = fit_summary.get("fisher_1sigma_std") or {}
+        attributes["collinearity_warnings"] = (
             fit_summary.get("collinearity_warnings") or []
         )
-        attributes["bound_warnings"] = list(fit_summary.get("bound_warnings") or [])
+        attributes["bound_warnings"] = fit_summary.get("bound_warnings") or []
         attributes["ringbuffer_rows"] = (
             coordinator_snapshot.ringbuffer_rows
             if coordinator_snapshot is not None
@@ -436,7 +421,6 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
             translation_key="fit_warmtepomp_cop",
         )
         self._last_fit_gen: int | None = None
-        self._cached_cop_params: contracts.CopParameters = coordinator.engine.cop_params
         self._cached_cop_diag: dict[str, Any] = {}
         self._cached_buf_offsets: dict[str, Any] = {}
         self._throttle = DeadbandThrottle(deadband=0.05, max_interval_s=3600.0)
@@ -450,12 +434,6 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         self._refresh_from_engine(force=False, write_state=True)
 
-    def _compute_live_expected_cop(self) -> float:
-        """Delegate live space-heating COP prediction strictly to `domain/`."""
-        return self.coordinator.engine.predict_live_expected_cop(
-            self.coordinator.last_raw_row
-        )
-
     def _refresh_from_engine(self, *, force: bool, write_state: bool = True) -> None:
         coordinator_snapshot = self.snapshot
         fit_generation = (
@@ -467,31 +445,33 @@ class BetonBatterijCopFitSensor(BetonBatterijEntity, SensorEntity):
         gen_changed = self._last_fit_gen is None or fit_generation != self._last_fit_gen
         if force or gen_changed:
             engine = self.coordinator.engine
-            self._cached_cop_params = engine.cop_params
-            self._cached_cop_diag = _to_plain_dict(engine.cop_diagnostics)
-            self._cached_buf_offsets = _to_plain_dict(engine.buffer_offsets)
+            self._cached_cop_diag = primitives.to_jsonable(engine.cop_diagnostics)
+            self._cached_buf_offsets = primitives.to_jsonable(engine.buffer_offsets)
             self._last_fit_gen = fit_generation
 
-        live_cop = round(self._compute_live_expected_cop(), 2)
+        live_cop = round(
+            self.coordinator.engine.predict_live_expected_cop(
+                self.coordinator.last_raw_row
+            ),
+            2,
+        )
         should_write, _ = self._throttle.evaluate(
             live_cop, time.monotonic(), force=force or gen_changed
         )
         if not should_write:
             return
 
-        cached_params = self._cached_cop_params
+        cop_params = self.coordinator.engine.cop_params
         self._attr_native_value = live_cop
-        self._attr_extra_state_attributes = primitives.to_jsonable(
-            {
-                "eta_carnot_cv": round_finite(cached_params.eta_carnot_cv, 4),
-                "beta_defrost": round_finite(cached_params.beta_defrost, 4),
-                "eta_carnot_dhw": round_finite(cached_params.eta_carnot_dhw, 4),
-                "delta_p_wp_bias_w": round_finite(cached_params.delta_p_wp_bias_w, 1),
-                "live_expected_cop": round_finite(live_cop, 2),
-                "cop_diagnostics": self._cached_cop_diag,
-                "buffer_offsets": self._cached_buf_offsets,
-            }
-        )
+        self._attr_extra_state_attributes = {
+            "eta_carnot_cv": round_finite(cop_params.eta_carnot_cv, 4),
+            "beta_defrost": round_finite(cop_params.beta_defrost, 4),
+            "eta_carnot_dhw": round_finite(cop_params.eta_carnot_dhw, 4),
+            "delta_p_wp_bias_w": round_finite(cop_params.delta_p_wp_bias_w, 1),
+            "live_expected_cop": round_finite(live_cop, 2),
+            "cop_diagnostics": self._cached_cop_diag,
+            "buffer_offsets": self._cached_buf_offsets,
+        }
         if write_state:
             self.async_write_ha_state()
 
@@ -685,7 +665,6 @@ class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
             if description.deadband is not None
             else None
         )
-        self._has_published = False
         self._last_sig: Any = None
 
     async def async_added_to_hass(self) -> None:
@@ -730,9 +709,8 @@ class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
             )
         else:
             state_signature = (raw_value, attributes)
-            if not force and self._has_published and state_signature == self._last_sig:
+            if not force and state_signature == self._last_sig:
                 return
-            self._has_published = True
             self._last_sig = state_signature
             self._attr_native_value = raw_value
 
@@ -844,8 +822,6 @@ class BetonBatterijHeartbeatSensor(BetonBatterijEntity, SensorEntity):
         self,
         coordinator: BetonBatterijCoordinator,
         entry_id: str,
-        *,
-        throttle_s: float = HEARTBEAT_THROTTLE_S,
     ) -> None:
         """Initialize the 5-minute throttled heartbeat timestamp sensor."""
         super().__init__(
@@ -854,10 +830,9 @@ class BetonBatterijHeartbeatSensor(BetonBatterijEntity, SensorEntity):
             entity_id="sensor.betonbatterij_heartbeat",
             unique_id=f"{entry_id}_heartbeat",
         )
-        self.throttle_s = max(1.0, float(throttle_s))
         self._throttle = DeadbandThrottle(
-            deadband=float(int(self.throttle_s)),
-            max_interval_s=self.throttle_s,
+            deadband=HEARTBEAT_THROTTLE_S,
+            max_interval_s=HEARTBEAT_THROTTLE_S,
         )
         self._last_published_utc: int | None = None
 

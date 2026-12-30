@@ -148,6 +148,7 @@ def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
     boost_end = boost_start + 240 * 60
     end_minute_utc = shoulder_6h.t_start_utc + shoulder_6h.duration_minutes * 60 - 60
     boost_done = False
+    external_sonoff_active = False
 
     def _shoulder_hook(
         now_utc: int,
@@ -157,11 +158,13 @@ def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
         _mhi_guard: mhi_ac_guard.MhiAcGuard,
         ctrl: SimControl,
     ) -> None:
-        nonlocal boost_done
+        nonlocal boost_done, external_sonoff_active
+        if not plant.sonoff_heater_on:
+            external_sonoff_active = False
         if not boost_done and boost_start <= now_utc < boost_end:
             if plant.t_dhw_top_c >= 65.0:
                 plant.sonoff_heater_on = False
-                plant.external_sonoff_active = False
+                external_sonoff_active = False
                 boost_done = True
                 ctrl.events["external_boost_completed_utc"] = now_utc
                 ctrl.force_replan = True
@@ -170,10 +173,10 @@ def test_shoulder_negative_epex_charging_and_external_sonoff_boost() -> None:
                     ctrl.events["dhw_runs_at_boost_start"] = plant.dhw_runs_started
                     ctrl.force_replan = True
                 plant.sonoff_heater_on = True
-                plant.external_sonoff_active = True
-        elif now_utc >= boost_end and plant.external_sonoff_active:
+                external_sonoff_active = True
+        elif now_utc >= boost_end and external_sonoff_active:
             plant.sonoff_heater_on = False
-            plant.external_sonoff_active = False
+            external_sonoff_active = False
             boost_done = True
             ctrl.force_replan = True
 

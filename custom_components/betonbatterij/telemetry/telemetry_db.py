@@ -13,7 +13,6 @@ contention. Reads run without holding the in-process write lock.
 
 from __future__ import annotations
 
-import functools
 import logging
 import math
 import sqlite3
@@ -196,8 +195,8 @@ class TelemetryDatabase:
 
     All disk/SQLite methods are synchronous and must be invoked off the Home
     Assistant event loop (directly in offline tests or via `HATelemetryStore`).
-    Cached summary properties (`row_count`, `oldest_ts_utc`, `latest_ts_utc`,
-    `stats`, `db_path`) are safe to read on the event loop in O(1).
+    Cached summary properties (`row_count`, `latest_ts_utc`, `stats`) are safe
+    to read on the event loop in O(1).
     """
 
     def __init__(self, db_path: Path | str) -> None:
@@ -208,11 +207,6 @@ class TelemetryDatabase:
         self._stats: TelemetryStats = TelemetryStats()
 
     @property
-    def db_path(self) -> Path:
-        """Filesystem path of the SQLite database."""
-        return self._db_path
-
-    @property
     def stats(self) -> TelemetryStats:
         """Most recently observed `TelemetryStats` snapshot (O(1), non-blocking)."""
         return self._stats
@@ -221,11 +215,6 @@ class TelemetryDatabase:
     def row_count(self) -> int:
         """Cached number of telemetry rows stored in SQLite."""
         return self._stats.row_count
-
-    @property
-    def oldest_ts_utc(self) -> int:
-        """Cached earliest UTC epoch timestamp stored in SQLite, or `0`."""
-        return self._stats.oldest_ts_utc
 
     @property
     def latest_ts_utc(self) -> int:
@@ -313,23 +302,6 @@ class TelemetryDatabase:
 
             with conn:
                 conn.execute(_CREATE_TABLE_SQL)
-                existing_cols = {
-                    str(info[1]).lower()
-                    for info in conn.execute(
-                        f"PRAGMA table_info({TELEMETRY_DB_TABLE})"
-                    ).fetchall()
-                }
-                for col in RINGBUFFER_INT_COLS:
-                    if col.lower() not in existing_cols:
-                        conn.execute(
-                            f"ALTER TABLE {TELEMETRY_DB_TABLE} "
-                            f"ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
-                        )
-                for col in RINGBUFFER_FLOAT_COLS:
-                    if col.lower() not in existing_cols:
-                        conn.execute(
-                            f"ALTER TABLE {TELEMETRY_DB_TABLE} ADD COLUMN {col} REAL"
-                        )
 
             stats = self._read_stats(conn)
             raw_latest = conn.execute(_LATEST_ROW_SQL).fetchone()
@@ -363,7 +335,7 @@ class TelemetryDatabase:
             return self._init_schema_locked()
 
     def initialize(self) -> tuple[TelemetryStats, dict[str, float | int] | None]:
-        """Validate/create schema, evolve missing columns, and read startup stats."""
+        """Validate/create schema and read startup stats."""
         try:
             with self._lock:
                 return self._initialize_locked()
@@ -416,7 +388,6 @@ class TelemetryDatabase:
         max_rows: int = RINGBUFFER_ROWS,
         *,
         max_ts_utc: int | None = None,
-        min_ts_utc: int | None = None,
     ) -> dict[str, list[float | int]]:
         """Read up to `max_rows` rows ordered chronologically oldest -> newest.
 
@@ -427,15 +398,11 @@ class TelemetryDatabase:
         if max_rows <= 0:
             return _empty_columns()
 
-        conditions: list[str] = []
+        where_sql = ""
         params: list[int] = []
-        if min_ts_utc is not None:
-            conditions.append("ts_utc >= ?")
-            params.append(int(min_ts_utc))
         if max_ts_utc is not None:
-            conditions.append("ts_utc <= ?")
+            where_sql = " WHERE ts_utc <= ?"
             params.append(int(max_ts_utc))
-        where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         sql = (
             f"SELECT {_SELECT_COLS_SQL} FROM {TELEMETRY_DB_TABLE}"
             f"{where_sql} ORDER BY ts_utc DESC LIMIT ?"
@@ -495,11 +462,6 @@ class HATelemetryStore:
         self.database = TelemetryDatabase(db_path)
 
     @property
-    def db_path(self) -> Path:
-        """Filesystem path of the SQLite database."""
-        return self.database.db_path
-
-    @property
     def stats(self) -> TelemetryStats:
         """Cached `TelemetryStats` (O(1), non-blocking)."""
         return self.database.stats
@@ -508,11 +470,6 @@ class HATelemetryStore:
     def row_count(self) -> int:
         """Cached total row count (O(1), non-blocking)."""
         return self.database.row_count
-
-    @property
-    def oldest_ts_utc(self) -> int:
-        """Cached oldest UTC epoch timestamp (O(1), non-blocking)."""
-        return self.database.oldest_ts_utc
 
     @property
     def latest_ts_utc(self) -> int:
@@ -534,24 +491,6 @@ class HATelemetryStore:
         """Persist one 5-minute row off the event loop."""
         result: TelemetryStats = await self._hass.async_add_executor_job(
             self.database.append_row, row
-        )
-        return result
-
-    async def async_get_columns(
-        self,
-        max_rows: int = RINGBUFFER_ROWS,
-        *,
-        max_ts_utc: int | None = None,
-        min_ts_utc: int | None = None,
-    ) -> dict[str, list[float | int]]:
-        """Read chronological columns off the event loop."""
-        result: dict[str, list[float | int]] = await self._hass.async_add_executor_job(
-            functools.partial(
-                self.database.get_columns,
-                max_rows,
-                max_ts_utc=max_ts_utc,
-                min_ts_utc=min_ts_utc,
-            )
         )
         return result
 

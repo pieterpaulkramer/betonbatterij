@@ -17,7 +17,6 @@ import json
 import logging
 import sys
 import uuid
-import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -31,12 +30,6 @@ import voluptuous as vol
 __all__ = ["install_ha_stubs_if_missing"]
 
 _BACKGROUND_TASKS: set[asyncio.Future[Any]] = set()
-_DEV_REG_FALLBACK: weakref.WeakKeyDictionary[Any, _DeviceRegistry] = (
-    weakref.WeakKeyDictionary()
-)
-_ISSUE_REG_FALLBACK: weakref.WeakKeyDictionary[Any, _IssueRegistry] = (
-    weakref.WeakKeyDictionary()
-)
 
 
 def _register_module(
@@ -71,7 +64,6 @@ def _get_or_attach_registry[T](
     hass: Any,
     attr_name: str,
     factory: Callable[[], T],
-    fallback_map: weakref.WeakKeyDictionary[Any, T],
 ) -> T:
     """Return a per-`hass` offline registry without leaking across instances."""
     if hass is None:
@@ -80,15 +72,7 @@ def _get_or_attach_registry[T](
     if existing is not None:
         return existing
     reg = factory()
-    try:
-        setattr(hass, attr_name, reg)
-    except (AttributeError, TypeError):
-        try:
-            if (cached := fallback_map.get(hass)) is not None:
-                return cached
-            fallback_map[hass] = reg
-        except TypeError:
-            return reg
+    setattr(hass, attr_name, reg)
     return reg
 
 
@@ -155,8 +139,6 @@ class ServiceValidationError(HomeAssistantError):
 
 @dataclass(slots=True)
 class Context:
-    user_id: str | None = None
-    parent_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -483,47 +465,19 @@ class Store:
         self.key = str(key)
         self._encoder = encoder
         self.saved_data: Any = None
-        self._delay_handle: asyncio.TimerHandle | None = None
-        self._pending_data_func: Callable[[], Any] | None = None
-
-    def _cancel_delayed_save(self) -> None:
-        if self._delay_handle is not None:
-            self._delay_handle.cancel()
-            self._delay_handle = None
-        self._pending_data_func = None
 
     def _store_validated(self, data: Any) -> None:
         self.saved_data = json.loads(
             json.dumps(data, cls=self._encoder, allow_nan=False)
         )
 
-    def _execute_delayed_save(self) -> None:
-        fn = self._pending_data_func
-        self._delay_handle = None
-        self._pending_data_func = None
-        if fn is not None:
-            self._store_validated(fn())
-
     async def async_load(self) -> Any:
         await asyncio.sleep(0)
         return self.saved_data
 
     async def async_save(self, data: Any) -> None:
-        self._cancel_delayed_save()
         await asyncio.sleep(0)
         self._store_validated(data)
-
-    def async_delay_save(
-        self, data_func: Callable[[], Any], delay: float = 0.0
-    ) -> None:
-        self._cancel_delayed_save()
-        self._pending_data_func = data_func
-        if (delay_s := max(0.0, float(delay))) <= 0.0:
-            self._execute_delayed_save()
-            return
-        self._delay_handle = asyncio.get_running_loop().call_later(
-            delay_s, self._execute_delayed_save
-        )
 
 
 class DataUpdateCoordinator:
@@ -561,9 +515,6 @@ class DataUpdateCoordinator:
         if not self._setup_done:
             await self._async_setup()
             self._setup_done = True
-        self.data = await self._async_update_data()
-
-    async def async_refresh(self) -> None:
         self.data = await self._async_update_data()
 
     async def async_shutdown(self) -> None:
@@ -633,15 +584,11 @@ class _IssueRegistry:
 
 
 def _get_device_registry(hass: Any) -> _DeviceRegistry:
-    return _get_or_attach_registry(
-        hass, "_bb_offline_device_registry", _DeviceRegistry, _DEV_REG_FALLBACK
-    )
+    return _get_or_attach_registry(hass, "_bb_offline_device_registry", _DeviceRegistry)
 
 
 def _get_issue_registry(hass: Any) -> _IssueRegistry:
-    return _get_or_attach_registry(
-        hass, "_bb_offline_issue_registry", _IssueRegistry, _ISSUE_REG_FALLBACK
-    )
+    return _get_or_attach_registry(hass, "_bb_offline_issue_registry", _IssueRegistry)
 
 
 def _async_create_issue(hass: Any, domain: str, issue_id: str, **kwargs: Any) -> None:
@@ -904,10 +851,6 @@ class ClimateEntity(_Entity):
     @property
     def native_temperature_unit(self) -> str:
         return self._attr_native_temperature_unit
-
-    @property
-    def temperature_unit(self) -> str:
-        return self.native_temperature_unit
 
     @property
     def current_temperature(self) -> float | None:

@@ -249,8 +249,6 @@ class FakeStates:
         state: str,
         attributes: Mapping[str, Any] | None = None,
         *,
-        last_changed: datetime | None = None,
-        last_updated: datetime | None = None,
         last_reported: datetime | None = None,
     ) -> State:
         self._assert_event_loop_thread()
@@ -258,8 +256,6 @@ class FakeStates:
             entity_id=entity_id,
             state=str(state),
             attributes=dict(attributes or {}),
-            last_changed=last_changed,
-            last_updated=last_updated,
             last_reported=last_reported,
         )
         self._states[entity_id] = st
@@ -545,11 +541,6 @@ class StubTwin:
             rh_out_pct=rh_out_pct,
         )
 
-    def predict_cop_cv(
-        self, t_out_c: float, t_sup_c: float, rh_out_pct: float = 80.0
-    ) -> float:
-        return cop.predict_cop_cv(self._cop_params, t_out_c, t_sup_c, rh_out_pct)
-
     def predict_cop_cv_grid(
         self,
         t_out_c: float,
@@ -740,40 +731,6 @@ def make_telemetry(
     ts_utc: int = 1_770_000_000, **overrides: Any
 ) -> cc.ExecutionTelemetry:
     """Build a valid default `ExecutionTelemetry` with targeted overrides."""
-    dhw_map: dict[str, str] = {
-        "wp_threeway_valve": "threeway_valve",
-        "wp_internal_heater_on": "wp_internal_heater_on",
-        "heishamon_dhw_target_c": "heishamon_dhw_target_c",
-        "t_dhw_top_c": "t_top_c",
-        "t_dhw_bot_c": "t_bot_c",
-        "t_dhw_ntc_c": "t_ntc_c",
-        "dhw_top_fresh": "top_fresh",
-        "dhw_ntc_fresh": "ntc_fresh",
-        "sonoff_heater_on": "sonoff_heater_on",
-        "sonoff_power_w": "sonoff_power_w",
-    }
-    dhw_fields: dict[str, Any] = {
-        "t_top_c": 48.0,
-        "t_bot_c": 44.0,
-        "t_ntc_c": 47.0,
-        "top_fresh": True,
-        "ntc_fresh": True,
-        "threeway_valve": "Room",
-        "heishamon_dhw_target_c": 52.0,
-        "sonoff_heater_on": False,
-        "wp_internal_heater_on": False,
-        "sonoff_power_w": 0.0,
-    }
-    remaining = dict(overrides)
-    explicit_dhw = remaining.pop("dhw", None)
-    for flat_k, dhw_k in dhw_map.items():
-        if flat_k in remaining:
-            dhw_fields[dhw_k] = remaining.pop(flat_k)
-    dhw_state = (
-        explicit_dhw
-        if isinstance(explicit_dhw, cc.DhwLiveState)
-        else cc.DhwLiveState(**dhw_fields)
-    )
     base: dict[str, Any] = {
         "ts_utc": ts_utc,
         "heishamon_online": True,
@@ -788,7 +745,18 @@ def make_telemetry(
         "wp_cooling_active": False,
         "t_buf_top_raw_c": 26.5,
         "t_buf_bot_raw_c": 24.5,
-        "dhw": dhw_state,
+        "dhw": cc.DhwLiveState(
+            t_top_c=48.0,
+            t_bot_c=44.0,
+            t_ntc_c=47.0,
+            top_fresh=True,
+            ntc_fresh=True,
+            threeway_valve="Room",
+            heishamon_dhw_target_c=52.0,
+            sonoff_heater_on=False,
+            wp_internal_heater_on=False,
+            sonoff_power_w=0.0,
+        ),
         "ec_pump_on": False,
         "valve_open_by_zone": dict.fromkeys(cc.CANONICAL_ZONE_KEYS, False),
         "offline_manifolds": frozenset(),
@@ -803,7 +771,7 @@ def make_telemetry(
         "ac_swing_mode": "lowest",
         "ac_defrosting": False,
     }
-    base.update(remaining)
+    base.update(overrides)
     return cc.ExecutionTelemetry(**base)
 
 
@@ -1087,14 +1055,11 @@ def make_populated_snapshot(
     )
 
 
-def make_ringbuffer_row(
-    ts_utc: int, *, idx: int = 0, is_lts: bool = False
-) -> dict[str, float | int]:
+def make_ringbuffer_row(ts_utc: int, *, idx: int = 0) -> dict[str, float | int]:
     """Build a valid 60-column RingBuffer row at `ts_utc`."""
     row: dict[str, float | int] = {col: 0.0 for col in const.RINGBUFFER_ALL_COLS}
-    flags = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     row["ts_utc"] = ts_utc
-    row["flags"] = flags | (const.FLAG_LTS_BACKFILL if is_lts else 0)
+    row["flags"] = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
     row["t_air_wk_c"] = 19.5 + 0.001 * (idx % 1000)
     row["t_air_kantoor_c"] = 18.0 + 0.001 * (idx % 500)
     row["t_out_dak_c"] = 5.0

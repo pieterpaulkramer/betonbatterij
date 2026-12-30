@@ -641,7 +641,6 @@ class SimulatedHousePlant:
         self.compressor_starts: int = 0
         self.wp_ops_counter: int = 1000
         self.dhw_runs_started: int = 0
-        self.last_dhw_start_utc: int | None = None
 
         # Secondary EC pump & 9 wax valves (228 s open/close time).
         self.pump_sec_on: bool = False
@@ -664,7 +663,6 @@ class SimulatedHousePlant:
         # External 2.8 kW Sonoff DHW element state.
         self.sonoff_heater_on: bool = False
         self.sonoff_power_w: float = 0.0
-        self.external_sonoff_active: bool = False
 
         # Fault & disturbance injections.
         self.offline_manifolds: set[cc.ManifoldNodeId] = set()
@@ -725,7 +723,6 @@ class SimulatedHousePlant:
         """Applies one `ActuatorStepPlan` in `ActuatorAdapter` bucket order."""
         if step_plan.sonoff_cmd is False:
             self.sonoff_heater_on = False
-            self.external_sonoff_active = False
         if step_plan.wp_heatpump_cmd is False:
             self.wp_hp_on = False
             self.wp_force_dhw = False
@@ -820,7 +817,7 @@ class SimulatedHousePlant:
             q_sec_est_now,
         )
 
-    def _update_threeway_valve(self, ts_utc: int) -> None:
+    def _update_threeway_valve(self) -> None:
         """Updates the Room/Tank three-way valve state for DHW transitions."""
         dhw_enabled = self.wp_dhw_on
         if self.wp_threeway_valve == "Tank":
@@ -842,7 +839,6 @@ class SimulatedHousePlant:
         ):
             self.wp_threeway_valve = "Tank"
             self.dhw_runs_started += 1
-            self.last_dhw_start_utc = ts_utc
             if self.wp_compressor_freq_hz < 1.0:
                 self.compressor_starts += 1
                 self.wp_ops_counter += 1
@@ -1219,7 +1215,7 @@ class SimulatedHousePlant:
             q_sec_est_now,
         ) = self._step_valves_and_secondary(dt_s)
 
-        self._update_threeway_valve(ts_utc)
+        self._update_threeway_valve()
         if self.wp_threeway_valve == "Tank":
             q_prim_room_w = 0.0
             q_dhw_wp_w, p_el_wp_w = self._step_tank_heat_pump(
@@ -1487,7 +1483,6 @@ class SimControl:
 
     runtime: cc.RuntimePersistenceState
     epex_outage_active: bool = False
-    clear_ac_override_once: bool = False
     force_replan: bool = False
     events: dict[str, Any] = dataclasses.field(default_factory=dict)
 
@@ -1509,19 +1504,14 @@ HookFn = Callable[
 class SimulationSummary:
     """Aggregated closed-loop KPIs, safety counters, and telemetry bounds."""
 
-    strategy: str
-    duration_days: float
     exec_ticks: int
     plan_ticks: int
     total_el_kwh: float
-    total_wp_el_kwh: float
-    total_ac_el_kwh: float
     total_sonoff_el_kwh: float
     total_cost_eur: float
     el_at_negative_epex_kwh: float
     weighted_epex_ct_kwh: float
     unweighted_epex_ct_kwh: float
-    compressor_starts_total: int
     compressor_starts_per_day: float
     dhw_runs_started: int
     max_t_surface_wk_c: float
@@ -1530,7 +1520,6 @@ class SimulationSummary:
     max_t_air_wk_c: float
     max_t_air_wk_overshoot_during_wp_c: float
     min_t_air_wk_c: float
-    min_t_air_kt_c: float
     comfort_wk_pct: float
     comfort_active_pct: float
     kpi_snapshot: cc.KpiSnapshot
@@ -1557,8 +1546,6 @@ class _LoopMetrics:
     kpi_state: cc.KpiState = dataclasses.field(default_factory=cc.KpiState)
     exec_ticks: int = 0
     plan_ticks: int = 0
-    total_wp_el_kwh: float = 0.0
-    total_ac_el_kwh: float = 0.0
     total_sonoff_el_kwh: float = 0.0
     total_el_kwh: float = 0.0
     total_cost_eur: float = 0.0
@@ -1571,7 +1558,6 @@ class _LoopMetrics:
     max_t_air_wk: float = -99.0
     max_t_air_wk_over_wp: float = -99.0
     min_t_air_wk: float = 99.0
-    min_t_air_kt: float = 99.0
     comfort_wk_total_q: int = 0
     comfort_wk_ok_q: int = 0
     comfort_act_total_q: int = 0
@@ -2112,15 +2098,13 @@ class _ClosedLoopRunner:
             options=self.opts,
             now_utc=now_utc,
         )
-        clear_ac_now = self.ctrl.clear_ac_override_once
-        self.ctrl.clear_ac_override_once = False
         eff_intent = execution_pipeline.patch_1m_intent(
             self.last_plan_out.control_intent,
             self.last_plan_out.control_intent.mode,
             guests_dhw.pending_target_write_c,
             stale_zones=self.plant.stale_zones,
             unavailable_valve_zones=self.plant.unavailable_valve_zones(),
-            clear_ac_now=clear_ac_now,
+            clear_ac_now=False,
             live_ac_mode=self.plant.ac_hvac_mode if self.plant.ac_available else None,
         )
 
@@ -2204,8 +2188,6 @@ class _ClosedLoopRunner:
         e_tot_kwh = e_wp_kwh + e_ac_kwh + e_son_kwh
 
         m = self.metrics
-        m.total_wp_el_kwh += e_wp_kwh
-        m.total_ac_el_kwh += e_ac_kwh
         m.total_sonoff_el_kwh += e_son_kwh
         m.total_el_kwh += e_tot_kwh
         m.total_cost_eur += e_tot_kwh * weather.epex_eur_kwh
@@ -2254,16 +2236,11 @@ class _ClosedLoopRunner:
             )
         m.max_t_air_wk = max(m.max_t_air_wk, self.plant.state_wk.t_air_c)
         m.min_t_air_wk = min(m.min_t_air_wk, self.plant.state_wk.t_air_c)
-        m.min_t_air_kt = min(m.min_t_air_kt, self.plant.state_kt.t_air_c)
 
     def _build_summary(self) -> SimulationSummary:
-        self.ctrl.events["final_plant_t_air_wk_c"] = self.plant.state_wk.t_air_c
-        self.ctrl.events["final_plant_t_air_kt_c"] = self.plant.state_kt.t_air_c
-        self.ctrl.events["final_plant_t_dhw_top_c"] = self.plant.t_dhw_top_c
         self.ctrl.events["final_plant_wp_dhw_target_c"] = (
             self.plant.wp_dhw_target_temp_c
         )
-        self.ctrl.events["final_plant_ac_mode"] = self.plant.ac_hvac_mode
 
         m = self.metrics
         duration_days = self.scenario.duration_minutes / 1440.0
@@ -2282,19 +2259,14 @@ class _ClosedLoopRunner:
             else 100.0
         )
         return SimulationSummary(
-            strategy=f"{self.mode}:{self.opts.optimization_goal}",
-            duration_days=duration_days,
             exec_ticks=m.exec_ticks,
             plan_ticks=m.plan_ticks,
             total_el_kwh=m.total_el_kwh,
-            total_wp_el_kwh=m.total_wp_el_kwh,
-            total_ac_el_kwh=m.total_ac_el_kwh,
             total_sonoff_el_kwh=m.total_sonoff_el_kwh,
             total_cost_eur=m.total_cost_eur,
             el_at_negative_epex_kwh=m.el_neg_epex_kwh,
             weighted_epex_ct_kwh=weighted_ct,
             unweighted_epex_ct_kwh=unweighted_ct,
-            compressor_starts_total=self.plant.compressor_starts,
             compressor_starts_per_day=self.plant.compressor_starts / duration_days,
             dhw_runs_started=self.plant.dhw_runs_started,
             max_t_surface_wk_c=m.max_t_surf_wk,
@@ -2303,7 +2275,6 @@ class _ClosedLoopRunner:
             max_t_air_wk_c=m.max_t_air_wk,
             max_t_air_wk_overshoot_during_wp_c=m.max_t_air_wk_over_wp,
             min_t_air_wk_c=m.min_t_air_wk,
-            min_t_air_kt_c=m.min_t_air_kt,
             comfort_wk_pct=comfort_wk_pct,
             comfort_active_pct=comfort_act_pct,
             kpi_snapshot=kpi_tracker.build_kpi_snapshot(

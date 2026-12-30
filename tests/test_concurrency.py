@@ -152,8 +152,6 @@ def _make_shared_hass(
         return json.loads(json.dumps(raw)) if raw is not None else None
 
     async def _shared_save(self: Any, data: Any) -> None:
-        if hasattr(self, "_cancel_delayed_save"):
-            self._cancel_delayed_save()
         await asyncio.sleep(0)
         validated = json.loads(
             json.dumps(data, cls=getattr(self, "_encoder", None), allow_nan=False)
@@ -2179,7 +2177,9 @@ async def test_5m_tick_sets_flag_summer_for_summer_mode_or_floor_cooling(
         )
 
     await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
-    cols = await coord.telemetry_store.async_get_columns(5)
+    cols = await hass.async_add_executor_job(
+        coord.telemetry_store.database.get_columns, 5
+    )
     assert bool(int(cols["flags"][0]) & const.FLAG_SUMMER) is expected_summer
     await coord.async_shutdown()
 

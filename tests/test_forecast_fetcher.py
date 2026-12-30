@@ -920,6 +920,7 @@ async def test_jeroen_fetcher_429_reset_persistence_and_cache_preservation() -> 
 @pytest.mark.anyio
 async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Timeout/non-JSON 500/exceptions apply (1800, 3600) backoff and redact key."""
     assert forecast_fetcher.JEROEN_RETRY_BACKOFF_S == (1800, 3600)
@@ -949,7 +950,7 @@ async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
                 json_error=ValueError("<html>500 Internal Server Error</html>"),
             )
         if attempt == 3:
-            # Slow response exceeds `asyncio.timeout(self.service_timeout_s)`.
+            # Slow response exceeds `asyncio.timeout(_SERVICE_TIMEOUT_S)`.
             return _FakeHttpResponse(200, {}, [], json_delay_s=0.05)
         return _FakeHttpResponse(
             200,
@@ -972,7 +973,7 @@ async def test_jeroen_fetcher_transient_errors_backoff_and_secret_sanitization(
         tz_name="Europe/Amsterdam",
         jeroen_api_key=secret_key,
     )
-    fetcher.service_timeout_s = 0.005
+    monkeypatch.setattr(forecast_fetcher, "_SERVICE_TIMEOUT_S", 0.005)
 
     with caplog.at_level(
         logging.WARNING,
