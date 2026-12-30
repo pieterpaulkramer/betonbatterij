@@ -278,11 +278,11 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
     assert coord._named_unsubs.get("presence") is not None
     assert coord._named_unsubs.get("stop") is not None
 
-    intent1 = await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+    intent1 = await coord.async_run_plan_tick(now_utc=now_utc)
     assert intent1 is not None
-    assert coord.last_day_plan is not None
-    assert coord.data.day_plan == coord.last_day_plan
-    prev_plan = coord.last_day_plan
+    assert coord._planner.last_day_plan is not None
+    assert coord.data.day_plan == coord._planner.last_day_plan
+    prev_plan = coord._planner.last_day_plan
 
     # Concurrent UI edit during executor planning discards stale plan
     plan_entered = threading.Event()
@@ -295,9 +295,7 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
         return real_pipeline(*args, **kwargs)
 
     monkeypatch.setattr(planning_pipeline, "run_planning_pipeline", _gated_pipeline)
-    plan_task = asyncio.create_task(
-        coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=False)
-    )
+    plan_task = asyncio.create_task(coord.async_run_plan_tick(now_utc=now_utc + 900))
     try:
         started = await asyncio.get_running_loop().run_in_executor(
             None, plan_entered.wait, 5.0
@@ -315,7 +313,7 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
             await plan_task
 
     assert stale_result is None
-    assert coord.last_day_plan is prev_plan
+    assert coord._planner.last_day_plan is prev_plan
     assert coord._named_unsubs.get("plan_debounce") is not None
     await coord.async_shutdown()
 
@@ -411,9 +409,11 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
     cancel_debounce(coord)
     assert coord.runtime_state.active_control is False
 
-    coord.last_control_intent = make_populated_snapshot(coord, now_utc).control_intent
+    coord._planner.last_control_intent = make_populated_snapshot(
+        coord, now_utc
+    ).control_intent
     coord._executor._pending_clear_ac_override = True
-    executor_before = coord.hp_executor.export_persistence(
+    executor_before = coord._executor.hp_executor.export_persistence(
         utc_now=now_utc, mono_now=1000.0
     )
     exec_before = coord.runtime_state.execution
@@ -429,20 +429,20 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
             now_utc=ts_i, mono_now=1000.0 + i * 60.0
         )
         assert step is None
-        assert coord.last_step_plan is None
-        assert coord.last_heartbeat_utc == ts_i
+        assert coord._executor.last_step_plan is None
+        assert coord._executor.last_heartbeat_utc == ts_i
 
     assert hass.services.calls == []
-    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
-    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
+    assert coord._executor.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord._executor.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
     assert (
-        coord.hp_executor.export_persistence(utc_now=now_utc, mono_now=1000.0)
+        coord._executor.hp_executor.export_persistence(utc_now=now_utc, mono_now=1000.0)
         == executor_before
     )
     assert coord.runtime_state.execution == exec_before
     assert coord.runtime_state.overrides == ov_before
-    assert coord.mhi_guard.last_sent_cmd is None
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.last_sent_cmd is None
+    assert coord._executor.mhi_guard.override_until_utc is None
     assert coord._executor._pending_clear_ac_override is True
     assert coord.data is not None
     assert coord.data.active_control is False
@@ -453,8 +453,8 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
     assert coord.runtime_state.dhw.legionella_above_60c_s >= 900
     assert coord.runtime_state.dhw.last_legionella_60c_utc == now_utc + 900
     assert coord.runtime_state.kpi.today.epex_weighted_den > 0.0
-    assert coord.last_kpi_snapshot is not None
-    assert coord.last_kpi_snapshot.epex_weighted_ct_kwh == pytest.approx(15.0)
+    assert coord._executor.last_kpi_snapshot is not None
+    assert coord._executor.last_kpi_snapshot.epex_weighted_ct_kwh == pytest.approx(15.0)
 
     # Tank -> Room completion edge while paused stamps last_dhw_completed_utc.
     t_tank = now_utc + 16 * 60
@@ -540,7 +540,7 @@ async def test_paused_15m_tick_derives_live_wp_run_and_guards_dhw_backup(
     hass.states.set(e.wp_compressor_freq, "24.0", last_reported=ts_dt)
     hass.states.set(e.wp_threeway_valve, "Room", last_reported=ts_dt)
 
-    intent1 = await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+    intent1 = await coord.async_run_plan_tick(now_utc=now_utc)
     assert intent1 is not None
     assert captured[0].wp_cv_running_now is True
     assert captured[0].active_cv_t_sup_c == 29
@@ -551,7 +551,7 @@ async def test_paused_15m_tick_derives_live_wp_run_and_guards_dhw_backup(
     # Case 2: Tank active at 45 Hz -> NOT a CV run
     hass.states.set(e.wp_threeway_valve, "Tank", last_reported=ts_dt)
     hass.states.set(e.wp_compressor_freq, "45.0", last_reported=ts_dt)
-    await coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=False)
+    await coord.async_run_plan_tick(now_utc=now_utc + 900)
     assert captured[1].wp_cv_running_now is False
     assert captured[1].active_cv_t_sup_c is None
     assert coord.runtime_state.dhw.saved_dhw_target_c is None
@@ -561,7 +561,7 @@ async def test_paused_15m_tick_derives_live_wp_run_and_guards_dhw_backup(
     hass.states.set(e.wp_z1_climate, "heat", {"temperature": 30.0}, last_reported=ts_dt)
     hass.states.set(e.wp_threeway_valve, "Room", last_reported=ts_dt)
     hass.states.set(e.wp_compressor_freq, "22.0", last_reported=ts_dt)
-    await coord.async_run_plan_tick(now_utc=now_utc + 1800, refresh_forecasts=False)
+    await coord.async_run_plan_tick(now_utc=now_utc + 1800)
     assert captured[2].wp_cv_running_now is True
     assert captured[2].active_cv_t_sup_c == 30
     await coord.async_shutdown()
@@ -593,7 +593,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     sent_ac = cc.MhiAcCommand(
         hvac_mode="heat", target_temp_c=21.0, fan_mode="medium", swing_mode="lowest"
     )
-    coord.mhi_guard.restore_override(None, sent_ac)
+    coord._executor.mhi_guard.restore_override(None, sent_ac)
     coord.runtime_state = replace(
         coord.runtime_state,
         execution=cc.ExecutionPersistenceState(
@@ -616,7 +616,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
             hybrid_last_fan_mode="medium",
         ),
     )
-    coord.last_step_plan = make_populated_snapshot(coord, now_utc).step_plan
+    coord._executor.last_step_plan = make_populated_snapshot(coord, now_utc).step_plan
     coord._executor._pending_clear_ac_override = True
     drain_cancelled = False
 
@@ -635,7 +635,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     assert coord._planner.input_version == ver_before + 1
     assert coord._named_unsubs.get("plan_debounce") is not None
     cancel_debounce(coord)
-    assert coord.last_step_plan is None
+    assert coord._executor.last_step_plan is None
     assert coord._executor._pending_clear_ac_override is False
     ex_paused = coord.runtime_state.execution
     assert ex_paused.wp_currently_running is False
@@ -672,19 +672,21 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
     assert coord._executor._pending_clear_ac_override is False
-    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
-    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
-    assert coord.mhi_guard.last_sent_cmd is None
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord._executor.hp_executor.secondary_activity is cc.SecondaryActivity.IDLE
+    assert coord._executor.mhi_guard.last_sent_cmd is None
+    assert coord._executor.mhi_guard.override_until_utc is None
 
-    coord.last_control_intent = make_populated_snapshot(coord, now_utc).control_intent
+    coord._planner.last_control_intent = make_populated_snapshot(
+        coord, now_utc
+    ).control_intent
     step_live = await coord.async_run_execution_tick()
     assert step_live is not None
     assert step_live.primary_activity is cc.PrimaryActivity.WAITING_VALVES
     assert step_live.secondary_activity is cc.SecondaryActivity.PREOPENING
     assert cc.ReasonCode.MIN_OFF_COOLDOWN not in step_live.reasons
     assert cc.ReasonCode.OFFICE_OVERRIDE not in step_live.reasons
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.override_until_utc is None
 
     # 4. Cutover with live WP heating reconciles CV_HEATING + fresh run_started_utc
     #    immediately so planning sees remaining_min_run_slots==4 and 1m honors min_run.
@@ -710,20 +712,21 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     cancel_debounce(coord)
     t_resume_mono = time.monotonic()
     t_resume_utc = int(dt_util.utcnow().timestamp())
-    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
-    assert coord.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
+    assert coord._executor.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert (
+        coord._executor.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
+    )
     assert coord.runtime_state.execution.wp_currently_running is True
     assert coord.runtime_state.execution.run_started_utc is not None
     assert coord.runtime_state.execution.run_started_utc >= t_resume_utc - 5
 
     await coord.async_run_plan_tick(
         now_utc=coord.runtime_state.execution.run_started_utc + 1,
-        refresh_forecasts=False,
     )
     assert captured[0].wp_cv_running_now is True
     assert captured[0].remaining_min_run_slots == 4
 
-    coord.last_control_intent = make_control_intent(t_resume_utc)
+    coord._planner.last_control_intent = make_control_intent(t_resume_utc)
     hass.services.calls.clear()
     step_next = await coord.async_run_execution_tick(
         now_utc=t_resume_utc + 60, mono_now=t_resume_mono + 60.0
@@ -757,8 +760,12 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     )
     coord2.runtime_store = store2
     await coord2.async_config_entry_first_refresh()
-    assert coord2.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
-    assert coord2.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
+    assert (
+        coord2._executor.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    )
+    assert (
+        coord2._executor.hp_executor.secondary_activity is cc.SecondaryActivity.CV_FLOW
+    )
     assert coord2.runtime_state.execution.wp_currently_running is True
     assert coord2.runtime_state.execution.run_started_utc is not None
     await coord2.async_shutdown()
@@ -789,7 +796,7 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
 
-    coord.last_control_intent = make_control_intent(
+    coord._planner.last_control_intent = make_control_intent(
         now_utc,
         office_ac_intent=cc.OfficeAcIntent(
             cc.OfficeMode.AC_MAINTAIN,
@@ -803,7 +810,7 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
 
     # Healthy tick respects active MHI IR override.
     override_until = now_utc + 7200
-    coord.mhi_guard.restore_override(override_until)
+    coord._executor.mhi_guard.restore_override(override_until)
     coord.runtime_state = replace(
         coord.runtime_state,
         overrides=replace(
@@ -812,7 +819,7 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
     )
     hass.services.calls.clear()
     await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    assert coord.mhi_guard.is_override_active(now_utc) is True
+    assert coord._executor.mhi_guard.is_override_active(now_utc) is True
     assert not any(
         dom == "climate" and data.get("entity_id") == e.ac_kantoor_climate
         for dom, _, data, _ in hass.services.calls
@@ -830,7 +837,7 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
         and (srv == "turn_off" or data.get("hvac_mode") == "off")
         for dom, srv, data, _ in hass.services.calls
     )
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.override_until_utc is None
     assert coord.runtime_state.overrides.mhi_override_until_utc is None
 
     # 2. Frozen timestamp on kantoor thermometer also stops active AC heating.
@@ -864,7 +871,7 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
     await coord.async_config_entry_first_refresh()
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
-    coord.last_control_intent = make_control_intent(now_utc)
+    coord._planner.last_control_intent = make_control_intent(now_utc)
 
     # Enable guests -> saves 52.0 °C and writes 56 °C
     hass.services.calls.clear()
@@ -975,7 +982,7 @@ async def test_summer_cooling_mhi_ac_untouched_while_heating_stopped() -> None:
 
     pop_intent = make_populated_snapshot(coord, now_utc).control_intent
     assert pop_intent is not None
-    coord.last_control_intent = pop_intent
+    coord._planner.last_control_intent = pop_intent
 
     for idx, cool_mode in enumerate(("cool", "dry", "fan_only"), start=1):
         hass.states.set(
@@ -1075,7 +1082,7 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
     await coord2.async_config_entry_first_refresh()
     assert coord2.runtime_state.mode.manual_summer_exit_utc == now_utc - 600
     assert coord2.runtime_state.overrides.mhi_last_sent_cmd == sent_cmd
-    assert coord2.mhi_guard.last_sent_cmd == sent_cmd
+    assert coord2._executor.mhi_guard.last_sent_cmd == sent_cmd
     await coord2.async_shutdown()
 
 
@@ -1099,7 +1106,7 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
         solar_source="clear_sky_cloud_fallback",
         cloud_cover_frac=0.5,
     )
-    coord.last_horizon = cc.HorizonForecast(
+    coord._planner.last_horizon = cc.HorizonForecast(
         t0_utc=now_utc,
         slots=(slot,),
         quality=cc.ForecastQuality.FALLBACK,
@@ -1113,8 +1120,8 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
 
     # Settled EPEX slot overrides fallback sensor.
-    coord.last_horizon = replace(
-        coord.last_horizon,
+    coord._planner.last_horizon = replace(
+        coord._planner.last_horizon,
         quality=cc.ForecastQuality.FULL,
         has_live_epex_prices=True,
         slots=(replace(slot, price_source="epex_settled"),),
@@ -1122,8 +1129,8 @@ def test_read_live_epex_skips_flat_or_fallback_prices() -> None:
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.10)
 
     # Forecast-sourced slot is skipped so KPI accounting never mixes forecast prices.
-    coord.last_horizon = replace(
-        coord.last_horizon,
+    coord._planner.last_horizon = replace(
+        coord._planner.last_horizon,
         slots=(replace(slot, p_kaal_eur_kwh=0.05, price_source="jeroen_forecast"),),
     )
     assert coord._read_live_epex_eur_kwh(now_utc) == pytest.approx(0.24)
@@ -1203,7 +1210,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
     # Removing the API key clears persisted forecast cache while preserving EPEX.
     await coord.async_reload_options({})
     cancel_debounce(coord)
-    assert coord.forecast_fetcher.has_jeroen_api_key is False
+    assert coord._planner.forecast_fetcher.has_jeroen_api_key is False
     cleared_cache = coord.runtime_state.forecast_cache
     assert cleared_cache is not None
     assert cleared_cache.price_forecast_eur_kwh == {}
@@ -1221,7 +1228,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
     await coord.async_reload_options(
         {const.CONF_JEROEN_API_KEY: "  dummy-jeroen-api-key-2  "}
     )
-    assert coord.forecast_fetcher.has_jeroen_api_key is True
+    assert coord._planner.forecast_fetcher.has_jeroen_api_key is True
     await coord.async_shutdown()
 
 
@@ -1272,10 +1279,10 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
         await allow_fetch_finish.wait()
         return refreshed_1
 
-    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_refresh_1)
-    plan_task_1 = asyncio.create_task(
-        coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
+    monkeypatch.setattr(
+        coord._planner.forecast_fetcher, "async_refresh_cache", _gated_refresh_1
     )
+    plan_task_1 = asyncio.create_task(coord.async_run_plan_tick(now_utc=now_utc))
     try:
         await asyncio.wait_for(fetch_entered.wait(), timeout=5.0)
         await coord.async_reload_options({})
@@ -1291,7 +1298,7 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
     cancel_debounce(coord)
 
     assert stale_res_1 is None
-    assert coord.forecast_fetcher.has_jeroen_api_key is False
+    assert coord._planner.forecast_fetcher.has_jeroen_api_key is False
     cache_1 = coord.runtime_state.forecast_cache
     assert cache_1 is not None
     assert cache_1.price_forecast_eur_kwh == {}
@@ -1323,7 +1330,9 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
     async def _instant_refresh(*_args: Any, **_kwargs: Any) -> cc.ForecastCacheSnapshot:
         return next_refreshed[0]
 
-    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _instant_refresh)
+    monkeypatch.setattr(
+        coord._planner.forecast_fetcher, "async_refresh_cache", _instant_refresh
+    )
 
     plan_entered = asyncio.Event()
     allow_plan_finish = asyncio.Event()
@@ -1338,9 +1347,7 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
 
     monkeypatch.setattr(coord.hass, "async_add_executor_job", _gated_executor)
 
-    plan_task_2 = asyncio.create_task(
-        coord.async_run_plan_tick(now_utc=now_utc + 900, refresh_forecasts=True)
-    )
+    plan_task_2 = asyncio.create_task(coord.async_run_plan_tick(now_utc=now_utc + 900))
     try:
         await asyncio.wait_for(plan_entered.wait(), timeout=5.0)
         await coord.async_reload_options({const.CONF_JEROEN_API_KEY: "dummy-key-b"})
@@ -1379,9 +1386,7 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
     plan_entered.clear()
     allow_plan_finish.clear()
 
-    plan_task_3 = asyncio.create_task(
-        coord.async_run_plan_tick(now_utc=now_utc + 1800, refresh_forecasts=True)
-    )
+    plan_task_3 = asyncio.create_task(coord.async_run_plan_tick(now_utc=now_utc + 1800))
     try:
         await asyncio.wait_for(plan_entered.wait(), timeout=5.0)
         await coord.async_set_comfort_value(65.0)
@@ -1534,13 +1539,13 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
 
     # Pre-start: watchdog untouched, CV preserved, early presence plan skipped.
     assert coord.watchdog_manager.last_check is None
-    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
+    assert coord._executor.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
     await coord._async_on_presence_change(
         Event("state_changed", {"new_state": State(entities.presence_boolean, "on")})
     )
     await _run_debounced_plan_timer(hass, timers[-1])
     assert coord.watchdog_manager.last_check is None
-    assert coord.last_control_intent is None
+    assert coord._planner.last_control_intent is None
 
     # HA starts with live sensors and running CV -> clean plan & live restore.
     ts_dt = datetime.fromtimestamp(t_boot + 60, tz=UTC)
@@ -1558,10 +1563,10 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
     ]
     started_cbs[0](Event(EVENT_HOMEASSISTANT_STARTED))
     await _run_debounced_plan_timer(hass, timers[-1])
-    assert coord.last_control_intent is not None
+    assert coord._planner.last_control_intent is not None
     assert all(
         intent.kind is not cc.ValveIntentKind.STALE_LOCKOUT
-        for intent in coord.last_control_intent.zone_intents.values()
+        for intent in coord._planner.last_control_intent.zone_intents.values()
     )
 
     step = await coord.async_run_execution_tick(
@@ -1600,9 +1605,7 @@ async def test_runtime_lockout_auto_recovery_schedules_single_debounced_replan(
     for entity_id in manifold_valves:
         hass.states.set(entity_id, "unavailable")
     await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    locked_intent = await coord.async_run_plan_tick(
-        now_utc=now_utc, refresh_forecasts=False
-    )
+    locked_intent = await coord.async_run_plan_tick(now_utc=now_utc)
     assert locked_intent is not None
     assert (
         locked_intent.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
@@ -1621,9 +1624,9 @@ async def test_runtime_lockout_auto_recovery_schedules_single_debounced_replan(
     assert len(replan_timers) == 1
 
     await _run_debounced_plan_timer(hass, replan_timers[0])
-    assert coord.last_control_intent is not None
+    assert coord._planner.last_control_intent is not None
     assert (
-        coord.last_control_intent.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
+        coord._planner.last_control_intent.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
         is not cc.ValveIntentKind.STALE_LOCKOUT
     )
     await coord.async_shutdown()
@@ -1644,7 +1647,7 @@ async def test_wp_heatpump_cmd_triggers_immediate_critical_runtime_save(
     await coord.async_set_active_control(enabled=True)
     cancel_debounce(coord)
     timers.clear()
-    coord.last_control_intent = make_control_intent(now_utc)
+    coord._planner.last_control_intent = make_control_intent(now_utc)
 
     hass.states.set(entities.wp_heatpump_state_switch, "on")
     hass.states.set(

@@ -1,7 +1,7 @@
 """Digital Twin maintenance runner decoupled from `BetonBatterijCoordinator`.
 
-Owns `MaintenanceRunner` (holding only `_export_lock` and `_closed`), four
-frozen outcome dataclasses, and `format_calibration_activity_message`. Speaks
+Owns `MaintenanceRunner` (holding only `_export_lock` and `_closed`), the
+frozen `MaintenanceOutcome` dataclass, and `format_calibration_activity_message`. Speaks
 strictly to `TwinRuntime` + `HomeAssistant` with zero `coordinator` imports and
 zero `hass.services.async_call` calls; callers handle `publish_fit_update()`,
 `async_flush_storage()`, and `logbook.log`. All SQLite telemetry reads,
@@ -25,7 +25,6 @@ from homeassistant.util import dt as dt_util
 
 from ..const import (
     DOMAIN,
-    EXPORT_DIR_DEFAULT,
     RINGBUFFER_ALL_COLS,
     RINGBUFFER_FLOAT_COLS,
     RINGBUFFER_INT_COLS,
@@ -55,17 +54,6 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _DAYS_LOOKBACK_EXTRA_STEPS: int = 12
-
-
-def _unpack_eval_reports(
-    eval_result: (
-        Mapping[str, ZoneEvaluationReport | None]
-        | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
-    ),
-) -> tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]:
-    if isinstance(eval_result, Mapping):
-        return eval_result.get("wk"), eval_result.get("kantoor")
-    return eval_result
 
 
 def _export_from_snapshot_sync(
@@ -136,7 +124,7 @@ def format_calibration_activity_message(
             parts.append(f"{zone_label}: {status_nl}")
 
     if (
-        isinstance(cop_diag, Mapping)
+        cop_diag is not None
         and isinstance(cop_diag.get("n_cv_runs"), int)
         and isinstance(cop_diag.get("n_dhw_runs"), int)
     ):
@@ -150,42 +138,15 @@ def format_calibration_activity_message(
 
 
 @dataclass(frozen=True, slots=True)
-class BackfillOutcome:
-    """Result of a cold-start Recorder/LTS backfill attempt."""
-
-    rows_added: int
-    fit_updated: bool
-    should_flush: bool
-
-
-@dataclass(frozen=True, slots=True)
-class EvalRefreshOutcome:
-    """Result of a 14-day hindcast evaluation refresh."""
+class MaintenanceOutcome:
+    """Unified result of a background or manual twin maintenance operation."""
 
     fit_updated: bool
     should_flush: bool
-
-
-@dataclass(frozen=True, slots=True)
-class CalibrationOutcome:
-    """Result of a manual or weekly 3-phase MAP calibration run."""
-
-    outcome: dict[str, Any]
-    fit_updated: bool
-    replan_needed: bool
-    should_flush: bool
-    activity_message: str | None = None
-    activity_entity_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ParamMutationOutcome:
-    """Result of a parameter rollback or Day-1 reset mutation."""
-
-    applied: bool
-    fit_updated: bool
-    replan_needed: bool
-    should_flush: bool
+    replan_needed: bool = False
+    rows_added: int = 0
+    applied: bool = False
+    outcome: dict[str, Any] | None = None
     activity_message: str | None = None
     activity_entity_id: str | None = None
 
@@ -234,13 +195,11 @@ class MaintenanceRunner:
         """Return whether `close()` has been called."""
         return self._closed
 
-    async def async_run_cold_start_backfill(self) -> BackfillOutcome:
+    async def async_run_cold_start_backfill(self) -> MaintenanceOutcome:
         """Run cold-start backfill under `twin.maintenance_session()`."""
         async with self._twin.maintenance_session() as twin_session:
             if self.is_closed() or self._twin.telemetry_store.row_count > 0:
-                return BackfillOutcome(
-                    rows_added=0, fit_updated=False, should_flush=False
-                )
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
             now_utc = dt_util.utcnow().timestamp()
             entities = self._twin.entities
@@ -262,9 +221,7 @@ class MaintenanceRunner:
                 room_sensors=room_sensors,
             )
             if fetched is None or self.is_closed():
-                return BackfillOutcome(
-                    rows_added=0, fit_updated=False, should_flush=False
-                )
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
             def _reconstruct_in_staging() -> list[dict[str, float | int]]:
                 staging_engine.load_state_dict(initial_state)
@@ -293,14 +250,10 @@ class MaintenanceRunner:
                     "BetonBatterij cold-start backfill replay failed gracefully: %s",
                     err,
                 )
-                return BackfillOutcome(
-                    rows_added=0, fit_updated=False, should_flush=False
-                )
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
             if not reconstructed_rows or self.is_closed():
-                return BackfillOutcome(
-                    rows_added=0, fit_updated=False, should_flush=False
-                )
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
             backfilled_rows = len(reconstructed_rows)
             telemetry_db = self._twin.telemetry_store.database
@@ -308,7 +261,7 @@ class MaintenanceRunner:
                 telemetry_db.append_rows, reconstructed_rows
             )
             if self.is_closed():
-                return BackfillOutcome(
+                return MaintenanceOutcome(
                     rows_added=backfilled_rows, fit_updated=False, should_flush=False
                 )
             latest_row = max(reconstructed_rows, key=lambda row: int(row["ts_utc"]))
@@ -319,31 +272,30 @@ class MaintenanceRunner:
                 latest_ts_utc=latest_ts_utc,
                 latest_row=latest_row,
             )
-            return BackfillOutcome(
+            return MaintenanceOutcome(
                 rows_added=backfilled_rows, fit_updated=True, should_flush=True
             )
 
     async def async_refresh_14d_eval(
-        self, *, flush_requested: bool = False
-    ) -> EvalRefreshOutcome:
+        self, *, flush_requested: bool
+    ) -> MaintenanceOutcome:
         """Refresh 14-day hindcast evaluation reports off the event loop."""
         async with self._twin.maintenance_session():
             if self.is_closed() or (
                 self._twin.telemetry_store.row_count == 0 and not flush_requested
             ):
-                return EvalRefreshOutcome(fit_updated=False, should_flush=False)
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
             if self._twin.telemetry_store.row_count == 0:
-                return EvalRefreshOutcome(fit_updated=True, should_flush=True)
+                return MaintenanceOutcome(fit_updated=True, should_flush=True)
 
             engine = self._twin.engine
             calibration_context = engine.capture_calibration_context()
             param_epoch = engine.param_epoch
             telemetry_db = self._twin.telemetry_store.database
 
-            def _extract_and_eval() -> (
-                Mapping[str, ZoneEvaluationReport | None]
-                | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None]
-            ):
+            def _extract_and_eval() -> tuple[
+                ZoneEvaluationReport | None, ZoneEvaluationReport | None
+            ]:
                 columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
                 if not columns.get("ts_utc"):
                     return (None, None)
@@ -351,36 +303,37 @@ class MaintenanceRunner:
                     columns, calibration_context
                 )
 
-            raw_reports = await self._hass.async_add_executor_job(_extract_and_eval)
+            report_wk, report_kt = await self._hass.async_add_executor_job(
+                _extract_and_eval
+            )
             if self.is_closed():
-                return EvalRefreshOutcome(fit_updated=False, should_flush=False)
+                return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
-            report_wk, report_kt = _unpack_eval_reports(raw_reports)
             if report_wk is not None and report_kt is not None:
                 engine.apply_14d_evaluation_reports(
                     report_wk,
                     report_kt,
                     expected_param_epoch=param_epoch,
                 )
-            return EvalRefreshOutcome(fit_updated=True, should_flush=flush_requested)
+            return MaintenanceOutcome(fit_updated=True, should_flush=flush_requested)
 
     async def async_run_calibration(
         self,
         *,
-        mode: Literal["manual", "auto_weekly"] = "manual",
+        mode: Literal["manual", "auto_weekly"],
         inhibit_reason: str | None = None,
-    ) -> CalibrationOutcome:
+    ) -> MaintenanceOutcome:
         """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
         async with self._twin.maintenance_session():
             if self.is_closed():
-                return CalibrationOutcome(
+                return MaintenanceOutcome(
                     outcome=_shutdown_calibration_outcome(),
                     fit_updated=False,
                     replan_needed=False,
                     should_flush=False,
                 )
             if mode == "auto_weekly" and self._twin.telemetry_store.row_count == 0:
-                return CalibrationOutcome(
+                return MaintenanceOutcome(
                     outcome={
                         "accepted_wk": False,
                         "accepted_kantoor": False,
@@ -417,7 +370,7 @@ class MaintenanceRunner:
             )
 
             if self.is_closed():
-                return CalibrationOutcome(
+                return MaintenanceOutcome(
                     outcome=_shutdown_calibration_outcome(),
                     fit_updated=False,
                     replan_needed=False,
@@ -426,10 +379,7 @@ class MaintenanceRunner:
 
             outcome: dict[str, Any] = engine.apply_calibration_plan(calibration_result)
 
-            raw_cop_diag = engine.cop_diagnostics
-            cop_diag: dict[str, Any] | None = (
-                dict(raw_cop_diag) if isinstance(raw_cop_diag, Mapping) else None
-            )
+            cop_diag = dict(engine.cop_diagnostics) if engine.cop_diagnostics else None
             epoch_after = engine.param_epoch
             accepted_any = bool(
                 outcome.get("accepted_wk") or outcome.get("accepted_kantoor")
@@ -437,7 +387,7 @@ class MaintenanceRunner:
             activity_message = format_calibration_activity_message(
                 mode, elapsed_s, outcome, cop_diag
             )
-            return CalibrationOutcome(
+            return MaintenanceOutcome(
                 outcome=outcome,
                 fit_updated=True,
                 replan_needed=(epoch_after != epoch_before or accepted_any),
@@ -450,25 +400,25 @@ class MaintenanceRunner:
         self,
         *,
         operation: Literal["rollback", "reset"],
-    ) -> ParamMutationOutcome:
+    ) -> MaintenanceOutcome:
         async with self._twin.maintenance_session():
             if self.is_closed():
-                return ParamMutationOutcome(
+                return MaintenanceOutcome(
                     applied=False,
                     fit_updated=False,
                     replan_needed=False,
                     should_flush=False,
                 )
             engine = self._twin.engine
-            if operation == "rollback" and not engine.rollback_parameters(columns=None):
-                return ParamMutationOutcome(
+            if operation == "rollback" and not engine.rollback_parameters():
+                return MaintenanceOutcome(
                     applied=False,
                     fit_updated=False,
                     replan_needed=False,
                     should_flush=False,
                 )
             if operation == "reset":
-                engine.reset_parameters(columns=None)
+                engine.reset_parameters()
 
             calibration_context = engine.capture_calibration_context()
             param_epoch = engine.param_epoch
@@ -481,8 +431,7 @@ class MaintenanceRunner:
 
                 def _extract_and_eval() -> tuple[
                     Replay48hResult | None,
-                    Mapping[str, ZoneEvaluationReport | None]
-                    | tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None],
+                    tuple[ZoneEvaluationReport | None, ZoneEvaluationReport | None],
                 ]:
                     columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
                     if not columns.get("ts_utc"):
@@ -497,12 +446,11 @@ class MaintenanceRunner:
 
                 (
                     replay_48h,
-                    raw_eval_reports,
+                    (report_wk, report_kt),
                 ) = await self._hass.async_add_executor_job(_extract_and_eval)
-                report_wk, report_kt = _unpack_eval_reports(raw_eval_reports)
 
             if self.is_closed():
-                return ParamMutationOutcome(
+                return MaintenanceOutcome(
                     applied=False,
                     fit_updated=False,
                     replan_needed=False,
@@ -522,7 +470,7 @@ class MaintenanceRunner:
             else:
                 activity_message = "Parameters teruggezet naar Day-1 priors (reset)"
                 button_entity_id = "button.betonbatterij_reset_parameters"
-            return ParamMutationOutcome(
+            return MaintenanceOutcome(
                 applied=True,
                 fit_updated=True,
                 replan_needed=True,
@@ -531,17 +479,17 @@ class MaintenanceRunner:
                 activity_entity_id=button_entity_id,
             )
 
-    async def async_run_rollback(self) -> ParamMutationOutcome:
+    async def async_run_rollback(self) -> MaintenanceOutcome:
         """Restore previous parameter snapshot with off-loop 14d evaluation."""
         return await self._async_param_mutation(operation="rollback")
 
-    async def async_run_reset(self) -> ParamMutationOutcome:
+    async def async_run_reset(self) -> MaintenanceOutcome:
         """Reset parameters to Day-1 priors with off-loop 14d evaluation."""
         return await self._async_param_mutation(operation="reset")
 
     async def async_run_csv_export(
         self,
-        export_dir: str = EXPORT_DIR_DEFAULT,
+        export_dir: str,
     ) -> tuple[str, str]:
         """Snapshot engine on-loop and read SQLite + export CSV/JSON in executor."""
         async with self._export_lock:
@@ -581,9 +529,9 @@ class MaintenanceRunner:
     async def async_build_telemetry_snapshot(
         self,
         *,
-        days: int | None = None,
-        include_lts: bool = True,
-        include_episode_bank: bool = True,
+        days: int | None,
+        include_lts: bool,
+        include_episode_bank: bool,
     ) -> dict[str, Any]:
         """Capture a PII-free, compressed telemetry + engine snapshot off-loop."""
         fetch_rows = (
@@ -630,10 +578,7 @@ class MaintenanceRunner:
 
 
 __all__ = [
-    "BackfillOutcome",
-    "CalibrationOutcome",
-    "EvalRefreshOutcome",
+    "MaintenanceOutcome",
     "MaintenanceRunner",
-    "ParamMutationOutcome",
     "format_calibration_activity_message",
 ]

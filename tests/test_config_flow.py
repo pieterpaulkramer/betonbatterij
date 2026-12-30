@@ -169,13 +169,13 @@ async def test_config_flow_and_options_flow_archetypes_and_validation() -> None:
 
 @pytest.mark.anyio
 async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
-    """Verify partial menu merges, `zone_settings`->`zone_profiles`, & UI reload."""
+    """Verify partial menu merges into `zone_profiles` & UI reload."""
     initial_opts: dict[str, Any] = {
         **{
             const.FLOW_OPTION_KEYS[g]: const.DEFAULT_FLOW_RATES_L_MIN[g]
             for g in const.ALL_HYDRAULIC_GROUPS
         },
-        "zone_settings": {"slaapkamer": {"comfort_temp_c": 18.5}},
+        const.CONF_ZONE_PROFILES: {"slaapkamer": {"comfort_temp_c": 18.5}},
     }
     entry = make_entry("merge_entry", options=initial_opts)
     oflow = config_flow.BetonBatterijOptionsFlow()
@@ -192,7 +192,6 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
         }
     )
     assert ok_zone["type"] == "create_entry"
-    assert "zone_settings" not in ok_zone["data"]
     assert ok_zone["data"][const.CONF_ZONE_PROFILES]["wk"][
         "flex_margin_c"
     ] == pytest.approx(2.0)
@@ -228,7 +227,6 @@ async def test_options_flow_partial_merge_and_reload_preserves_ui() -> None:
     merged = ok_hw["data"]
     assert merged[const.CONF_ZONE_PROFILES]["wk"]["comfort_temp_c"] == 21.0
     assert merged[const.CONF_ZONE_PROFILES]["wk"]["flex_margin_c"] == pytest.approx(2.0)
-    assert "zone_settings" not in merged
     assert merged[const.FLOW_OPTION_KEYS["wk"]] == pytest.approx(5.0)
     assert merged[const.CONF_OPTIMIZATION_GOAL] == "kwh"
     assert merged[const.CONF_DHW_GUEST_TARGET_C] == pytest.approx(58.0)

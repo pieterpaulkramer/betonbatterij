@@ -483,7 +483,6 @@ class ForecastFetcher:
         self,
         now_utc: int,
         *,
-        force: bool = False,
         cache: ForecastCacheSnapshot | None = None,
     ) -> JeroenFetchOutcome | None:
         """Fetch optional 15-minute bare-EPEX price forecast from Jeroen.nl."""
@@ -492,28 +491,25 @@ class ForecastFetcher:
             return None
         now_utc_int = int(now_utc)
         start_utc = time_utils.align_to_quarter_utc(now_utc_int)
-        if not force:
-            if (
-                self._jeroen_next_retry_utc is not None
-                and now_utc_int < self._jeroen_next_retry_utc
-            ):
-                return None
-            has_future_slots = cache is not None and any(
-                ts_utc >= start_utc for ts_utc in cache.price_forecast_eur_kwh
-            )
-            is_poll_due = prices.should_poll_price_forecast(
-                now_utc_int,
-                cache.price_forecast_fetched_utc if cache is not None else None,
-                rate_limit_reset_utc=(
-                    cache.price_forecast_rate_limit_reset_utc
-                    if cache is not None
-                    else None
-                ),
-                has_future_slots=has_future_slots,
-                tz_name=self.tz_name,
-            )
-            if not is_poll_due:
-                return None
+        if (
+            self._jeroen_next_retry_utc is not None
+            and now_utc_int < self._jeroen_next_retry_utc
+        ):
+            return None
+        has_future_slots = cache is not None and any(
+            ts_utc >= start_utc for ts_utc in cache.price_forecast_eur_kwh
+        )
+        is_poll_due = prices.should_poll_price_forecast(
+            now_utc_int,
+            cache.price_forecast_fetched_utc if cache is not None else None,
+            rate_limit_reset_utc=(
+                cache.price_forecast_rate_limit_reset_utc if cache is not None else None
+            ),
+            has_future_slots=has_future_slots,
+            tz_name=self.tz_name,
+        )
+        if not is_poll_due:
+            return None
 
         params = {
             "period": "voorspelling",
@@ -641,36 +637,34 @@ class ForecastFetcher:
         self,
         now_utc: int,
         *,
-        force: bool = False,
         cache: ForecastCacheSnapshot | None = None,
     ) -> tuple[dict[int, float], PriceResolution] | None:
         """Fetch market EPEX spot prices (`incl_vat=False`) with hour fallback."""
         start_utc = time_utils.align_to_quarter_utc(now_utc)
-        if not force:
-            if cache is not None:
-                covers_tomorrow = prices.epex_covers_tomorrow(
-                    cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
-                )
-                covers_today = prices.epex_covers_today(
-                    cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
-                )
-                cached_epex_fetched_utc = cache.epex_fetched_utc
-            else:
-                covers_tomorrow = False
-                covers_today = False
-                cached_epex_fetched_utc = None
-            is_poll_due = prices.should_poll_epex(
-                int(now_utc),
-                cached_epex_fetched_utc,
-                covers_tomorrow=covers_tomorrow,
-                covers_today=covers_today,
-                tz_name=self.tz_name,
+        if cache is not None:
+            covers_tomorrow = prices.epex_covers_tomorrow(
+                cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
             )
-            if not is_poll_due or (
-                self._epex_next_retry_utc is not None
-                and int(now_utc) < self._epex_next_retry_utc
-            ):
-                return None
+            covers_today = prices.epex_covers_today(
+                cache.epex_prices_eur_kwh, start_utc, tz_name=self.tz_name
+            )
+            cached_epex_fetched_utc = cache.epex_fetched_utc
+        else:
+            covers_tomorrow = False
+            covers_today = False
+            cached_epex_fetched_utc = None
+        is_poll_due = prices.should_poll_epex(
+            int(now_utc),
+            cached_epex_fetched_utc,
+            covers_tomorrow=covers_tomorrow,
+            covers_today=covers_today,
+            tz_name=self.tz_name,
+        )
+        if not is_poll_due or (
+            self._epex_next_retry_utc is not None
+            and int(now_utc) < self._epex_next_retry_utc
+        ):
+            return None
         entry_id = self._discover_config_entry_id(
             "energyzero", self.entities.energyzero_config_entry_id
         )
@@ -732,15 +726,13 @@ class ForecastFetcher:
         self,
         now_utc: int,
         *,
-        force: bool = False,
         cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
     ) -> tuple[WeatherAnchor, ...] | None:
         """Fetch hourly weather forecast and return typed `WeatherAnchor`s."""
         current_mono_s = float(now_mono) if now_mono is not None else self._monotonic()
         if (
-            not force
-            and cache is not None
+            cache is not None
             and cache.weather_anchors
             and _is_rate_limited(
                 current_mono_s,
@@ -789,7 +781,6 @@ class ForecastFetcher:
         self,
         now_utc: int,
         *,
-        force: bool = False,
         cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
     ) -> tuple[dict[int, float], int] | None:
@@ -802,7 +793,7 @@ class ForecastFetcher:
         cached_solar_fetched_utc = (
             cache.solar_fetched_utc if cache is not None else None
         )
-        if not force and _is_rate_limited(
+        if _is_rate_limited(
             current_mono_s,
             self._last_solar_poll_mono,
             cached_solar_fetched_utc,
@@ -850,7 +841,6 @@ class ForecastFetcher:
         self,
         schedule_entity_ids: Sequence[str],
         *,
-        force: bool = False,
         cache: ForecastCacheSnapshot | None = None,
         now_mono: float | None = None,
     ) -> dict[str, WeeklySchedule] | None:
@@ -869,8 +859,7 @@ class ForecastFetcher:
             entity_id in cache.schedules_by_entity for entity_id in unique_ids
         )
         if (
-            not force
-            and all_cached
+            all_cached
             and self._last_schedules_poll_mono is not None
             and (current_mono_s - self._last_schedules_poll_mono) < SCHEDULES_MIN_POLL_S
         ):
@@ -897,11 +886,6 @@ class ForecastFetcher:
         now_utc: int,
         schedule_entity_ids: Sequence[str] = (),
         fetch_epex: bool = True,
-        force_epex: bool = False,
-        force_price_forecast: bool = False,
-        force_weather: bool = False,
-        force_solar: bool = False,
-        force_schedules: bool = False,
         now_mono: float | None = None,
     ) -> ForecastCacheSnapshot:
         """Poll due forecast sources concurrently and merge into cache snapshot."""
@@ -916,25 +900,22 @@ class ForecastFetcher:
 
         tasks: dict[str, Awaitable[Any]] = {
             "Weather": self.async_fetch_weather(
-                now_utc, force=force_weather, cache=existing, now_mono=current_mono_s
+                now_utc, cache=existing, now_mono=current_mono_s
             ),
             "Solar": self.async_fetch_solar(
-                now_utc, force=force_solar, cache=existing, now_mono=current_mono_s
+                now_utc, cache=existing, now_mono=current_mono_s
             ),
         }
         jeroen_key_snap = self._jeroen_api_key
         if fetch_epex:
-            tasks["EPEX"] = self.async_fetch_epex(
-                now_utc, force=force_epex, cache=existing
-            )
+            tasks["EPEX"] = self.async_fetch_epex(now_utc, cache=existing)
             if jeroen_key_snap is not None:
                 tasks["PriceForecast"] = self.async_fetch_jeroen_price_forecast(
-                    now_utc, force=force_price_forecast, cache=existing
+                    now_utc, cache=existing
                 )
         if schedule_entity_ids:
             tasks["Schedule"] = self.async_fetch_schedules(
                 schedule_entity_ids,
-                force=force_schedules,
                 cache=existing,
                 now_mono=current_mono_s,
             )

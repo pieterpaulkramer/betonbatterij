@@ -647,7 +647,7 @@ async def test_coordinator_post_apply_confirm_and_retry_on_failed_mhi_and_dhw() 
     cancel_debounce(coord)
 
     # 1. Failing MHI climate.* call leaves confirmed `mhi_last_sent_cmd` intact
-    coord.last_control_intent = make_control_intent(
+    coord._planner.last_control_intent = make_control_intent(
         now_utc,
         office_ac_intent=cc.OfficeAcIntent(
             cc.OfficeMode.AC_PREHEAT,
@@ -664,18 +664,18 @@ async def test_coordinator_post_apply_confirm_and_retry_on_failed_mhi_and_dhw() 
         else None
     )
     await coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
-    assert coord.mhi_guard.last_sent_cmd is None
+    assert coord._executor.mhi_guard.last_sent_cmd is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.override_until_utc is None
 
     # Next minute (past 15 s echo grace, AC still off): retries cleanly once recovered
     hass.services.fail_predicate = None
     hass.services.calls.clear()
     await coord.async_run_execution_tick(now_utc=now_utc + 60, mono_now=1060.0)
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.override_until_utc is None
     assert coord.runtime_state.overrides.mhi_override_until_utc is None
-    assert coord.mhi_guard.last_sent_cmd is not None
-    assert coord.mhi_guard.last_sent_cmd.hvac_mode == "heat"
+    assert coord._executor.mhi_guard.last_sent_cmd is not None
+    assert coord._executor.mhi_guard.last_sent_cmd.hvac_mode == "heat"
     assert any(
         dom == "climate"
         and srv == "set_hvac_mode"
@@ -687,8 +687,8 @@ async def test_coordinator_post_apply_confirm_and_retry_on_failed_mhi_and_dhw() 
     # 2. Failing `dhw_start` self-heals on live telemetry (and retries Force DHW
     # pulse once the 300 s throttle elapses) without needing executor rollback.
     hass.states.set(e.ac_kantoor_climate, "off")
-    coord.mhi_guard.clear_override()
-    coord.last_control_intent = make_control_intent(
+    coord._executor.mhi_guard.clear_override()
+    coord._planner.last_control_intent = make_control_intent(
         now_utc + 120,
         dhw_run_requested=True,
         dhw_force_pulse=True,

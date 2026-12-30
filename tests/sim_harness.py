@@ -1907,7 +1907,9 @@ class _ClosedLoopRunner:
                 dict(prev_plan.solo_active_zones) if prev_plan is not None else {}
             ),
             prev_office_intent=(
-                prev_plan.office_intent if prev_plan is not None else None
+                prev_plan.control_intent.office_ac_intent
+                if prev_plan is not None
+                else None
             ),
             previous_plan=prev_plan.day_plan if prev_plan is not None else None,
             previous_dhw_plan=prev_plan.dhw_plan if prev_plan is not None else None,
@@ -1919,11 +1921,12 @@ class _ClosedLoopRunner:
         self.last_plan_out = plan_out
         self.metrics.plan_ticks += 1
 
+        office_intent = plan_out.control_intent.office_ac_intent
         next_ov = dataclasses.replace(
             self.ctrl.runtime.overrides,
             hybrid_last_fan_mode=(
-                plan_out.office_intent.fan_mode
-                if plan_out.office_intent.hvac_mode == "heat"
+                office_intent.fan_mode
+                if office_intent.hvac_mode == "heat"
                 else self.ctrl.runtime.overrides.hybrid_last_fan_mode
             ),
         )
@@ -1963,7 +1966,7 @@ class _ClosedLoopRunner:
         elif (
             self.metrics.outage_seen
             and not self.ctrl.epex_outage_active
-            and plan_out.mode.effective_mode is cc.SystemMode.SLIM
+            and plan_out.control_intent.mode.effective_mode is cc.SystemMode.SLIM
             and plan_out.horizon.has_live_epex_prices
         ):
             events["recovered_slim_after_outage"] = True
@@ -1983,7 +1986,7 @@ class _ClosedLoopRunner:
             ):
                 events["vacation_preheat_wk_seen"] = True
         if (
-            plan_out.office_intent.mode is cc.OfficeMode.AC_PREHEAT
+            plan_out.control_intent.office_ac_intent.mode is cc.OfficeMode.AC_PREHEAT
             and isinstance(
                 kt_d := plan_out.zone_demands.get(cc.ZoneKey.KANTOOR), cc.ActiveTarget
             )
@@ -2113,7 +2116,7 @@ class _ClosedLoopRunner:
         self.ctrl.clear_ac_override_once = False
         eff_intent = execution_pipeline.patch_1m_intent(
             self.last_plan_out.control_intent,
-            self.last_plan_out.mode,
+            self.last_plan_out.control_intent.mode,
             guests_dhw.pending_target_write_c,
             stale_zones=self.plant.stale_zones,
             unavailable_valve_zones=self.plant.unavailable_valve_zones(),
@@ -2210,7 +2213,9 @@ class _ClosedLoopRunner:
             m.el_neg_epex_kwh += e_wp_kwh + e_ac_kwh
 
         in_band: dict[cc.ZoneKey, bool] = {}
-        is_heat = self.last_plan_out.mode.effective_mode is cc.SystemMode.SLIM
+        is_heat = (
+            self.last_plan_out.control_intent.mode.effective_mode is cc.SystemMode.SLIM
+        )
         if is_heat:
             for zk, dem in self.last_plan_out.zone_demands.items():
                 if (

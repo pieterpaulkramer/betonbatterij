@@ -92,7 +92,6 @@ class PlanSessionRun(Protocol):
         ctx: PlanningContext,
         *,
         bypass_hysteresis: bool = False,
-        refresh_forecasts: bool = True,
     ) -> Awaitable[PlanCommitDelta | None]:
         """Execute forecast refresh and planning pipeline under the held lock."""
 
@@ -212,14 +211,12 @@ class PlanningRunner:
                 ctx: PlanningContext,
                 *,
                 bypass_hysteresis: bool = False,
-                refresh_forecasts: bool = True,
             ) -> PlanCommitDelta | None:
                 if not active:
                     raise RuntimeError("Planning session is no longer active")
                 return await self._async_run_locked(
                     ctx,
                     bypass_hysteresis=bypass_hysteresis,
-                    refresh_forecasts=refresh_forecasts,
                 )
 
             try:
@@ -279,7 +276,6 @@ class PlanningRunner:
         ctx: PlanningContext,
         *,
         bypass_hysteresis: bool = False,
-        refresh_forecasts: bool = True,
     ) -> PlanCommitDelta | None:
         if self.is_closed():
             return None
@@ -294,17 +290,15 @@ class PlanningRunner:
             ctx.hp_primary_activity,
             ctx.now_utc,
         )
-        refreshed_cache: ForecastCacheSnapshot | None = (
-            await self.forecast_fetcher.async_refresh_cache(
-                ctx.runtime_snapshot.forecast_cache,
-                now_utc=ctx.now_utc,
-                schedule_entity_ids=_collect_schedule_entity_ids(ctx.options_snapshot),
-                fetch_epex=(
-                    ctx.options_snapshot.optimization_goal is OptimizationGoal.EPEX
-                ),
-            )
-            if refresh_forecasts
-            else ctx.runtime_snapshot.forecast_cache
+        refreshed_cache: (
+            ForecastCacheSnapshot | None
+        ) = await self.forecast_fetcher.async_refresh_cache(
+            ctx.runtime_snapshot.forecast_cache,
+            now_utc=ctx.now_utc,
+            schedule_entity_ids=_collect_schedule_entity_ids(ctx.options_snapshot),
+            fetch_epex=(
+                ctx.options_snapshot.optimization_goal is OptimizationGoal.EPEX
+            ),
         )
         if self.is_closed():
             return None
@@ -345,15 +339,14 @@ class PlanningRunner:
                 dict(prev_plan.solo_active_zones) if prev_plan is not None else {}
             ),
             prev_office_intent=(
-                prev_plan.office_intent if prev_plan is not None else None
+                prev_plan.control_intent.office_ac_intent
+                if prev_plan is not None
+                else None
             ),
             previous_plan=self.last_day_plan,
             previous_dhw_plan=self.last_dhw_plan,
             bypass_hysteresis=bool(bypass_hysteresis)
-            or (
-                refresh_forecasts
-                and self.forecast_fetcher.last_epex_newly_covered_tomorrow
-            ),
+            or self.forecast_fetcher.last_epex_newly_covered_tomorrow,
             lat_deg=self.forecast_fetcher.lat_deg,
             lon_deg=self.forecast_fetcher.lon_deg,
             ac_available=ctx.bundle.telemetry.ac_hvac_mode is not None,

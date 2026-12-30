@@ -33,7 +33,6 @@ from ..control_contracts import (
 
 PIGGYBACK_HYST_C: float = primitives.PIGGYBACK_HYST_C
 SINK_FLEX_HYST_C: float = 0.20
-EMERGENCY_MIN_AIR_C: float = primitives.EMERGENCY_MIN_AIR_C
 WK_ANTI_PENDEL_SURF_MARGIN_C: float = 0.40
 ANTI_PENDEL_T_SUP_MIN_C: int = 26
 ANTI_PENDEL_T_SUP_MAX_C: int = 30
@@ -73,7 +72,6 @@ class ArbitrationResult:
     forced_wp_run: bool
     forced_t_sup_c: int | None
     cv_active_for_zones: bool
-    estimated_sink_w: float
 
 
 def solo_active_zones_from_result(
@@ -174,7 +172,7 @@ def _piggyback_reason(
     """Selects reason code for standard upper-floor piggyback heating."""
     if zone_demand.is_boost:
         return ReasonCode.BOOST_ACTIVE
-    if air_temp_c < EMERGENCY_MIN_AIR_C:
+    if air_temp_c < primitives.EMERGENCY_MIN_AIR_C:
         return ReasonCode.FROST_GUARD
     return ReasonCode.UPPER_PIGGYBACK
 
@@ -283,7 +281,7 @@ def _classify_single_solo_zone(
                 ValveIntentKind.FROST_GUARD,
                 valve_open=True,
                 display_target_c=setpoint_c,
-                internal_target_c=max(EMERGENCY_MIN_AIR_C, setpoint_c),
+                internal_target_c=max(primitives.EMERGENCY_MIN_AIR_C, setpoint_c),
                 reason=ReasonCode.FROST_GUARD,
                 zone_demand=zone_demand,
             ),
@@ -489,7 +487,6 @@ def _build_deferred_solo_result(
     urgent_zones: Mapping[zones.ZoneKey, ZoneIntent],
     waiting_zones: Mapping[zones.ZoneKey, ZoneIntent],
     office_piggyback_zones: Mapping[zones.ZoneKey, ZoneIntent],
-    sink_w: float,
 ) -> ArbitrationResult:
     """Builds a closed `ArbitrationResult` when no solo run is launched."""
     closed_intents = dict(fixed_intents)
@@ -525,7 +522,6 @@ def _build_deferred_solo_result(
         forced_wp_run=False,
         forced_t_sup_c=None,
         cv_active_for_zones=False,
-        estimated_sink_w=sink_w,
     )
 
 
@@ -534,7 +530,6 @@ def _build_forced_solo_result(
     active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
     open_zone_intents: Mapping[zones.ZoneKey, ZoneIntent],
     supply_temp_c: int,
-    sink_capacity_w: float,
 ) -> ArbitrationResult:
     """Builds a forced-CV `ArbitrationResult` merging closed and open zones."""
     merged_intents: dict[zones.ZoneKey, ZoneIntent] = {
@@ -548,7 +543,6 @@ def _build_forced_solo_result(
         forced_wp_run=True,
         forced_t_sup_c=supply_temp_c,
         cv_active_for_zones=True,
-        estimated_sink_w=sink_capacity_w,
     )
 
 
@@ -556,10 +550,7 @@ def _arbitrate_with_planned_cv(
     fixed_intents: Mapping[zones.ZoneKey, ZoneIntent],
     active_targets: Mapping[zones.ZoneKey, tuple[ActiveTarget, float]],
     was_open_by_zone: Mapping[zones.ZoneKey, bool],
-    twin: contracts.ThermalTwinProtocol,
-    options: UserPlannerOptions,
     system_mode: SystemMode,
-    planned_t_sup_c: int | None,
     *,
     has_live_epex_prices: bool,
 ) -> ArbitrationResult:
@@ -668,17 +659,11 @@ def _arbitrate_with_planned_cv(
         for zone_key, zone_intent in intents.items()
         if zone_intent.valve_open
     }
-    supply_temp_c = (
-        float(planned_t_sup_c)
-        if planned_t_sup_c is not None
-        else float(options.watchdog_fallback_t_sup_c)
-    )
     return ArbitrationResult(
         zone_intents=intents,
         forced_wp_run=False,
         forced_t_sup_c=None,
         cv_active_for_zones=bool(open_zone_intents),
-        estimated_sink_w=_eval_sink_w(twin, open_zone_intents, supply_temp_c),
     )
 
 
@@ -724,7 +709,6 @@ def _arbitrate_solo_upper_demand(
             urgent_zones,
             waiting_zones,
             classified.office_piggyback_zones,
-            0.0,
         )
 
     wk_snapshot = twin.get_zone_snapshot("wk")
@@ -738,23 +722,19 @@ def _arbitrate_solo_upper_demand(
     def _try_sink_gate(
         open_zone_intents: Mapping[zones.ZoneKey, ZoneIntent],
         supply_temp_c: int,
-    ) -> tuple[ArbitrationResult | None, float]:
+    ) -> ArbitrationResult | None:
         sink_capacity_w = _eval_sink_w(twin, open_zone_intents, float(supply_temp_c))
         min_thermal_power_w = float(
             twin.tcap_min_thermal_power_w(t_out_c, float(supply_temp_c))
         )
         if sink_capacity_w >= min_thermal_power_w:
-            return (
-                _build_forced_solo_result(
-                    fixed_intents,
-                    active_targets,
-                    open_zone_intents,
-                    supply_temp_c,
-                    sink_capacity_w,
-                ),
-                sink_capacity_w,
+            return _build_forced_solo_result(
+                fixed_intents,
+                active_targets,
+                open_zone_intents,
+                supply_temp_c,
             )
-        return None, sink_capacity_w
+        return None
 
     # Step 1: Urgent + waiting upper + office piggyback at initial supply temp.
     step1_open = {
@@ -762,10 +742,9 @@ def _arbitrate_solo_upper_demand(
         **classified.office_piggyback_zones,
         **urgent_zones,
     }
-    arbitration_result, latest_sink_w = _try_sink_gate(step1_open, initial_supply_c)
+    arbitration_result = _try_sink_gate(step1_open, initial_supply_c)
     if arbitration_result is not None:
         return arbitration_result
-    best_sink_w = latest_sink_w
 
     # Step 2: Same-manifold flex zones + supply-temperature escalation.
     active_manifolds = {zone_key.manifold_node_id for zone_key in step1_open}
@@ -790,10 +769,9 @@ def _arbitrate_solo_upper_demand(
         else candidate_supply_temps_c[1:]
     )
     for supply_temp_c in step2_temps_c:
-        arbitration_result, latest_sink_w = _try_sink_gate(step2_open, supply_temp_c)
+        arbitration_result = _try_sink_gate(step2_open, supply_temp_c)
         if arbitration_result is not None:
             return arbitration_result
-        best_sink_w = max(best_sink_w, latest_sink_w)
 
     # Step 3: Other-manifold flex zones (incl. `wk`) + supply-temp sweep.
     step3_open = dict(step2_open)
@@ -813,12 +791,9 @@ def _arbitrate_solo_upper_demand(
 
     if len(step3_open) > len(step2_open):
         for supply_temp_c in candidate_supply_temps_c:
-            arbitration_result, latest_sink_w = _try_sink_gate(
-                step3_open, supply_temp_c
-            )
+            arbitration_result = _try_sink_gate(step3_open, supply_temp_c)
             if arbitration_result is not None:
                 return arbitration_result
-            best_sink_w = max(best_sink_w, latest_sink_w)
 
     # FROST_GUARD (< 15.0 °C) is never deferred by the Sink-Gate.
     if classified.frost_override:
@@ -827,7 +802,6 @@ def _arbitrate_solo_upper_demand(
             active_targets,
             step3_open,
             candidate_supply_temps_c[-1],
-            latest_sink_w,
         )
     return _build_deferred_solo_result(
         fixed_intents,
@@ -835,7 +809,6 @@ def _arbitrate_solo_upper_demand(
         urgent_zones,
         waiting_zones,
         classified.office_piggyback_zones,
-        best_sink_w,
     )
 
 
@@ -862,7 +835,6 @@ def arbitrate(  # noqa: PLR0913
     options: UserPlannerOptions,
     system_mode: SystemMode,
     wp_cv_planned: bool,
-    planned_t_sup_c: int | None,
     t_out_c: float,
     dhw_active_now: bool = False,
     was_solo_active: Mapping[zones.ZoneKey, bool] | None = None,
@@ -915,7 +887,6 @@ def arbitrate(  # noqa: PLR0913
             forced_wp_run=False,
             forced_t_sup_c=None,
             cv_active_for_zones=False,
-            estimated_sink_w=0.0,
         )
 
     # Enforce Room XOR Tank: never open CV valves or force the heat pump during DHW.
@@ -945,7 +916,6 @@ def arbitrate(  # noqa: PLR0913
             forced_wp_run=False,
             forced_t_sup_c=None,
             cv_active_for_zones=False,
-            estimated_sink_w=0.0,
         )
 
     if wp_cv_planned and zones.ZoneKey.WK in active_targets:
@@ -953,10 +923,7 @@ def arbitrate(  # noqa: PLR0913
             fixed_intents,
             active_targets,
             was_open_by_zone,
-            twin,
-            options,
             system_mode,
-            planned_t_sup_c,
             has_live_epex_prices=has_live_epex_prices,
         )
     return _arbitrate_solo_upper_demand(

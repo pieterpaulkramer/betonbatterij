@@ -4283,7 +4283,7 @@ def test_planning_pipeline_end_to_end_plan_and_live_execution() -> None:
             t_out_live_c=4.0,
         )
     )
-    assert out.mode.effective_mode is _MODE.SLIM
+    assert out.control_intent.mode.effective_mode is _MODE.SLIM
     assert len(out.horizon.slots) == 96
     assert not (
         out.control_intent.cv_run_requested and out.control_intent.dhw_run_requested
@@ -4469,7 +4469,7 @@ def test_planning_pipeline_solo_cv_in_progress_decoupling() -> None:
     )
     assert out_active.day_plan.current_slot is not None
     assert out_active.day_plan.current_slot.wp_active is False
-    assert out_active.arbitration.forced_wp_run is True
+    assert out_active.control_intent.cv_run_requested is True
     assert out_active.control_intent.zone_intents[_ZK.WK].valve_open is False
     assert out_active.control_intent.zone_intents[_ZK.WERKKAMER_1E].valve_open is True
     assert out_active.control_intent.dhw_run_requested is False

@@ -576,16 +576,14 @@ def test_away_frost_guard_sink_bypass_and_vacation_return_preheat() -> None:
                 prev_office_intent=prev_floor,
             )
         )
-        arb = out.arbitration
-        assert arb.forced_wp_run is True
-        assert arb.cv_active_for_zones is True
+        ci = out.control_intent
+        assert ci.cv_run_requested is True
         assert (
-            arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
+            ci.zone_intents[cc.ZoneKey.WERKKAMER_1E].kind
             is cc.ValveIntentKind.FROST_GUARD
         )
-        assert arb.zone_intents[cc.ZoneKey.WERKKAMER_1E].valve_open is True
-        assert arb.zone_intents[cc.ZoneKey.KANTOOR].valve_open is False
-        kt_intent = out.control_intent.zone_intents[cc.ZoneKey.KANTOOR]
+        assert ci.zone_intents[cc.ZoneKey.WERKKAMER_1E].valve_open is True
+        kt_intent = ci.zone_intents[cc.ZoneKey.KANTOOR]
         assert kt_intent.valve_open is True
         assert kt_intent.t_set_internal_c == exp_internal_c
 

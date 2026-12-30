@@ -145,7 +145,7 @@ async def test_forecast_fetcher_solar_ratelimit_modal_period_and_typed_parsers()
     assert forecast_fetcher._detect_solar_period_s([0, 3600, 7200]) == 3600
 
     # WeatherAnchor parsing
-    anchors = await fetcher.async_fetch_weather(now_utc, force=True)
+    anchors = await fetcher.async_fetch_weather(now_utc)
     assert anchors is not None
     assert len(anchors) == 2
     assert isinstance(anchors[0], cc.WeatherAnchor)
@@ -154,7 +154,7 @@ async def test_forecast_fetcher_solar_ratelimit_modal_period_and_typed_parsers()
     assert anchors[1].v_wind_ms == pytest.approx(4.0)
 
     # WeeklySchedule parsing
-    scheds = await fetcher.async_fetch_schedules(["schedule.woonkamer"], force=True)
+    scheds = await fetcher.async_fetch_schedules(["schedule.woonkamer"])
     assert scheds is not None
     wk_sched = scheds["schedule.woonkamer"]
     assert isinstance(wk_sched, cc.WeeklySchedule)
@@ -163,7 +163,7 @@ async def test_forecast_fetcher_solar_ratelimit_modal_period_and_typed_parsers()
     assert wk_sched.is_active_at(1, 7 * 60) is False
 
     # EnergyZero market prices with quarter->hour fallback
-    epex_res = await fetcher.async_fetch_epex(now_utc, force=True)
+    epex_res = await fetcher.async_fetch_epex(now_utc)
     assert epex_res is not None
     prices, res_kind = epex_res
     assert res_kind == "hour_expanded"
@@ -279,11 +279,6 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         None,
         now_utc=now_utc,
         schedule_entity_ids=("schedule.woonkamer",),
-        force_epex=True,
-        force_price_forecast=True,
-        force_weather=True,
-        force_solar=True,
-        force_schedules=True,
         now_mono=1000.0,
     )
     assert started == {"energyzero", "weather", "forecast_solar", "schedule", "jeroen"}
@@ -325,10 +320,6 @@ async def test_forecast_fetcher_parallel_gather_and_error_isolation(
         merged,
         now_utc=now_utc + 900,
         schedule_entity_ids=("schedule.woonkamer",),
-        force_epex=False,
-        force_weather=True,
-        force_solar=True,
-        force_schedules=False,
         now_mono=5000.0,
     )
     assert merged2.weather_fetched_utc == now_utc + 900
@@ -383,7 +374,7 @@ async def test_forecast_fetcher_epex_end_cap_today_fallback_and_entry_state() ->
         return {"prices": {str(t_eve + i * 900): 0.08 + 0.001 * i for i in range(99)}}
 
     hass.services.register("energyzero", "get_energy_prices", _ez_evening)
-    eve_res = await fetcher.async_fetch_epex(t_eve, force=True)
+    eve_res = await fetcher.async_fetch_epex(t_eve)
     assert eve_res is not None
     eve_prices, eve_kind = eve_res
     assert eve_kind == "quarter"
@@ -404,7 +395,7 @@ async def test_forecast_fetcher_epex_end_cap_today_fallback_and_entry_state() ->
         return {"prices": {str(t_morn + i * 900): 0.12 + 0.002 * i for i in range(70)}}
 
     hass.services.register("energyzero", "get_energy_prices", _ez_morning)
-    morn_res = await fetcher.async_fetch_epex(t_morn, force=True)
+    morn_res = await fetcher.async_fetch_epex(t_morn)
     assert morn_res is not None
     morn_prices, morn_kind = morn_res
     assert morn_kind == "quarter"
@@ -430,7 +421,7 @@ async def test_forecast_fetcher_epex_end_cap_today_fallback_and_entry_state() ->
         }
 
     hass.services.register("energyzero", "get_energy_prices", _ez_hourly_today)
-    hr_res = await fetcher.async_fetch_epex(t_morn, force=True)
+    hr_res = await fetcher.async_fetch_epex(t_morn)
     assert hr_res is not None
     hr_prices, hr_kind = hr_res
     assert hr_kind == "hour_expanded"
@@ -447,7 +438,7 @@ async def test_forecast_fetcher_epex_end_cap_today_fallback_and_entry_state() ->
         )
 
     hass.services.register("energyzero", "get_energy_prices", _ez_not_loaded)
-    assert await fetcher.async_fetch_epex(t_morn, force=True) is None
+    assert await fetcher.async_fetch_epex(t_morn) is None
     assert len(nl_calls) == 1
     assert fetcher._epex_fail_count == 1
     assert fetcher._epex_next_retry_utc == t_morn + 30
@@ -509,12 +500,12 @@ async def test_forecast_fetcher_epex_timeout_logging_and_midnight_skip(
     assert await fetcher.async_fetch_epex(t_midnight, cache=cache_today_ok) is None
     assert len(calls) == 0
 
-    # 2. Forced bare `TimeoutError()` logs class name, not empty string.
+    # 2. Bare `TimeoutError()` logs class name, not empty string.
     with caplog.at_level(
         logging.WARNING,
         logger="custom_components.betonbatterij.runtime.forecast_fetcher",
     ):
-        assert await fetcher.async_fetch_epex(t_midnight, force=True) is None
+        assert await fetcher.async_fetch_epex(t_midnight) is None
     assert len(calls) == 1
     assert any(
         "EnergyZero fetch failed: TimeoutError" in rec.getMessage()
@@ -630,13 +621,10 @@ async def test_jeroen_fetcher_disabled_when_api_key_missing_or_blank() -> None:
             jeroen_api_key=blank_key,
         )
         assert fetcher.has_jeroen_api_key is False
-        assert (
-            await fetcher.async_fetch_jeroen_price_forecast(now_utc, force=True) is None
-        )
+        assert await fetcher.async_fetch_jeroen_price_forecast(now_utc) is None
         merged = await fetcher.async_refresh_cache(
             None,
             now_utc=now_utc,
-            force_price_forecast=True,
         )
         assert merged.price_forecast_eur_kwh == {}
         assert merged.price_forecast_fetched_utc is None
@@ -681,7 +669,6 @@ async def test_jeroen_fetcher_200_ok_parsing_query_and_key_clear() -> None:
     merged = await fetcher.async_refresh_cache(
         existing,
         now_utc=now_utc,
-        force_price_forecast=True,
         now_mono=1000.0,
     )
     assert len(session.calls) == 1
@@ -758,31 +745,21 @@ async def test_jeroen_fetcher_403_lockout_key_reset_and_secret_redaction(
         logging.WARNING,
         logger="custom_components.betonbatterij.runtime.forecast_fetcher",
     ):
-        assert (
-            await fetcher.async_fetch_jeroen_price_forecast(now_utc, force=True) is None
-        )
-        # Subsequent polls (even forced) are skipped due to auth lockout.
-        assert (
-            await fetcher.async_fetch_jeroen_price_forecast(now_utc + 3600, force=True)
-            is None
-        )
+        assert await fetcher.async_fetch_jeroen_price_forecast(now_utc) is None
+        # Subsequent polls are skipped due to auth lockout.
+        assert await fetcher.async_fetch_jeroen_price_forecast(now_utc + 3600) is None
     assert seen_keys == [bad_key]
     assert bad_key not in caplog.text
     assert "HTTP 403" in caplog.text
 
     # Re-applying identical key does not reset lockout.
     assert fetcher.set_jeroen_api_key(bad_key) is False
-    assert (
-        await fetcher.async_fetch_jeroen_price_forecast(now_utc + 7200, force=True)
-        is None
-    )
+    assert await fetcher.async_fetch_jeroen_price_forecast(now_utc + 7200) is None
     assert seen_keys == [bad_key]
 
     # Updating to a new key resets auth lockout and succeeds.
     assert fetcher.set_jeroen_api_key(good_key) is True
-    outcome = await fetcher.async_fetch_jeroen_price_forecast(
-        now_utc + 7200, force=True
-    )
+    outcome = await fetcher.async_fetch_jeroen_price_forecast(now_utc + 7200)
     assert seen_keys == [bad_key, good_key]
     assert outcome is not None
     assert outcome.prices_eur_kwh == {now_utc + 7200: pytest.approx(0.081)}
@@ -841,7 +818,6 @@ async def test_jeroen_fetcher_429_reset_persistence_and_cache_preservation() -> 
         existing_cache,
         now_utc=now_utc,
         fetch_epex=True,
-        force_price_forecast=True,
     )
     assert calls_1 == 1
     assert merged_429.price_forecast_rate_limit_reset_utc == json_reset_utc
@@ -886,7 +862,7 @@ async def test_jeroen_fetcher_429_reset_persistence_and_cache_preservation() -> 
         tz_name="Europe/Amsterdam",
         jeroen_api_key="test-jeroen-key-123",
     )
-    out_retry = await fetcher_2.async_fetch_jeroen_price_forecast(now_utc, force=True)
+    out_retry = await fetcher_2.async_fetch_jeroen_price_forecast(now_utc)
     assert out_retry is not None
     assert out_retry.prices_eur_kwh is None
     assert out_retry.rate_limit_reset_utc == now_utc + 3600
@@ -903,7 +879,7 @@ async def test_jeroen_fetcher_429_reset_persistence_and_cache_preservation() -> 
         tz_name="Europe/Amsterdam",
         jeroen_api_key="test-jeroen-key-123",
     )
-    out_mid = await fetcher_3.async_fetch_jeroen_price_forecast(now_utc, force=True)
+    out_mid = await fetcher_3.async_fetch_jeroen_price_forecast(now_utc)
     expected_next_midnight = time_utils.local_wall_to_utc(
         2026, 2, 11, 0, 0, "Europe/Amsterdam"
     )
@@ -1211,7 +1187,6 @@ async def test_jeroen_fetcher_fetch_epex_false_skips_http_and_preserves_cache() 
         existing_cache,
         now_utc=now_utc,
         fetch_epex=False,
-        force_price_forecast=True,
     )
     assert session.calls == []
     assert merged.price_forecast_eur_kwh == existing_prices
@@ -1307,7 +1282,6 @@ async def test_jeroen_refresh_ignores_stale_429_on_mid_gather_key_swap() -> None
             existing,
             now_utc=now_utc,
             fetch_epex=True,
-            force_weather=True,
         )
     )
     await asyncio.gather(weather_entered.wait(), jeroen_done.wait())

@@ -46,7 +46,6 @@ from ..control_contracts import (
     ZoneIntent,
     ZoneKey,
     ZoneLiveState,
-    ZoneProfile,
 )
 from ..forecast import (
     horizon,
@@ -88,7 +87,6 @@ class PlanningPipelineInput:
     twin: contracts.ThermalTwinProtocol
     runtime: RuntimePersistenceState
     options: UserPlannerOptions
-    schedules: Mapping[ZoneKey, WeeklySchedule] = field(default_factory=dict)
     ha_workday_today: bool | None = None
     live_zones: Mapping[ZoneKey, ZoneLiveState] = field(default_factory=dict)
     dhw_live: DhwLiveState = field(default_factory=_empty_dhw_live)
@@ -118,49 +116,15 @@ class PlanningPipelineInput:
 class PlanningPipelineOutput:
     """Complete immutable output of one 15-minute pure-Python planning tick."""
 
-    mode: EffectiveModeSnapshot
     horizon: HorizonForecast
     zone_demands: Mapping[ZoneKey, ZoneDemand]
     day_plan: DayPlan
     battery_charge: BatteryChargeTelemetry
     dhw_plan: DhwPlan
     legionella_plan: LegionellaPlan
-    arbitration: zone_arbiter.ArbitrationResult
-    office_intent: OfficeAcIntent
     control_intent: ControlIntent
     guests_dhw_resolution: dhw_planner.GuestsDhwResolution
     solo_active_zones: Mapping[ZoneKey, bool]
-    summer_exercise_requested: bool
-
-
-def _merge_schedules(
-    options: UserPlannerOptions,
-    cache: ForecastCacheSnapshot,
-    schedules: Mapping[ZoneKey, WeeklySchedule],
-) -> tuple[
-    UserPlannerOptions,
-    dict[str, WeeklySchedule],
-]:
-    schedules_by_entity = dict(cache.schedules_by_entity)
-    updated_profiles: dict[ZoneKey, ZoneProfile] | None = None
-    for zone_key, weekly_schedule in schedules.items():
-        zone_profile = options.zone_profiles.get(zone_key)
-        if zone_profile is None:
-            continue
-        if zone_profile.schedule_entity_id:
-            schedules_by_entity[zone_profile.schedule_entity_id] = weekly_schedule
-        elif not weekly_schedule.is_empty:
-            if updated_profiles is None:
-                updated_profiles = dict(options.zone_profiles)
-            updated_profiles[zone_key] = replace(
-                zone_profile, weekly_schedule=weekly_schedule
-            )
-    updated_options = (
-        replace(options, zone_profiles=updated_profiles)
-        if updated_profiles is not None
-        else options
-    )
-    return updated_options, schedules_by_entity
 
 
 def _resolve_active_cv_supply_c(
@@ -282,7 +246,7 @@ def _assemble_control_intent(
     dhw_run_requested: bool,
     dhw_active_now: bool,
     planned_supply_c: int | None,
-) -> tuple[ControlIntent, bool]:
+) -> ControlIntent:
     guests_dhw_resolution = combined_plan.guests_resolution
     dhw_plan = combined_plan.dhw_plan
     legionella_plan = combined_plan.legionella_plan
@@ -348,7 +312,7 @@ def _assemble_control_intent(
         if guests_dhw_resolution.pending_target_write_c is not None
         else None
     )
-    control_intent = ControlIntent(
+    return ControlIntent(
         generated_utc=inp.now_utc,
         mode=mode,
         cv_run_requested=cv_run_requested,
@@ -365,7 +329,6 @@ def _assemble_control_intent(
         zone_intents=zone_intents,
         office_ac_intent=office_intent,
     )
-    return control_intent, summer_exercise_requested
 
 
 def run_planning_pipeline(
@@ -405,9 +368,8 @@ def run_planning_pipeline(
         live_room_temps_c=live_room_temps_c,
         q_int_kt_now_w=inp.q_int_kt_now_w,
     )
-    effective_options, schedules_by_entity = _merge_schedules(
-        inp.options, forecast_cache, inp.schedules
-    )
+    effective_options = inp.options
+    schedules_by_entity = dict(forecast_cache.schedules_by_entity)
     schedule_ctx, zone_demands, wk_schedule = _resolve_schedules_and_demands(
         inp,
         mode,
@@ -524,7 +486,6 @@ def run_planning_pipeline(
         options=effective_options,
         system_mode=mode.effective_mode,
         wp_cv_planned=wp_cv_planned,
-        planned_t_sup_c=planned_supply_c,
         t_out_c=outdoor_temp_now_c,
         dhw_active_now=dhw_active_now,
         was_solo_active=inp.was_solo_active,
@@ -548,7 +509,7 @@ def run_planning_pipeline(
     )
 
     # 9-10. Assemble Room XOR Tank ControlIntent (reusing DHW guest resolution).
-    control_intent, summer_exercise_requested = _assemble_control_intent(
+    control_intent = _assemble_control_intent(
         inp,
         mode,
         combined_plan,
@@ -560,17 +521,13 @@ def run_planning_pipeline(
         planned_supply_c=planned_supply_c,
     )
     return PlanningPipelineOutput(
-        mode=mode,
         horizon=horizon_forecast,
         zone_demands=zone_demands,
         day_plan=day_plan,
         battery_charge=battery_charge,
         dhw_plan=dhw_plan,
         legionella_plan=combined_plan.legionella_plan,
-        arbitration=arbitration,
-        office_intent=office_intent,
         control_intent=control_intent,
         guests_dhw_resolution=combined_plan.guests_resolution,
         solo_active_zones=zone_arbiter.solo_active_zones_from_result(arbitration),
-        summer_exercise_requested=summer_exercise_requested,
     )

@@ -22,24 +22,19 @@ from ..domain import (
 )
 from ..domain.control_contracts import (
     CANONICAL_ZONE_KEYS,
-    ActiveTarget,
     ActuatorStepPlan,
     ControlIntent,
     DayPlan,
     DhwPlan,
     EffectiveModeSnapshot,
-    GlobalStop,
     LegionellaPlan,
-    ManualOff,
     ManualOffOverride,
     OfficeMode,
     PrimaryActivity,
     ReasonCode,
     SecondaryActivity,
-    SensorLockout,
     SystemMode,
     ValveIntentKind,
-    ZoneDemand,
     ZoneIntent,
     ZoneKey,
 )
@@ -93,13 +88,6 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.PVC_FLOOR_CAP: "Vloer op PVC-limiet",
     }
 )
-_CONTEXT_REASONS = frozenset(
-    {
-        ReasonCode.BOOST_ACTIVE,
-        ReasonCode.MANUAL_OVERRIDE,
-        ReasonCode.GUESTS_ACTIVE,
-    }
-)
 _SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
     {
         "skip_already_hot": "Boiler op temperatuur",
@@ -131,26 +119,10 @@ def reason_to_nl(reason: ReasonCode | str | None) -> str:
     return _DEFAULT_NL
 
 
-def _format_zone_reason_nl(
-    intent: ZoneIntent | None,
-    resolution: ZoneDemand | None = None,
-) -> str:
+def _format_zone_reason_nl(intent: ZoneIntent | None) -> str:
     """Format a concise Dutch explanation for one room thermostat (`<= 255`)."""
     if intent is not None:
-        base_text = reason_to_nl(intent.reason)
-        if (
-            isinstance(resolution, ActiveTarget)
-            and resolution.reason is not intent.reason
-            and resolution.reason in _CONTEXT_REASONS
-            and intent.reason in (ReasonCode.PRIMARY_DEMAND, ReasonCode.ON_TARGET)
-        ):
-            context_text = reason_to_nl(resolution.reason)
-            return f"{base_text} ({context_text})"[:MAX_HA_STATE_LEN]
-        return base_text
-    if isinstance(resolution, (GlobalStop, SensorLockout, ActiveTarget)):
-        return reason_to_nl(resolution.reason)
-    if isinstance(resolution, ManualOff):
-        return reason_to_nl(ReasonCode.MANUAL_OFF)
+        return reason_to_nl(intent.reason)
     return reason_to_nl(ReasonCode.ON_TARGET)
 
 

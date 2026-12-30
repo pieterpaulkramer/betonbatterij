@@ -218,8 +218,12 @@ async def _first_refresh_and_settle(
     """Run first refresh, cancel debounce timer, and optionally await backfill."""
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
-    if await_backfill and coord._backfill_task is not None:
-        await asyncio.wait_for(coord._backfill_task, timeout=2.0)
+    if await_backfill:
+        bf_tasks = [
+            t for t in coord._background_tasks if "cold_start_backfill" in t.get_name()
+        ]
+        if bf_tasks:
+            await asyncio.wait_for(asyncio.gather(*bf_tasks), timeout=2.0)
 
 
 async def _setup_live_coord(
@@ -257,10 +261,14 @@ async def _setup_live_coord(
     await coord.async_config_entry_first_refresh()
     if active_control:
         await coord.async_set_active_control(enabled=True)
-        coord.last_control_intent = _make_cv_and_ac_intent(now_utc)
+        coord._planner.last_control_intent = _make_cv_and_ac_intent(now_utc)
     cancel_debounce(coord)
-    if await_backfill and coord._backfill_task is not None:
-        await asyncio.wait_for(coord._backfill_task, timeout=2.0)
+    if await_backfill:
+        bf_tasks = [
+            t for t in coord._background_tasks if "cold_start_backfill" in t.get_name()
+        ]
+        if bf_tasks:
+            await asyncio.wait_for(asyncio.gather(*bf_tasks), timeout=2.0)
     return hass, coord
 
 
@@ -272,7 +280,7 @@ def _gate_actuator_apply(
     failed_steps: frozenset[str] = frozenset(),
     mhi_outcome: cc.DispatchOutcome = cc.DispatchOutcome.NOT_ATTEMPTED,
 ) -> tuple[asyncio.Event, asyncio.Event]:
-    """Suspend `coord.actuator_adapter.async_apply` until released."""
+    """Suspend `coord._executor.actuator_adapter.async_apply` until released."""
     entered, release = asyncio.Event(), scope.event()
 
     async def _suspended(
@@ -287,7 +295,7 @@ def _gate_actuator_apply(
         report.mhi_ac = mhi_outcome
         return report
 
-    monkeypatch.setattr(coord.actuator_adapter, "async_apply", _suspended)
+    monkeypatch.setattr(coord._executor.actuator_adapter, "async_apply", _suspended)
     return entered, release
 
 
@@ -298,7 +306,7 @@ def _gate_forecast_fetch(
     *,
     only_first: bool = False,
 ) -> tuple[asyncio.Event, asyncio.Event]:
-    """Suspend `coord.forecast_fetcher.async_refresh_cache` until released."""
+    """Suspend `coord._planner.forecast_fetcher.async_refresh_cache` until released."""
     entered, release, calls = asyncio.Event(), scope.event(), 0
 
     async def _gated(
@@ -311,7 +319,7 @@ def _gate_forecast_fetch(
             await release.wait()
         return prev_cache
 
-    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated)
+    monkeypatch.setattr(coord._planner.forecast_fetcher, "async_refresh_cache", _gated)
     return entered, release
 
 
@@ -407,7 +415,7 @@ async def test_twin_saves_serialized_and_atomic_snapshot(
     ts1, ts2 = _NOW_UTC, _NOW_UTC + 300
     coord.clock_guard.record_bridged_utc(ts1, 100.0)
     coord.engine.update_flow_rates({**coord.flow_rates_l_min, "wk": 4.5})
-    coord.auto_calibrate_enabled = True
+    coord._twin.set_auto_calibrate(enabled=True)
 
     async with _TaskScope() as scope:
         first_entered, allow_first = asyncio.Event(), scope.event()
@@ -687,7 +695,7 @@ async def test_inflight_execution_confirm_on_shutdown_or_cancel(
         assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
         assert coord.runtime_state.execution.last_z1_target_c == 29
         # Post-apply commit: unconfirmed MHI command is NOT visible during async_apply.
-        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord._executor.mhi_guard.last_sent_cmd is None
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
 
         if mode == "shutdown":
@@ -705,7 +713,7 @@ async def test_inflight_execution_confirm_on_shutdown_or_cancel(
             exec_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(exec_task, timeout=1.0)
-            assert coord.mhi_guard.last_sent_cmd is None
+            assert coord._executor.mhi_guard.last_sent_cmd is None
             assert coord._executor.is_running is False
             checked = coord.runtime_state
 
@@ -762,7 +770,7 @@ async def test_active_control_toggle_serialized_with_inflight_execution(
 
     assert events == ["confirm", "paused", "resumed"]
     assert coord.runtime_state.active_control is True
-    assert coord.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
+    assert coord._executor.hp_executor.primary_activity is cc.PrimaryActivity.IDLE
     assert coord.runtime_state.execution.wp_currently_running is False
     assert coord.runtime_state.execution.run_started_utc is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
@@ -776,7 +784,7 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
     now_utc = _now_utc(60)
     _hass, coord = await _setup_live_coord(now_utc)
     prev_cmd = cc.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
-    coord.mhi_guard.restore_override(None, prev_cmd)
+    coord._executor.mhi_guard.restore_override(None, prev_cmd)
     coord.runtime_state = replace(
         coord.runtime_state,
         overrides=replace(
@@ -808,8 +816,8 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
         allow_apply.set()
         await asyncio.wait_for(asyncio.gather(exec_task, clear_task), timeout=1.0)
 
-    assert coord.mhi_guard.last_sent_cmd is None
-    assert coord.mhi_guard.override_until_utc is None
+    assert coord._executor.mhi_guard.last_sent_cmd is None
+    assert coord._executor.mhi_guard.override_until_utc is None
     assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
     assert coord.runtime_state.overrides.zone_overrides == ()
 
@@ -871,10 +879,10 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
         await asyncio.wait_for(valves_entered.wait(), timeout=2.0)
 
         # Still inside `async_apply` -> post-apply confirm has NOT run yet.
-        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord._executor.mhi_guard.last_sent_cmd is None
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
-        assert coord.last_step_plan is not None
-        expected_cmd = coord.last_step_plan.mhi_ac_cmd
+        assert coord._executor.last_step_plan is not None
+        expected_cmd = coord._executor.last_step_plan.mhi_ac_cmd
         assert expected_cmd is not None
         assert expected_cmd.hvac_mode == "heat"
 
@@ -885,8 +893,8 @@ async def test_cancellation_after_completed_mhi_ac_step_preserves_mhi_guard_stat
     assert len(confirm_snapshots) == 1
     assert confirm_snapshots[0][0] is cc.DispatchOutcome.SUCCEEDED
     assert confirm_snapshots[0][1] >= tick_mono
-    assert coord.mhi_guard.last_sent_cmd == expected_cmd
-    assert coord.mhi_guard._sent_mono == confirm_snapshots[0][1]
+    assert coord._executor.mhi_guard.last_sent_cmd == expected_cmd
+    assert coord._executor.mhi_guard._sent_mono == confirm_snapshots[0][1]
     assert coord.runtime_state.overrides.mhi_last_sent_cmd == expected_cmd
     assert coord.runtime_state.execution.last_z1_target_c == 29
     assert len(coord.runtime_state.execution.eeprom_write_timestamps_24h) > 0
@@ -929,9 +937,7 @@ async def test_multi_rate_interleaving_keeps_5m_tick_and_ui_edits_responsive(
         await asyncio.wait_for(exec_entered.wait(), timeout=1.0)
 
         monkeypatch.setattr(coord.watchdog_manager, "check_1m", _counted_check_1m)
-        plan_task = scope.spawn(
-            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
-        )
+        plan_task = scope.spawn(coord.async_run_plan_tick(now_utc=now_utc))
         await _wait_thread(plan_entered)
         assert watchdog_calls == 0
         assert coord._executor.is_running is True
@@ -999,7 +1005,9 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
                 plan_cbs.append(on_fire)
             orig_schedule(name, delay_s, on_fire)
 
-        monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_fetch)
+        monkeypatch.setattr(
+            coord._planner.forecast_fetcher, "async_refresh_cache", _gated_fetch
+        )
         monkeypatch.setattr(coord, "_async_execute_plan_session", _spy_execute)
         monkeypatch.setattr(coord, "_async_run_debounced_plan_tick", _spy_debounced)
         monkeypatch.setattr(coord, "_schedule_timer", _spy_schedule)
@@ -1044,7 +1052,7 @@ async def test_debounced_plan_coalesces_waiter_preserves_flags_and_skips_timer(
 
     assert coord._plan_tick_queued is False
     assert coord._planner.is_running is False
-    assert coord.last_control_intent is not None
+    assert coord._planner.last_control_intent is not None
 
 
 @pytest.mark.anyio
@@ -1082,7 +1090,9 @@ async def test_debounced_plan_reschedules_stale_retry_and_closes_cleanly(
                 plan_cbs.append((delay_s, on_fire))
             orig_schedule(name, delay_s, on_fire)
 
-        monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _gated_fetch)
+        monkeypatch.setattr(
+            coord._planner.forecast_fetcher, "async_refresh_cache", _gated_fetch
+        )
         monkeypatch.setattr(coord, "_schedule_timer", _spy_schedule)
 
         coord._schedule_debounced_plan_tick(delay_s=0.0)
@@ -1134,7 +1144,7 @@ async def test_debounced_plan_reschedules_stale_retry_and_closes_cleanly(
         captured_run = run_plan
     ctx = coord._capture_planning_context(now_utc, time.monotonic())
     with pytest.raises(RuntimeError, match="no longer active"):
-        await captured_run(ctx, refresh_forecasts=False)
+        await captured_run(ctx)
 
     # Uncancelled direct plan tick skips capture/fetch/pipeline once closed.
     calls = {"capture": 0, "fetch": 0, "pipeline": 0}
@@ -1156,20 +1166,20 @@ async def test_debounced_plan_reschedules_stale_retry_and_closes_cleanly(
         return orig_pipeline(*args, **kwargs)
 
     monkeypatch.setattr(coord, "_capture_planning_context", _spy_capture)
-    monkeypatch.setattr(coord.forecast_fetcher, "async_refresh_cache", _spy_fetch)
+    monkeypatch.setattr(
+        coord._planner.forecast_fetcher, "async_refresh_cache", _spy_fetch
+    )
     monkeypatch.setattr(planning_pipeline, "run_planning_pipeline", _spy_pipeline)
     runtime_before = coord.runtime_state
-    telemetry_before = coord.last_telemetry
+    bundle_before = coord._last_bundle
 
     coord._planner.close()
     assert coord.is_shut_down() is False
     assert coord._planner.is_closed() is True
-    assert (
-        await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True) is None
-    )
+    assert await coord.async_run_plan_tick(now_utc=now_utc) is None
     assert calls == {"capture": 0, "fetch": 0, "pipeline": 0}
     assert coord.runtime_state == runtime_before
-    assert coord.last_telemetry == telemetry_before
+    assert coord._last_bundle == bundle_before
 
 
 @pytest.mark.anyio
@@ -1185,10 +1195,10 @@ async def test_planning_runner_close_mid_flight_aborts_without_commit(
         active_control=False,
         await_backfill=True,
     )
-    await coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
+    await coord.async_run_plan_tick(now_utc=now_utc)
     prev_plan = coord._planner.last_plan
-    prev_horizon = coord.last_horizon
-    prev_intent = coord.last_control_intent
+    prev_horizon = coord._planner.last_horizon
+    prev_intent = coord._planner.last_control_intent
     assert prev_plan is not None
     assert prev_horizon is not None
     assert prev_intent is not None
@@ -1207,9 +1217,7 @@ async def test_planning_runner_close_mid_flight_aborts_without_commit(
             monkeypatch.setattr(
                 planning_pipeline, "run_planning_pipeline", _counted_pipeline
             )
-            plan_task = scope.spawn(
-                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
-            )
+            plan_task = scope.spawn(coord.async_run_plan_tick(now_utc=now_utc))
             await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
             coord._planner.close()
             allow_fetch.set()
@@ -1227,9 +1235,7 @@ async def test_planning_runner_close_mid_flight_aborts_without_commit(
             monkeypatch.setattr(
                 planning_pipeline, "run_planning_pipeline", _gated_pipeline
             )
-            plan_task = scope.spawn(
-                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=False)
-            )
+            plan_task = scope.spawn(coord.async_run_plan_tick(now_utc=now_utc))
             await _wait_thread(exec_entered)
             coord._planner.close()
             exec_release.set()
@@ -1241,8 +1247,8 @@ async def test_planning_runner_close_mid_flight_aborts_without_commit(
     assert coord._planner.is_closed() is True
     assert coord._planner.is_running is False
     assert coord._planner.last_plan is prev_plan
-    assert coord.last_horizon is prev_horizon
-    assert coord.last_control_intent is prev_intent
+    assert coord._planner.last_horizon is prev_horizon
+    assert coord._planner.last_control_intent is prev_intent
 
 
 @pytest.mark.anyio
@@ -1263,7 +1269,7 @@ async def test_lockout_replan_marker_resets_on_waiter_cancel_and_early_return(
     zone_intents[cc.ZoneKey.WK] = replace(
         zone_intents[cc.ZoneKey.WK], kind=cc.ValveIntentKind.STALE_LOCKOUT
     )
-    coord.last_control_intent = replace(base_intent, zone_intents=zone_intents)
+    coord._planner.last_control_intent = replace(base_intent, zone_intents=zone_intents)
 
     assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is True
     assert coord._planner.maybe_schedule_lockout_replan(watchdog_res, bundle) is False
@@ -1282,9 +1288,7 @@ async def test_lockout_replan_marker_resets_on_waiter_cancel_and_early_return(
             return res
 
         monkeypatch.setattr(coord, "_apply_plan_commit", _spy_commit)
-        plan_a = scope.spawn(
-            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
-        )
+        plan_a = scope.spawn(coord.async_run_plan_tick(now_utc=now_utc))
         await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
 
         coord._plan_tick_queued = True
@@ -1331,7 +1335,7 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
     """Stale version, shutdown, or cancel during forecast fetch skips pipeline."""
     now_utc = _now_utc(300)
     _hass, coord = await _setup_live_coord(now_utc)
-    initial_intent = coord.last_control_intent
+    initial_intent = coord._planner.last_control_intent
     assert initial_intent is not None
 
     async with _TaskScope() as scope:
@@ -1349,9 +1353,7 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
         fetch_entered, allow_fetch = _gate_forecast_fetch(
             monkeypatch, coord, scope, only_first=(interruption == "cancel")
         )
-        plan_task = scope.spawn(
-            coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True)
-        )
+        plan_task = scope.spawn(coord.async_run_plan_tick(now_utc=now_utc))
         await asyncio.wait_for(fetch_entered.wait(), timeout=1.0)
         assert coord._planner.is_running is True
 
@@ -1360,15 +1362,15 @@ async def test_plan_tick_interrupted_during_forecast_fetch(
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(plan_task, timeout=1.0)
             assert coord._planner.is_running is False
-            assert coord.last_control_intent is initial_intent
+            assert coord._planner.last_control_intent is initial_intent
             assert pipeline_calls == 0
 
             next_intent = await asyncio.wait_for(
-                coord.async_run_plan_tick(now_utc=now_utc, refresh_forecasts=True),
+                coord.async_run_plan_tick(now_utc=now_utc),
                 timeout=5.0,
             )
             assert next_intent is not None
-            assert coord.last_control_intent is next_intent
+            assert coord._planner.last_control_intent is next_intent
             assert coord._planner.is_running is False
             return
 
@@ -1567,7 +1569,14 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
 
     assert load_tids
     assert all(tid != loop_tid for tid in load_tids)
-    assert len(coord.engine.episode_bank.get_episodes("wk", "night")) == 1
+    assert (
+        sum(
+            1
+            for ep in coord.engine.episode_bank.get_episodes("wk")
+            if ep.regime == "night"
+        )
+        == 1
+    )
     assert coord.engine.episode_bank._cached_dict is not None
 
     with monkeypatch.context() as mp:
@@ -1664,7 +1673,6 @@ async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_time
     assert coord._unsubs == []
     assert coord._named_unsubs == {}
     assert coord._background_tasks == set()
-    assert coord._backfill_task is None
 
 
 @pytest.mark.anyio
@@ -1713,7 +1721,6 @@ async def test_shutdown_external_cancellation_behavior(
             )
             assert backfill_task is not None
             scope.track(backfill_task)
-            coord._backfill_task = backfill_task
 
         shutdown1 = scope.spawn(coord.async_shutdown())
         await asyncio.wait_for(super_entered.wait(), timeout=1.0)
@@ -1730,7 +1737,6 @@ async def test_shutdown_external_cancellation_behavior(
             assert flush_calls[0] == 0
             assert coord._shutdown_completed is False
             assert coord._background_tasks == set()
-            assert coord._backfill_task is None
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(drain_task, timeout=1.0)
             assert drain_task.cancelled() is True
@@ -2046,7 +2052,7 @@ async def test_async_shutdown_marks_twin_closing_before_lock_and_flushes_layer1(
     coord._twin.start_accumulator()
     await coord.telemetry_store.async_initialize()
     coord._layer1_restored = True
-    coord.auto_calibrate_enabled = False
+    coord._twin.set_auto_calibrate(enabled=False)
     await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
 
     async with _TaskScope() as scope:
@@ -2088,7 +2094,8 @@ async def test_async_restore_layer1_aborts_cleanly_when_closed_mid_restore(
     coord1._twin.start_accumulator()
     await coord1.telemetry_store.async_initialize()
     await coord1._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
-    await coord1._twin.async_flush(auto_calibrate_enabled=False)
+    coord1._twin.set_auto_calibrate(enabled=False)
+    await coord1._twin.async_flush()
     seeded_state = await coord1._twin.persistence.state_store.async_load()
     assert isinstance(seeded_state, dict)
     await coord1.async_shutdown()
@@ -2121,8 +2128,8 @@ async def test_async_restore_layer1_aborts_cleanly_when_closed_mid_restore(
         result = await asyncio.wait_for(restore_task, timeout=2.0)
 
     assert result.layer1_restored is False
-    assert result.auto_calibrate_enabled is None
-    assert result.has_persisted_auto_cal_pref is False
+    assert coord2.auto_calibrate_enabled is True
+    assert coord2.has_persisted_auto_cal_pref is False
     assert coord2.engine is orig_engine
     assert coord2.clock_guard is orig_clock_guard
     assert coord2.last_raw_row == orig_last_raw_row
@@ -2331,10 +2338,10 @@ async def test_concurrent_wk_override_survives_post_apply_mhi_confirm(
             coord.async_run_execution_tick(now_utc=now_utc, mono_now=1000.0)
         )
         await asyncio.wait_for(apply_entered.wait(), timeout=1.0)
-        assert coord.mhi_guard.last_sent_cmd is None
+        assert coord._executor.mhi_guard.last_sent_cmd is None
         assert coord.runtime_state.overrides.mhi_last_sent_cmd is None
-        assert coord.last_step_plan is not None
-        expected_cmd = coord.last_step_plan.mhi_ac_cmd
+        assert coord._executor.last_step_plan is not None
+        expected_cmd = coord._executor.last_step_plan.mhi_ac_cmd
         assert expected_cmd is not None
 
         # Non-kantoor edit skips ExecutionRunner's lock while async_apply awaits.
@@ -2344,7 +2351,7 @@ async def test_concurrent_wk_override_survives_post_apply_mhi_confirm(
         allow_apply.set()
         await asyncio.wait_for(exec_task, timeout=1.0)
 
-    assert coord.mhi_guard.last_sent_cmd == expected_cmd
+    assert coord._executor.mhi_guard.last_sent_cmd == expected_cmd
     assert coord.runtime_state.overrides.mhi_last_sent_cmd == expected_cmd
     wk_overrides = [
         ov

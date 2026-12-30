@@ -42,13 +42,14 @@ from custom_components.betonbatterij.domain import (
 )
 from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
-from custom_components.betonbatterij.runtime import status_formatting
+from custom_components.betonbatterij.runtime import ha_reader, status_formatting
 from tests.conftest import (
     FakeHass,
     make_control_intent,
     make_coordinator,
     make_desired,
     make_populated_snapshot,
+    make_telemetry,
 )
 
 FROZEN_TWIN_UNIQUE_IDS: frozenset[str] = frozenset(
@@ -441,8 +442,33 @@ async def test_climate_immediate_overrides_boost_and_zomer_suppression() -> None
     now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
     _hass, _entry, coord = make_coordinator(entry_id="imm_ov_entry")
     base_snap = make_populated_snapshot(coord, now_utc)
-    coord.last_control_intent = base_snap.control_intent
-    coord.last_live_zones = dict(base_snap.zone_live_states)
+    coord._planner.last_control_intent = base_snap.control_intent
+    coord._last_bundle = ha_reader.LiveTelemetryBundle(
+        telemetry=coord._last_bundle.telemetry
+        if coord._last_bundle is not None
+        else make_telemetry(),
+        dhw_live=coord._last_bundle.dhw_live
+        if coord._last_bundle is not None
+        else cc.DhwLiveState(
+            t_top_c=None,
+            t_bot_c=None,
+            t_ntc_c=None,
+            top_fresh=False,
+            ntc_fresh=False,
+            threeway_valve="unknown",
+            heishamon_dhw_target_c=None,
+            sonoff_heater_on=False,
+            wp_internal_heater_on=False,
+        ),
+        live_zones=dict(base_snap.zone_live_states),
+        t_out_live_c=None,
+        wp_ops_counter=None,
+        wp_power_raw_w=None,
+        ac_power_w=None,
+        screen_small_pos=100.0,
+        screen_large_pos=100.0,
+        q_int_kt_w=0.0,
+    )
     coord.async_set_updated_data(coord._build_snapshot())
 
     wk_ent = climate.BetonBatterijClimateEntity(coord, "imm_ov_entry", cc.ZoneKey.WK)
@@ -480,13 +506,13 @@ async def test_climate_immediate_overrides_boost_and_zomer_suppression() -> None
         cc.ReasonCode.DHW_ACTIVE,
         cc.ReasonCode.WAITING_FOR_SINK,
     ):
-        assert coord.last_control_intent is not None
-        updated_zones = dict(coord.last_control_intent.zone_intents)
+        assert coord._planner.last_control_intent is not None
+        updated_zones = dict(coord._planner.last_control_intent.zone_intents)
         updated_zones[cc.ZoneKey.WK] = replace(
             updated_zones[cc.ZoneKey.WK], reason=non_boost_reason
         )
-        coord.last_control_intent = replace(
-            coord.last_control_intent, zone_intents=updated_zones
+        coord._planner.last_control_intent = replace(
+            coord._planner.last_control_intent, zone_intents=updated_zones
         )
         coord.async_set_updated_data(coord._build_snapshot())
         assert wk_ent.preset_mode == "boost"

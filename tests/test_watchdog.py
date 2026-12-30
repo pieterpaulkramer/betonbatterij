@@ -495,7 +495,9 @@ def test_watchdog_seasonal_thresholds_monotonic_clock_cleanup_and_five_repairs()
 
 
 @pytest.mark.anyio
-async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
+async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """ZOMER & KWH+live-weather suppress outage; EPEX-goal or weather outage fires."""
     now_utc = 1_770_026_400
     t_kwh = now_utc + 100 * 3600
@@ -541,7 +543,7 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
 
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
-    coord.last_horizon = cc.HorizonForecast(
+    coord._planner.last_horizon = cc.HorizonForecast(
         t0_utc=now_utc,
         slots=(),
         quality=cc.ForecastQuality.FALLBACK,
@@ -579,11 +581,11 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
     coord.runtime_state = replace(
         coord.runtime_state, forecast_cache=cc.ForecastCacheSnapshot()
     )
-    await coord.async_run_plan_tick(now_utc=t_kwh, refresh_forecasts=True)
+    await coord.async_run_plan_tick(now_utc=t_kwh)
     assert ez_calls == []
-    assert coord.last_horizon is not None
-    assert coord.last_horizon.has_live_epex_prices is False
-    assert coord.last_horizon.quality is cc.ForecastQuality.FULL
+    assert coord._planner.last_horizon is not None
+    assert coord._planner.last_horizon.has_live_epex_prices is False
+    assert coord._planner.last_horizon.quality is cc.ForecastQuality.FULL
 
     await coord.async_run_execution_tick(now_utc=t_kwh, mono_now=500_000.0)
     await coord.async_run_execution_tick(
@@ -596,10 +598,19 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal() -> None:
     coord.runtime_state = replace(
         coord.runtime_state, forecast_cache=cc.ForecastCacheSnapshot()
     )
-    await coord.async_run_plan_tick(now_utc=t_no_weather, refresh_forecasts=False)
-    assert coord.last_horizon is not None
-    assert coord.last_horizon.has_live_epex_prices is False
-    assert coord.last_horizon.quality is cc.ForecastQuality.FALLBACK
+
+    async def _no_refresh(
+        existing: cc.ForecastCacheSnapshot | None, **_kwargs: Any
+    ) -> cc.ForecastCacheSnapshot:
+        return existing or cc.ForecastCacheSnapshot()
+
+    monkeypatch.setattr(
+        coord._planner.forecast_fetcher, "async_refresh_cache", _no_refresh
+    )
+    await coord.async_run_plan_tick(now_utc=t_no_weather)
+    assert coord._planner.last_horizon is not None
+    assert coord._planner.last_horizon.has_live_epex_prices is False
+    assert coord._planner.last_horizon.quality is cc.ForecastQuality.FALLBACK
 
     await coord.async_run_execution_tick(now_utc=t_no_weather, mono_now=700_000.0)
     assert const.REPAIR_ISSUE_FORECAST_OUTAGE_24H not in coord.active_problem_codes

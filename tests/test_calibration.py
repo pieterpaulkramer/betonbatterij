@@ -336,13 +336,13 @@ def test_seasonal_episode_bank_preserves_solar_excitation() -> None:
     bank = episode_bank.SeasonalEpisodeBank(max_per_regime=8)
     n_added = bank.update_from_columns(autumn_cols)
     assert n_added > 0
-    assert len(bank.get_episodes("wk", "solar")) >= 1
+    assert any(ep.regime == "solar" for ep in bank.get_episodes("wk"))
 
     bank_json = json.dumps(bank.to_dict(), allow_nan=False)
     bank_restored = episode_bank.SeasonalEpisodeBank.from_dict(json.loads(bank_json))
-    assert len(bank_restored.get_episodes("wk", "solar")) == len(
-        bank.get_episodes("wk", "solar")
-    )
+    assert sum(
+        1 for ep in bank_restored.get_episodes("wk") if ep.regime == "solar"
+    ) == sum(1 for ep in bank.get_episodes("wk") if ep.regime == "solar")
 
     winter_ts = int(
         datetime.datetime(2026, 1, 15, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
@@ -465,7 +465,8 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     assert abs(floor_after_cal - floor_before_cal) > 0.02
     assert len(eng.zone_runtime("wk").hindcast) == evaluation.HORIZON_6H_STEPS
 
-    eng.reset_parameters(cols)
+    eng.reset_parameters()
+    eng.replay_48h_from_columns(cols)
     assert len(eng.snapshot_stack) == 2
     assert eng.get_zone_snapshot("wk").params == priors.DAY1_PRIORS_WK
     assert math.isclose(
@@ -474,7 +475,8 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
         abs_tol=1e-6,
     )
 
-    ok_rb1 = eng.rollback_parameters(cols)
+    ok_rb1 = eng.rollback_parameters()
+    eng.replay_48h_from_columns(cols)
     assert ok_rb1 is True
     assert len(eng.snapshot_stack) == 1
     assert eng.get_zone_snapshot("wk").params == learned_wk
@@ -484,22 +486,22 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
         abs_tol=1e-6,
     )
 
-    ok_rb2 = eng.rollback_parameters(cols)
+    ok_rb2 = eng.rollback_parameters()
     assert ok_rb2 is True
     assert len(eng.snapshot_stack) == 0
-    assert eng.rollback_parameters(cols) is False
+    assert eng.rollback_parameters() is False
 
     for _ in range(11):
-        eng.reset_parameters(columns=None)
+        eng.reset_parameters()
     assert len(eng.snapshot_stack) == 8
 
     # Rollback and reset cap `calibration_history` at `MAX_CALIBRATION_HISTORY`.
     eng.calibration_history = [
         {"event": f"seed_{i}"} for i in range(engine.MAX_CALIBRATION_HISTORY + 5)
     ]
-    assert eng.rollback_parameters(columns=None) is True
+    assert eng.rollback_parameters() is True
     assert len(eng.calibration_history) == engine.MAX_CALIBRATION_HISTORY
-    eng.reset_parameters(columns=None)
+    eng.reset_parameters()
     assert len(eng.calibration_history) == engine.MAX_CALIBRATION_HISTORY
 
 
@@ -599,9 +601,11 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop(
             int(ep_d["columns"]["flags"][5]) | const.FLAG_LTS_BACKFILL
         )
     cleaned_bank = episode_bank.SeasonalEpisodeBank.from_dict(raw_bank_dict)
-    assert cleaned_bank.get_episodes("wk", "heat") == []
-    assert cleaned_bank.get_episodes("kantoor", "ac") == []
-    assert len(cleaned_bank.get_episodes("wk", "night")) >= 1
+    assert [ep for ep in cleaned_bank.get_episodes("wk") if ep.regime == "heat"] == []
+    assert [
+        ep for ep in cleaned_bank.get_episodes("kantoor") if ep.regime == "ac"
+    ] == []
+    assert any(ep.regime == "night" for ep in cleaned_bank.get_episodes("wk"))
 
     # Cold-start COP fallback: 7d LTS + 3d raw (< 7d non-LTS in `train_slice`)
     # must train COP on `columns` and fit the raw >=60m CV runs!
@@ -720,7 +724,7 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch(
     # Stale epoch guard: concurrent `reset_parameters` between Phase 1 and Phase 3
     ctx_stale = eng.capture_calibration_context()
     plan_stale = eng.compute_calibration_plan(recent_cols, ctx_stale, mode="manual")
-    eng.reset_parameters(columns=None)
+    eng.reset_parameters()
     epoch_after_reset = eng.param_epoch
     assert epoch_after_reset == epoch_0 + 2
 
@@ -1231,11 +1235,11 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset(
 
     # 3. `reset_parameters()` resets to DAY1; rollback restores
     manual_offsets = eng.buffer_offsets
-    eng.reset_parameters(columns=None)
+    eng.reset_parameters()
     assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
     assert eng.hydraulics.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
 
-    assert eng.rollback_parameters(columns=None) is True
+    assert eng.rollback_parameters() is True
     assert eng.buffer_offsets == manual_offsets
     assert eng.hydraulics.buffer_offsets == manual_offsets
 
@@ -1471,7 +1475,7 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
     assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == {"h_loss_w_k": 0.42}
     assert eng.get_zone_fit_diagnostics("wk")["collinearity_warnings"] == ["new_collin"]
 
-    assert eng.rollback_parameters(columns=None) is True
+    assert eng.rollback_parameters() is True
     assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
     assert eng.get_zone_fit_diagnostics("wk")["posterior_std"] == orig_std
     assert eng.get_zone_fit_diagnostics("wk")["correlation_matrix"] == orig_corr
@@ -1500,7 +1504,7 @@ def test_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None:
     assert eng.zone_runtime("wk").eval_report == rep1_wk
     assert eng.zone_runtime("kantoor").eval_report == rep1_kt
 
-    eng.reset_parameters(columns=None)
+    eng.reset_parameters()
     assert eng.param_epoch > epoch0
     assert (
         eng.apply_14d_evaluation_reports(rep2_wk, rep2_kt, expected_param_epoch=epoch0)
@@ -1645,7 +1649,7 @@ def test_symmetric_holdout_ref_d_and_episode_bank_window_length() -> None:
     bank = episode_bank.SeasonalEpisodeBank(max_per_regime=8)
     bank.update_from_columns(cols_ow)
     stored_wk = [
-        ep for reg in ("night", "heat", "solar") for ep in bank.get_episodes("wk", reg)
+        ep for ep in bank.get_episodes("wk") if ep.regime in ("night", "heat", "solar")
     ]
     assert stored_wk
     for ep in stored_wk:
@@ -1679,7 +1683,7 @@ def test_sequence_deserialization_rejects_strings() -> None:
             "zones": {"wk": {"night": "not_a_list"}},
         }
     )
-    assert bank.get_episodes("wk", "night") == []
+    assert [ep for ep in bank.get_episodes("wk") if ep.regime == "night"] == []
     assert (
         episode_bank.SeasonalEpisodeBank._deserialize_episode_columns(
             {"ts_utc": "12345"}

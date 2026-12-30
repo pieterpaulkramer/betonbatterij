@@ -73,8 +73,6 @@ class ZoneHealthStatus:
     offline: bool
     latched_frozen: bool
     reason: ReasonCode | None
-    temp_age_s: float | None
-    combined_age_s: float | None
     resolution_c: float
 
 
@@ -118,14 +116,6 @@ class WatchdogManager:
         self.hass = hass
         self.entities = entities
         self.room_sensors = dict(room_sensors)
-        self.sensor_offline_heating_s = REPAIR_SENSOR_OFFLINE_HEATING_S
-        self.sensor_offline_idle_s = REPAIR_SENSOR_OFFLINE_IDLE_S
-        self.hardware_offline_repair_s = REPAIR_HARDWARE_OFFLINE_S
-        self.hardware_online_clear_s = REPAIR_HARDWARE_ONLINE_CLEAR_S
-        self.heishamon_offline_grace_s = HEISHAMON_OFFLINE_GRACE_S
-        self.heating_mode_mismatch_s = REPAIR_HEATING_MODE_MISMATCH_S
-        self.forecast_outage_s = REPAIR_FORECAST_OUTAGE_S
-        self.eeprom_clear_threshold = REPAIR_EEPROM_CLEAR_THRESHOLD_DEFAULT
         self._temp_sig: dict[ZoneKey, tuple[float, int | None]] = {}
         self._temp_mono: dict[ZoneKey, float] = {}
         self._hum_sig: dict[ZoneKey, tuple[float, int | None]] = {}
@@ -229,8 +219,6 @@ class WatchdogManager:
                 offline=True,
                 latched_frozen=False,
                 reason=ReasonCode.SENSOR_STALE,
-                temp_age_s=None,
-                combined_age_s=None,
                 resolution_c=resolution_c,
             )
 
@@ -288,8 +276,6 @@ class WatchdogManager:
             offline=False,
             latched_frozen=latched,
             reason=stale_reason,
-            temp_age_s=temp_age_s,
-            combined_age_s=combined_age_s,
             resolution_c=resolution_c,
         )
 
@@ -333,9 +319,7 @@ class WatchdogManager:
             return True
         if self._heishamon_unavail_mono is None:
             self._heishamon_unavail_mono = monotonic_s
-        return (
-            monotonic_s - self._heishamon_unavail_mono
-        ) < self.heishamon_offline_grace_s
+        return (monotonic_s - self._heishamon_unavail_mono) < HEISHAMON_OFFLINE_GRACE_S
 
     def _update_hw_tracker(
         self, hw_key: str, *, is_offline: bool, monotonic_s: float
@@ -345,7 +329,7 @@ class WatchdogManager:
             self._hw_offline_mono.setdefault(hw_key, monotonic_s)
         elif hw_key in self._hw_offline_mono:
             online_since_s = self._hw_online_mono.setdefault(hw_key, monotonic_s)
-            if (monotonic_s - online_since_s) >= self.hardware_online_clear_s:
+            if (monotonic_s - online_since_s) >= REPAIR_HARDWARE_ONLINE_CLEAR_S:
                 self._hw_offline_mono.pop(hw_key, None)
                 self._hw_online_mono.pop(hw_key, None)
         else:
@@ -433,11 +417,9 @@ class WatchdogManager:
         }
 
     @callback
-    def clear_stale_repairs(self, keep_issue_ids: frozenset[str] = frozenset()) -> int:
+    def clear_stale_repairs(self) -> int:
         """Delete orphaned `DOMAIN` Repairs on reload or shutdown."""
-        stale_ids = sorted(
-            (self._active_issues | self._discover_registry_issues()) - keep_issue_ids
-        )
+        stale_ids = sorted(self._active_issues | self._discover_registry_issues())
         for issue_id in stale_ids:
             _LOGGER.info("Clearing stale BetonBatterij repair issue '%s'", issue_id)
             issue_registry.async_delete_issue(self.hass, DOMAIN, issue_id)
@@ -451,9 +433,9 @@ class WatchdogManager:
         monotonic_s = float(signals.monotonic_s)
         desired: dict[str, tuple[IssueSeverity, str, dict[str, str] | None]] = {}
         sensor_limit_s = (
-            self.sensor_offline_heating_s
+            REPAIR_SENSOR_OFFLINE_HEATING_S
             if signals.is_heating_season
-            else self.sensor_offline_idle_s
+            else REPAIR_SENSOR_OFFLINE_IDLE_S
         )
         for zone_key, unhealthy_since in list(self._sensor_unhealthy_mono.items()):
             if (monotonic_s - unhealthy_since) >= sensor_limit_s:
@@ -466,7 +448,7 @@ class WatchdogManager:
             issue_id = f"{REPAIR_ISSUE_HARDWARE_OFFLINE_PREFIX}{hw_key}"
             exceeded = (
                 hw_key not in self._hw_online_mono
-                and (monotonic_s - offline_since) >= self.hardware_offline_repair_s
+                and (monotonic_s - offline_since) >= REPAIR_HARDWARE_OFFLINE_S
             )
             if exceeded or issue_id in self._active_issues:
                 desired[issue_id] = (
@@ -478,7 +460,7 @@ class WatchdogManager:
             signals.eeprom_writes_24h >= signals.eeprom_daily_cap
             or (
                 REPAIR_ISSUE_EEPROM_DAILY_CAP in self._active_issues
-                and signals.eeprom_writes_24h >= self.eeprom_clear_threshold
+                and signals.eeprom_writes_24h >= REPAIR_EEPROM_CLEAR_THRESHOLD_DEFAULT
             )
         ):
             desired[REPAIR_ISSUE_EEPROM_DAILY_CAP] = (
@@ -516,7 +498,7 @@ class WatchdogManager:
                 self._heating_mode_mismatch_mono = monotonic_s
             if (
                 monotonic_s - self._heating_mode_mismatch_mono
-            ) >= self.heating_mode_mismatch_s:
+            ) >= REPAIR_HEATING_MODE_MISMATCH_S:
                 desired[REPAIR_ISSUE_HEATING_MODE_MISMATCH] = (
                     IssueSeverity.ERROR,
                     REPAIR_ISSUE_HEATING_MODE_MISMATCH,
@@ -531,7 +513,7 @@ class WatchdogManager:
         ):
             if self._forecast_fallback_mono is None:
                 self._forecast_fallback_mono = monotonic_s
-            if (monotonic_s - self._forecast_fallback_mono) >= self.forecast_outage_s:
+            if (monotonic_s - self._forecast_fallback_mono) >= REPAIR_FORECAST_OUTAGE_S:
                 desired[REPAIR_ISSUE_FORECAST_OUTAGE_24H] = (
                     IssueSeverity.WARNING,
                     REPAIR_ISSUE_FORECAST_OUTAGE_24H,

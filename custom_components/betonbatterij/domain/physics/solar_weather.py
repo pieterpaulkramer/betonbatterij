@@ -249,34 +249,30 @@ def select_outdoor_temp(
     t_dak_c: float | None,
     t_weather_c: float | None,
     t_hm_ema_c: float | None,
-    hm_bias_c: float = 0.0,
     lat_deg: float = building.LATITUDE_DEG,
     lon_deg: float = building.LONGITUDE_DEG,
 ) -> float:
     """Selects outdoor air temperature with summer sun-guard and fallbacks.
 
     When `0 < alpha_s < 18°` and `gamma_s < 130°`, direct low eastern sunlight
-    can bias `t_dak_c` upward, so it is clamped against `t_hm_ema_c + hm_bias_c + 1.0`.
-    Falls back along `t_dak_c -> t_weather_c -> t_hm_ema_c + hm_bias_c -> 10.0`.
+    can bias `t_dak_c` upward, so it is clamped against `t_hm_ema_c + 1.0`.
+    Falls back along `t_dak_c -> t_weather_c -> t_hm_ema_c -> 10.0`.
 
     Args:
         ts_utc: Unix timestamp in seconds (UTC).
         t_dak_c: Primary `0.01 °C` roof/garden thermometer reading [°C].
         t_weather_c: Meteorological forecast outdoor temperature [°C].
         t_hm_ema_c: 30-min EMA-filtered HeishaMon outdoor sensor [°C].
-        hm_bias_c: Calibrated offset added to `t_hm_ema_c` [°C].
         lat_deg: Observer latitude in degrees North.
         lon_deg: Observer longitude in degrees East.
 
     Returns:
         Best available outdoor dry-bulb temperature [°C].
     """
-    bias = 0.0 if not primitives.is_finite_float(hm_bias_c) else float(hm_bias_c)
-
     if primitives.is_finite_float(t_dak_c):
         t_dak = float(t_dak_c)
         if primitives.is_finite_float(t_hm_ema_c):
-            clamp_ref: float | None = float(t_hm_ema_c) + bias + 1.0
+            clamp_ref: float | None = float(t_hm_ema_c) + 1.0
         elif primitives.is_finite_float(t_weather_c):
             clamp_ref = float(t_weather_c) + 1.0
         else:
@@ -292,7 +288,7 @@ def select_outdoor_temp(
     if primitives.is_finite_float(t_weather_c):
         return float(t_weather_c)
     if primitives.is_finite_float(t_hm_ema_c):
-        return float(t_hm_ema_c) + bias
+        return float(t_hm_ema_c)
     return 10.0
 
 

@@ -167,8 +167,6 @@ class _SpyTwin:
         t_supply_sec_c: float,
         open_zones: Sequence[str] | Mapping[str, float],
         v_prim_l_min: float | None = None,
-        *,
-        apply_regime2_mixing: bool | None = None,
     ) -> float:
         zlist = (
             list(open_zones.keys())
@@ -180,7 +178,6 @@ class _SpyTwin:
             t_supply_sec_c,
             open_zones,
             v_prim_l_min,
-            apply_regime2_mixing=apply_regime2_mixing,
         )
 
     def predict_cop_cv_grid(
@@ -221,9 +218,15 @@ def _make_twin(
     proxies: Mapping[str, float] | None = None,
 ) -> _SpyTwin:
     """Builds a real `DigitalTwinEngine` snapshot wrapped in `_SpyTwin`."""
-    eng = engine.DigitalTwinEngine(
-        flow_rates_l_min=dict(LIVE_24L_FLOWS),
-        k_hx_by_group_w_k=dict(priors.DAY1_K_HX_BY_GROUP_W_K),
+    eng = engine.DigitalTwinEngine(flow_rates_l_min=dict(LIVE_24L_FLOWS))
+    day1_khx = dict(priors.DAY1_K_HX_BY_GROUP_W_K)
+    eng._k_hx_by_group_w_k.update(day1_khx)
+    eng.hydraulics.update_k_hx(day1_khx)
+    eng.zone_runtime("wk").set_params(
+        dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=day1_khx["wk"])
+    )
+    eng.zone_runtime("kantoor").set_params(
+        dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=day1_khx["kantoor"])
     )
     eng.zone_runtime("wk").estimator.state = contracts.ThermalState(
         t_air_wk, t_floor_wk, 0.0
@@ -332,12 +335,10 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
         options=opts,
         system_mode=_MODE.ZOMER,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=18.0,
     )
     assert res_stop.cv_active_for_zones is False
     assert res_stop.forced_wp_run is False
-    assert res_stop.estimated_sink_w == 0.0
     assert all(
         not it.valve_open
         and it.kind is _VK.OFF
@@ -365,7 +366,6 @@ def test_arbiter_sum_types_global_stop_lockout_manual_off_and_protocol() -> None
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=3.0,
     )
     assert res_mix.zone_intents[_ZK.BADKAMER].kind is _VK.STALE_LOCKOUT
@@ -408,7 +408,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=5.0,
     )
     assert res.cv_active_for_zones is True
@@ -425,7 +424,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=5.0,
         has_live_epex_prices=False,
     )
@@ -443,8 +441,7 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
     assert res.zone_intents[_ZK.BADKAMER].reason is _RC.ON_TARGET
     assert res.zone_intents[_ZK.BADKAMER].t_set_display_c == 20.5
     assert res.zone_intents[_ZK.BADKAMER].t_set_internal_c == 20.5
-    assert twin.sink_calls[-1][2] == zone_arbiter.DEFAULT_V_PRIM_L_MIN
-    assert "bg" in twin.sink_calls[-1][1]
+    assert twin.sink_calls == []
 
     # Below setpoint (20.0 < 20.5), badkamer opens cleanly as standard PIGGYBACK.
     dem_bk, live_bk = _default_9(air={_ZK.WK: 19.0, _ZK.BADKAMER: 20.0})
@@ -455,7 +452,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=5.0,
     )
     assert res_bk.zone_intents[_ZK.BADKAMER].valve_open is True
@@ -476,7 +472,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=5.0,
     )
     assert res_hold.zone_intents[_ZK.SLAAPKAMER].valve_open is True
@@ -505,7 +500,6 @@ def test_arbiter_planned_cv_wk_piggyback_hysteresis_and_no_bathroom_bonus() -> N
             options=opts,
             system_mode=_MODE.AFWEZIG,
             wp_cv_planned=True,
-            planned_t_sup_c=28,
             t_out_c=0.0,
             has_live_epex_prices=has_epex,
         )
@@ -542,7 +536,6 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=7.0,
     )
     assert res_wait.forced_wp_run is False
@@ -569,7 +562,6 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=-2.0,  # Lower T-CAP Q_min -> Step 1 upper bundle suffices
     )
     assert res_s1.forced_wp_run is True
@@ -592,7 +584,6 @@ def test_arbiter_solo_upper_waiting_3_exceptions_and_3_step_sink_gate() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=10.0,
     )
     assert res_def.forced_wp_run is False
@@ -619,7 +610,6 @@ def test_arbiter_frost_guard_never_deferred_by_sink_gate() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=10.0,
     )
     assert res_m.forced_wp_run is False
@@ -639,7 +629,6 @@ def test_arbiter_frost_guard_never_deferred_by_sink_gate() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=10.0,
     )
     assert res_e.forced_wp_run is True
@@ -664,7 +653,6 @@ def test_arbiter_planned_cv_piggyback_never_latches_solo_hysteresis() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=5.0,
     )
     assert res_a.zone_intents[_ZK.SLAAPKAMER].valve_open is True
@@ -679,7 +667,6 @@ def test_arbiter_planned_cv_piggyback_never_latches_solo_hysteresis() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
         was_solo_active=solo_after_a,
     )
@@ -696,7 +683,6 @@ def test_arbiter_planned_cv_piggyback_never_latches_solo_hysteresis() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
     )
     assert res_b_solo.forced_wp_run is True
@@ -711,7 +697,6 @@ def test_arbiter_planned_cv_piggyback_never_latches_solo_hysteresis() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
         was_solo_active=solo_after_b,
     )
@@ -739,7 +724,6 @@ def test_arbiter_wk_boost_planned_only_and_dhw_active_blocks_solo_cv() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=30,
         t_out_c=5.0,
     )
     assert res_boost_a.cv_active_for_zones is True
@@ -755,7 +739,6 @@ def test_arbiter_wk_boost_planned_only_and_dhw_active_blocks_solo_cv() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
     )
     assert res_boost_b.forced_wp_run is False
@@ -776,7 +759,6 @@ def test_arbiter_wk_boost_planned_only_and_dhw_active_blocks_solo_cv() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
     )
     assert res_frost.forced_wp_run is True
@@ -803,13 +785,11 @@ def test_arbiter_wk_boost_planned_only_and_dhw_active_blocks_solo_cv() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
         dhw_active_now=True,
     )
     assert res_dhw.forced_wp_run is False
     assert res_dhw.cv_active_for_zones is False
-    assert res_dhw.estimated_sink_w == 0.0
     assert all(not it.valve_open for it in res_dhw.zone_intents.values())
     assert res_dhw.zone_intents[_ZK.WK].kind is _VK.WAITING_FOR_PRIMARY
     assert res_dhw.zone_intents[_ZK.WK].reason is _RC.DHW_ACTIVE
@@ -844,7 +824,6 @@ def test_arbiter_wk_blocked_skips_planned_cv_and_enforces_sink_gate() -> None:
             options=opts,
             system_mode=_MODE.SLIM,
             wp_cv_planned=True,
-            planned_t_sup_c=30,
             t_out_c=5.0,
         )
         assert res.forced_wp_run is False
@@ -899,7 +878,6 @@ def test_arbiter_step2_manifold_first_clears_qmin_without_opening_wk() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=5.0,
     )
     assert res.forced_wp_run is True
@@ -972,7 +950,6 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_v1_full.forced_wp_run is True
@@ -1006,16 +983,12 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_v2.forced_wp_run is True
     assert res_v2.forced_t_sup_c is not None
     assert res_v2.zone_intents[_ZK.LOGEERKAMER].kind is _VK.PIGGYBACK
     assert res_v2.zone_intents[_ZK.LOGEERKAMER].kind is not _VK.FROST_GUARD
-    assert res_v2.estimated_sink_w >= twin.tcap_min_thermal_power_w(
-        2.0, float(res_v2.forced_t_sup_c)
-    )
     assert res_v2.zone_intents[_ZK.BADKAMER_BOVEN].valve_open is False
     assert res_v2.zone_intents[_ZK.WK].kind is _VK.ANTI_SHORT_CYCLE_SINK
     assert res_v2.zone_intents[_ZK.WK].valve_open is True
@@ -1038,13 +1011,11 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
         office_ac_available=False,
     )
     assert res_kt.forced_wp_run is True
     assert res_kt.forced_t_sup_c == 26
-    assert res_kt.estimated_sink_w >= twin.tcap_min_thermal_power_w(2.0, 26.0)
     assert res_kt.zone_intents[_ZK.KANTOOR].kind is _VK.FROST_GUARD
     assert res_kt.zone_intents[_ZK.BADKAMER_BOVEN].valve_open is False
     assert res_kt.zone_intents[_ZK.LOGEERKAMER].valve_open is False
@@ -1073,7 +1044,6 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
             options=opts,
             system_mode=_MODE.SLIM,
             wp_cv_planned=False,
-            planned_t_sup_c=None,
             t_out_c=2.0,
         )
 
@@ -1114,7 +1084,6 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts_allow,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_pvc_ok.forced_wp_run is True
@@ -1127,7 +1096,6 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts_block,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_pvc_blk.forced_wp_run is False
@@ -1144,7 +1112,6 @@ def test_arbiter_step3_fallback_schmitt_hysteresis_and_wk_pvc_cap() -> None:
         options=opts_allow,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_pvc_nan.forced_wp_run is False
@@ -1269,7 +1236,6 @@ def test_schedule_projection_guest_flex_protection_and_afwezig_anchor() -> None:
         options=opts,
         system_mode=_MODE.AFWEZIG,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_below.forced_wp_run is True
@@ -1286,7 +1252,6 @@ def test_schedule_projection_guest_flex_protection_and_afwezig_anchor() -> None:
         options=opts,
         system_mode=_MODE.AFWEZIG,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert res_above.forced_wp_run is False
@@ -1551,7 +1516,6 @@ def test_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
         options=opts_wk1,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
         was_solo_active={_ZK.WERKKAMER_1E: False},
     )
@@ -1565,7 +1529,6 @@ def test_preheat_urgent_holds_schmitt_band_without_cold_start() -> None:
         options=opts_wk1,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
         was_solo_active={_ZK.WERKKAMER_1E: True},
     )
@@ -1645,7 +1608,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
         options=options,
         system_mode=_MODE.SLIM,
         wp_cv_planned=True,
-        planned_t_sup_c=28,
         t_out_c=2.0,
     )
     office_intent = planned_res.zone_intents[_ZK.KANTOOR]
@@ -1666,7 +1628,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
         options=options,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
     )
     assert idle_res.forced_wp_run is False
@@ -1683,7 +1644,6 @@ def test_kantoor_floor_piggyback_never_forces_solo_wp_or_frost_latch() -> None:
         options=options,
         system_mode=_MODE.SLIM,
         wp_cv_planned=False,
-        planned_t_sup_c=None,
         t_out_c=2.0,
         office_ac_available=False,
     )
@@ -1845,7 +1805,6 @@ def test_arbiter_solo_upper_t_sup_deficit_boost_and_30c_cap() -> None:
             options=options,
             system_mode=_MODE.SLIM,
             wp_cv_planned=False,
-            planned_t_sup_c=None,
             t_out_c=-5.0,
         )
         assert res.forced_wp_run is True

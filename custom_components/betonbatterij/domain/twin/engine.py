@@ -965,8 +965,6 @@ class _ThermalTwinBase:
         t_supply_sec_c: float,
         open_zones: Sequence[str] | Mapping[str, float],
         v_prim_l_min: float | None = None,
-        *,
-        apply_regime2_mixing: bool | None = None,
     ) -> float:
         """Estimates secondary floor sink uptake [W] across `open_zones`."""
         ps = self._planning_snapshot()
@@ -980,7 +978,6 @@ class _ThermalTwinBase:
             gamma_cal=ps.gamma_cal,
             flow_rates_l_min=ps.flow_rates_l_min,
             v_prim_l_min=v_prim_l_min,
-            apply_regime2_mixing=apply_regime2_mixing,
         )
 
     def predict_cop_cv_grid(
@@ -1082,21 +1079,16 @@ class TwinPlanningSnapshot(_ThermalTwinBase):
 class DigitalTwinEngine(_ThermalTwinBase):
     """Complete pure-Python Digital Twin facade for `runtime` & planners."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
-        params_wk: contracts.ZoneParameters | None = None,
-        params_kt: contracts.ZoneParameters | None = None,
         flow_rates_l_min: Mapping[str, float] | None = None,
-        k_hx_by_group_w_k: Mapping[str, float] | None = None,
-        cop_params: contracts.CopParameters | None = None,
         latitude_deg: float | None = None,
         longitude_deg: float | None = None,
-        buffer_offsets: contracts.BufferSensorOffsets | None = None,
         pv_peak_kwp: float | None = None,
         pv_tilt_deg: float | None = None,
         pv_azimuth_deg: float | None = None,
     ) -> None:
-        """Initializes `DigitalTwinEngine` with Day-1 priors or custom overrides."""
+        """Initializes `DigitalTwinEngine` with Day-1 priors."""
         self.latitude_deg: float = (
             float(latitude_deg)
             if latitude_deg is not None
@@ -1136,31 +1128,15 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self._k_hx_by_group_w_k: dict[str, float] = _scaled_day1_k_hx_by_group(
             self._flow_rates_l_min
         )
-        if k_hx_by_group_w_k:
-            for g, v in k_hx_by_group_w_k.items():
-                self._k_hx_by_group_w_k[g] = float(v)
-
-        p_wk = (
-            params_wk
-            if params_wk is not None
-            else dataclasses.replace(
-                priors.DAY1_PRIORS_WK,
-                k_hx_w_k=self._k_hx_by_group_w_k["wk"],
-            )
+        p_wk = dataclasses.replace(
+            priors.DAY1_PRIORS_WK,
+            k_hx_w_k=self._k_hx_by_group_w_k["wk"],
         )
-        p_kt = (
-            params_kt
-            if params_kt is not None
-            else dataclasses.replace(
-                priors.DAY1_PRIORS_KT,
-                k_hx_w_k=self._k_hx_by_group_w_k["kantoor"],
-            )
+        p_kt = dataclasses.replace(
+            priors.DAY1_PRIORS_KT,
+            k_hx_w_k=self._k_hx_by_group_w_k["kantoor"],
         )
-        self._k_hx_by_group_w_k["wk"] = p_wk.k_hx_w_k
-        self._k_hx_by_group_w_k["kantoor"] = p_kt.k_hx_w_k
-        self._buffer_offsets: contracts.BufferSensorOffsets = (
-            buffer_offsets if buffer_offsets is not None else priors.DAY1_BUFFER_OFFSETS
-        )
+        self._buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS
 
         self._zones: dict[contracts.ZoneId, ZoneRuntime] = {
             "wk": ZoneRuntime(
@@ -1186,7 +1162,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             k_hx_by_group_w_k=self._k_hx_by_group_w_k,
             buffer_offsets=self._buffer_offsets,
         )
-        self.cop_params: contracts.CopParameters = cop_params or priors.DAY1_COP_PARAMS
+        self.cop_params: contracts.CopParameters = priors.DAY1_COP_PARAMS
         self.episode_bank: episode_bank_mod.SeasonalEpisodeBank = (
             episode_bank_mod.SeasonalEpisodeBank()
         )
@@ -1538,7 +1514,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 room_temps_c=parsed.room_temps,
                 t_bg_sup_c=parsed.t_bg_sup_c,
                 t_bg_ret_c=parsed.t_bg_ret_c,
-                bg_ret_offset_c=0.0,
             )
         )
         exog_wk = dataclasses.replace(
@@ -1748,11 +1723,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     # ========================================================================
     # Calibration, Snapshot Stack (8-deep), Rollback, Reset & Diagnostics
     # ========================================================================
-    def _capture_snapshot(
-        self,
-        reason: str,
-        ts_utc: int | None = None,
-    ) -> ParameterSnapshot:
+    def _capture_snapshot(self, reason: str) -> ParameterSnapshot:
         """Captures an immutable parameter snapshot for the rollback stack."""
         zone_snaps: dict[contracts.ZoneId, ZoneParameterSnapshot] = {
             zone: ZoneParameterSnapshot(
@@ -1765,7 +1736,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             for zone, rt in self._zones.items()
         }
         return ParameterSnapshot(
-            ts_utc=int(ts_utc if ts_utc is not None else self._last_ts_utc),
+            ts_utc=int(self._last_ts_utc),
             reason=reason,
             k_hx_by_group_w_k=self._k_hx_by_group_w_k,
             buffer_offsets=self._buffer_offsets,
@@ -2186,23 +2157,15 @@ class DigitalTwinEngine(_ThermalTwinBase):
         )
         return self.apply_calibration_plan(plan, columns)
 
-    def rollback_parameters(
-        self,
-        columns: Mapping[str, Sequence[float | int]] | None = None,
-    ) -> bool:
-        """Pops most recent parameter snapshot from 8-deep stack + 48h replay."""
+    def rollback_parameters(self) -> bool:
+        """Pops most recent parameter snapshot from the 8-deep rollback stack."""
         if not self.snapshot_stack:
             return False
 
         snap = self.snapshot_stack.pop()
         self._apply_snapshot(snap)
         self._param_epoch += 1
-
-        if columns is not None and len(columns.get("ts_utc", ())) > 0:
-            self.replay_48h_from_columns(columns)
-            self.refresh_14d_evaluation(columns)
-        else:
-            self._refresh_cached_snapshots()
+        self._refresh_cached_snapshots()
 
         self._append_calibration_history(
             {
@@ -2214,11 +2177,8 @@ class DigitalTwinEngine(_ThermalTwinBase):
         )
         return True
 
-    def reset_parameters(
-        self,
-        columns: Mapping[str, Sequence[float | int]] | None = None,
-    ) -> None:
-        """Pushes active set onto stack, restores Day-1 priors, + 48h replay."""
+    def reset_parameters(self) -> None:
+        """Pushes active set onto stack and restores Day-1 priors."""
         self.snapshot_stack.append(self._capture_snapshot(reason="pre_reset"))
 
         self._k_hx_by_group_w_k = _scaled_day1_k_hx_by_group(self._flow_rates_l_min)
@@ -2236,12 +2196,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         self.hydraulics.update_k_hx(self._k_hx_by_group_w_k)
         self.hydraulics.update_buffer_offsets(self._buffer_offsets)
         self._param_epoch += 1
-
-        if columns is not None and len(columns.get("ts_utc", ())) > 0:
-            self.replay_48h_from_columns(columns)
-            self.refresh_14d_evaluation(columns)
-        else:
-            self._refresh_cached_snapshots()
+        self._refresh_cached_snapshots()
 
         self._append_calibration_history(
             {

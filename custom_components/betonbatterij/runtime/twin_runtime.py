@@ -48,8 +48,6 @@ __all__ = [
 class TwinRestoreResult:
     """Outcome of restoring Layer-1 digital-twin state and SQLite telemetry."""
 
-    auto_calibrate_enabled: bool | None
-    has_persisted_auto_cal_pref: bool
     layer1_restored: bool
 
 
@@ -121,6 +119,8 @@ class TwinRuntime:
             hass, self._entities, self._room_sensors
         )
         self._last_raw_row: dict[str, float | int] = {}
+        self._auto_calibrate_enabled: bool = True
+        self._has_persisted_auto_cal_pref: bool = False
 
         self._lock = asyncio.Lock()
         self._maintenance_waiters: int = 0
@@ -174,6 +174,21 @@ class TwinRuntime:
     def room_sensors(self) -> dict[str, house_config.RoomSensorConfig]:
         """Configured room temperature/humidity sensor definitions."""
         return self._room_sensors
+
+    @property
+    def auto_calibrate_enabled(self) -> bool:
+        """Whether automatic weekly Sunday `03:15` calibration is enabled."""
+        return self._auto_calibrate_enabled
+
+    @property
+    def has_persisted_auto_cal_pref(self) -> bool:
+        """Whether an explicit auto-calibration preference has been persisted."""
+        return self._has_persisted_auto_cal_pref
+
+    def set_auto_calibrate(self, *, enabled: bool) -> None:
+        """Update auto-calibration preference and mark it explicitly persisted."""
+        self._auto_calibrate_enabled = bool(enabled)
+        self._has_persisted_auto_cal_pref = True
 
     # --- Configuration & Lifecycle ---
 
@@ -278,11 +293,7 @@ class TwinRuntime:
             latest_row,
         ) = await self._persistence.async_load_all()
         if self.is_closed():
-            return TwinRestoreResult(
-                auto_calibrate_enabled=None,
-                has_persisted_auto_cal_pref=False,
-                layer1_restored=False,
-            )
+            return TwinRestoreResult(layer1_restored=False)
         if isinstance(state_payload, Mapping):
             saved_ts_utc = int(state_payload.get("last_ts_utc", 0) or 0)
             engine_dict: dict[str, Any] = dict(state_payload.get("engine") or {})
@@ -291,13 +302,11 @@ class TwinRuntime:
             engine_dict = {}
 
         auto_calibrate_enabled: bool | None = None
-        has_persisted_auto_cal_pref = False
         if (
             isinstance(state_payload, Mapping)
             and "auto_calibrate_enabled" in state_payload
         ):
             auto_calibrate_enabled = bool(state_payload["auto_calibrate_enabled"])
-            has_persisted_auto_cal_pref = True
 
         if (
             isinstance(episodes_payload, Mapping)
@@ -330,11 +339,10 @@ class TwinRuntime:
                 restored_engine = loaded_engine
 
         if self.is_closed():
-            return TwinRestoreResult(
-                auto_calibrate_enabled=None,
-                has_persisted_auto_cal_pref=False,
-                layer1_restored=False,
-            )
+            return TwinRestoreResult(layer1_restored=False)
+        if auto_calibrate_enabled is not None:
+            self._auto_calibrate_enabled = auto_calibrate_enabled
+            self._has_persisted_auto_cal_pref = True
         if latest_row is not None:
             self._last_raw_row = latest_row
         if restored_engine is not None:
@@ -344,11 +352,7 @@ class TwinRuntime:
             saved_wall_utc=max(saved_ts_utc, self._telemetry_store.latest_ts_utc),
             t_mono_start=time.monotonic(),
         )
-        return TwinRestoreResult(
-            auto_calibrate_enabled=auto_calibrate_enabled,
-            has_persisted_auto_cal_pref=has_persisted_auto_cal_pref,
-            layer1_restored=True,
-        )
+        return TwinRestoreResult(layer1_restored=True)
 
     async def _async_apply_closed_window(
         self,
@@ -449,7 +453,7 @@ class TwinRuntime:
             return None
         return ts_utc, raw_row
 
-    async def async_flush(self, *, auto_calibrate_enabled: bool) -> None:
+    async def async_flush(self) -> None:
         """Persist engine state and episode bank atomically (allowed when closing)."""
         last_ts_utc = max(
             self._clock_guard.last_accepted_utc, self._telemetry_store.latest_ts_utc
@@ -457,7 +461,7 @@ class TwinRuntime:
         engine_state, episode_bank = persistence.capture_engine_snapshot(self._engine)
         await self._persistence.async_save_snapshot(
             last_ts_utc=last_ts_utc,
-            auto_calibrate_enabled=auto_calibrate_enabled,
+            auto_calibrate_enabled=self._auto_calibrate_enabled,
             engine_state=engine_state,
             episode_bank=episode_bank,
         )

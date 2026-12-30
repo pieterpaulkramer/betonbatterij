@@ -972,7 +972,6 @@ def plan_blocks(
     request: PlanRequest,
     *,
     precompiled: CompiledPlanContext | None = None,
-    enable_terminal_value: bool = True,
 ) -> DayPlan:
     """Computes the optimal feasible 15-min UTC `DayPlan` for zone `'wk'`."""
     start_perf_s = time.perf_counter()
@@ -995,9 +994,7 @@ def plan_blocks(
         request, context, blocked_slots, blocked_prefix
     )
 
-    effective_enable_v_term = bool(
-        enable_terminal_value and request.wk_schedule.enable_terminal_value
-    )
+    effective_enable_v_term = bool(request.wk_schedule.enable_terminal_value)
     base_evaluator = RolloutEvaluator(
         ctx=context,
         request=request,

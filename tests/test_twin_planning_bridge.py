@@ -217,56 +217,48 @@ class TestHydraulicsPlanningBridge:
             hyd.t_floor_proxy_c[g] = 20.0
         all_groups = list(const.ALL_HYDRAULIC_GROUPS)
 
-        q_reg1 = hyd.estimate_total_sink_capacity_w(
-            t_supply_sec_c=30.0,
-            open_zones=all_groups,
-            t_floor_wk_c=20.0,
-            t_floor_kt_c=20.0,
-        )
+        def _sink(
+            t_supply_sec_c: float,
+            open_zones: list[str] | tuple[str, ...],
+            t_floor_wk_c: float,
+            t_floor_kt_c: float,
+            v_prim_l_min: float | None = None,
+        ) -> float:
+            return hydraulics.estimate_sink_capacity_w(
+                t_supply_sec_c=t_supply_sec_c,
+                open_zones=open_zones,
+                t_floor_wk_c=t_floor_wk_c,
+                t_floor_kt_c=t_floor_kt_c,
+                k_hx_by_group_w_k=hyd.k_hx_by_group_w_k,
+                t_floor_proxy_c=hyd.t_floor_proxy_c,
+                gamma_cal=hyd.gamma_cal,
+                flow_rates_l_min=hyd.flow_rates_l_min,
+                v_prim_l_min=v_prim_l_min,
+            )
+
+        q_reg1 = _sink(30.0, all_groups, 20.0, 20.0)
         assert q_reg1 == pytest.approx(7500.0)
 
-        q_reg2_by_vprim = hyd.estimate_total_sink_capacity_w(
-            t_supply_sec_c=30.0,
-            open_zones=all_groups,
-            t_floor_wk_c=20.0,
-            t_floor_kt_c=20.0,
-            v_prim_l_min=15.0,
-        )
-        q_reg2_by_flag = hyd.estimate_total_sink_capacity_w(
-            t_supply_sec_c=30.0,
-            open_zones=all_groups,
-            t_floor_wk_c=20.0,
-            t_floor_kt_c=20.0,
-            apply_regime2_mixing=True,
-        )
-        q_reg1_forced_off = hyd.estimate_total_sink_capacity_w(
-            t_supply_sec_c=30.0,
-            open_zones=all_groups,
-            t_floor_wk_c=20.0,
-            t_floor_kt_c=20.0,
-            v_prim_l_min=15.0,
-            apply_regime2_mixing=False,
-        )
+        q_reg2_by_vprim = _sink(30.0, all_groups, 20.0, 20.0, v_prim_l_min=15.0)
 
         expected_eta = (0.625 * 69.73 * 24.0) / (0.625 * 69.73 * 24.0 + 0.375 * 750.0)
         assert expected_eta == pytest.approx(0.7881, abs=1e-4)
         assert q_reg2_by_vprim == pytest.approx(q_reg1 * expected_eta, rel=1e-9)
-        assert q_reg2_by_flag == pytest.approx(q_reg2_by_vprim, rel=1e-12)
-        assert q_reg1_forced_off == pytest.approx(q_reg1, rel=1e-12)
 
         # Regime 1 (v_sec = 14.0 <= v_prim = 15.0): bit-for-bit equal.
-        q_bg_none = hyd.estimate_total_sink_capacity_w(30.0, ("bg",), 20.0, 20.0)
-        q_bg_vprim = hyd.estimate_total_sink_capacity_w(
-            30.0, ("bg",), 20.0, 20.0, v_prim_l_min=15.0
-        )
+        q_bg_none = _sink(30.0, ("bg",), 20.0, 20.0)
+        q_bg_vprim = _sink(30.0, ("bg",), 20.0, 20.0, v_prim_l_min=15.0)
         assert q_bg_vprim == q_bg_none
 
         # Engine facade forwards Regime-2 mixing cleanly and matches snapshot.
-        eng = engine.DigitalTwinEngine(
-            flow_rates_l_min=flows_24,
-            k_hx_by_group_w_k=khx_750,
-            params_wk=dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=250.0),
-            params_kt=dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=45.0),
+        eng = engine.DigitalTwinEngine(flow_rates_l_min=flows_24)
+        eng.hydraulics.update_k_hx(khx_750)
+        eng._k_hx_by_group_w_k.update(khx_750)
+        eng.zone_runtime("wk").set_params(
+            dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=250.0)
+        )
+        eng.zone_runtime("kantoor").set_params(
+            dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=45.0)
         )
         eng.zone_runtime("wk").estimator.state = contracts.ThermalState(20.0, 20.0, 0.0)
         eng.zone_runtime("kantoor").estimator.state = contracts.ThermalState(
@@ -284,13 +276,7 @@ class TestHydraulicsPlanningBridge:
         ) == pytest.approx(q_reg2_by_vprim, rel=1e-9)
 
         # Non-negative per-loop guard when warm `wk` exceeds T_sup_sec_Reg2.
-        q_mixed_warm_wk = hyd.estimate_total_sink_capacity_w(
-            t_supply_sec_c=27.0,
-            open_zones=all_groups,
-            t_floor_wk_c=26.5,
-            t_floor_kt_c=19.0,
-            v_prim_l_min=15.0,
-        )
+        q_mixed_warm_wk = _sink(27.0, all_groups, 26.5, 19.0, v_prim_l_min=15.0)
         assert q_mixed_warm_wk > 0.0
 
 
@@ -302,13 +288,15 @@ class TestDefensiveCopiesAndPlanningSnapshot:
 
     def test_twin_planning_snapshot_full_isolation(self) -> None:
         eng = engine.DigitalTwinEngine(
-            buffer_offsets=contracts.BufferSensorOffsets(
-                buf_top_offset_c=-0.15,
-                buf_bot_offset_c=-0.40,
-            ),
             latitude_deg=51.4,
             longitude_deg=5.5,
         )
+        buf_offsets = contracts.BufferSensorOffsets(
+            buf_top_offset_c=-0.15,
+            buf_bot_offset_c=-0.40,
+        )
+        eng._buffer_offsets = buf_offsets
+        eng.hydraulics.update_buffer_offsets(buf_offsets)
         eng.zone_runtime("wk").estimator.state = contracts.ThermalState(
             20.1, 22.4, 45.0
         )
@@ -575,7 +563,7 @@ class TestExternalInhibitAndFlagSummerFiltering:
         )
         bank = episode_bank.SeasonalEpisodeBank()
         bank._buckets["wk"]["night"].append(dirty_ep)
-        assert bank.get_episodes("wk", "night") == []
+        assert [ep for ep in bank.get_episodes("wk") if ep.regime == "night"] == []
 
         # 4. calibrate_k_hx_robust ignores steady runs marked FLAG_SUMMER.
         cols_khx = preprocessing.slice_columns(cols_full, 0, 2 * const.STEPS_PER_DAY)

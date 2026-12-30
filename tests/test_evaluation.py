@@ -807,11 +807,20 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     )
 
     # 2. `export_engine_diagnostics` applies calibrated `buffer_offsets` to CSV columns
-    eng_exp = engine.DigitalTwinEngine(params_wk=true_wk, buffer_offsets=cal_offsets)
+    eng_exp = engine.DigitalTwinEngine()
+    eng_exp.zone_runtime("wk").set_params(true_wk)
+    eng_exp._k_hx_by_group_w_k["wk"] = true_wk.k_hx_w_k
+    eng_exp._buffer_offsets = cal_offsets
+    eng_exp.hydraulics.update_k_hx({"wk": true_wk.k_hx_w_k})
+    eng_exp.hydraulics.update_buffer_offsets(cal_offsets)
     short_ref = {k: v[:48] for k, v in cols.items() if k != "q_fh_wk_w"}
     short_shf = {k: v[:48] for k, v in cols_shifted.items()}
+    eng_ref = engine.DigitalTwinEngine()
+    eng_ref.zone_runtime("wk").set_params(true_wk)
+    eng_ref._k_hx_by_group_w_k["wk"] = true_wk.k_hx_w_k
+    eng_ref.hydraulics.update_k_hx({"wk": true_wk.k_hx_w_k})
     csv_ref, _ = telemetry_export.export_engine_diagnostics(
-        engine.DigitalTwinEngine(params_wk=true_wk), tmp_path / "ref", short_ref
+        eng_ref, tmp_path / "ref", short_ref
     )
     csv_cal, _ = telemetry_export.export_engine_diagnostics(
         eng_exp, tmp_path / "cal", short_shf

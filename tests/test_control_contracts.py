@@ -512,8 +512,8 @@ def test_pure_contract_helpers_blocks_2300_and_office_preheat_lead_time() -> Non
 # ============================================================================
 
 
-def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -> None:
-    """Verifies Day-1 flex margins, clamping, `zone_settings` alias, & goal fallback."""
+def test_decode_planner_options_flex_margin_clamping_and_goal_fallback() -> None:
+    """Verifies Day-1 flex margins, clamping, and goal fallback."""
     defaults = state_codec.decode_planner_options(None)
     dp = defaults.zone_profiles
     assert defaults.optimization_goal is cc.OptimizationGoal.EPEX
@@ -562,7 +562,7 @@ def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -
     assert inline_only.has_schedule is True
     assert inline_only.flex_margin_c == pytest.approx(0.0)
 
-    # `[0.0, 2.5]` clamping, `zone_settings` alias, and runtime-owned keys ignored.
+    # `[0.0, 2.5]` clamping and runtime-owned keys ignored.
     custom = state_codec.decode_planner_options(
         {
             "comfort_value_ct_per_c2h": 85.0,
@@ -571,7 +571,7 @@ def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -
             "t_sup_min_c": 18,  # clamped to >= 20
             "t_sup_max_c": 19,  # clamped to >= t_sup_min_c (20)
             "eeprom_daily_cap": 0,  # clamped to >= 1
-            "zone_settings": {
+            "zone_profiles": {
                 "wk": {"comfort_temp_c": 20.0, "flex_margin_c": 4.5},  # -> 2.5
                 "slaapkamer": {
                     "flex_margin_c": -0.7,  # -> 0.0
@@ -601,15 +601,6 @@ def test_decode_planner_options_flex_margin_clamping_alias_and_goal_fallback() -
     assert custom.t_sup_max_c == 20
     assert custom.eeprom_daily_cap == 1
     assert custom.summer_enter_72h_c == pytest.approx(16.5)
-
-    # `zone_profiles` takes precedence over legacy `zone_settings` when both present.
-    both_keys = state_codec.decode_planner_options(
-        {
-            "zone_profiles": {"wk": {"flex_margin_c": 2.2}},
-            "zone_settings": {"wk": {"flex_margin_c": 0.4}},
-        }
-    )
-    assert both_keys.zone_flex_margin_c(cc.ZoneKey.WK) == pytest.approx(2.2)
 
     json.dumps(custom.to_dict(), allow_nan=False)
 

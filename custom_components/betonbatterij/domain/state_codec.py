@@ -395,7 +395,7 @@ def decode_planner_options(
     eeprom_daily_cap = max(1, _get_int(raw, "eeprom_daily_cap", d.eeprom_daily_cap))
     profiles: dict[zones.ZoneKey, ZoneProfile] = dict(default_zone_profiles())
 
-    raw_zone_overrides = raw.get("zone_profiles") or raw.get("zone_settings")
+    raw_zone_overrides = raw.get("zone_profiles")
     if isinstance(raw_zone_overrides, Mapping):
         for raw_key, raw_profile in raw_zone_overrides.items():
             parsed_zone_key = _parse_zone_key(raw_key)

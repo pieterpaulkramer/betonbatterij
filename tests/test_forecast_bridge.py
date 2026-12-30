@@ -2036,7 +2036,7 @@ def test_closed_loop_pre14_jeroen_overlay_shifts_cv_and_dhw_to_tomorrow_valley()
     )
 
     # Real DigitalTwinEngine seeded at charged morning slab that can coast today.
-    eng = engine_mod.DigitalTwinEngine(params_wk=priors.DAY1_PRIORS_WK)
+    eng = engine_mod.DigitalTwinEngine()
     wk_est = eng.zone_runtime("wk").estimator
     wk_est.state = contracts.ThermalState(t_air_c=19.7, t_floor_c=23.2, d_est_w=0.0)
     wk_est.initialized = True

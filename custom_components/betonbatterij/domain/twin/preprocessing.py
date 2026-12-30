@@ -906,7 +906,6 @@ def _run_hydraulics_pass(
                 room_temps_c=room_temps,
                 t_bg_sup_c=t_bg_sup,
                 t_bg_ret_c=t_bg_ret,
-                bg_ret_offset_c=0.0,
             )
         )
         t_sup_sec_c[k] = hyd_res.t_sup_sec_c

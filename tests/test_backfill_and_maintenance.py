@@ -499,7 +499,9 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
 @pytest.mark.anyio
 async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
     """Verify 6h evaluation forwards full context including calibrated `gang`."""
-    base_eng = DigitalTwinEngine(k_hx_by_group_w_k={"gang": 142.5})
+    base_eng = DigitalTwinEngine()
+    base_eng._k_hx_by_group_w_k["gang"] = 142.5
+    base_eng.hydraulics.update_k_hx({"gang": 142.5})
 
     class _PureEvalEngineStub:
         def __init__(self) -> None:
@@ -779,7 +781,7 @@ async def test_rollback_and_reset_offload_eval_to_executor(
 
 @pytest.mark.anyio
 async def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> None:
-    """Shutdown cancels `_backfill_task` holding `TwinRuntime._lock` promptly."""
+    """Shutdown cancels active backfill task holding `TwinRuntime._lock` promptly."""
     _hass, _entry, coord = make_coordinator()
 
     backfill_locked = asyncio.Event()
@@ -795,7 +797,7 @@ async def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> No
                 backfill_cancelled = True
                 raise
 
-    coord._backfill_task = asyncio.create_task(_stuck_backfill())
+    coord._background_tasks.add(asyncio.create_task(_stuck_backfill()))
     await asyncio.wait_for(backfill_locked.wait(), timeout=2.0)
     assert coord._twin._lock.locked() is True
 
@@ -1033,7 +1035,7 @@ async def test_cold_start_backfill_waits_for_inflight_5m_tick_and_aborts_if_popu
 
         monkeypatch.setattr(coord._twin.accumulator, "close_window", _spy_close)
         coord._twin.accumulator.core.ingest_state(
-            entity_id=coord.room_sensors["wk"].temp_entity_id,
+            entity_id=coord._twin.room_sensors["wk"].temp_entity_id,
             state_str="22.3",
             attributes={},
             t_mono=time.monotonic(),
@@ -1180,9 +1182,9 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
 
     async def _spy_refresh_eval(
         *, flush_requested: bool = False
-    ) -> maintenance.EvalRefreshOutcome:
+    ) -> maintenance.MaintenanceOutcome:
         eval_flushes.append(flush_requested)
-        return maintenance.EvalRefreshOutcome(fit_updated=False, should_flush=False)
+        return maintenance.MaintenanceOutcome(fit_updated=False, should_flush=False)
 
     with monkeypatch.context() as mp_prune:
         mp_prune.setattr(coord.telemetry_store, "async_prune_old_rows", _fail_prune)
@@ -1234,8 +1236,11 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
     )
     await coord1._async_setup()
     cancel_debounce(coord1)
-    if coord1._backfill_task is not None:
-        await asyncio.wait_for(coord1._backfill_task, timeout=2.0)
+    bf_tasks = [
+        t for t in coord1._background_tasks if "cold_start_backfill" in t.get_name()
+    ]
+    if bf_tasks:
+        await asyncio.wait_for(asyncio.gather(*bf_tasks), timeout=2.0)
 
     await coord1._async_on_5m_tick(datetime.fromtimestamp(prev_ts, tz=UTC))
     assert coord1.telemetry_store.row_count == 1
@@ -1522,7 +1527,7 @@ async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
     assert coord.telemetry_store.row_count == 1
     assert coord.clock_guard.last_accepted_utc == t0
 
-    wk_entity = coord.room_sensors["wk"].temp_entity_id
+    wk_entity = coord._twin.room_sensors["wk"].temp_entity_id
     coord._twin.accumulator.core.ingest_state(
         entity_id=wk_entity,
         state_str="21.75",
@@ -1550,7 +1555,7 @@ async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
     await coord2.telemetry_store.async_initialize()
     await coord2._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
     coord2._twin.accumulator.core.ingest_state(
-        entity_id=coord2.room_sensors["wk"].temp_entity_id,
+        entity_id=coord2._twin.room_sensors["wk"].temp_entity_id,
         state_str="21.75",
         attributes={},
         t_mono=time.monotonic(),

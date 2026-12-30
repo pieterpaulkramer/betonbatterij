@@ -69,10 +69,11 @@ def _make_engine(
     params_wk: contracts.ZoneParameters | None = None,
 ) -> engine_mod.DigitalTwinEngine:
     """Creates a clean `DigitalTwinEngine` seeded at a deterministic state."""
-    eng = engine_mod.DigitalTwinEngine(
-        params_wk=params_wk or priors.DAY1_PRIORS_WK,
-        flow_rates_l_min=flow_rates_l_min,
-    )
+    eng = engine_mod.DigitalTwinEngine(flow_rates_l_min=flow_rates_l_min)
+    if params_wk is not None:
+        eng.zone_runtime("wk").set_params(params_wk)
+        eng._k_hx_by_group_w_k["wk"] = params_wk.k_hx_w_k
+        eng.hydraulics.update_k_hx({"wk": params_wk.k_hx_w_k})
     wk_est = eng.zone_runtime("wk").estimator
     wk_est.state = contracts.ThermalState(
         t_air_c=float(t_air_c),
@@ -311,8 +312,16 @@ def test_lambda_term_no_arbitrage_at_low_positive_epex() -> None:
     # plans ZERO blocks (`lambda_term < marginal`, no floor arbitrage).
     t0 = _utc_epoch(2026, 1, 29, 8, 0)
     eng = _make_engine(t_air_c=19.5, t_floor_c=22.0)
-    req = _make_request(eng, t0_utc=t0, n_slots=48, epex=0.03, t_out=5.0, t_set=17.5)
-    plan_flat_low = block_search.plan_blocks(eng, req, enable_terminal_value=True)
+    req = _make_request(
+        eng,
+        t0_utc=t0,
+        n_slots=48,
+        epex=0.03,
+        t_out=5.0,
+        t_set=17.5,
+        enable_terminal_value=True,
+    )
+    plan_flat_low = block_search.plan_blocks(eng, req)
     assert plan_flat_low.objective.lambda_term_ct_kwh_th < 1.0
     assert all(not s.wp_active for s in plan_flat_low.slots)
 
@@ -325,8 +334,14 @@ def test_lambda_term_no_arbitrage_at_low_positive_epex() -> None:
         epex=[0.18] * 16 + [0.04] * 12 + [0.18] * 20,
         t_out=4.0,
     )
-    plan_no_vterm = block_search.plan_blocks(eng_v, req_v, enable_terminal_value=False)
-    plan_with_vterm = block_search.plan_blocks(eng_v, req_v, enable_terminal_value=True)
+    req_no_vterm = replace(
+        req_v, wk_schedule=replace(req_v.wk_schedule, enable_terminal_value=False)
+    )
+    req_with_vterm = replace(
+        req_v, wk_schedule=replace(req_v.wk_schedule, enable_terminal_value=True)
+    )
+    plan_no_vterm = block_search.plan_blocks(eng_v, req_no_vterm)
+    plan_with_vterm = block_search.plan_blocks(eng_v, req_with_vterm)
     assert (
         plan_with_vterm.slots[-1].predicted_t_floor_c
         > plan_no_vterm.slots[-1].predicted_t_floor_c

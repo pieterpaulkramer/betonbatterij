@@ -210,9 +210,8 @@ class TestOutdoorInterfloorAndInternalLoads:
             t_dak_c=22.0,
             t_weather_c=15.0,
             t_hm_ema_c=14.5,
-            hm_bias_c=0.3,
         )
-        assert t_guarded == pytest.approx(15.8)
+        assert t_guarded == pytest.approx(15.5)
 
         ts_jun_noon = _utc_ts(2026, 6, 21, 11, 39)
         assert solar_weather.select_outdoor_temp(
@@ -223,8 +222,8 @@ class TestOutdoorInterfloorAndInternalLoads:
             ts_jun_noon, None, 12.4, 11.0
         ) == pytest.approx(12.4)
         assert solar_weather.select_outdoor_temp(
-            ts_jun_noon, math.nan, None, 8.5, hm_bias_c=-0.5
-        ) == pytest.approx(8.0)
+            ts_jun_noon, math.nan, None, 8.5
+        ) == pytest.approx(8.5)
         assert solar_weather.select_outdoor_temp(
             ts_jun_noon, None, None, None
         ) == pytest.approx(10.0)
@@ -574,7 +573,6 @@ class TestHydraulicsModel:
             )
         )
         assert res_harvest.gamma_cal == pytest.approx(gamma_held)
-        assert res_harvest.q_sec_calorimetric_w > 1200.0
 
     def test_defrost_extraction_1e_leak_bg_override_and_persistence(
         self,
@@ -600,8 +598,7 @@ class TestHydraulicsModel:
                 t_floor_kt_c=18.5,
                 room_temps_c=rooms,
                 t_bg_sup_c=26.0,
-                t_bg_ret_c=23.1,
-                bg_ret_offset_c=-0.1,
+                t_bg_ret_c=23.0,
             )
         )
         assert res_def.gamma_cal == pytest.approx(1.0)
@@ -618,8 +615,15 @@ class TestHydraulicsModel:
             )
         )
 
-        cap_w = hyd.estimate_total_sink_capacity_w(
-            29.0, ["bg", "kantoor", "slaapkamer"], 22.0, 18.5
+        cap_w = hydraulics.estimate_sink_capacity_w(
+            t_supply_sec_c=29.0,
+            open_zones=["bg", "kantoor", "slaapkamer"],
+            t_floor_wk_c=22.0,
+            t_floor_kt_c=18.5,
+            k_hx_by_group_w_k=hyd.k_hx_by_group_w_k,
+            t_floor_proxy_c=hyd.t_floor_proxy_c,
+            gamma_cal=hyd.gamma_cal,
+            flow_rates_l_min=hyd.flow_rates_l_min,
         )
         assert cap_w > 3200.0
 

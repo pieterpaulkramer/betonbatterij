@@ -594,8 +594,6 @@ class ThermalTwinProtocol(Protocol):
         t_supply_sec_c: float,
         open_zones: Sequence[str] | Mapping[str, float],
         v_prim_l_min: float | None = None,
-        *,
-        apply_regime2_mixing: bool | None = None,
     ) -> float:
         """Estimates total secondary floor heat uptake [W] across `open_zones`."""
         ...

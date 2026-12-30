@@ -182,9 +182,7 @@ def _clamped_flex_margin_c(value: float) -> float:
 
 
 def _copy_zone_profiles(options: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    raw_zone_profiles = options.get(const.CONF_ZONE_PROFILES) or options.get(
-        "zone_settings"
-    )
+    raw_zone_profiles = options.get(const.CONF_ZONE_PROFILES)
     copied: dict[str, dict[str, Any]] = {}
     if isinstance(raw_zone_profiles, Mapping):
         for stored_zone_key, stored_zone_cfg in raw_zone_profiles.items():
@@ -447,7 +445,6 @@ class BetonBatterijOptionsFlow(OptionsFlow):
             **current_options,
             const.CONF_ZONE_PROFILES: merged_zone_profiles,
         }
-        merged_options.pop("zone_settings", None)
         return self.async_create_entry(data=merged_options)
 
     async def async_step_init(

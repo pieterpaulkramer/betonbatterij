@@ -567,19 +567,9 @@ class SeasonalEpisodeBank:
         ep.clean_verified = True
         return True
 
-    def get_episodes(
-        self,
-        zone: contracts.ZoneId,
-        regime: str | None = None,
-    ) -> list[StoredEpisode]:
-        """Returns clean stored episodes for `zone` (and optional `regime`)."""
+    def get_episodes(self, zone: contracts.ZoneId) -> list[StoredEpisode]:
+        """Returns all clean stored episodes for `zone`."""
         z_map = self._buckets[zone]
-        if regime is not None:
-            return [
-                ep
-                for ep in z_map.get(regime, ())
-                if self._is_episode_clean_for_regime(ep)
-            ]
         out: list[StoredEpisode] = []
         for ep_list in z_map.values():
             out.extend(ep for ep in ep_list if self._is_episode_clean_for_regime(ep))

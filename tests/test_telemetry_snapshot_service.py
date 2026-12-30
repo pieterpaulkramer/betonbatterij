@@ -181,7 +181,12 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         == coord.engine.zone_runtime("wk").params
     )
     assert replayed.to_state_dict()["flow_rates_l_min"]["wk"] == pytest.approx(6.25)
-    assert len(replayed.episode_bank.get_episodes("wk", "night")) == 1
+    assert (
+        sum(
+            1 for ep in replayed.episode_bank.get_episodes("wk") if ep.regime == "night"
+        )
+        == 1
+    )
 
     # Filter permutations: include_lts=False, days=2, include_episode_bank=False.
     dec_raw = telemetry_export.decode_telemetry_snapshot(
