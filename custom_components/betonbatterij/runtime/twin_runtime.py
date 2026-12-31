@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .. import const, house_config
 from ..domain.twin import engine as twin_engine
@@ -39,16 +39,21 @@ _LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "TwinMaintenanceSession",
-    "TwinRestoreResult",
     "TwinRuntime",
+    "TwinRuntimeDeps",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class TwinRestoreResult:
-    """Outcome of restoring Layer-1 digital-twin state and SQLite telemetry."""
+class TwinRuntimeDeps:
+    """Pre-built Layer-1 state and stores injected into `TwinRuntime`."""
 
-    layer1_restored: bool
+    engine: twin_engine.DigitalTwinEngine | None = None
+    clock_guard: clock.ClockJumpGuard | None = None
+    persistence: persistence.BetonBatterijPersistence | None = None
+    last_raw_row: Mapping[str, float | int] | None = None
+    auto_calibrate_enabled: bool = True
+    has_persisted_auto_cal_pref: bool = False
 
 
 class TwinMaintenanceSession:
@@ -99,28 +104,51 @@ class TwinRuntime:
         longitude_deg: float | None,
         entities: house_config.HouseEntityConfig = house_config.HOUSE_ENTITIES,
         room_sensors: Mapping[str, house_config.RoomSensorConfig] | None = None,
+        deps: TwinRuntimeDeps | None = None,
     ) -> None:
         """Initialize twin engine, persistence stores, accumulator, and lock."""
+        resolved_deps = deps if deps is not None else TwinRuntimeDeps()
         self._hass = hass
         self._flow_rates_l_min: dict[str, float] = dict(flow_rates_l_min)
-        self._engine = twin_engine.DigitalTwinEngine(
-            flow_rates_l_min=self._flow_rates_l_min,
-            latitude_deg=latitude_deg,
-            longitude_deg=longitude_deg,
-        )
-        self._clock_guard = clock.ClockJumpGuard()
-        self._persistence = persistence.BetonBatterijPersistence(hass)
-        self._telemetry_store = self._persistence.telemetry_store
         self._entities = entities
         self._room_sensors: dict[str, house_config.RoomSensorConfig] = dict(
             house_config.ROOM_SENSORS if room_sensors is None else room_sensors
         )
+        self._engine = (
+            resolved_deps.engine
+            if resolved_deps.engine is not None
+            else twin_engine.DigitalTwinEngine(
+                flow_rates_l_min=self._flow_rates_l_min,
+                latitude_deg=latitude_deg,
+                longitude_deg=longitude_deg,
+                pv_peak_kwp=self._entities.pv_forecast_peak_kwp,
+                pv_tilt_deg=self._entities.pv_forecast_tilt_deg,
+                pv_azimuth_deg=self._entities.pv_forecast_azimuth_deg,
+            )
+        )
+        self._clock_guard = (
+            resolved_deps.clock_guard
+            if resolved_deps.clock_guard is not None
+            else clock.ClockJumpGuard()
+        )
+        self._persistence = (
+            resolved_deps.persistence
+            if resolved_deps.persistence is not None
+            else persistence.BetonBatterijPersistence(hass)
+        )
+        self._telemetry_store = self._persistence.telemetry_store
         self._accumulator = accumulator.HAWindowAccumulator(
             hass, self._entities, self._room_sensors
         )
-        self._last_raw_row: dict[str, float | int] = {}
-        self._auto_calibrate_enabled: bool = True
-        self._has_persisted_auto_cal_pref: bool = False
+        self._last_raw_row: dict[str, float | int] = (
+            dict(resolved_deps.last_raw_row)
+            if resolved_deps.last_raw_row is not None
+            else {}
+        )
+        self._auto_calibrate_enabled: bool = bool(resolved_deps.auto_calibrate_enabled)
+        self._has_persisted_auto_cal_pref: bool = bool(
+            resolved_deps.has_persisted_auto_cal_pref
+        )
 
         self._lock = asyncio.Lock()
         self._maintenance_waiters: int = 0
@@ -191,21 +219,6 @@ class TwinRuntime:
         self._has_persisted_auto_cal_pref = True
 
     # --- Configuration & Lifecycle ---
-
-    def configure_entities(
-        self,
-        entities: house_config.HouseEntityConfig,
-        room_sensors: Mapping[str, house_config.RoomSensorConfig],
-    ) -> None:
-        """Update entity/sensor mappings on the accumulator and PV geometry."""
-        self._entities = entities
-        self._room_sensors = dict(room_sensors)
-        self._accumulator.configure(self._entities, self._room_sensors)
-        self._engine.update_pv_geometry(
-            self._entities.pv_forecast_peak_kwp,
-            self._entities.pv_forecast_tilt_deg,
-            self._entities.pv_forecast_azimuth_deg,
-        )
 
     def update_flow_rates(self, flows: Mapping[str, float]) -> None:
         """Normalize and apply hydraulic group flow rates to the engine."""
@@ -282,102 +295,7 @@ class TwinRuntime:
             self._clock_guard.record_bridged_utc(latest_ts_utc, time.monotonic())
         self._last_raw_row = latest_row
 
-    # --- Layer-1 Restore, 5-Minute Tick, Flush & Prune ---
-
-    @staticmethod
-    def _restore_engine_state_sync(
-        engine_dict: Mapping[str, Any],
-        flow_rates_l_min: Mapping[str, float],
-        latitude_deg: float,
-        longitude_deg: float,
-        pv_peak_kwp: float,
-        pv_tilt_deg: float,
-        pv_azimuth_deg: float,
-        min_param_epoch: int,
-    ) -> twin_engine.DigitalTwinEngine:
-        return twin_engine.DigitalTwinEngine.from_state_dict(
-            engine_dict,
-            flow_rates_l_min=flow_rates_l_min,
-            latitude_deg=latitude_deg,
-            longitude_deg=longitude_deg,
-            pv_peak_kwp=pv_peak_kwp,
-            pv_tilt_deg=pv_tilt_deg,
-            pv_azimuth_deg=pv_azimuth_deg,
-            min_param_epoch=min_param_epoch,
-            warm_episode_cache=True,
-        )
-
-    async def async_restore_layer1(self) -> TwinRestoreResult:
-        """Load persisted Layer-1 stores and initialize the clock guard."""
-        (
-            state_payload,
-            episodes_payload,
-            _telemetry_stats,
-            latest_row,
-        ) = await self._persistence.async_load_all()
-        if self.is_closed():
-            return TwinRestoreResult(layer1_restored=False)
-        if isinstance(state_payload, Mapping):
-            saved_ts_utc = int(state_payload.get("last_ts_utc", 0) or 0)
-            engine_dict: dict[str, Any] = dict(state_payload.get("engine") or {})
-        else:
-            saved_ts_utc = 0
-            engine_dict = {}
-
-        auto_calibrate_enabled: bool | None = None
-        if (
-            isinstance(state_payload, Mapping)
-            and "auto_calibrate_enabled" in state_payload
-        ):
-            auto_calibrate_enabled = bool(state_payload["auto_calibrate_enabled"])
-
-        if (
-            isinstance(episodes_payload, Mapping)
-            and episodes_payload.get("episode_bank") is not None
-        ):
-            engine_dict["episode_bank"] = episodes_payload["episode_bank"]
-        restored_engine: twin_engine.DigitalTwinEngine | None = None
-        async with self._lock:
-            if self.is_closed():
-                return TwinRestoreResult(layer1_restored=False)
-            if engine_dict:
-                try:
-                    loaded_engine: twin_engine.DigitalTwinEngine = (
-                        await self._hass.async_add_executor_job(
-                            self._restore_engine_state_sync,
-                            engine_dict,
-                            dict(self._flow_rates_l_min),
-                            self._engine.latitude_deg,
-                            self._engine.longitude_deg,
-                            self._engine.pv_peak_kwp,
-                            self._engine.pv_tilt_deg,
-                            self._engine.pv_azimuth_deg,
-                            self._engine.param_epoch,
-                        )
-                    )
-                except Exception as err:
-                    _LOGGER.warning(
-                        "Failed restoring engine state; continuing with priors: %s", err
-                    )
-                else:
-                    restored_engine = loaded_engine
-
-            if self.is_closed():
-                return TwinRestoreResult(layer1_restored=False)
-            if auto_calibrate_enabled is not None:
-                self._auto_calibrate_enabled = auto_calibrate_enabled
-                self._has_persisted_auto_cal_pref = True
-            if latest_row is not None:
-                self._last_raw_row = latest_row
-            if restored_engine is not None:
-                self._replace_engine_locked(restored_engine)
-            else:
-                self._engine.update_flow_rates(self._flow_rates_l_min)
-            self._clock_guard = clock.ClockJumpGuard(
-                saved_wall_utc=max(saved_ts_utc, self._telemetry_store.latest_ts_utc),
-                t_mono_start=time.monotonic(),
-            )
-        return TwinRestoreResult(layer1_restored=True)
+    # --- 5-Minute Tick, Flush & Prune ---
 
     async def _async_apply_closed_window(
         self,

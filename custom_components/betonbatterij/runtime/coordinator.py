@@ -20,7 +20,6 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import replace
 from datetime import datetime
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,12 +35,11 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .. import const, house_config
+from .. import const
 from ..domain import (
     contracts,
     primitives,
     state_codec,
-    time_utils,
 )
 from ..domain.control import mode_controller
 from ..domain.control_contracts import (
@@ -63,15 +61,14 @@ from ..domain.control_contracts import (
     compute_next_2300_local_utc,
     default_zone_profiles,
 )
-from ..domain.physics import building, solar_weather
+from ..domain.physics import solar_weather
 from . import (
+    bootstrap,
     execution_runner,
     ha_reader,
     maintenance,
-    persistence,
     planning_runner,
     status_formatting,
-    twin_runtime,
     watchdog,
 )
 from .snapshot import CoordinatorSnapshot
@@ -84,54 +81,11 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-def _extract_flow_rates_from_options(
-    options: Mapping[str, object] | None,
-) -> dict[str, float]:
-    """Read and clamp the 10 manifold rotameter flow rates from an options mapping."""
-    flows: dict[str, float] = {}
-    opts = options or {}
-    for group in const.ALL_HYDRAULIC_GROUPS:
-        opt_key = const.FLOW_OPTION_KEYS[group]
-        raw = opts.get(opt_key, const.DEFAULT_FLOW_RATES_L_MIN[group])
-        val = primitives.parse_finite_float(raw)
-        if val is None:
-            flows[group] = const.DEFAULT_FLOW_RATES_L_MIN[group]
-        else:
-            flows[group] = max(
-                const.FLOW_RATE_MIN_L_MIN, min(const.FLOW_RATE_MAX_L_MIN, val)
-            )
-    return flows
-
-
 _PRESENCE_SYNC_SUPPRESS_S: float = 3.0
 _PLAN_DEBOUNCE_DEFAULT_S: float = 2.0
 _SHUTDOWN_TASK_TIMEOUT_S: float = 10.0
 
 __all__ = ["BetonBatterijCoordinator"]
-
-
-def _load_local_house_config(
-    config_path: Path,
-) -> tuple[
-    house_config.HouseEntityConfig, dict[str, house_config.RoomSensorConfig], bool
-]:
-    """Load local house entity overrides when `config_path` exists on disk."""
-    if config_path.is_file():
-        loaded_entities, loaded_room_sensors = house_config.load_house_config(
-            config_path
-        )
-        return loaded_entities, loaded_room_sensors, True
-    return house_config.HOUSE_ENTITIES, dict(house_config.ROOM_SENSORS), False
-
-
-def _extract_jeroen_api_key(options: Mapping[str, Any]) -> str | None:
-    """Return trimmed non-empty Jeroen.nl API key from config entry options."""
-    raw_key = options.get(const.CONF_JEROEN_API_KEY)
-    if isinstance(raw_key, str):
-        trimmed = raw_key.strip()
-        if trimmed:
-            return trimmed
-    return None
 
 
 class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
@@ -172,8 +126,15 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     config_entry: ConfigEntry
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        """Initialize twin & control stores, domain controllers, and locks."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        *,
+        deps: bootstrap.CoordinatorDeps,
+        hub_device_id: str | None = None,
+    ) -> None:
+        """Initialize coordinator purely from pre-built dependencies."""
         super().__init__(
             hass,
             _LOGGER,
@@ -182,71 +143,56 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             update_interval=None,
             always_update=False,
         )
-        self.hub_device_id: str | None = None
+        self.hub_device_id: str | None = hub_device_id
         self.active_problem_codes: tuple[str, ...] = ()
-        self._last_bundle: ha_reader.LiveTelemetryBundle | None = None
-        self._last_now_utc: int | None = None
-        options = entry.options or {}
-        initial_flow_rates = _extract_flow_rates_from_options(options)
-
-        ha_config = hass.config
-        raw_lat = primitives.parse_finite_float(ha_config.latitude)
-        raw_lon = primitives.parse_finite_float(ha_config.longitude)
-        raw_tz = ha_config.time_zone
-        self.tz_name: str = (
-            raw_tz.strip()
-            if isinstance(raw_tz, str) and raw_tz.strip()
-            else building.TIMEZONE_NAME
-        )
-        self._twin = twin_runtime.TwinRuntime(
-            hass,
-            flow_rates_l_min=initial_flow_rates,
-            latitude_deg=raw_lat if raw_lat not in (None, 0.0) else None,
-            longitude_deg=raw_lon if raw_lon not in (None, 0.0) else None,
-            entities=house_config.HOUSE_ENTITIES,
-            room_sensors=house_config.ROOM_SENSORS,
-        )
-        self.local_config_loaded = False
+        self._last_bundle: ha_reader.LiveTelemetryBundle | None = deps.initial_bundle
+        self._last_now_utc: int | None = deps.initial_now_utc
+        self.tz_name: str = deps.tz_name
+        self._twin = deps.twin
+        self.local_config_loaded: bool = deps.local_config_loaded
         self.fit_sensor_generation = 0
 
-        self.runtime_store = persistence.RuntimeStateStore(hass)
-        self.runtime_state: RuntimePersistenceState = RuntimePersistenceState(
-            active_control=False
-        )
-        self.planner_options: UserPlannerOptions = state_codec.decode_planner_options(
-            options
-        )
-        self._planner = planning_runner.PlanningRunner(
-            hass,
-            self._twin.entities,
-            tz_name=self.tz_name,
-            lat_deg=self.engine.latitude_deg,
-            lon_deg=self.engine.longitude_deg,
-            jeroen_api_key=_extract_jeroen_api_key(options),
-        )
-        self._executor = execution_runner.ExecutionRunner(
-            hass,
-            self._twin.entities,
-            self.planner_options,
-            tz_name=self.tz_name,
-        )
-        self._maintenance = maintenance.MaintenanceRunner(hass, self._twin)
-        self.watchdog_manager = watchdog.WatchdogManager(
-            hass, self._twin.entities, self._twin.room_sensors
-        )
+        self.runtime_store = deps.runtime_store
+        self.runtime_state: RuntimePersistenceState = deps.runtime_state
+        self.planner_options: UserPlannerOptions = deps.planner_options
+        self._planner = deps.planner
+        self._executor = deps.executor
+        self._maintenance = deps.maintenance
+        self.watchdog_manager = deps.watchdog_manager
 
         self._unsubs: list[CALLBACK_TYPE] = []
         self._named_unsubs: dict[str, CALLBACK_TYPE] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._own_sync_context_ids: deque[str] = deque(maxlen=16)
         self._presence_sync_suppress_until_mono = 0.0
-        self._is_setup_done: bool = False
+        self._runtime_started: bool = False
         self._is_shut_down: bool = False
-        self._layer1_restored: bool = False
-        self._runtime_restored: bool = False
         self._shutdown_lock: asyncio.Lock = asyncio.Lock()
         self._shutdown_completed: bool = False
         self._plan_tick_queued: bool = False
+
+    @classmethod
+    async def async_create(
+        cls,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        *,
+        register_hub_device_cb: Callable[[], str | None] | None = None,
+        start_runtime: bool = True,
+    ) -> BetonBatterijCoordinator:
+        """Bootstrap persisted state, build coordinator, and start live runtime."""
+        deps = await bootstrap.async_build_coordinator_deps(hass, entry)
+        hub_device_id = (
+            register_hub_device_cb() if register_hub_device_cb is not None else None
+        )
+        coord = cls(hass, entry, deps=deps, hub_device_id=hub_device_id)
+        if start_runtime:
+            try:
+                coord._start_runtime()
+            except BaseException:
+                await coord.async_shutdown()
+                raise
+        return coord
 
     # --- Delegated Read-Only Twin State ---
 
@@ -299,7 +245,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     def publish_fit_update(self, *, replan: bool) -> None:
         """Bump fit-sensor generation, optionally schedule replan, and notify."""
         self.fit_sensor_generation += 1
-        if replan and self._is_setup_done:
+        if replan and self._runtime_started and not self.is_shut_down():
             self._schedule_debounced_plan_tick()
         self._notify_listeners()
 
@@ -566,61 +512,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def _async_update_data(self) -> CoordinatorSnapshot:
         return self._build_snapshot()
 
-    async def _async_load_local_config(self) -> None:
-        config_path = Path(self.hass.config.path(house_config.LOCAL_CONFIG_FILENAME))
-        try:
-            (
-                loaded_entities,
-                loaded_room_sensors,
-                loaded_ok,
-            ) = await self.async_run_in_executor(_load_local_house_config, config_path)
-            self.local_config_loaded = loaded_ok
-            if self.local_config_loaded:
-                _LOGGER.info("Loaded local config from %s", config_path)
-            else:
-                _LOGGER.warning(
-                    "Local config %s not found; placeholder IDs active",
-                    config_path,
-                )
-        except (OSError, ValueError) as err:
-            loaded_entities = house_config.HOUSE_ENTITIES
-            loaded_room_sensors = dict(house_config.ROOM_SENSORS)
-            self.local_config_loaded = False
-            _LOGGER.warning(
-                "Failed loading local config %s (%s); using defaults",
-                config_path,
-                err,
-            )
-
-        self._twin.configure_entities(loaded_entities, loaded_room_sensors)
-        self._planner.set_entities(self._twin.entities)
-        self._executor.set_entities(self._twin.entities)
-        self.watchdog_manager.entities = self._twin.entities
-        self.watchdog_manager.room_sensors = dict(self._twin.room_sensors)
-
-    async def _async_restore_layer1_state(self) -> None:
-        restore = await self._twin.async_restore_layer1()
-        if self.is_shut_down():
-            return
-        self._layer1_restored = restore.layer1_restored
-
-    async def _async_restore_runtime_state(self, now_utc: int, t_mono: float) -> None:
-        loaded_runtime = await self.runtime_store.async_load()
-        if self.is_shut_down():
-            return
-        self.runtime_state = loaded_runtime
-        boot_bundle: ha_reader.LiveTelemetryBundle | None = None
-        if self.hass.is_running:
-            _, boot_bundle = self._read_bundle(now_utc, t_mono)
-        self.runtime_state = self._executor.restore_from_persistence(
-            loaded_runtime,
-            now_utc=now_utc,
-            t_mono=t_mono,
-            live_bundle=boot_bundle,
-        )
-        self._runtime_restored = True
-
-    async def _async_setup_telemetry_and_eval_tasks(self) -> None:
+    def _setup_telemetry_and_eval_tasks(self) -> None:
         if self.telemetry_store.row_count == 0:
             self._spawn_background_task(
                 self._async_run_cold_start_backfill(),
@@ -647,31 +539,35 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             self._schedule_debounced_plan_tick(delay_s=5.0)
 
     def _register_listeners_and_timers(self) -> None:
-        self._unsubs.extend(
-            (
-                async_track_utc_time_change(
-                    self.hass, self._async_on_1m_tick, second=0
-                ),
-                async_track_utc_time_change(
-                    self.hass, self._async_on_5m_tick, minute=range(0, 60, 5), second=0
-                ),
-                async_track_utc_time_change(
-                    self.hass, self._async_on_15m_tick, minute=(0, 15, 30, 45), second=0
-                ),
-                async_track_time_change(
-                    self.hass,
-                    self._async_on_6h_maintenance,
-                    hour=[0, 6, 12, 18],
-                    minute=15,
-                    second=0,
-                ),
-                async_track_time_change(
-                    self.hass,
-                    self._async_on_weekly_calibration_slot,
-                    hour=3,
-                    minute=15,
-                    second=0,
-                ),
+        self._unsubs.append(
+            async_track_utc_time_change(self.hass, self._async_on_1m_tick, second=0)
+        )
+        self._unsubs.append(
+            async_track_utc_time_change(
+                self.hass, self._async_on_5m_tick, minute=range(0, 60, 5), second=0
+            )
+        )
+        self._unsubs.append(
+            async_track_utc_time_change(
+                self.hass, self._async_on_15m_tick, minute=(0, 15, 30, 45), second=0
+            )
+        )
+        self._unsubs.append(
+            async_track_time_change(
+                self.hass,
+                self._async_on_6h_maintenance,
+                hour=[0, 6, 12, 18],
+                minute=15,
+                second=0,
+            )
+        )
+        self._unsubs.append(
+            async_track_time_change(
+                self.hass,
+                self._async_on_weekly_calibration_slot,
+                hour=3,
+                minute=15,
+                second=0,
             )
         )
         if self._twin.entities.presence_boolean:
@@ -703,33 +599,13 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             else:
                 self._schedule_debounced_plan_tick()
 
-    async def _async_setup(self) -> None:
-        if self._is_setup_done or self.is_shut_down():
+    def _start_runtime(self) -> None:
+        if self._runtime_started or self.is_shut_down():
             return
-
-        await self.async_run_in_executor(time_utils.get_zoneinfo, self.tz_name)
-        if self.is_shut_down():
-            return
-        await self._async_load_local_config()
-        if self.is_shut_down():
-            return
-        await self._async_restore_layer1_state()
-        if self.is_shut_down():
-            return
-
-        t_mono = time.monotonic()
-        now_utc = int(dt_util.utcnow().timestamp())
-        self._last_now_utc = now_utc
         self._twin.start_accumulator()
-
-        await self._async_restore_runtime_state(now_utc, t_mono)
-        if self.is_shut_down():
-            return
-        await self._async_setup_telemetry_and_eval_tasks()
-        if self.is_shut_down():
-            return
+        self._setup_telemetry_and_eval_tasks()
         self._register_listeners_and_timers()
-        self._is_setup_done = True
+        self._runtime_started = True
 
     # --- Timescale 1: 1-Minute Execution & 5 s Drain Follow-Up ---
 
@@ -1175,7 +1051,8 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
 
     def _mark_ui_changed(self, *, delay_s: float = _PLAN_DEBOUNCE_DEFAULT_S) -> None:
         self._planner.invalidate_inputs()
-        self._schedule_debounced_plan_tick(delay_s=delay_s)
+        if self._runtime_started and not self.is_shut_down():
+            self._schedule_debounced_plan_tick(delay_s=delay_s)
         self._notify_listeners()
 
     async def _async_ui_edit(self, mutator: Callable[[int], None]) -> None:
@@ -1463,9 +1340,9 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_reload_options(self, options: Mapping[str, Any]) -> None:
         """Reload flows, `UserPlannerOptions`, and optional Jeroen.nl API key."""
         options_dict = dict(options) if isinstance(options, Mapping) else {}
-        new_flow_rates = _extract_flow_rates_from_options(options_dict)
+        new_flow_rates = bootstrap.extract_flow_rates_from_options(options_dict)
         new_planner_options = state_codec.decode_planner_options(options_dict)
-        new_jeroen_key = _extract_jeroen_api_key(options_dict)
+        new_jeroen_key = bootstrap.extract_jeroen_api_key(options_dict)
         await self._twin.async_update_flow_rates(new_flow_rates)
         self.planner_options = new_planner_options
         self._executor.update_options(new_planner_options)
@@ -1714,8 +1591,6 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
             async with self._executor.session():
                 self._is_shut_down = True
                 runtime_snapshot = self.runtime_state
-                layer1_restored = self._layer1_restored
-                runtime_restored = self._runtime_restored
 
             # Drain an in-flight 5-minute window commit without waiting for maintenance.
             await self._twin.async_drain_5m_tick()
@@ -1726,16 +1601,14 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
                 except Exception as err:
                     _LOGGER.warning("%s: %s", label, err)
 
-            if layer1_restored:
-                await _safe(
-                    self.async_flush_storage(),
-                    "Error flushing twin storage on shutdown",
-                )
-            if runtime_restored:
-                await _safe(
-                    self.runtime_store.async_shutdown_flush(runtime_snapshot),
-                    "Error flushing runtime control store on shutdown",
-                )
+            await _safe(
+                self.async_flush_storage(),
+                "Error flushing twin storage on shutdown",
+            )
+            await _safe(
+                self.runtime_store.async_shutdown_flush(runtime_snapshot),
+                "Error flushing runtime control store on shutdown",
+            )
             try:
                 self.watchdog_manager.clear_stale_repairs()
             except Exception as err:

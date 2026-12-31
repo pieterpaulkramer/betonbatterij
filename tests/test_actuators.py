@@ -14,9 +14,9 @@ from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.runtime import ha_actuator
 from tests.conftest import (
     FakeHass,
+    async_make_coordinator,
     cancel_debounce,
     make_control_intent,
-    make_coordinator,
     make_desired,
     make_telemetry,
     seed_house_states,
@@ -652,7 +652,7 @@ async def test_coordinator_post_apply_confirm_and_retry_on_failed_mhi_and_dhw() 
     """Failed MHI leaves confirmed state intact and retries cleanly; DHW self-heals."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="rollback_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()

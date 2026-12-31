@@ -134,6 +134,10 @@ class ServiceValidationError(HomeAssistantError):
     """Offline stub for `ServiceValidationError`."""
 
 
+class ConfigEntryNotReady(HomeAssistantError):
+    """Offline stub for `homeassistant.exceptions.ConfigEntryNotReady`."""
+
+
 # --- Core, ConfigEntries, dt & Event Helpers ---
 
 
@@ -446,7 +450,7 @@ def _async_call_later(
 
 
 class Store:
-    """In-memory `Store` enforcing strict JSON (`allow_nan=False`)."""
+    """In-memory `Store` sharing state per `(hass, key)` with strict JSON."""
 
     def __class_getitem__(cls, _item: Any) -> type[Store]:
         return cls
@@ -464,16 +468,25 @@ class Store:
         self.version = int(version)
         self.key = str(key)
         self._encoder = encoder
-        self.saved_data: Any = None
+        self._backing: dict[str, Any] = _get_or_attach_registry(
+            hass, "_bb_offline_storage", dict
+        )
+        self.saved_data: Any = self._backing.get(self.key)
 
     def _store_validated(self, data: Any) -> None:
-        self.saved_data = json.loads(
-            json.dumps(data, cls=self._encoder, allow_nan=False)
-        )
+        validated = json.loads(json.dumps(data, cls=self._encoder, allow_nan=False))
+        self.saved_data = validated
+        self._backing[self.key] = validated
 
     async def async_load(self) -> Any:
         await asyncio.sleep(0)
-        return self.saved_data
+        raw = self._backing.get(self.key)
+        if raw is None:
+            self.saved_data = None
+            return None
+        loaded = json.loads(json.dumps(raw, cls=self._encoder, allow_nan=False))
+        self.saved_data = loaded
+        return loaded
 
     async def async_save(self, data: Any) -> None:
         await asyncio.sleep(0)
@@ -912,7 +925,12 @@ def _install_homeassistant_stubs() -> None:
         EVENT_HOMEASSISTANT_STOP="homeassistant_stop",
         PERCENTAGE="%",
     )
-    _export("homeassistant.exceptions", HomeAssistantError, ServiceValidationError)
+    _export(
+        "homeassistant.exceptions",
+        ConfigEntryNotReady,
+        HomeAssistantError,
+        ServiceValidationError,
+    )
     _export(
         "homeassistant.core",
         Context,

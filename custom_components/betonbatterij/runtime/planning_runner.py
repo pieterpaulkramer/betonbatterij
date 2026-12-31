@@ -170,10 +170,6 @@ class PlanningRunner:
         """Bump input version so any in-flight plan discards stale outputs."""
         self._input_version += 1
 
-    def set_entities(self, entities: house_config.HouseEntityConfig) -> None:
-        """Update Home Assistant entity IDs used by the forecast fetcher."""
-        self.forecast_fetcher.entities = entities
-
     def set_jeroen_api_key(self, api_key: str | None) -> bool:
         """Update optional Jeroen.nl API key and advance generation if changed."""
         key_changed = self.forecast_fetcher.set_jeroen_api_key(api_key)

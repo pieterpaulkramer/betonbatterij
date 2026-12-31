@@ -24,6 +24,7 @@ from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.runtime import coordinator, persistence, snapshot
 from tests.conftest import (
     FakeHass,
+    async_make_coordinator,
     cancel_debounce,
     make_control_intent,
     make_coordinator,
@@ -264,7 +265,7 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
 ) -> None:
     """Verify real setup & `_planning_input_version` guard discarding stale plans."""
     now_utc = 1_770_026_400
-    _hass, _entry, coord = make_coordinator(
+    _hass, _entry, coord = await async_make_coordinator(
         entry_id="setup_entry",
         now_utc=now_utc,
         seed_house=True,
@@ -272,7 +273,7 @@ async def test_coordinator_setup_and_stale_plan_version_guard(
     )
 
     await coord.async_config_entry_first_refresh()
-    assert coord._is_setup_done is True
+    assert coord._runtime_started is True
     assert isinstance(coord.data, snapshot.CoordinatorSnapshot)
     assert coord.data.active_control is False
     assert len(coord._unsubs) == 5
@@ -326,7 +327,9 @@ async def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
     """Verify boot-time setup defers initial plan & 1m/15m ticks until HA started."""
     hass = FakeHass()
     hass.is_running = False
-    _hass, _entry, coord = make_coordinator(hass, entry_id="boot_race_entry")
+    _hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="boot_race_entry"
+    )
 
     plan_calls: list[int | None] = []
     exec_calls: list[int | None] = []
@@ -371,7 +374,9 @@ async def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
     # Shutdown before EVENT_HOMEASSISTANT_STARTED cleanly unsubscribes start timer.
     hass2 = FakeHass()
     hass2.is_running = False
-    _h2, _e2, coord2 = make_coordinator(hass2, entry_id="boot_shutdown_entry")
+    _h2, _e2, coord2 = await async_make_coordinator(
+        hass2, entry_id="boot_shutdown_entry"
+    )
     await coord2.async_config_entry_first_refresh()
     assert coord2._named_unsubs.get("start") is not None
     unsubs_before = hass2.bus.unsub_calls
@@ -382,7 +387,9 @@ async def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
     # Live reload (hass.is_running=True) schedules initial plan immediately.
     hass3 = FakeHass()
     hass3.is_running = True
-    _h3, _e3, coord3 = make_coordinator(hass3, entry_id="reload_running_entry")
+    _h3, _e3, coord3 = await async_make_coordinator(
+        hass3, entry_id="reload_running_entry"
+    )
     await coord3.async_config_entry_first_refresh()
     assert coord3._named_unsubs.get("start") is None
     assert coord3._named_unsubs.get("plan_debounce") is not None
@@ -396,15 +403,17 @@ async def test_paused_1m_tick_updates_streaks_and_kpi_without_executor_mutation(
     """Paused 1m tick makes 0 calls, skips executor/MHI, updates streaks/KPI/HB."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
-        entry_id="paused_1m_entry", now_utc=now_utc, seed_house=True
-    )
+    hass = FakeHass()
+    seed_house_states(hass, now_utc)
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     hass.states.set(e.dhw_top_temp, "60.5", last_reported=ts_dt)
     hass.states.set(e.wp_dhw_temp_ntc, "59.8", last_reported=ts_dt)
     hass.states.set(e.wp_power_consumption, "1000.0", last_reported=ts_dt)
     hass.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
     hass.states.set(e.epex_price_eur_kwh, "0.15", last_reported=ts_dt)
+    hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="paused_1m_entry", now_utc=now_utc
+    )
 
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
@@ -504,7 +513,7 @@ async def test_paused_15m_tick_derives_live_wp_run_and_guards_dhw_backup(
     """Paused 15m tick derives live wp_run & guards compensation/DHW backup."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="paused_15m_entry", now_utc=now_utc, seed_house=True
     )
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
@@ -576,7 +585,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="pause_cutover_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
@@ -739,9 +748,8 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     await coord.async_shutdown()
 
     # 5. Boot setup with active_control=True and live heating WP reconciles CV_HEATING.
-    hass2, _e2, coord2 = make_coordinator(
-        entry_id="boot_export_entry", now_utc=now_utc, seed_house=True
-    )
+    hass2 = FakeHass()
+    seed_house_states(hass2, now_utc)
     hass2.states.set(e.wp_heatpump_state_switch, "on", last_reported=ts_dt)
     hass2.states.set(
         e.wp_z1_climate, "heat", {"temperature": 29.0}, last_reported=ts_dt
@@ -759,7 +767,9 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
             ),
         )
     )
-    coord2.runtime_store = store2
+    hass2, _e2, coord2 = await async_make_coordinator(
+        hass2, entry_id="boot_export_entry", now_utc=now_utc
+    )
     await coord2.async_config_entry_first_refresh()
     assert (
         coord2._executor.hp_executor.primary_activity is cc.PrimaryActivity.CV_HEATING
@@ -778,9 +788,8 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
     now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
-        entry_id="stale_ac_entry", now_utc=now_utc, seed_house=True
-    )
+    hass = FakeHass()
+    seed_house_states(hass, now_utc)
     hass.states.set(
         e.ac_kantoor_climate,
         "heat",
@@ -792,6 +801,9 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
             "swing_modes": ["lowest"],
         },
         last_reported=ts_dt,
+    )
+    hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="stale_ac_entry", now_utc=now_utc
     )
     await coord.async_config_entry_first_refresh()
     await coord.async_set_active_control(enabled=True)
@@ -868,7 +880,7 @@ async def test_live_1m_guests_dhw_target_save_preserve_and_restore() -> None:
     """Live 1m execution saves, preserves offline, and restores guest DHW target."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="guests_dhw_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
@@ -934,12 +946,14 @@ async def test_steady_warm_dhw_boiler_does_not_amplify_runtime_disk_saves() -> N
     """Steady warm DHW boiler dirties runtime store at threshold, then flushes once."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
-        entry_id="warm_dhw_save_amp_entry", now_utc=now_utc, seed_house=True
-    )
+    hass = FakeHass()
+    seed_house_states(hass, now_utc)
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     hass.states.set(e.dhw_top_temp, "52.0", last_reported=ts_dt)
     hass.states.set(e.wp_dhw_temp_ntc, "51.5", last_reported=ts_dt)
+    hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="warm_dhw_save_amp_entry", now_utc=now_utc
+    )
 
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
@@ -975,7 +989,7 @@ async def test_summer_cooling_mhi_ac_untouched_while_heating_stopped() -> None:
     now_utc = (int(dt_util.utcnow().timestamp()) // 60) * 60
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="summer_ac_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
@@ -1026,14 +1040,16 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
     """Monotonic `dt_exec_s` resists clock jumps & v2 fields restore on boot."""
     now_utc = 1_770_026_400
     ts_dt = datetime.fromtimestamp(now_utc, tz=UTC)
-    hass, _entry, coord = make_coordinator(
-        entry_id="mono_dt_entry", now_utc=now_utc, seed_house=True
-    )
+    hass = FakeHass()
+    seed_house_states(hass, now_utc)
     hass.states.set(
         house_config.ROOM_SENSORS["wk"].temp_entity_id,
         "18.0",
         {"unit_of_measurement": "°C"},
         last_reported=ts_dt,
+    )
+    hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="mono_dt_entry", now_utc=now_utc
     )
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
@@ -1060,9 +1076,8 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
     await coord.async_shutdown()
 
     # Verify manual_summer_exit_utc & mhi_last_sent_cmd survive save/reload into boot.
-    hass2, _e2, coord2 = make_coordinator(
-        entry_id="boot_restore_entry", now_utc=now_utc, seed_house=True
-    )
+    hass2 = FakeHass()
+    seed_house_states(hass2, now_utc)
     store = persistence.RuntimeStateStore(hass2)
     sent_cmd = cc.MhiAcCommand(
         hvac_mode="heat", target_temp_c=21.5, fan_mode="low", swing_mode="lowest"
@@ -1081,7 +1096,9 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
     assert reloaded.mode.manual_summer_exit_utc == now_utc - 600
     assert reloaded.overrides.mhi_last_sent_cmd == sent_cmd
 
-    coord2.runtime_store = store
+    hass2, _e2, coord2 = await async_make_coordinator(
+        hass2, entry_id="boot_restore_entry", now_utc=now_utc
+    )
     await coord2.async_config_entry_first_refresh()
     assert coord2.runtime_state.mode.manual_summer_exit_utc == now_utc - 600
     assert coord2.runtime_state.overrides.mhi_last_sent_cmd == sent_cmd
@@ -1150,12 +1167,8 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
     lockout_a_utc = now_utc + 7200
     cached_forecast = {now_utc + 900: 0.12}
 
-    _hass, entry, coord = make_coordinator(
-        entry_id="jeroen_key_swap_entry",
-        now_utc=now_utc,
-        seed_house=True,
-        options={const.CONF_JEROEN_API_KEY: "dummy-key-a"},
-    )
+    hass = FakeHass()
+    seed_house_states(hass, now_utc)
     persisted_cache = cc.ForecastCacheSnapshot(
         epex_prices_eur_kwh={now_utc: 0.14},
         epex_fetched_utc=now_utc - 600,
@@ -1163,8 +1176,15 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
         price_forecast_fetched_utc=fetched_utc,
         price_forecast_rate_limit_reset_utc=lockout_a_utc,
     )
-    await coord.runtime_store.async_persist(
+    store = persistence.RuntimeStateStore(hass)
+    await store.async_persist(
         cc.RuntimePersistenceState(forecast_cache=persisted_cache)
+    )
+    _hass, entry, coord = await async_make_coordinator(
+        hass,
+        entry_id="jeroen_key_swap_entry",
+        now_utc=now_utc,
+        options={const.CONF_JEROEN_API_KEY: "dummy-key-a"},
     )
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
@@ -1240,7 +1260,7 @@ async def test_stale_plan_tick_reconciles_jeroen_cache_across_reloads_and_ui_edi
 ) -> None:
     """Stale plan ticks never revive cleared/swapped Jeroen state, but keep new 429s."""
     now_utc = 1_770_026_400
-    _hass, _entry, coord = make_coordinator(
+    _hass, _entry, coord = await async_make_coordinator(
         entry_id="jeroen_stale_reconcile_entry",
         now_utc=now_utc,
         seed_house=True,
@@ -1416,7 +1436,7 @@ async def test_coordinator_presence_sync_and_clean_shutdown() -> None:
     """Verify 2-way presence sync anti-loop & clean `async_shutdown()`."""
     now_utc = 1_770_026_400
     e = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="shut_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
@@ -1527,8 +1547,8 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
     hass.states.set(wk_sensor, "unavailable")
     hass.states.set(entities.valve_bg, "unavailable")
     hass.states.set(entities.valve_werkkamer_1e, "unavailable")
-    _hass, _entry, coord = make_coordinator(hass, entry_id="cold_boot_entry")
-    await coord.runtime_store.async_persist(
+    store = persistence.RuntimeStateStore(hass)
+    await store.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
             mode=cc.ModeState(system_mode=cc.SystemMode.AFWEZIG),
@@ -1536,6 +1556,9 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
                 wp_currently_running=True, run_started_utc=t_boot - 600
             ),
         )
+    )
+    _hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="cold_boot_entry"
     )
     await coord.async_config_entry_first_refresh()
 
@@ -1592,7 +1615,7 @@ async def test_runtime_lockout_auto_recovery_schedules_single_debounced_replan(
     )
     timers = _capture_call_later(monkeypatch)
     entities = house_config.HOUSE_ENTITIES
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="lockout_recover_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()
@@ -1642,7 +1665,7 @@ async def test_wp_heatpump_cmd_triggers_immediate_critical_runtime_save(
     now_utc = 1_770_026_400
     entities = house_config.HOUSE_ENTITIES
     timers = _capture_call_later(monkeypatch)
-    hass, _entry, coord = make_coordinator(
+    hass, _entry, coord = await async_make_coordinator(
         entry_id="hp_cmd_save_entry", now_utc=now_utc, seed_house=True
     )
     await coord.async_config_entry_first_refresh()

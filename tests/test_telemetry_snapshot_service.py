@@ -29,7 +29,7 @@ from custom_components.betonbatterij.runtime import coordinator as coord_mod
 from custom_components.betonbatterij.runtime import maintenance
 from custom_components.betonbatterij.telemetry import telemetry_export
 from tests._snapshot_decoder import decode_telemetry_snapshot
-from tests.conftest import FakeHass, make_entry
+from tests.conftest import FakeHass, make_coordinator
 
 
 async def _call_snapshot(hass: FakeHass, data: Mapping[str, Any] | None = None) -> Any:
@@ -61,9 +61,7 @@ def _make_row(ts_utc: int, *, is_lts: bool = False, idx: int = 0) -> dict[str, A
 
 
 def _attach_coordinator(hass: FakeHass) -> coord_mod.BetonBatterijCoordinator:
-    entry = make_entry("snap_entry")
-    coord = coord_mod.BetonBatterijCoordinator(hass, entry)
-    entry.runtime_data = coord
+    _, entry, coord = make_coordinator(hass, entry_id="snap_entry")
     hass.config_entries.add(const.DOMAIN, entry)
     return coord
 

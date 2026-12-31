@@ -44,7 +44,7 @@ from custom_components.betonbatterij.house_config import (
     ROOM_SENSORS,
     RoomSensorConfig,
 )
-from custom_components.betonbatterij.runtime import maintenance
+from custom_components.betonbatterij.runtime import maintenance, twin_runtime
 from custom_components.betonbatterij.telemetry import backfill
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     WindowCloseResult,
@@ -57,11 +57,13 @@ from custom_components.betonbatterij.telemetry.backfill import (
     reconstruct_backfill_rows,
 )
 from custom_components.betonbatterij.telemetry.telemetry_db import (
+    HATelemetryStore,
     TelemetryDatabase,
     TelemetryStorageError,
 )
 from tests.conftest import (
     FakeHass,
+    async_make_coordinator,
     cancel_debounce,
     make_coordinator,
     make_ringbuffer_row,
@@ -1150,22 +1152,23 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     # and tolerates transient TelemetryStorageError.
     monkeypatch.setattr(dt_util, "utcnow", lambda: datetime.fromtimestamp(t2, tz=UTC))
     hass_b = FakeHass(tmp_path=tmp_path / "boot", use_thread_executor=True)
-    _, _, coord_b = make_coordinator(
-        hass_b, entry_id="sqlite_boot", now_utc=t2, seed_house=True
-    )
-    await coord_b.telemetry_store.async_append_row(make_ringbuffer_row(t2 - 600, idx=0))
+    store_b = HATelemetryStore(hass_b, Path(hass_b.config.path(TELEMETRY_DB_FILENAME)))
+    await store_b.async_append_row(make_ringbuffer_row(t2 - 600, idx=0))
 
-    async def _always_locked_append(_row: Mapping[str, float | int | None]) -> Any:
+    async def _always_locked_append(
+        _self: HATelemetryStore, _row: Mapping[str, float | int | None]
+    ) -> Any:
         raise TelemetryStorageError("database is locked")
 
-    monkeypatch.setattr(
-        coord_b.telemetry_store, "async_append_row", _always_locked_append
-    )
+    monkeypatch.setattr(HATelemetryStore, "async_append_row", _always_locked_append)
+
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        await coord_b._async_setup()
+        _, _, coord_b = await async_make_coordinator(
+            hass_b, entry_id="sqlite_boot", now_utc=t2, seed_house=True
+        )
     cancel_debounce(coord_b)
-    assert coord_b._is_setup_done is True
+    assert coord_b._runtime_started is True
     assert int(coord_b.last_raw_row["ts_utc"]) == t2 - 600
     assert "Failed persisting 5m telemetry row" not in caplog.text
 
@@ -1233,10 +1236,9 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
 
     # Coordinator #1: setup, record 1 live 5m tick at prev_ts, shut down.
     hass1 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _, _, coord1 = make_coordinator(
+    _, _, coord1 = await async_make_coordinator(
         hass1, entry_id="restart_1", now_utc=prev_ts, seed_house=True
     )
-    await coord1._async_setup()
     cancel_debounce(coord1)
     bf_tasks = [
         t for t in coord1._background_tasks if "cold_start_backfill" in t.get_name()
@@ -1255,27 +1257,31 @@ async def test_coordinator_restart_and_gap_bridging_on_file_backed_db(
     # first regular 5m tick bridges the 600 s gap with FLAG_GAP_BRIDGED.
     clock_utc[0] = now_utc
     hass2 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _, _, coord2 = make_coordinator(
-        hass2, entry_id="restart_2", now_utc=now_utc, seed_house=True
-    )
 
     restored_before_tick: list[int] = []
     window_invocations: list[float] = []
-    orig_apply_window = coord2._twin._async_apply_closed_window
+    orig_apply_window = twin_runtime.TwinRuntime._async_apply_closed_window
 
     async def _spy_apply_window(
+        self: twin_runtime.TwinRuntime,
         closed: Any,
         step_dt_s: float,
         *,
         is_summer_mode: bool,
     ) -> Any:
-        restored_before_tick.append(int(coord2.last_raw_row.get("ts_utc", 0) or 0))
+        restored_before_tick.append(int(self.last_raw_row.get("ts_utc", 0) or 0))
         window_invocations.append(step_dt_s)
-        return await orig_apply_window(closed, step_dt_s, is_summer_mode=is_summer_mode)
+        return await orig_apply_window(
+            self, closed, step_dt_s, is_summer_mode=is_summer_mode
+        )
 
-    monkeypatch.setattr(coord2._twin, "_async_apply_closed_window", _spy_apply_window)
+    monkeypatch.setattr(
+        twin_runtime.TwinRuntime, "_async_apply_closed_window", _spy_apply_window
+    )
 
-    await coord2._async_setup()
+    _, _, coord2 = await async_make_coordinator(
+        hass2, entry_id="restart_2", now_utc=now_utc, seed_house=True
+    )
     cancel_debounce(coord2)
 
     assert window_invocations == []
@@ -1449,7 +1455,6 @@ async def test_shutdown_drains_inflight_5m_tick_before_flush(
     )
     coord._twin.accumulator.start()
     await coord.telemetry_store.async_initialize()
-    coord._layer1_restored = True
 
     order: list[str] = []
     append_entered = asyncio.Event()

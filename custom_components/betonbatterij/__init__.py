@@ -71,11 +71,14 @@ async def async_setup_entry(
     from .device_info import register_hub_device
     from .runtime.coordinator import BetonBatterijCoordinator
 
-    coordinator = BetonBatterijCoordinator(hass, entry)
+    coordinator = await BetonBatterijCoordinator.async_create(
+        hass,
+        entry,
+        register_hub_device_cb=lambda: register_hub_device(hass, entry),
+    )
     try:
         await coordinator.async_config_entry_first_refresh()
         entry.runtime_data = coordinator
-        coordinator.hub_device_id = register_hub_device(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except BaseException:
         await coordinator.async_shutdown()

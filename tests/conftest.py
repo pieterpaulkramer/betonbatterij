@@ -43,6 +43,8 @@ from homeassistant.core import State  # noqa: E402
 from custom_components.betonbatterij import const, house_config  # noqa: E402
 from custom_components.betonbatterij.domain import (  # noqa: E402
     contracts,
+    primitives,
+    state_codec,
 )
 from custom_components.betonbatterij.domain import (  # noqa: E402
     control_contracts as cc,
@@ -55,10 +57,31 @@ from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     priors,
 )
 from custom_components.betonbatterij.runtime import (  # noqa: E402
+    bootstrap as bootstrap_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
     coordinator as coord_mod,
 )
 from custom_components.betonbatterij.runtime import (  # noqa: E402
+    execution_runner as execution_runner_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
+    maintenance as maintenance_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
+    persistence as persistence_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
+    planning_runner as planning_runner_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
     snapshot as snapshot_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
+    twin_runtime as twin_runtime_mod,
+)
+from custom_components.betonbatterij.runtime import (  # noqa: E402
+    watchdog as watchdog_mod,
 )
 
 
@@ -695,6 +718,72 @@ def seed_house_states(
     hass.states.set(entities.workday_sensor, "on", last_reported=ts_dt)
 
 
+def build_default_coordinator_deps(
+    hass: FakeHass,
+    entry: ConfigEntry,
+) -> bootstrap_mod.CoordinatorDeps:
+    """Build synchronous default dependencies without disk or network I/O.
+
+    Warning: The returned `RuntimeStateStore` is not yet loaded and the twin
+    uses Day-1 priors. Use only in isolated unit tests without shared or
+    disk-backed persistence, because `async_shutdown()` flushes unconditionally
+    and will persist those defaults.
+    """
+    ha_config = hass.config
+    raw_lat = primitives.parse_finite_float(ha_config.latitude)
+    raw_lon = primitives.parse_finite_float(ha_config.longitude)
+    raw_tz = ha_config.time_zone
+    tz_name = (
+        raw_tz.strip()
+        if isinstance(raw_tz, str) and raw_tz.strip()
+        else building.TIMEZONE_NAME
+    )
+    lat_deg = raw_lat if raw_lat not in (None, 0.0) else None
+    lon_deg = raw_lon if raw_lon not in (None, 0.0) else None
+
+    options = entry.options or {}
+    flow_rates = bootstrap_mod.extract_flow_rates_from_options(options)
+    planner_options = state_codec.decode_planner_options(options)
+    jeroen_api_key = bootstrap_mod.extract_jeroen_api_key(options)
+
+    entities = house_config.HOUSE_ENTITIES
+    room_sensors = dict(house_config.ROOM_SENSORS)
+    twin = twin_runtime_mod.TwinRuntime(
+        hass,
+        flow_rates_l_min=flow_rates,
+        latitude_deg=lat_deg,
+        longitude_deg=lon_deg,
+        entities=entities,
+        room_sensors=room_sensors,
+    )
+    return bootstrap_mod.CoordinatorDeps(
+        tz_name=tz_name,
+        planner_options=planner_options,
+        local_config_loaded=False,
+        twin=twin,
+        runtime_store=persistence_mod.RuntimeStateStore(hass),
+        runtime_state=cc.RuntimePersistenceState(active_control=False),
+        planner=planning_runner_mod.PlanningRunner(
+            hass,
+            entities,
+            tz_name=tz_name,
+            lat_deg=twin.engine.latitude_deg,
+            lon_deg=twin.engine.longitude_deg,
+            jeroen_api_key=jeroen_api_key,
+        ),
+        executor=execution_runner_mod.ExecutionRunner(
+            hass,
+            entities,
+            planner_options,
+            tz_name=tz_name,
+        ),
+        maintenance=maintenance_mod.MaintenanceRunner(hass, twin),
+        watchdog_manager=watchdog_mod.WatchdogManager(hass, entities, room_sensors),
+        initial_now_utc=None,
+        initial_bundle=None,
+    )
+
+
 def make_coordinator(
     hass: FakeHass | None = None,
     *,
@@ -705,8 +794,15 @@ def make_coordinator(
     wk_temp: str = "20.0",
     use_thread_executor: bool = True,
     gated_executor: bool = False,
+    hub_device_id: str | None = None,
+    deps: bootstrap_mod.CoordinatorDeps | None = None,
 ) -> tuple[FakeHass, ConfigEntry, coord_mod.BetonBatterijCoordinator]:
-    """Create a `FakeHass`, `ConfigEntry`, and attached coordinator."""
+    """Create a `FakeHass`, `ConfigEntry`, and attached DI coordinator.
+
+    Uses unloaded default stores from `build_default_coordinator_deps()`;
+    `async_shutdown()` will flush defaults, so use `async_make_coordinator()`
+    for tests backed by seeded or disk persistence.
+    """
     resolved_hass = (
         hass
         if hass is not None
@@ -722,7 +818,56 @@ def make_coordinator(
             wk_temp=wk_temp,
         )
     entry = make_entry(entry_id, options=options)
-    coord = coord_mod.BetonBatterijCoordinator(resolved_hass, entry)
+    resolved_deps = (
+        deps
+        if deps is not None
+        else build_default_coordinator_deps(resolved_hass, entry)
+    )
+    coord = coord_mod.BetonBatterijCoordinator(
+        resolved_hass,
+        entry,
+        deps=resolved_deps,
+        hub_device_id=hub_device_id,
+    )
+    entry.runtime_data = coord
+    return resolved_hass, entry, coord
+
+
+async def async_make_coordinator(
+    hass: FakeHass | None = None,
+    *,
+    entry_id: str = "test_entry",
+    options: Mapping[str, Any] | None = None,
+    now_utc: int | None = None,
+    seed_house: bool = False,
+    wk_temp: str = "20.0",
+    use_thread_executor: bool = True,
+    gated_executor: bool = False,
+    register_hub_device_cb: Callable[[], str | None] | None = None,
+    start_runtime: bool = True,
+) -> tuple[FakeHass, ConfigEntry, coord_mod.BetonBatterijCoordinator]:
+    """Create and bootstrap a coordinator via `async_create`."""
+    resolved_hass = (
+        hass
+        if hass is not None
+        else FakeHass(
+            use_thread_executor=use_thread_executor,
+            gated_executor=gated_executor,
+        )
+    )
+    if seed_house:
+        seed_house_states(
+            resolved_hass,
+            now_utc if now_utc is not None else 1_770_026_400,
+            wk_temp=wk_temp,
+        )
+    entry = make_entry(entry_id, options=options)
+    coord = await coord_mod.BetonBatterijCoordinator.async_create(
+        resolved_hass,
+        entry,
+        register_hub_device_cb=register_hub_device_cb,
+        start_runtime=start_runtime,
+    )
     entry.runtime_data = coord
     return resolved_hass, entry, coord
 

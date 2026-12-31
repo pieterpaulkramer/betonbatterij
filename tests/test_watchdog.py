@@ -16,8 +16,8 @@ from custom_components.betonbatterij.domain import control_contracts as cc
 from custom_components.betonbatterij.runtime import ha_reader, watchdog
 from tests.conftest import (
     FakeHass,
+    async_make_coordinator,
     cancel_debounce,
-    make_coordinator,
     seed_house_states,
 )
 
@@ -234,13 +234,15 @@ async def test_ha_reader_and_5m_tick_apply_outdoor_sun_guard() -> None:
     assert bundle_none.t_out_live_c is None
 
     # 5. 5-minute coordinator tick also writes the sun-guarded temp into 72h ring.
-    hass_5m, _entry, coord = make_coordinator(
-        entry_id="sun_guard_5m", now_utc=ts_morning, seed_house=True
-    )
+    hass_5m = FakeHass(use_thread_executor=True)
+    seed_house_states(hass_5m, ts_morning)
     hass_5m.states.set(e.outdoor_temp_dak, "24.0", last_reported=dt_morning)
     hass_5m.states.set(e.wp_outside_temp, "14.0", last_reported=dt_morning)
     hass_5m.states.set(
         e.weather_entity, "sunny", {"temperature": 15.0}, last_reported=dt_morning
+    )
+    hass_5m, _entry, coord = await async_make_coordinator(
+        hass_5m, entry_id="sun_guard_5m", now_utc=ts_morning
     )
     await coord.async_config_entry_first_refresh()
     await coord._async_on_5m_tick(dt_morning)
@@ -501,9 +503,8 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal(
     """ZOMER & KWH+live-weather suppress outage; EPEX-goal or weather outage fires."""
     now_utc = 1_770_026_400
     t_kwh = now_utc + 100 * 3600
-    hass, entry, coord = make_coordinator(
-        entry_id="forecast_outage_entry", now_utc=now_utc, seed_house=True
-    )
+    hass = FakeHass(use_thread_executor=True)
+    seed_house_states(hass, now_utc)
     hass.config_entries.add(
         "energyzero", SimpleNamespace(entry_id="ez_kwh_entry", state="loaded")
     )
@@ -541,6 +542,9 @@ async def test_forecast_outage_24h_zomer_and_kwh_optimization_goal(
         },
     )
 
+    hass, entry, coord = await async_make_coordinator(
+        hass, entry_id="forecast_outage_entry", now_utc=now_utc
+    )
     await coord.async_config_entry_first_refresh()
     cancel_debounce(coord)
     coord._planner.last_horizon = cc.HorizonForecast(

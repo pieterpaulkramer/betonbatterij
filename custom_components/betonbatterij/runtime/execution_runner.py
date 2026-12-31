@@ -58,6 +58,34 @@ __all__ = [
 ]
 
 
+def _reconcile_live_executor(
+    runtime: RuntimePersistenceState,
+    *,
+    options: UserPlannerOptions,
+    utc_now: int,
+    t_mono: float,
+    bundle: ha_reader.LiveTelemetryBundle,
+) -> tuple[hp_executor.HpExecutor, RuntimePersistenceState, str | None]:
+    """Build a live-reconciled `HpExecutor` and updated runtime state."""
+    tel = bundle.telemetry
+    restored_hp = hp_executor.HpExecutor.from_persistence(
+        runtime.execution,
+        utc_now,
+        t_mono,
+        options=options,
+        live_telemetry=tel,
+    )
+    next_runtime = (
+        replace(
+            runtime,
+            execution=restored_hp.export_persistence(utc_now=utc_now, mono_now=t_mono),
+        )
+        if runtime.active_control
+        else runtime
+    )
+    return restored_hp, next_runtime, tel.dhw.threeway_valve
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionTickContext:
     """Immutable per-tick input captured inside `ExecutionRunner.session()`."""
@@ -177,31 +205,96 @@ class ExecutionRunner:
         options: UserPlannerOptions,
         *,
         tz_name: str,
+        executor: hp_executor.HpExecutor | None = None,
+        mhi_guard: mhi_ac_guard.MhiAcGuard | None = None,
+        last_kpi_snapshot: KpiSnapshot | None = None,
+        prev_threeway_valve: str | None = None,
+        needs_live_restore: bool = False,
     ) -> None:
-        """Initialize execution components, private lock, and empty outputs."""
+        """Initialize execution components, private lock, and initial outputs."""
+        if executor is not None and executor.options != options:
+            raise ValueError(
+                "Injected HpExecutor options must match ExecutionRunner options"
+            )
         self._tz_name = tz_name
         self.actuator_adapter = ha_actuator.ActuatorAdapter(hass, entities)
-        self.hp_executor = hp_executor.HpExecutor(options)
-        self.mhi_guard = mhi_ac_guard.MhiAcGuard()
+        self.hp_executor = (
+            executor if executor is not None else hp_executor.HpExecutor(options)
+        )
+        self.mhi_guard = (
+            mhi_guard if mhi_guard is not None else mhi_ac_guard.MhiAcGuard()
+        )
         self.last_step_plan: ActuatorStepPlan | None = None
-        self.last_kpi_snapshot: KpiSnapshot | None = None
+        self.last_kpi_snapshot: KpiSnapshot | None = last_kpi_snapshot
         self.last_heartbeat_utc: int | None = None
 
         self._lock = asyncio.Lock()
         self._last_exec_mono: float | None = None
-        self._prev_threeway_valve: str | None = None
+        self._prev_threeway_valve: str | None = prev_threeway_valve
         self._wk_cold_streak_s: int = 0
         self._pending_clear_ac_override: bool = False
-        self._needs_live_restore: bool = False
+        self._needs_live_restore: bool = needs_live_restore
+
+    @classmethod
+    def from_persistence(
+        cls,
+        hass: HomeAssistant,
+        entities: house_config.HouseEntityConfig,
+        options: UserPlannerOptions,
+        loaded_runtime: RuntimePersistenceState,
+        *,
+        tz_name: str,
+        now_utc: int,
+        t_mono: float,
+        live_bundle: ha_reader.LiveTelemetryBundle | None,
+    ) -> tuple[ExecutionRunner, RuntimePersistenceState]:
+        """Construct an `ExecutionRunner` restored from persisted runtime state."""
+        last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
+            loaded_runtime.kpi,
+            is_heating_mode=loaded_runtime.mode.system_mode is SystemMode.SLIM,
+        )
+        if live_bundle is not None:
+            restored_hp, runtime, prev_threeway_valve = _reconcile_live_executor(
+                loaded_runtime,
+                options=options,
+                utc_now=now_utc,
+                t_mono=t_mono,
+                bundle=live_bundle,
+            )
+            needs_live_restore = False
+        else:
+            prev_threeway_valve = None
+            restored_hp = hp_executor.HpExecutor.from_persistence(
+                loaded_runtime.execution,
+                now_utc,
+                t_mono,
+                options=options,
+                live_telemetry=None,
+            )
+            needs_live_restore = True
+            runtime = loaded_runtime
+
+        restored_mhi = mhi_ac_guard.MhiAcGuard(
+            override_until_utc=runtime.overrides.mhi_override_until_utc,
+            last_sent_cmd=runtime.overrides.mhi_last_sent_cmd,
+        )
+        runner = cls(
+            hass,
+            entities,
+            options,
+            tz_name=tz_name,
+            executor=restored_hp,
+            mhi_guard=restored_mhi,
+            last_kpi_snapshot=last_kpi_snapshot,
+            prev_threeway_valve=prev_threeway_valve,
+            needs_live_restore=needs_live_restore,
+        )
+        return runner, runtime
 
     @property
     def is_running(self) -> bool:
         """Return True while an execution session holds the private lock."""
         return self._lock.locked()
-
-    def set_entities(self, entities: house_config.HouseEntityConfig) -> None:
-        """Update Home Assistant entity IDs used by the actuator adapter."""
-        self.actuator_adapter.entities = entities
 
     def update_options(self, options: UserPlannerOptions) -> None:
         """Update planner options on the owned heat-pump executor."""
@@ -220,24 +313,17 @@ class ExecutionRunner:
         bundle: ha_reader.LiveTelemetryBundle,
     ) -> RuntimePersistenceState:
         """Reconcile `hp_executor` and valve edge tracker from live telemetry."""
-        tel = bundle.telemetry
-        self._prev_threeway_valve = tel.dhw.threeway_valve
-        self.hp_executor = hp_executor.HpExecutor.from_persistence(
-            runtime.execution,
-            utc_now,
-            t_mono,
+        restored_hp, next_runtime, threeway_valve = _reconcile_live_executor(
+            runtime,
             options=self.hp_executor.options,
-            live_telemetry=tel,
+            utc_now=utc_now,
+            t_mono=t_mono,
+            bundle=bundle,
         )
+        self._prev_threeway_valve = threeway_valve
+        self.hp_executor = restored_hp
         self._needs_live_restore = False
-        if runtime.active_control:
-            return replace(
-                runtime,
-                execution=self.hp_executor.export_persistence(
-                    utc_now=utc_now, mono_now=t_mono
-                ),
-            )
-        return runtime
+        return next_runtime
 
     def _compute_dt_exec_s(self, t_mono: float) -> int:
         dt_exec_s = (
@@ -247,42 +333,6 @@ class ExecutionRunner:
         )
         self._last_exec_mono = t_mono
         return dt_exec_s
-
-    def restore_from_persistence(
-        self,
-        loaded_runtime: RuntimePersistenceState,
-        *,
-        now_utc: int,
-        t_mono: float,
-        live_bundle: ha_reader.LiveTelemetryBundle | None,
-    ) -> RuntimePersistenceState:
-        """Restore KPI snapshot, executor state, and MHI guard from persisted state."""
-        self.last_kpi_snapshot = kpi_tracker.build_kpi_snapshot(
-            loaded_runtime.kpi,
-            is_heating_mode=loaded_runtime.mode.system_mode is SystemMode.SLIM,
-        )
-        if live_bundle is not None:
-            runtime = self._restore_executor_from_live(
-                loaded_runtime,
-                utc_now=now_utc,
-                t_mono=t_mono,
-                bundle=live_bundle,
-            )
-        else:
-            self._needs_live_restore = True
-            self.hp_executor = hp_executor.HpExecutor.from_persistence(
-                loaded_runtime.execution,
-                now_utc,
-                t_mono,
-                options=self.hp_executor.options,
-                live_telemetry=None,
-            )
-            runtime = loaded_runtime
-        self.mhi_guard = mhi_ac_guard.MhiAcGuard(
-            override_until_utc=runtime.overrides.mhi_override_until_utc,
-            last_sent_cmd=runtime.overrides.mhi_last_sent_cmd,
-        )
-        return runtime
 
     def confirm_dispatch(
         self,
