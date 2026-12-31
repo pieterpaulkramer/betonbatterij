@@ -65,7 +65,8 @@ def _export_from_snapshot_sync(
     lon_deg: float,
     pv_geometry: PvGeometry | None,
 ) -> tuple[str, str]:
-    isolated_engine = DigitalTwinEngine(
+    isolated_engine = DigitalTwinEngine.from_state_dict(
+        engine_state,
         flow_rates_l_min=flow_rates_l_min,
         latitude_deg=lat_deg,
         longitude_deg=lon_deg,
@@ -73,7 +74,6 @@ def _export_from_snapshot_sync(
         pv_tilt_deg=pv_geometry.tilt_deg if pv_geometry is not None else None,
         pv_azimuth_deg=pv_geometry.azimuth_deg if pv_geometry is not None else None,
     )
-    isolated_engine.load_state_dict(engine_state)
     return export_engine_diagnostics(isolated_engine, export_dir, columns)
 
 
@@ -205,14 +205,13 @@ class MaintenanceRunner:
             entities = self._twin.entities
             room_sensors = dict(self._twin.room_sensors)
             engine = self._twin.engine
-            staging_engine = DigitalTwinEngine(
-                flow_rates_l_min=dict(self._twin.flow_rates_l_min),
-                latitude_deg=engine.latitude_deg,
-                longitude_deg=engine.longitude_deg,
-                pv_peak_kwp=engine.pv_peak_kwp,
-                pv_tilt_deg=engine.pv_tilt_deg,
-                pv_azimuth_deg=engine.pv_azimuth_deg,
-            )
+            flow_rates = dict(self._twin.flow_rates_l_min)
+            lat_deg = engine.latitude_deg
+            lon_deg = engine.longitude_deg
+            pv_peak_kwp = engine.pv_peak_kwp
+            pv_tilt_deg = engine.pv_tilt_deg
+            pv_azimuth_deg = engine.pv_azimuth_deg
+            initial_epoch = engine.param_epoch
             initial_state = engine.to_state_dict()
             fetched = await async_fetch_recorder_backfill_data(
                 hass=self._hass,
@@ -223,9 +222,20 @@ class MaintenanceRunner:
             if fetched is None or self.is_closed():
                 return MaintenanceOutcome(fit_updated=False, should_flush=False)
 
-            def _reconstruct_in_staging() -> list[dict[str, float | int]]:
-                staging_engine.load_state_dict(initial_state)
-                staging_engine.episode_bank.to_dict()
+            def _reconstruct_in_staging() -> tuple[
+                DigitalTwinEngine, list[dict[str, float | int]]
+            ]:
+                staging_engine = DigitalTwinEngine.from_state_dict(
+                    initial_state,
+                    flow_rates_l_min=flow_rates,
+                    latitude_deg=lat_deg,
+                    longitude_deg=lon_deg,
+                    pv_peak_kwp=pv_peak_kwp,
+                    pv_tilt_deg=pv_tilt_deg,
+                    pv_azimuth_deg=pv_azimuth_deg,
+                    min_param_epoch=initial_epoch,
+                    warm_episode_cache=True,
+                )
                 rows = reconstruct_backfill_rows(
                     engine=staging_engine,
                     lts_series=fetched.lts_points,
@@ -239,12 +249,13 @@ class MaintenanceRunner:
                 )
                 if rows:
                     staging_engine.refresh_14d_evaluation(_rows_to_columns(rows))
-                return rows
+                return staging_engine, rows
 
             try:
-                reconstructed_rows = await self._hass.async_add_executor_job(
-                    _reconstruct_in_staging
-                )
+                (
+                    staging_engine,
+                    reconstructed_rows,
+                ) = await self._hass.async_add_executor_job(_reconstruct_in_staging)
             except Exception as err:
                 _LOGGER.warning(
                     "BetonBatterij cold-start backfill replay failed gracefully: %s",

@@ -1466,7 +1466,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         new_flow_rates = _extract_flow_rates_from_options(options_dict)
         new_planner_options = state_codec.decode_planner_options(options_dict)
         new_jeroen_key = _extract_jeroen_api_key(options_dict)
-        self._twin.update_flow_rates(new_flow_rates)
+        await self._twin.async_update_flow_rates(new_flow_rates)
         self.planner_options = new_planner_options
         self._executor.update_options(new_planner_options)
         key_changed = self._planner.set_jeroen_api_key(new_jeroen_key)

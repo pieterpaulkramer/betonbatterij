@@ -142,11 +142,12 @@ def build_engine(
     sr: Mapping[str, Any], eb_dict: dict[str, Any] | None
 ) -> engine.DigitalTwinEngine:
     """Reconstructs a `DigitalTwinEngine` with exact snapshot state & bank."""
-    eng = engine.DigitalTwinEngine(flow_rates_l_min=sr["flow_rates_l_min"])
-    eng.load_state_dict(sr["engine_state"])
+    state = dict(sr["engine_state"])
     if eb_dict is not None:
-        eng.episode_bank = episode_bank.SeasonalEpisodeBank.from_dict(eb_dict)
-    return eng
+        state["episode_bank"] = eb_dict
+    return engine.DigitalTwinEngine.from_state_dict(
+        state, flow_rates_l_min=sr["flow_rates_l_min"]
+    )
 
 
 def _fmt_utc(ts_utc: int) -> str:

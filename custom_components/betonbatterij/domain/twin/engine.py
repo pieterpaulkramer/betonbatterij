@@ -113,6 +113,19 @@ def _parse_nested_float_map(raw: object) -> dict[str, dict[str, float]] | None:
     }
 
 
+def _has_differing_flow_rates(
+    current: Mapping[str, float],
+    override: Mapping[str, float],
+) -> bool:
+    """Returns True when any finite override flow differs from `current`."""
+    for g in const.ALL_HYDRAULIC_GROUPS:
+        if g in override and primitives.is_finite_float(override[g]):
+            new_flow = max(0.05, float(override[g]))
+            if not math.isclose(current[g], new_flow, rel_tol=0.0, abs_tol=1e-9):
+                return True
+    return False
+
+
 def _parse_str_list(raw: object) -> list[str] | None:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return None
@@ -1152,11 +1165,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
         """Monotonic counter incremented on every parameter mutation."""
         return self._param_epoch
 
-    def ensure_param_epoch_gt(self, previous_epoch: int) -> None:
-        """Ensure `param_epoch` strictly exceeds `previous_epoch` after swap."""
-        self._param_epoch = max(self._param_epoch, previous_epoch) + 1
-        self._refresh_cached_snapshots()
-
     @property
     def buffer_offsets(self) -> contracts.BufferSensorOffsets:
         """Active calibrated 1-Wire buffer tank sensor offsets [°C]."""
@@ -1544,11 +1552,6 @@ class DigitalTwinEngine(_ThermalTwinBase):
             context.params_wk,
             context.params_kantoor,
         )
-        hyd_model = hydraulics.HydraulicModel(
-            flow_rates_l_min=flow_rates,
-            k_hx_by_group_w_k=k_hx_by_group,
-            buffer_offsets=context.buffer_offsets,
-        )
         geom = context.site_geometry
         hist = preprocessing.preprocess_history_columns(
             sub_cols,
@@ -1560,12 +1563,14 @@ class DigitalTwinEngine(_ThermalTwinBase):
             buffer_offsets=context.buffer_offsets,
             pv_geometry=geom.pv_geometry,
         )
-        hyd_model.gamma_cal = float(hist.final_gamma_cal)
-        for g_name, val in hist.final_t_floor_proxy_c.items():
-            if g_name in hyd_model.t_floor_proxy_c and primitives.is_finite_float(val):
-                hyd_model.t_floor_proxy_c[g_name] = float(val)
-                if g_name in hist.final_proxy_initialized:
-                    hyd_model.mark_proxy_initialized(g_name)
+        hyd_model = hydraulics.HydraulicModel(
+            flow_rates_l_min=flow_rates,
+            k_hx_by_group_w_k=k_hx_by_group,
+            buffer_offsets=context.buffer_offsets,
+            t_floor_proxy_c=hist.final_t_floor_proxy_c,
+            proxy_initialized=hist.final_proxy_initialized,
+            gamma_cal=float(hist.final_gamma_cal),
+        )
 
         params_by_zone: dict[contracts.ZoneId, contracts.ZoneParameters] = {
             "wk": context.params_wk,
@@ -2530,42 +2535,94 @@ class DigitalTwinEngine(_ThermalTwinBase):
         if k_hx_zone_overrides:
             self.hydraulics.update_k_hx(k_hx_zone_overrides)
 
-    def load_state_dict(self, data: Mapping[str, Any]) -> None:
-        """Restores complete engine state from `betonbatterij.state` dict."""
+    @classmethod
+    def from_state_dict(
+        cls,
+        data: Mapping[str, Any] | None,
+        *,
+        flow_rates_l_min: Mapping[str, float] | None = None,
+        latitude_deg: float | None = None,
+        longitude_deg: float | None = None,
+        pv_peak_kwp: float | None = None,
+        pv_tilt_deg: float | None = None,
+        pv_azimuth_deg: float | None = None,
+        min_param_epoch: int = 0,
+        warm_episode_cache: bool = False,
+    ) -> DigitalTwinEngine:
+        """Constructs a `DigitalTwinEngine` restored from `betonbatterij.state`.
+
+        When `data` is non-empty, persisted hydraulics and zone parameters are
+        restored first; if live `flow_rates_l_min` differs from the persisted
+        rotameter flows, `K_hx` conductances are rescaled via eps-NTU.
+
+        Args:
+            data: Persisted engine state dict, or `None`/empty for Day-1 priors.
+            flow_rates_l_min: Optional live rotameter flow overrides [L/min].
+            latitude_deg: Optional site latitude [deg N].
+            longitude_deg: Optional site longitude [deg E].
+            pv_peak_kwp: Optional PV peak capacity [kWp].
+            pv_tilt_deg: Optional PV tilt angle [deg].
+            pv_azimuth_deg: Optional PV azimuth angle [deg].
+            min_param_epoch: Lower bound; when `> 0`, guarantees the returned
+                engine's `param_epoch` is strictly greater than this value.
+            warm_episode_cache: When True, populates `episode_bank._cached_dict`
+                off the event loop via `episode_bank.to_dict()`.
+
+        Returns:
+            Fully initialized `DigitalTwinEngine` instance.
+        """
+        engine = cls(
+            flow_rates_l_min=flow_rates_l_min if not data else None,
+            latitude_deg=latitude_deg,
+            longitude_deg=longitude_deg,
+            pv_peak_kwp=pv_peak_kwp,
+            pv_tilt_deg=pv_tilt_deg,
+            pv_azimuth_deg=pv_azimuth_deg,
+        )
         if not data:
-            return
-        self._load_telemetry(data)
+            if min_param_epoch > 0:
+                engine._param_epoch = min_param_epoch + 1
+                engine._refresh_cached_snapshots()
+            if warm_episode_cache:
+                engine.episode_bank.to_dict()
+            return engine
+
+        engine._load_telemetry(data)
 
         raw_hyd = data.get("hydraulics")
         if isinstance(raw_hyd, Mapping):
-            self.hydraulics = hydraulics.HydraulicModel.from_dict(raw_hyd)
+            engine.hydraulics = hydraulics.HydraulicModel.from_dict(raw_hyd)
 
-        self._load_zones(data)
+        engine._load_zones(data)
 
         if "cop_params" in data:
-            self.cop_params = contracts.CopParameters.from_dict(
+            engine.cop_params = contracts.CopParameters.from_dict(
                 data.get("cop_params"), defaults=priors.DAY1_COP_PARAMS
             )
         raw_bank = data.get("episode_bank")
         if isinstance(raw_bank, Mapping):
-            self.episode_bank = episode_bank_mod.SeasonalEpisodeBank.from_dict(raw_bank)
+            engine.episode_bank = episode_bank_mod.SeasonalEpisodeBank.from_dict(
+                raw_bank
+            )
         raw_cop_diag = data.get("cop_diagnostics")
         if isinstance(raw_cop_diag, Mapping):
-            self.cop_diagnostics = dict(raw_cop_diag)
+            engine.cop_diagnostics = dict(raw_cop_diag)
         raw_cal_history = data.get("calibration_history")
         if isinstance(raw_cal_history, Sequence) and not isinstance(
             raw_cal_history, (str, bytes, bytearray)
         ):
-            self.calibration_history = list(raw_cal_history)[-MAX_CALIBRATION_HISTORY:]
+            engine.calibration_history = list(raw_cal_history)[
+                -MAX_CALIBRATION_HISTORY:
+            ]
         raw_stack = data.get("snapshot_stack")
         if isinstance(raw_stack, Sequence) and not isinstance(
             raw_stack, (str, bytes, bytearray)
         ):
-            self.snapshot_stack = collections.deque(
+            engine.snapshot_stack = collections.deque(
                 (
                     ParameterSnapshot.from_dict(
                         snap,
-                        default_flow_rates_l_min=self.hydraulics.flow_rates_l_min,
+                        default_flow_rates_l_min=engine.hydraulics.flow_rates_l_min,
                     )
                     for snap in raw_stack[-SNAPSHOT_STACK_MAX_DEPTH:]
                     if isinstance(snap, Mapping)
@@ -2573,5 +2630,13 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 maxlen=SNAPSHOT_STACK_MAX_DEPTH,
             )
 
-        self._param_epoch += 1
-        self._refresh_cached_snapshots()
+        if flow_rates_l_min is not None and _has_differing_flow_rates(
+            engine.hydraulics.flow_rates_l_min, flow_rates_l_min
+        ):
+            engine.update_flow_rates(flow_rates_l_min)
+
+        engine._param_epoch = max(1, min_param_epoch + 1 if min_param_epoch > 0 else 0)
+        engine._refresh_cached_snapshots()
+        if warm_episode_cache:
+            engine.episode_bank.to_dict()
+        return engine

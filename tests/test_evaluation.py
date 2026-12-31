@@ -12,7 +12,7 @@ Covers:
    sensitivity to `eta_ac`.
 5. Atomic 31-column `telemetry_5m.csv` + `fit_report.json` export.
 6. `DigitalTwinEngine` online pipeline, coast/preheat, sink/COP queries, and
-   state persistence (`to_state_dict` / `load_state_dict`).
+   state persistence (`to_state_dict` / `from_state_dict`).
 """
 
 from __future__ import annotations
@@ -514,8 +514,7 @@ def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
 
     eng.update_flow_rates({"wk": 5.5})
     saved = eng.to_state_dict()
-    eng2 = engine.DigitalTwinEngine()
-    eng2.load_state_dict(saved)
+    eng2 = engine.DigitalTwinEngine.from_state_dict(saved)
     assert math.isclose(
         eng2.get_zone_snapshot("wk").state.t_floor_c,
         snap_wk.state.t_floor_c,
@@ -530,13 +529,12 @@ def test_digital_twin_engine_online_planning_and_persistence_api() -> None:
     sanitized_none["posterior_std_kantoor"] = {"h_loss_w_k": None}
     sanitized_none["corr_wk"] = {"h_loss_w_k": {"h_loss_w_k": 1.0, "a": None}}
     sanitized_none["corr_kantoor"] = {"h_loss_w_k": {"h_loss_w_k": None}}
-    eng3 = engine.DigitalTwinEngine()
-    eng3.load_state_dict(sanitized_none)
+    eng3 = engine.DigitalTwinEngine.from_state_dict(sanitized_none)
     assert eng3.get_zone_snapshot("wk").q_fh_now_w == 0.0
     assert eng3.get_zone_fit_diagnostics("wk")["posterior_std"] == {"r_fh_k_kw": 0.1}
 
 
-def test_load_state_dict_zone_khx_overrides_hydraulics() -> None:
+def test_from_state_dict_zone_khx_overrides_hydraulics() -> None:
     """`params_{zone}.k_hx_w_k` overrides hydraulics while keeping other groups."""
     eng = engine.DigitalTwinEngine()
     conflict_state = eng.to_state_dict()
@@ -546,11 +544,37 @@ def test_load_state_dict_zone_khx_overrides_hydraulics() -> None:
         **conflict_state["params_wk"],
         "k_hx_w_k": 222.0,
     }
-    eng_conflict = engine.DigitalTwinEngine()
-    eng_conflict.load_state_dict(conflict_state)
+    eng_conflict = engine.DigitalTwinEngine.from_state_dict(conflict_state)
     assert eng_conflict.hydraulics.k_hx_by_group_w_k["wk"] == pytest.approx(222.0)
     assert eng_conflict.get_zone_snapshot("wk").params.k_hx_w_k == pytest.approx(222.0)
     assert eng_conflict.hydraulics.k_hx_by_group_w_k["gang"] == pytest.approx(155.0)
+
+
+def test_from_state_dict_rescales_khx_for_live_flow_override() -> None:
+    """Live `flow_rates_l_min` override rescales persisted `K_hx` via eps-NTU."""
+    eng = engine.DigitalTwinEngine(flow_rates_l_min={"wk": 4.0, "kantoor": 2.0})
+    saved = eng.to_state_dict()
+    saved_wk_khx = float(saved["hydraulics"]["k_hx_by_group_w_k"]["wk"])
+    saved_kt_khx = float(saved["hydraulics"]["k_hx_by_group_w_k"]["kantoor"])
+    live_flows = {"wk": 6.0, "kantoor": 2.0}
+
+    restored = engine.DigitalTwinEngine.from_state_dict(
+        saved,
+        flow_rates_l_min=live_flows,
+        min_param_epoch=7,
+        warm_episode_cache=True,
+    )
+    expected_wk_khx = hydraulics.scale_k_hx_eps_ntu(saved_wk_khx, 4.0, 6.0)
+    assert restored.hydraulics.flow_rates_l_min["wk"] == pytest.approx(6.0)
+    assert restored.hydraulics.k_hx_by_group_w_k["wk"] == pytest.approx(expected_wk_khx)
+    assert restored.get_zone_snapshot("wk").params.k_hx_w_k == pytest.approx(
+        expected_wk_khx
+    )
+    assert restored.hydraulics.k_hx_by_group_w_k["kantoor"] == pytest.approx(
+        saved_kt_khx
+    )
+    assert restored.param_epoch > 7
+    assert restored.episode_bank._cached_dict is not None
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
@@ -658,7 +682,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export(
     default_eval_cols_6d: dict[str, list[float | int]],
 ) -> None:
     """Verifies v0.1.0 migration and 48h `gamma_cal` replay."""
-    # 1. `load_state_dict` migrates `kt.h_down_w_k` (75.0 -> 40.0) and fixed
+    # 1. `from_state_dict` migrates `kt.h_down_w_k` (75.0 -> 40.0) and fixed
     #    non-fitted constants while preserving learned 2R2C parameters.
     eng = engine.DigitalTwinEngine()
     v010_state = eng.to_state_dict()
@@ -676,8 +700,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export(
         "h_up_w_k": 145.0,
         "h_loss_w_k": 53.5,
     }
-    eng_migrated = engine.DigitalTwinEngine()
-    eng_migrated.load_state_dict(v010_state)
+    eng_migrated = engine.DigitalTwinEngine.from_state_dict(v010_state)
     kt_p = eng_migrated.get_zone_snapshot("kantoor").params
     wk_p = eng_migrated.get_zone_snapshot("wk").params
     assert kt_p.h_down_w_k == priors.DAY1_PRIORS_KT.h_down_w_k == 40.0

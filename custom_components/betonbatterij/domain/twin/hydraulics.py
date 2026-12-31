@@ -535,6 +535,10 @@ class HydraulicModel:
         flow_rates_l_min: Mapping[str, float] | None = None,
         k_hx_by_group_w_k: Mapping[str, float] | None = None,
         buffer_offsets: contracts.BufferSensorOffsets = (priors.DAY1_BUFFER_OFFSETS),
+        *,
+        t_floor_proxy_c: Mapping[str, float] | None = None,
+        proxy_initialized: Iterable[str] | None = None,
+        gamma_cal: float = 1.0,
     ) -> None:
         """Initializes the hydraulic model from rotameter flows and `K_hx` priors.
 
@@ -542,6 +546,12 @@ class HydraulicModel:
             flow_rates_l_min: Optional mapping of group rotameter flows [L/min].
             k_hx_by_group_w_k: Optional mapping of group `K_hx` values [W/K].
             buffer_offsets: Additive 1-Wire buffer sensor corrections [°C].
+            t_floor_proxy_c: Optional initial slab proxy temperatures [°C] for
+                unmodeled hydraulic groups.
+            proxy_initialized: Optional unmodeled hydraulic groups whose proxy
+                temperatures are already seeded from measurements.
+            gamma_cal: Initial telescoped calorimetric scale factor, clamped to
+                `[GAMMA_CAL_MIN, GAMMA_CAL_MAX]`.
         """
         self.buffer_offsets: contracts.BufferSensorOffsets = buffer_offsets
         self.flow_rates_l_min: dict[str, float] = {
@@ -581,10 +591,29 @@ class HydraulicModel:
             }
 
         self.t_floor_proxy_c: dict[str, float] = {
-            g: 19.0 for g in priors.UNMODELED_GROUP_THERMAL_PROPS
+            g: (
+                float(t_floor_proxy_c[g])
+                if t_floor_proxy_c is not None
+                and g in t_floor_proxy_c
+                and primitives.is_finite_float(t_floor_proxy_c[g])
+                else 19.0
+            )
+            for g in priors.UNMODELED_GROUP_THERMAL_PROPS
         }
-        self._proxy_initialized: set[str] = set()
-        self.gamma_cal: float = 1.0
+        self._proxy_initialized: set[str] = (
+            {
+                str(g)
+                for g in proxy_initialized
+                if g in priors.UNMODELED_GROUP_THERMAL_PROPS
+            }
+            if proxy_initialized is not None
+            else set()
+        )
+        self.gamma_cal: float = (
+            max(GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, float(gamma_cal)))
+            if primitives.is_finite_float(gamma_cal)
+            else 1.0
+        )
         self._cal_window: collections.deque[_CalWindowEntry] = collections.deque(
             maxlen=TELESCOPE_STEPS
         )
@@ -593,10 +622,6 @@ class HydraulicModel:
     def proxy_initialized(self) -> frozenset[str]:
         """Returns the set of unmodeled floor groups whose proxy state is seeded."""
         return frozenset(self._proxy_initialized)
-
-    def mark_proxy_initialized(self, group: str) -> None:
-        """Marks an unmodeled floor group's proxy temperature as initialized."""
-        self._proxy_initialized.add(group)
 
     def update_flow_rates(self, flow_rates_l_min: Mapping[str, float]) -> None:
         """Updates rotameter flow rates [L/min] and scales `k_hx` via eps-NTU.
@@ -1051,12 +1076,6 @@ class HydraulicModel:
             )
         )
 
-        model = cls(
-            flow_rates_l_min=eff_flows,
-            k_hx_by_group_w_k=eff_khx,
-            buffer_offsets=eff_offsets,
-        )
-
         raw_init = data.get("proxy_initialized")
         init_list: Sequence[Any] | None = (
             raw_init
@@ -1064,20 +1083,16 @@ class HydraulicModel:
             and not isinstance(raw_init, (str, bytes, bytearray))
             else None
         )
-
         saved_proxies = data.get("t_floor_proxy_c")
-        if isinstance(saved_proxies, Mapping):
-            for g in priors.UNMODELED_GROUP_THERMAL_PROPS:
-                if g in saved_proxies and primitives.is_finite_float(saved_proxies[g]):
-                    model.t_floor_proxy_c[g] = float(saved_proxies[g])
+        proxies_arg = saved_proxies if isinstance(saved_proxies, Mapping) else None
+        gamma_raw = data.get("gamma_cal")
+        gamma_arg = float(gamma_raw) if primitives.is_finite_float(gamma_raw) else 1.0
 
-        if init_list is not None:
-            for g in init_list:
-                if g in priors.UNMODELED_GROUP_THERMAL_PROPS:
-                    model._proxy_initialized.add(str(g))
-
-        gamma = data.get("gamma_cal")
-        if primitives.is_finite_float(gamma):
-            model.gamma_cal = max(GAMMA_CAL_MIN, min(GAMMA_CAL_MAX, float(gamma)))
-
-        return model
+        return cls(
+            flow_rates_l_min=eff_flows,
+            k_hx_by_group_w_k=eff_khx,
+            buffer_offsets=eff_offsets,
+            t_floor_proxy_c=proxies_arg,
+            proxy_initialized=init_list,
+            gamma_cal=gamma_arg,
+        )

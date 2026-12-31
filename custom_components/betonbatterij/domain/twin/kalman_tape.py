@@ -73,7 +73,7 @@ class TapeKalmanResult(NamedTuple):
     khx_scale_act: float
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PrecomputedZoneTape:
     """Parameter-independent 1D exogenous & sensor tape for fast calibration."""
 
@@ -103,8 +103,30 @@ class PrecomputedZoneTape:
     cold_cap_active: list[bool]
     t_surf_meas: list[float | None]
     has_surf_meas: bool
-    fast_300: list[bool] = dataclasses.field(default_factory=list)
-    gamma_cal: list[float] = dataclasses.field(default_factory=list)
+    fast_300: list[bool]
+    gamma_cal: list[float]
+
+
+class _ExogAndAcFields(NamedTuple):
+    """Per-step harvest, AC heating, pump noise, and disturbance arrays."""
+
+    u_prod: list[float]
+    is_harvest: list[bool]
+    ac_eff_el: list[float]
+    q_ac_fixed: list[float]
+    sigma_d_sq2: list[float]
+    qc11_pump_base: list[float]
+
+
+class _MeasurementSchedule(NamedTuple):
+    """Precomputed measurement mode, noise, slope, and fast-path arrays."""
+
+    r_v: list[float]
+    obs_slope: list[float]
+    meas_mode: list[int]
+    y_obs: list[float]
+    cold_cap_active: list[bool]
+    fast_300: list[bool]
 
 
 @dataclasses.dataclass(slots=True)
@@ -146,14 +168,22 @@ class _SlowStepContext:
     is_kt: bool
 
 
-def _populate_exog_and_ac_fields(
+def _compute_exog_and_ac_fields(
     hist: preprocessing.PreprocessedHistory,
-    tape: PrecomputedZoneTape,
+    zone: contracts.ZoneId,
     *,
+    u_pump: Sequence[float],
+    t_out: Sequence[float],
     is_wk: bool,
-) -> None:
-    """Populates per-step harvest, AC heating, pump noise, and `sigma_d_sq2` arrays."""
-    n = tape.n_rows
+) -> _ExogAndAcFields:
+    """Computes per-step harvest, AC heating, pump noise, and `sigma_d_sq2` arrays."""
+    n = hist.n_rows
+    u_prod = [0.0] * n
+    is_harvest = [False] * n
+    ac_eff_el = [0.0] * n
+    q_ac_fixed = [0.0] * n
+    sigma_d_sq2 = [0.0] * n
+    qc11_pump_base = [0.0] * n
     u_zone_arr = hist.u_eff_wk if is_wk else hist.u_eff_kt
     ts_utc_arr = hist.ts_utc
     q_idle = zoh_kalman.Q_FLOOR_IDLE_K2_S
@@ -166,17 +196,19 @@ def _populate_exog_and_ac_fields(
 
     for k in range(n):
         fl_k = hist.flags[k]
-        up_k = tape.u_pump[k]
+        up_k = u_pump[k]
         uz_k = u_zone_arr[k]
         if up_k > 1e-4 and uz_k > 1e-4:
-            tape.u_prod[k] = up_k * uz_k
-            tape.is_harvest[k] = bool(fl_k & harvest_mask) or (
+            u_prod[k] = up_k * uz_k
+            is_harvest[k] = bool(fl_k & harvest_mask) or (
                 hist.f_comp_hz[k] <= 0.5 and hist.p_prim_th_w[k] <= 50.0
             )
-        tape.qc11_pump_base[k] = q_idle + max(0.0, min(1.0, up_k)) * q_pump_span
+        qc11_pump_base[k] = q_idle + max(0.0, min(1.0, up_k)) * q_pump_span
 
         if not is_wk:
-            _populate_kt_ac_step(hist, tape, k, fl_k, ac_mode_heat_int)
+            ac_eff_el[k], q_ac_fixed[k] = _compute_kt_ac_step(
+                hist, t_out[k], k, fl_k, ac_mode_heat_int
+            )
 
         ts_k = ts_utc_arr[k]
         hr_key = ts_k // 3600
@@ -185,54 +217,76 @@ def _populate_exog_and_ac_fields(
             last_hr_key = hr_key
         mins = cached_hr_base * 60 + ((ts_k % 3600) // 60)
         sd = zoh_kalman.sigma_d_for_local_minutes(
-            tape.zone, mins, aanwezig=bool(fl_k & const.FLAG_AANWEZIG)
+            zone, mins, aanwezig=bool(fl_k & const.FLAG_AANWEZIG)
         )
-        tape.sigma_d_sq2[k] = 2.0 * sd * sd
+        sigma_d_sq2[k] = 2.0 * sd * sd
+
+    return _ExogAndAcFields(
+        u_prod=u_prod,
+        is_harvest=is_harvest,
+        ac_eff_el=ac_eff_el,
+        q_ac_fixed=q_ac_fixed,
+        sigma_d_sq2=sigma_d_sq2,
+        qc11_pump_base=qc11_pump_base,
+    )
 
 
-def _populate_kt_ac_step(
+def _compute_kt_ac_step(
     hist: preprocessing.PreprocessedHistory,
-    tape: PrecomputedZoneTape,
+    t_out_k: float,
     k: int,
     fl_k: int,
     ac_mode_heat_int: int,
-) -> None:
+) -> tuple[float, float]:
     """Computes `kantoor` split-AC effective electrical and fixed thermal terms."""
     pac_k = hist.p_el_ac_kt_w[k]
     qbase_k = hist.q_ac_base_kt_w[k]
     am_k = hist.ac_mode_code[k]
     if fl_k & const.FLAG_DEFROST_AC:
-        tape.q_ac_fixed[k] = solar_weather.compute_ac_heating_power_w(
-            p_el_ac_w=pac_k,
-            ac_mode_code=am_k,
-            ac_defrost=True,
-            t_out_c=tape.t_out[k],
-            eta_ac=0.0,
-            base_q_ac_w=qbase_k,
+        return (
+            0.0,
+            solar_weather.compute_ac_heating_power_w(
+                p_el_ac_w=pac_k,
+                ac_mode_code=am_k,
+                ac_defrost=True,
+                t_out_c=t_out_k,
+                eta_ac=0.0,
+                base_q_ac_w=qbase_k,
+            ),
         )
-    elif (
+    if (
         math.isfinite(am_k)
         and round(am_k) == ac_mode_heat_int
         and pac_k > solar_weather.AC_ACTIVE_POWER_MIN_W
     ):
         net_el_k = max(0.0, pac_k - solar_weather.AC_STANDBY_POWER_W)
-        tape.ac_eff_el[k] = net_el_k * solar_weather.ac_heating_cop_scale(tape.t_out[k])
-    else:
-        tape.q_ac_fixed[k] = qbase_k
+        return (
+            net_el_k * solar_weather.ac_heating_cop_scale(t_out_k),
+            0.0,
+        )
+    return 0.0, qbase_k
 
 
-def _populate_measurement_schedule(
+def _compute_measurement_schedule(
     hist: preprocessing.PreprocessedHistory,
-    tape: PrecomputedZoneTape,
     *,
+    dt_s: Sequence[float],
+    t_meas: Sequence[float],
+    u_pump: Sequence[float],
+    is_harvest: Sequence[bool],
+    has_surf_meas: bool,
     is_wk: bool,
-) -> None:
+) -> _MeasurementSchedule:
     """Precomputes ZHA resolution, Tobit/heartbeat modes, slopes, and `fast_300`."""
-    n = tape.n_rows
+    n = hist.n_rows
+    r_v = [zoh_kalman.R_MEAS_COARSE_K2] * n
+    obs_slope = [0.0] * n
+    meas_mode = [int(MeasMode.NONE)] * n
+    y_obs = [0.0] * n
+    cold_cap_active = [False] * n
     valid_flag = const.FLAG_VALID_WK if is_wk else const.FLAG_VALID_KT
     flags_arr = hist.flags
     ts_utc_arr = hist.ts_utc
-    t_meas_arr = tape.t_meas
     mode_none = int(MeasMode.NONE)
     mode_direct = int(MeasMode.DIRECT)
     mode_tobit = int(MeasMode.TOBIT_COARSE)
@@ -241,90 +295,92 @@ def _populate_measurement_schedule(
 
     if n > 0:
         det = zoh_kalman.ResolutionDetector()
-        det.observe(t_meas_arr[0])
-        tape.r_v[0] = det.r_meas_k2
-        tape.meas_mode[0] = mode_cold
-        tape.y_obs[0] = t_meas_arr[0]
-        last_meas_temp_c: float | None = t_meas_arr[0]
+        det.observe(t_meas[0])
+        r_v[0] = det.r_meas_k2
+        meas_mode[0] = mode_cold
+        y_obs[0] = t_meas[0]
+        last_meas_temp_c: float | None = t_meas[0]
         time_since_change = 0.0
         air_obs_history: collections.deque[tuple[int, float]] = collections.deque(
             maxlen=12
         )
-        cold_rem = (
-            0.0 if tape.u_pump[0] <= 0.5 else zoh_kalman.COLD_START_CAP_DURATION_S
-        )
+        cold_rem = 0.0 if u_pump[0] <= 0.5 else zoh_kalman.COLD_START_CAP_DURATION_S
         max_gap_s = const.MAX_RESTART_BRIDGE_GAP_S
 
         for k in range(1, n):
-            dt_k = tape.dt_s[k]
+            dt_k = dt_s[k]
             if dt_k > max_gap_s:
-                det.observe(t_meas_arr[k])
-                tape.r_v[k] = det.r_meas_k2
-                tape.meas_mode[k] = mode_cold
-                tape.y_obs[k] = t_meas_arr[k]
-                last_meas_temp_c = t_meas_arr[k]
+                det.observe(t_meas[k])
+                r_v[k] = det.r_meas_k2
+                meas_mode[k] = mode_cold
+                y_obs[k] = t_meas[k]
+                last_meas_temp_c = t_meas[k]
                 time_since_change = 0.0
                 air_obs_history.clear()
                 cold_rem = (
-                    0.0
-                    if tape.u_pump[k] <= 0.5
-                    else zoh_kalman.COLD_START_CAP_DURATION_S
+                    0.0 if u_pump[k] <= 0.5 else zoh_kalman.COLD_START_CAP_DURATION_S
                 )
                 continue
 
             step_s = max(1.0, dt_k)
-            tape.cold_cap_active[k] = cold_rem > 0.0
+            cold_cap_active[k] = cold_rem > 0.0
             ts_k = ts_utc_arr[k]
             if not air_obs_history and last_meas_temp_c is not None:
                 air_obs_history.append((ts_k - round(step_s), last_meas_temp_c))
 
             if flags_arr[k] & valid_flag:
-                y_m = t_meas_arr[k]
-                if abs(y_m - t_meas_arr[k - 1]) >= 1e-4:
+                y_m = t_meas[k]
+                if abs(y_m - t_meas[k - 1]) >= 1e-4:
                     time_since_change = 0.0
                     last_meas_temp_c = y_m
                     det.observe(y_m)
-                    tape.r_v[k] = det.r_meas_k2
-                    tape.obs_slope[k] = zoh_kalman.cooling_rate_from_history(
+                    r_v[k] = det.r_meas_k2
+                    obs_slope[k] = zoh_kalman.cooling_rate_from_history(
                         air_obs_history, ts_k, y_m
                     )
-                    tape.meas_mode[k] = mode_direct
-                    tape.y_obs[k] = y_m
+                    meas_mode[k] = mode_direct
+                    y_obs[k] = y_m
                 else:
                     time_since_change += step_s
-                    tape.y_obs[k] = (
-                        last_meas_temp_c if last_meas_temp_c is not None else y_m
-                    )
+                    y_obs[k] = last_meas_temp_c if last_meas_temp_c is not None else y_m
                     if not det.is_fine_resolution:
-                        tape.meas_mode[k] = mode_tobit
-                        tape.r_v[k] = det.r_meas_k2
+                        meas_mode[k] = mode_tobit
+                        r_v[k] = det.r_meas_k2
                     elif (k % 6 == 0) and time_since_change >= 1800.0:
-                        tape.meas_mode[k] = mode_heartbeat
-                        tape.r_v[k] = zoh_kalman.R_MEAS_HEARTBEAT_FINE_K2
+                        meas_mode[k] = mode_heartbeat
+                        r_v[k] = zoh_kalman.R_MEAS_HEARTBEAT_FINE_K2
                     else:
-                        tape.meas_mode[k] = mode_none
-                        tape.r_v[k] = det.r_meas_k2
+                        meas_mode[k] = mode_none
+                        r_v[k] = det.r_meas_k2
                 air_obs_history.append((ts_k, y_m))
             else:
                 time_since_change += step_s
-                tape.meas_mode[k] = mode_none
-                tape.r_v[k] = det.r_meas_k2
+                meas_mode[k] = mode_none
+                r_v[k] = det.r_meas_k2
 
             if cold_rem > 0.0:
                 cold_rem = max(0.0, cold_rem - step_s)
 
     ow_thr = zoh_kalman.OPEN_WINDOW_SLOPE_K_PER_H
-    tape.fast_300 = [
+    fast_300 = [
         (
-            tape.dt_s[k] == 300.0
-            and tape.meas_mode[k] == mode_direct
-            and tape.obs_slope[k] >= ow_thr
-            and not tape.cold_cap_active[k]
-            and not tape.has_surf_meas
-            and not tape.is_harvest[k]
+            dt_s[k] == 300.0
+            and meas_mode[k] == mode_direct
+            and obs_slope[k] >= ow_thr
+            and not cold_cap_active[k]
+            and not has_surf_meas
+            and not is_harvest[k]
         )
         for k in range(n)
     ]
+    return _MeasurementSchedule(
+        r_v=r_v,
+        obs_slope=obs_slope,
+        meas_mode=meas_mode,
+        y_obs=y_obs,
+        cold_cap_active=cold_cap_active,
+        fast_300=fast_300,
+    )
 
 
 def build_zone_tape(
@@ -334,41 +390,57 @@ def build_zone_tape(
     """Precomputes 1D parameter-independent arrays for fast LM calibration."""
     n = hist.n_rows
     is_wk = zone == "wk"
+    dt_s = list(hist.dt_s)
+    t_meas = list(hist.t_air_wk_c if is_wk else hist.t_air_kt_c)
+    u_pump = list(hist.u_pump_sec)
+    t_out = list(hist.t_out_c)
     t_surf_meas: list[float | None] = (
         list(hist.t_surf_meas_wk_c) if is_wk else [None] * n
     )
-    tape = PrecomputedZoneTape(
+    has_surf_meas = is_wk and any(primitives.is_finite_float(v) for v in t_surf_meas)
+    gamma_cal = list(hist.gamma_cal) if len(hist.gamma_cal) == n else [1.0] * n
+    exog = _compute_exog_and_ac_fields(
+        hist, zone, u_pump=u_pump, t_out=t_out, is_wk=is_wk
+    )
+    sched = _compute_measurement_schedule(
+        hist,
+        dt_s=dt_s,
+        t_meas=t_meas,
+        u_pump=u_pump,
+        is_harvest=exog.is_harvest,
+        has_surf_meas=has_surf_meas,
+        is_wk=is_wk,
+    )
+    return PrecomputedZoneTape(
         zone=zone,
         n_rows=n,
         hyd_k_hx=hist.hyd_k_hx_wk if is_wk else hist.hyd_k_hx_kt,
-        dt_s=list(hist.dt_s),
-        t_meas=list(hist.t_air_wk_c if is_wk else hist.t_air_kt_c),
-        u_pump=list(hist.u_pump_sec),
-        u_prod=[0.0] * n,
+        dt_s=dt_s,
+        t_meas=t_meas,
+        u_pump=u_pump,
+        u_prod=exog.u_prod,
         t_buf_top=list(hist.t_buf_top_c),
         q_fh_hyd=list(hist.q_fh_wk_hyd_w if is_wk else hist.q_fh_kt_hyd_w),
-        is_harvest=[False] * n,
-        ac_eff_el=[0.0] * n,
-        q_ac_fixed=[0.0] * n,
-        t_out=list(hist.t_out_c),
+        is_harvest=exog.is_harvest,
+        ac_eff_el=exog.ac_eff_el,
+        q_ac_fixed=exog.q_ac_fixed,
+        t_out=t_out,
         i_sol=list(hist.i_sol_wk_wm2 if is_wk else hist.i_sol_kt_wm2),
         t_down=list(hist.t_down_wk_c if is_wk else hist.t_down_kt_c),
         q_int=list(hist.q_int_wk_w if is_wk else hist.q_int_kt_w),
         t_up=list(hist.t_up_wk_c) if is_wk else [0.0] * n,
-        sigma_d_sq2=[0.0] * n,
-        qc11_pump_base=[0.0] * n,
-        r_v=[zoh_kalman.R_MEAS_COARSE_K2] * n,
-        obs_slope=[0.0] * n,
-        meas_mode=[int(MeasMode.NONE)] * n,
-        y_obs=[0.0] * n,
-        cold_cap_active=[False] * n,
+        sigma_d_sq2=exog.sigma_d_sq2,
+        qc11_pump_base=exog.qc11_pump_base,
+        r_v=sched.r_v,
+        obs_slope=sched.obs_slope,
+        meas_mode=sched.meas_mode,
+        y_obs=sched.y_obs,
+        cold_cap_active=sched.cold_cap_active,
         t_surf_meas=t_surf_meas,
-        has_surf_meas=is_wk and any(primitives.is_finite_float(v) for v in t_surf_meas),
-        gamma_cal=list(hist.gamma_cal) if len(hist.gamma_cal) == n else [1.0] * n,
+        has_surf_meas=has_surf_meas,
+        fast_300=sched.fast_300,
+        gamma_cal=gamma_cal,
     )
-    _populate_exog_and_ac_fields(hist, tape, is_wk=is_wk)
-    _populate_measurement_schedule(hist, tape, is_wk=is_wk)
-    return tape
 
 
 def get_zone_tape(

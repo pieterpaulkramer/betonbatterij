@@ -175,9 +175,9 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
                 assert struct.pack("<f", got_v) == struct.pack("<f", exp_v)
 
     # Replay directly into a fresh DigitalTwinEngine.
-    replayed = engine.DigitalTwinEngine(flow_rates_l_min=dec["flow_rates_l_min"])
-    replayed.load_state_dict(
-        {**dec["engine_state"], "episode_bank": dec["episode_bank"]}
+    replayed = engine.DigitalTwinEngine.from_state_dict(
+        {**dec["engine_state"], "episode_bank": dec["episode_bank"]},
+        flow_rates_l_min=dec["flow_rates_l_min"],
     )
     assert (
         replayed.get_zone_snapshot("wk").params

@@ -451,8 +451,9 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
 
     # Strict RFC-8259 / orjson compliance (`allow_nan=False`) + episode_bank reload
     strict_state_json = json.dumps(eng.to_state_dict(), allow_nan=False)
-    eng_reloaded = engine.DigitalTwinEngine()
-    eng_reloaded.load_state_dict(json.loads(strict_state_json))
+    eng_reloaded = engine.DigitalTwinEngine.from_state_dict(
+        json.loads(strict_state_json)
+    )
     assert len(eng_reloaded.episode_bank.get_episodes("wk")) == len(
         eng.episode_bank.get_episodes("wk")
     )
@@ -902,8 +903,9 @@ def test_freeze_unexcited_params_bound_warnings_khx_cap_and_heat_guard(
     assert diag_kt["bound_warnings"] == out_kt_b.bound_warnings
 
     # Survives state serialization round-trip
-    eng_b2 = engine.DigitalTwinEngine()
-    eng_b2.load_state_dict(json.loads(json.dumps(eng_b.to_state_dict())))
+    eng_b2 = engine.DigitalTwinEngine.from_state_dict(
+        json.loads(json.dumps(eng_b.to_state_dict()))
+    )
     assert eng_b2.get_zone_fit_diagnostics("kantoor")["bound_warnings"] == (
         out_kt_b.bound_warnings
     )
@@ -1227,8 +1229,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset(
     )
 
     saved = json.loads(json.dumps(eng.to_state_dict(), allow_nan=False))
-    eng_reloaded = engine.DigitalTwinEngine()
-    eng_reloaded.load_state_dict(saved)
+    eng_reloaded = engine.DigitalTwinEngine.from_state_dict(saved)
     assert eng_reloaded.buffer_offsets == eng.buffer_offsets
     assert eng_reloaded.hydraulics.buffer_offsets == eng.buffer_offsets
 
@@ -1658,8 +1659,7 @@ def test_symmetric_holdout_ref_d_and_episode_bank_window_length() -> None:
 
 def test_sequence_deserialization_rejects_strings() -> None:
     """Rejects raw strings where sequences are expected in engine & episode bank."""
-    eng = engine.DigitalTwinEngine()
-    eng.load_state_dict(
+    eng = engine.DigitalTwinEngine.from_state_dict(
         {
             "bound_warnings_wk": "h_loss_w_k",
             "bound_warnings_kantoor": b"c_floor",

@@ -217,6 +217,11 @@ class TwinRuntime:
         }
         self._engine.update_flow_rates(self._flow_rates_l_min)
 
+    async def async_update_flow_rates(self, flows: Mapping[str, float]) -> None:
+        """Apply hydraulic group flow rates serialized under `_lock`."""
+        async with self._lock:
+            self.update_flow_rates(flows)
+
     def start_accumulator(self) -> None:
         """Start tracking live entity updates in the 5-minute accumulator."""
         self._accumulator.start()
@@ -251,7 +256,11 @@ class TwinRuntime:
             self._maintenance_waiters -= 1
 
     def _replace_engine_locked(self, new_engine: twin_engine.DigitalTwinEngine) -> None:
-        new_engine.ensure_param_epoch_gt(self._engine.param_epoch)
+        if new_engine.param_epoch <= self._engine.param_epoch:
+            raise ValueError(
+                f"Replacement engine param_epoch ({new_engine.param_epoch}) "
+                f"must exceed current epoch ({self._engine.param_epoch})"
+            )
         self._engine = new_engine
 
     def _finalize_backfill_swap_locked(
@@ -277,12 +286,26 @@ class TwinRuntime:
 
     @staticmethod
     def _restore_engine_state_sync(
-        staging_engine: twin_engine.DigitalTwinEngine,
         engine_dict: Mapping[str, Any],
+        flow_rates_l_min: Mapping[str, float],
+        latitude_deg: float,
+        longitude_deg: float,
+        pv_peak_kwp: float,
+        pv_tilt_deg: float,
+        pv_azimuth_deg: float,
+        min_param_epoch: int,
     ) -> twin_engine.DigitalTwinEngine:
-        staging_engine.load_state_dict(engine_dict)
-        staging_engine.episode_bank.to_dict()
-        return staging_engine
+        return twin_engine.DigitalTwinEngine.from_state_dict(
+            engine_dict,
+            flow_rates_l_min=flow_rates_l_min,
+            latitude_deg=latitude_deg,
+            longitude_deg=longitude_deg,
+            pv_peak_kwp=pv_peak_kwp,
+            pv_tilt_deg=pv_tilt_deg,
+            pv_azimuth_deg=pv_azimuth_deg,
+            min_param_epoch=min_param_epoch,
+            warm_episode_cache=True,
+        )
 
     async def async_restore_layer1(self) -> TwinRestoreResult:
         """Load persisted Layer-1 stores and initialize the clock guard."""
@@ -314,44 +337,46 @@ class TwinRuntime:
         ):
             engine_dict["episode_bank"] = episodes_payload["episode_bank"]
         restored_engine: twin_engine.DigitalTwinEngine | None = None
-        if engine_dict:
-            staging_engine = twin_engine.DigitalTwinEngine(
-                flow_rates_l_min=dict(self._flow_rates_l_min),
-                latitude_deg=self._engine.latitude_deg,
-                longitude_deg=self._engine.longitude_deg,
-                pv_peak_kwp=self._engine.pv_peak_kwp,
-                pv_tilt_deg=self._engine.pv_tilt_deg,
-                pv_azimuth_deg=self._engine.pv_azimuth_deg,
-            )
-            try:
-                loaded_engine: twin_engine.DigitalTwinEngine = (
-                    await self._hass.async_add_executor_job(
-                        self._restore_engine_state_sync,
-                        staging_engine,
-                        engine_dict,
+        async with self._lock:
+            if self.is_closed():
+                return TwinRestoreResult(layer1_restored=False)
+            if engine_dict:
+                try:
+                    loaded_engine: twin_engine.DigitalTwinEngine = (
+                        await self._hass.async_add_executor_job(
+                            self._restore_engine_state_sync,
+                            engine_dict,
+                            dict(self._flow_rates_l_min),
+                            self._engine.latitude_deg,
+                            self._engine.longitude_deg,
+                            self._engine.pv_peak_kwp,
+                            self._engine.pv_tilt_deg,
+                            self._engine.pv_azimuth_deg,
+                            self._engine.param_epoch,
+                        )
                     )
-                )
-            except Exception as err:
-                _LOGGER.warning(
-                    "Failed restoring engine state; continuing with priors: %s", err
-                )
-            else:
-                restored_engine = loaded_engine
+                except Exception as err:
+                    _LOGGER.warning(
+                        "Failed restoring engine state; continuing with priors: %s", err
+                    )
+                else:
+                    restored_engine = loaded_engine
 
-        if self.is_closed():
-            return TwinRestoreResult(layer1_restored=False)
-        if auto_calibrate_enabled is not None:
-            self._auto_calibrate_enabled = auto_calibrate_enabled
-            self._has_persisted_auto_cal_pref = True
-        if latest_row is not None:
-            self._last_raw_row = latest_row
-        if restored_engine is not None:
-            self._replace_engine_locked(restored_engine)
-        self._engine.update_flow_rates(self._flow_rates_l_min)
-        self._clock_guard = clock.ClockJumpGuard(
-            saved_wall_utc=max(saved_ts_utc, self._telemetry_store.latest_ts_utc),
-            t_mono_start=time.monotonic(),
-        )
+            if self.is_closed():
+                return TwinRestoreResult(layer1_restored=False)
+            if auto_calibrate_enabled is not None:
+                self._auto_calibrate_enabled = auto_calibrate_enabled
+                self._has_persisted_auto_cal_pref = True
+            if latest_row is not None:
+                self._last_raw_row = latest_row
+            if restored_engine is not None:
+                self._replace_engine_locked(restored_engine)
+            else:
+                self._engine.update_flow_rates(self._flow_rates_l_min)
+            self._clock_guard = clock.ClockJumpGuard(
+                saved_wall_utc=max(saved_ts_utc, self._telemetry_store.latest_ts_utc),
+                t_mono_start=time.monotonic(),
+            )
         return TwinRestoreResult(layer1_restored=True)
 
     async def _async_apply_closed_window(

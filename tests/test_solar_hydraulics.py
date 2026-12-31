@@ -8,6 +8,7 @@ Regimes 1, 2, and 3.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import math
 from collections.abc import Sequence
@@ -24,6 +25,7 @@ from custom_components.betonbatterij.domain.physics import (
 from custom_components.betonbatterij.domain.twin import (
     engine,
     hydraulics,
+    kalman_tape,
     preprocessing,
     priors,
     zoh_kalman,
@@ -1041,6 +1043,41 @@ class TestHydraulicsModel:
         eng.replay_48h_from_columns(cols)
         assert "badkamer" in eng.hydraulics._proxy_initialized
         assert "logeerkamer" not in eng.hydraulics._proxy_initialized
+
+    def test_hydraulic_model_init_kwargs_and_frozen_tape_nan_surf(self) -> None:
+        """Verifies single-phase `HydraulicModel` kwargs and `PrecomputedZoneTape`."""
+        hyd = hydraulics.HydraulicModel(
+            t_floor_proxy_c={"badkamer": 22.5, "slaapkamer": math.nan},
+            proxy_initialized=["badkamer", "unknown_group"],
+            gamma_cal=2.0,
+        )
+        assert hyd.t_floor_proxy_c["badkamer"] == pytest.approx(22.5)
+        assert hyd.t_floor_proxy_c["slaapkamer"] == pytest.approx(19.0)
+        assert hyd.proxy_initialized == frozenset({"badkamer"})
+        assert hyd.gamma_cal == pytest.approx(hydraulics.GAMMA_CAL_MAX)
+
+        nan_hyd = hydraulics.HydraulicModel(gamma_cal=math.nan)
+        assert nan_hyd.gamma_cal == pytest.approx(1.0)
+
+        base_ts = 1_763_000_000
+        cols: dict[str, Sequence[float | int]] = {
+            "ts_utc": [base_ts + k * 300 for k in range(4)],
+            "flags": [const.FLAG_VALID_WK | const.FLAG_VALID_KT] * 4,
+            "t_air_wk_c": [20.0, 20.1, 20.2, 20.3],
+            "t_air_kantoor_c": [19.5] * 4,
+            "t_out_dak_c": [5.0] * 4,
+            "t_surf_wk_c": [math.nan] * 4,
+        }
+        hist = preprocessing.preprocess_history_columns(
+            cols,
+            flow_rates_l_min=const.DEFAULT_FLOW_RATES_L_MIN,
+            k_hx_by_group=priors.DAY1_K_HX_BY_GROUP_W_K,
+            eta_ac_ref=priors.DAY1_PRIORS_KT.eta_ac,
+        )
+        tape = kalman_tape.build_zone_tape(hist, "wk")
+        assert tape.has_surf_meas is False
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            tape.has_surf_meas = True  # type: ignore[misc]
 
     def test_preprocess_threads_user_pv_geometry_and_zoh_gap_decay(self) -> None:
         """Threads user PV geometry into batch preprocessing & exact ZOH on gaps."""

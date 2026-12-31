@@ -1559,13 +1559,21 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
     )
 
     loop_tid, load_tids = threading.get_ident(), []
-    orig_load = twin_engine.DigitalTwinEngine.load_state_dict
+    orig_load = twin_engine.DigitalTwinEngine.from_state_dict
 
-    def _spy_load(self_eng: twin_engine.DigitalTwinEngine, data: Any) -> None:
+    def _spy_load(
+        _cls: type[twin_engine.DigitalTwinEngine],
+        data: Any,
+        **kwargs: Any,
+    ) -> twin_engine.DigitalTwinEngine:
         load_tids.append(threading.get_ident())
-        orig_load(self_eng, data)
+        return orig_load(data, **kwargs)
 
-    monkeypatch.setattr(twin_engine.DigitalTwinEngine, "load_state_dict", _spy_load)
+    monkeypatch.setattr(
+        twin_engine.DigitalTwinEngine,
+        "from_state_dict",
+        classmethod(_spy_load),
+    )
     await _first_refresh_and_settle(coord)
 
     assert load_tids
@@ -1992,8 +2000,10 @@ async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None
     old_epoch = coord.engine.param_epoch
     assert old_epoch >= 5
 
-    fresh = twin_engine.DigitalTwinEngine()
-    assert fresh.param_epoch == 0
+    fresh = twin_engine.DigitalTwinEngine.from_state_dict(
+        None, min_param_epoch=old_epoch
+    )
+    assert fresh.param_epoch > old_epoch
     async with coord._twin.maintenance_session() as twin_session:
         twin_session.finalize_backfill_swap(
             fresh,
@@ -2013,14 +2023,15 @@ async def test_replace_engine_preserves_strictly_monotonic_param_epoch() -> None
     lower.update_flow_rates({**coord.flow_rates_l_min, "wk": 5.3})
     assert lower.param_epoch == 2
     async with coord._twin.maintenance_session() as twin_session:
-        twin_session.finalize_backfill_swap(
-            lower,
-            backfilled_rows=1,
-            latest_ts_utc=1_768_003_500,
-            latest_row={"ts_utc": 1_768_003_500},
-        )
-    assert coord.engine is lower
-    assert coord.engine.param_epoch > prev_epoch
+        with pytest.raises(ValueError, match="param_epoch"):
+            twin_session.finalize_backfill_swap(
+                lower,
+                backfilled_rows=1,
+                latest_ts_utc=1_768_003_500,
+                latest_row={"ts_utc": 1_768_003_500},
+            )
+    assert coord.engine is fresh
+    assert coord.engine.param_epoch == prev_epoch
 
 
 @pytest.mark.anyio
@@ -2115,11 +2126,11 @@ async def test_async_restore_layer1_aborts_cleanly_when_closed_mid_restore(
         worker_entered, worker_release, block_worker = scope.thread_gate()
 
         def _gated_restore(
-            staging_engine: twin_engine.DigitalTwinEngine,
-            engine_dict: dict[str, Any],
+            *args: Any,
+            **kwargs: Any,
         ) -> twin_engine.DigitalTwinEngine:
             block_worker()
-            return orig_restore(staging_engine, engine_dict)
+            return orig_restore(*args, **kwargs)
 
         monkeypatch.setattr(coord2._twin, "_restore_engine_state_sync", _gated_restore)
         restore_task = scope.spawn(coord2._twin.async_restore_layer1())
@@ -2134,6 +2145,63 @@ async def test_async_restore_layer1_aborts_cleanly_when_closed_mid_restore(
     assert coord2.engine is orig_engine
     assert coord2.clock_guard is orig_clock_guard
     assert coord2.last_raw_row == orig_last_raw_row
+
+
+@pytest.mark.anyio
+async def test_async_reload_options_serializes_with_restore_layer1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent `async_reload_options()` waits for restore and keeps new flows."""
+    t0 = 1_768_003_200
+    hass1 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass1, _entry1, coord1 = make_coordinator(
+        hass1, entry_id="restore_reload_seed", seed_house=True
+    )
+    coord1._twin.start_accumulator()
+    await coord1.telemetry_store.async_initialize()
+    await coord1._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
+    await coord1._twin.async_flush()
+    seeded_state = await coord1._twin.persistence.state_store.async_load()
+    assert isinstance(seeded_state, dict)
+    await coord1.async_shutdown()
+
+    hass2 = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
+    _hass2, _entry2, coord2 = make_coordinator(
+        hass2, entry_id="restore_reload_live", seed_house=True
+    )
+    await coord2._twin.persistence.state_store.async_save(seeded_state)
+    orig_epoch = coord2.engine.param_epoch
+    orig_restore = coord2._twin._restore_engine_state_sync
+
+    async with _TaskScope() as scope:
+        worker_entered, worker_release, block_worker = scope.thread_gate()
+
+        def _gated_restore(
+            *args: Any,
+            **kwargs: Any,
+        ) -> twin_engine.DigitalTwinEngine:
+            block_worker()
+            return orig_restore(*args, **kwargs)
+
+        monkeypatch.setattr(coord2._twin, "_restore_engine_state_sync", _gated_restore)
+        restore_task = scope.spawn(coord2._twin.async_restore_layer1())
+        await _wait_thread(worker_entered)
+        reload_task = scope.spawn(
+            coord2.async_reload_options({const.FLOW_OPTION_KEYS["wk"]: 7.2})
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert reload_task.done() is False
+        worker_release.set()
+        restore_result, _ = await asyncio.wait_for(
+            asyncio.gather(restore_task, reload_task), timeout=2.0
+        )
+
+    assert restore_result.layer1_restored is True
+    assert coord2.engine.param_epoch > orig_epoch
+    assert coord2.flow_rates_l_min["wk"] == pytest.approx(7.2)
+    assert coord2.engine.hydraulics.flow_rates_l_min["wk"] == pytest.approx(7.2)
 
 
 @pytest.mark.anyio

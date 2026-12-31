@@ -65,7 +65,7 @@ def decode_telemetry_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     Restores bit-exact 60-column `RingBuffer` lists (`uint32` + IEEE-754
     `float32`, preserving `NaN`) and optional `SeasonalEpisodeBank` dict ready
-    to pass directly into `DigitalTwinEngine.load_state_dict(...)` and
+    to pass directly into `DigitalTwinEngine.from_state_dict(...)` and
     `DigitalTwinEngine.run_calibration(...)`.
 
     Args:
