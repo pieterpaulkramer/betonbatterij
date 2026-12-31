@@ -63,7 +63,7 @@ def _export_from_snapshot_sync(
     flow_rates_l_min: Mapping[str, float],
     lat_deg: float,
     lon_deg: float,
-    pv_geometry: PvGeometry | None = None,
+    pv_geometry: PvGeometry | None,
 ) -> tuple[str, str]:
     isolated_engine = DigitalTwinEngine(
         flow_rates_l_min=flow_rates_l_min,
@@ -81,7 +81,7 @@ def format_calibration_activity_message(
     mode: str,
     elapsed_s: float,
     outcome: Mapping[str, Any],
-    cop_diag: Mapping[str, Any] | None = None,
+    cop_diag: Mapping[str, Any] | None,
 ) -> str:
     """Format a concise Dutch Logbook summary for a calibration run."""
     mode_nl = "handmatig" if mode == "manual" else "wekelijks"
@@ -321,7 +321,7 @@ class MaintenanceRunner:
         self,
         *,
         mode: Literal["manual", "auto_weekly"],
-        inhibit_reason: str | None = None,
+        inhibit_reason: str | None,
     ) -> MaintenanceOutcome:
         """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
         async with self._twin.maintenance_session():

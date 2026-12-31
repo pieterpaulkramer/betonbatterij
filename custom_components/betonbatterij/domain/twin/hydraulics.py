@@ -397,8 +397,8 @@ def estimate_sink_capacity_w(
     t_floor_kt_c: float,
     k_hx_by_group_w_k: Mapping[str, float],
     t_floor_proxy_c: Mapping[str, float],
-    gamma_cal: float = 1.0,
-    flow_rates_l_min: Mapping[str, float] | None = None,
+    gamma_cal: float,
+    flow_rates_l_min: Mapping[str, float] | None,
     v_prim_l_min: float | None = None,
 ) -> float:
     """Pure waterside sink uptake [W] across open loops with optional Regime 2.

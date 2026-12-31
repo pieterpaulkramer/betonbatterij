@@ -241,15 +241,16 @@ def _numeric_suggested(
 
 
 def build_hydraulics_options_schema(
-    current_options: Mapping[str, Any] | None = None,
+    current_options: Mapping[str, Any],
 ) -> Any:
     """Build schema for the `hydraulics` submenu (10 manifold rotameters)."""
-    options_map = current_options or {}
     schema_fields: dict[Any, Any] = {}
     for hydraulic_group in const.ALL_HYDRAULIC_GROUPS:
         option_key = const.FLOW_OPTION_KEYS[hydraulic_group]
         default_flow = float(
-            options_map.get(option_key, const.DEFAULT_FLOW_RATES_L_MIN[hydraulic_group])
+            current_options.get(
+                option_key, const.DEFAULT_FLOW_RATES_L_MIN[hydraulic_group]
+            )
         )
         schema_fields[vol.Required(option_key, default=default_flow)] = _num_selector(
             const.FLOW_RATE_MIN_L_MIN, const.FLOW_RATE_MAX_L_MIN, step=0.1
@@ -345,7 +346,7 @@ def build_comfort_and_seasons_schema(
 
 
 def build_hardware_limits_schema(
-    current_options: Mapping[str, Any] | None = None,
+    current_options: Mapping[str, Any],
 ) -> Any:
     """Build schema for the `hardware_limits` submenu (6 options)."""
     return _fields_schema(

@@ -100,9 +100,7 @@ __all__ = [
 ]
 
 
-def convert_power_to_w(
-    value: float, unit: str | None, default_unit: str = "W"
-) -> float:
+def convert_power_to_w(value: float, unit: str | None, default_unit: str) -> float:
     """Convert an electrical power reading into Watts [W]."""
     effective_unit = (unit or default_unit).strip().lower()
     if effective_unit == "kw":
@@ -267,7 +265,7 @@ class WaxValveTracker:
 
     def __init__(
         self,
-        t_mono: float = 0.0,
+        t_mono: float,
         open_time_s: float = WAX_VALVE_OPEN_TIME_S,
         close_time_s: float = WAX_VALVE_CLOSE_TIME_S,
         initial_position: float | None = None,
@@ -400,7 +398,7 @@ class HydraulicPowerAccumulator:
 
     def __init__(
         self,
-        t_mono: float = 0.0,
+        t_mono: float,
         power_factor: float = WATER_POWER_FACTOR_W_PER_LMIN_K,
     ) -> None:
         """Initialize the coupled hydraulic power accumulator."""
@@ -676,8 +674,8 @@ def _build_entity_bindings(entities: HouseEntityConfig) -> _EntityBindings:
 
 
 def collect_watched_entity_ids(
-    entities: HouseEntityConfig = HOUSE_ENTITIES,
-    room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
+    entities: HouseEntityConfig,
+    room_sensors: Mapping[str, RoomSensorConfig],
 ) -> list[str]:
     """Return deduplicated list of all Home Assistant entity IDs tracked."""
     bindings = _build_entity_bindings(entities)
@@ -751,7 +749,7 @@ class WindowAccumulatorCore:
 
     def __init__(
         self,
-        t_mono: float = 0.0,
+        t_mono: float,
         entities: HouseEntityConfig = HOUSE_ENTITIES,
         room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
     ) -> None:
@@ -1190,9 +1188,7 @@ class WindowAccumulatorCore:
             return mean_v
         return default
 
-    def _sync_wp_mode_signals(
-        self, t_mono: float, *, is_initial_seed: bool = False
-    ) -> None:
+    def _sync_wp_mode_signals(self, t_mono: float, *, is_initial_seed: bool) -> None:
         """Update time-weighted WP mode duty accumulators for 5m flag stability."""
         summer = 1.0 if is_wp_summer_mode(self._wp_op_mode_state) else 0.0
         floor_cool = (

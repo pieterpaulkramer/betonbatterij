@@ -50,7 +50,7 @@ class RoomSensorConfig:
     """
 
     temp_entity_id: str
-    humidity_entity_id: str | None = None
+    humidity_entity_id: str | None
     pre_swap_temp_entity_id: str | None = None
     swap_timestamp_utc: int | None = None
     resolution_c: float = 0.1
@@ -507,7 +507,7 @@ def _parse_room_sensor_overrides(
 
 
 def load_house_config(
-    path: str | Path | None = None,
+    path: str | Path | None,
 ) -> tuple[HouseEntityConfig, dict[str, RoomSensorConfig]]:
     """Load optional JSON entity overrides onto `HOUSE_ENTITIES` & `ROOM_SENSORS`.
 

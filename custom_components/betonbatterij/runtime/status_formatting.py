@@ -97,7 +97,7 @@ _SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
 )
 
 
-def round_finite(value: object, ndigits: int = 2) -> float | None:
+def round_finite(value: object, ndigits: int) -> float | None:
     """Round finite numeric values, returning `None` for missing/non-finite."""
     if not primitives.is_finite_float(value):
         return None
@@ -131,7 +131,7 @@ def _format_active_heating_status_nl(
     day_plan: DayPlan | None,
     step_plan: ActuatorStepPlan | None,
     *,
-    control_intent: ControlIntent | None = None,
+    control_intent: ControlIntent | None,
 ) -> str:
     if step_plan is not None:
         supply_temp_c = step_plan.desired.wp_z1_target_c

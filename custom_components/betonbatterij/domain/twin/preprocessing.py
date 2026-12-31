@@ -51,7 +51,7 @@ COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
 def row_float(
     raw_row: Mapping[str, Any],
     key: str,
-    default: float = 0.0,
+    default: float,
 ) -> float:
     """Reads a finite float from `raw_row[key]`."""
     val = raw_row.get(key)
@@ -375,9 +375,9 @@ class PreprocessedHistory:
     cooling_or_tail: list[bool]
     hyd_k_hx_wk: float
     hyd_k_hx_kt: float
-    p_wp_raw_el_w: list[float] = dataclasses.field(default_factory=list)
-    is_lts_row: list[bool] = dataclasses.field(default_factory=list)
-    missing_prim_th: list[bool] = dataclasses.field(default_factory=list)
+    p_wp_raw_el_w: list[float]
+    is_lts_row: list[bool]
+    missing_prim_th: list[bool]
     tape_wk: kalman_tape.PrecomputedZoneTape | None = dataclasses.field(
         default=None, repr=False, compare=False
     )
@@ -717,8 +717,8 @@ class _HydraulicsPassResult:
     final_gamma_cal: float
     final_t_floor_proxy_c: dict[str, float]
     final_proxy_initialized: frozenset[str]
-    t_up_wk_c: list[float] = dataclasses.field(default_factory=list)
-    t_down_kt_c: list[float] = dataclasses.field(default_factory=list)
+    t_up_wk_c: list[float]
+    t_down_kt_c: list[float]
 
 
 def _run_hydraulics_pass(
@@ -728,7 +728,7 @@ def _run_hydraulics_pass(
     k_hx_map: Mapping[str, float],
     buffer_offsets: contracts.BufferSensorOffsets,
     *,
-    compute_interfloor: bool = False,
+    compute_interfloor: bool,
 ) -> _HydraulicsPassResult:
     """Runs the step-aligned hydraulic pass (and optional interfloor boundaries)."""
     n = base.n_rows

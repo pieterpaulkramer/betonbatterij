@@ -330,7 +330,7 @@ async def test_coordinator_boot_race_defers_planning_and_ticks_until_ha_started(
     plan_calls: list[int | None] = []
     exec_calls: list[int | None] = []
 
-    async def _spy_plan_tick(*, now_utc: int | None = None, **_kw: Any) -> None:
+    async def _spy_plan_tick(*, now_utc: int | None, **_kw: Any) -> None:
         plan_calls.append(now_utc)
 
     async def _spy_exec_tick(*, now_utc: int | None = None, **_kw: Any) -> None:

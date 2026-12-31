@@ -721,8 +721,8 @@ def run_kalman_on_tape(
     params: contracts.ZoneParameters,
     *,
     end_k: int,
-    save_k0_set: set[int] | None = None,
-    record_all: bool = False,
+    save_k0_set: set[int] | None,
+    record_all: bool,
 ) -> TapeKalmanResult:
     """Runs unrolled scalar Kalman filter on `tape` up to `end_k` inclusive."""
     limit_k = min(end_k, tape.n_rows - 1)

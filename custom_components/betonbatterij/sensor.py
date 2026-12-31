@@ -146,7 +146,7 @@ class SmartThrottledSensor(BetonBatterijEntity, SensorEntity):
         translation_key: str,
         *,
         throttle: DeadbandThrottle,
-        precision: int = 1,
+        precision: int,
         unique_id: str | None = None,
         device_scope: Literal["hub", "dhw", "zone"] = "hub",
         zone_key: str | None = None,
@@ -495,7 +495,7 @@ class BetonBatterijL2SensorDescription(SensorEntityDescription):
     object_id: str
     value_fn: Callable[[CoordinatorSnapshot], Any]
     device_scope: Literal["hub", "dhw"] = "hub"
-    attrs_fn: Callable[[CoordinatorSnapshot], dict[str, Any] | None] | None = None
+    attrs_fn: Callable[[CoordinatorSnapshot], dict[str, Any] | None] | None
     deadband: float | None = None
     max_interval_s: float = 3600.0
     precision: int | None = None
@@ -676,7 +676,7 @@ class BetonBatterijL2Sensor(BetonBatterijEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         self._refresh_state(force=False, write_state=True)
 
-    def _refresh_state(self, *, force: bool, write_state: bool = True) -> None:
+    def _refresh_state(self, *, force: bool, write_state: bool) -> None:
         snapshot = self.snapshot
         if snapshot is None:
             return

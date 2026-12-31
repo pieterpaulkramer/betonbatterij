@@ -446,7 +446,7 @@ def _is_valid_eval_start(
     k0: int,
     t_meas_arr: Sequence[float],
     d_act: Sequence[float],
-    d_act_alt: Sequence[float] | None = None,
+    d_act_alt: Sequence[float] | None,
 ) -> bool:
     """Checks causal evaluation start-point validity at step `k0`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT
@@ -472,8 +472,8 @@ def _truncate_on_unmodeled_event(
     tau_d_s: float,
     t_meas_arr: Sequence[float],
     *,
-    is_ac_window: bool = False,
-    d_act_alt: Sequence[float] | None = None,
+    is_ac_window: bool,
+    d_act_alt: Sequence[float] | None,
 ) -> int:
     """Returns clean causal rollout length `L_w <= horizon_steps`."""
     valid_flag = const.FLAG_VALID_WK if zone == "wk" else const.FLAG_VALID_KT

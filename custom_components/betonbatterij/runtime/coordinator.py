@@ -296,7 +296,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         result_pos: R = await self.hass.async_add_executor_job(func, *args)
         return result_pos
 
-    def publish_fit_update(self, *, replan: bool = False) -> None:
+    def publish_fit_update(self, *, replan: bool) -> None:
         """Bump fit-sensor generation, optionally schedule replan, and notify."""
         self.fit_sensor_generation += 1
         if replan and self._is_setup_done:
@@ -1027,7 +1027,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
     async def async_run_plan_tick(
         self,
         *,
-        now_utc: int | None = None,
+        now_utc: int | None,
     ) -> ControlIntent | None:
         """Run one 3-phase 15-minute receding-horizon planning cycle."""
         async with self._planner.session() as run_plan:
@@ -1210,7 +1210,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         new_override: ZoneOverride | None,
         *,
         mhi_clear_session: execution_runner.ExecutionSession | None = None,
-        clear_only_cls: type[ZoneOverride] | None = None,
+        clear_only_cls: type[ZoneOverride] | None,
     ) -> None:
         current_overrides = self.runtime_state.overrides
         if new_override is None and clear_only_cls is not None:
@@ -1360,7 +1360,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         zone_key: ZoneKey | str,
         build_override: Callable[[ZoneKey, int, int], ZoneOverride | None],
         *,
-        clear_mhi: bool = False,
+        clear_mhi: bool,
         clear_only_cls: type[ZoneOverride] | None = None,
     ) -> None:
         resolved_zone = ZoneKey(zone_key)

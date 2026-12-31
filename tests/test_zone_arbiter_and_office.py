@@ -106,7 +106,7 @@ class _SpyTwin:
         self,
         zone: contracts.ZoneId,
         exog_forecast: Sequence[contracts.ExogenousStepInput],
-        dt_s: float = 900.0,
+        dt_s: float,
     ) -> contracts.CompiledHorizonStepper:
         return self._inner.compile_horizon_stepper(zone, exog_forecast, dt_s)
 

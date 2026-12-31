@@ -294,8 +294,8 @@ def select_outdoor_temp(
 
 def compute_interfloor_boundaries(
     room_temps_c: Mapping[str, float | None],
-    last_valid_cache: Mapping[str, tuple[float, int]] | None = None,
-    ts_utc: int = 0,
+    last_valid_cache: Mapping[str, tuple[float, int]] | None,
+    ts_utc: int,
     *,
     mutate_cache: bool = True,
 ) -> tuple[float, float]:
@@ -424,7 +424,7 @@ def compute_internal_and_ac_loads_kt(
     ac_defrost: bool,
     t_out_c: float,
     eta_ac: float,
-    desk_state: dict[str, Any] | None = None,
+    desk_state: dict[str, Any] | None,
     dt_s: float = float(const.DT_STEP_S),
 ) -> tuple[float, float]:
     """Computes internal gains and split-AC thermal load for attic `kantoor`.

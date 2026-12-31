@@ -331,7 +331,7 @@ class CandidateGenerator:
         add_candidate: Callable[[Sequence[HeatingBlock]], None],
         *,
         has_large_setpoint_gap: bool,
-        step_slots: Sequence[int] = (),
+        step_slots: Sequence[int],
     ) -> None:
         max_new_block_len = len(self.ctx.slots) - min_new_start_slot
         valley_set = set(valleys)

@@ -416,7 +416,7 @@ def extract_clean_regime_windows(
     hist: preprocessing.PreprocessedHistory,
     zone: contracts.ZoneId,
     d_init: Sequence[float],
-    min_k0: int = 144,
+    min_k0: int,
     max_per_regime: int = 24,
 ) -> list[TrainingWindow]:
     """Extracts clean high-excitation windows for `night`, `heat`, `solar`, `ac`.

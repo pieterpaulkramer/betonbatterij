@@ -403,7 +403,7 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
             self,
             columns: Mapping[str, Sequence[float | int]],
             context: Mapping[str, Any],
-            mode: str = "manual",
+            mode: str,
             *,
             inhibit_reason: str | None = None,
         ) -> Any:

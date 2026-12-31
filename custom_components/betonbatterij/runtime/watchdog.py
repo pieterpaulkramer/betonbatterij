@@ -10,7 +10,6 @@ in `domain/control/mode_controller.py`.
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -36,8 +35,6 @@ from ..domain.control_contracts import (
     ZoneKey,
 )
 from ..house_config import (
-    HOUSE_ENTITIES,
-    ROOM_SENSORS,
     HouseEntityConfig,
     RoomSensorConfig,
 )
@@ -109,8 +106,8 @@ class WatchdogManager:
     def __init__(
         self,
         hass: HomeAssistant,
-        entities: HouseEntityConfig = HOUSE_ENTITIES,
-        room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
+        entities: HouseEntityConfig,
+        room_sensors: Mapping[str, RoomSensorConfig],
     ) -> None:
         """Initialize the watchdog manager and monotonic duration trackers."""
         self.hass = hass
@@ -338,14 +335,12 @@ class WatchdogManager:
     def check_1m(
         self,
         now_utc: int,
-        monotonic_s: float | None = None,
+        monotonic_s: float,
         *,
         heated_zones: frozenset[ZoneKey] | frozenset[str] = frozenset(),
     ) -> WatchdogCheckResult:
         """Run one 1-minute sensor-staleness, manifold, and HeishaMon pass."""
-        current_mono_s = (
-            float(monotonic_s) if monotonic_s is not None else time.monotonic()
-        )
+        current_mono_s = float(monotonic_s)
         heated_zone_names = {str(zone_id) for zone_id in heated_zones}
         zone_health = {
             zone_key: self._check_zone_sensor(

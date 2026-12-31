@@ -1463,7 +1463,7 @@ class HpExecutor:
         self,
         ctx: _StepContext,
         *,
-        pump: bool | None = None,
+        pump: bool | None,
         open_zones: Sequence[zones.ZoneKey] = (),
         close_zones: Sequence[zones.ZoneKey] = (),
     ) -> None:

@@ -173,10 +173,10 @@ class ZoneParameterSnapshot:
     """Immutable per-zone parameter and fit-diagnostics snapshot for rollback."""
 
     params: contracts.ZoneParameters
-    posterior_std: Mapping[str, float] = dataclasses.field(default_factory=dict)
-    corr: Mapping[str, Mapping[str, float]] = dataclasses.field(default_factory=dict)
-    collinear: tuple[str, ...] = ()
-    bound_warnings: tuple[str, ...] = ()
+    posterior_std: Mapping[str, float]
+    corr: Mapping[str, Mapping[str, float]]
+    collinear: tuple[str, ...]
+    bound_warnings: tuple[str, ...]
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -416,7 +416,7 @@ class _OnlineZoneStepInput:
     hum_changed: bool
     stale: bool
     aanwezig: bool
-    t_surf_meas_c: float | None = None
+    t_surf_meas_c: float | None
 
 
 def _sync_khx_for_zones(
@@ -440,8 +440,8 @@ def _evaluate_both_zones_14d(
     flow_rates_l_min: Mapping[str, float],
     k_hx_by_group: Mapping[str, float],
     *,
-    site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
-    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    site_geometry: contracts.SiteGeometry,
+    buffer_offsets: contracts.BufferSensorOffsets,
     history_cache: preprocessing.HistoryCache | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
     """Computes 14d `ZoneEvaluationReport`s for `wk` and `kantoor` purely."""
@@ -484,9 +484,9 @@ def _fit_cop_with_mode(
     columns: Mapping[str, Sequence[float | int]],
     current_cop: contracts.CopParameters,
     mode: Literal["manual", "auto_weekly"],
-    lat_deg: float = building.LATITUDE_DEG,
-    lon_deg: float = building.LONGITUDE_DEG,
-    eval_columns: Mapping[str, Sequence[float | int]] | None = None,
+    lat_deg: float,
+    lon_deg: float,
+    eval_columns: Mapping[str, Sequence[float | int]] | None,
 ) -> tuple[contracts.CopParameters, dict[str, Any]]:
     """Fits `CopParameters` and applies `0.80 / 0.20` damping in `auto_weekly`."""
     fitted_cop, diag_raw = cop_calibration.fit_cop_parameters(
@@ -733,7 +733,7 @@ class _ThermalTwinBase:
         zone: contracts.ZoneId,
         state: contracts.ThermalState | None,
         exog: contracts.ExogenousStepInput,
-        actuator: contracts.ActuatorStepInput | None = None,
+        actuator: contracts.ActuatorStepInput | None,
         dt_s: float = 300.0,
     ) -> contracts.SimulationStepResult:
         """Executes one side-effect-free forward ZOH step from `state`."""
@@ -788,7 +788,7 @@ class _ThermalTwinBase:
         self,
         zone: contracts.ZoneId,
         exog_forecast: Sequence[contracts.ExogenousStepInput],
-        dt_s: float = 900.0,
+        dt_s: float,
     ) -> contracts.CompiledHorizonStepper:
         """Compiles a zero-allocation ZOH stepper over `exog_forecast`."""
         ps = self._planning_snapshot()
@@ -1002,11 +1002,11 @@ class TwinPlanningSnapshot(_ThermalTwinBase):
     k_hx_by_group_w_k: Mapping[str, float]
     t_floor_proxy_c: Mapping[str, float]
     interfloor_cache: Mapping[str, tuple[float, int]]
-    lat_deg: float = building.LATITUDE_DEG
-    lon_deg: float = building.LONGITUDE_DEG
-    pv_peak_kwp: float = building.PV_PEAK_KWP
-    pv_tilt_deg: float = building.PV_TILT_DEG
-    pv_azimuth_deg: float = building.PV_AZIMUTH_DEG
+    lat_deg: float
+    lon_deg: float
+    pv_peak_kwp: float
+    pv_tilt_deg: float
+    pv_azimuth_deg: float
 
     def __post_init__(self) -> None:
         """Freezes defensive copies of all mapping fields into read-only views."""
@@ -1737,7 +1737,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     def compute_calibration_plan(
         columns: Mapping[str, Sequence[float | int]],
         context: CalibrationContext,
-        mode: Literal["manual", "auto_weekly"] = "manual",
+        mode: Literal["manual", "auto_weekly"],
         *,
         inhibit_reason: str | None = None,
     ) -> CalibrationPlan:
@@ -2098,7 +2098,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     def run_calibration(
         self,
         columns: Mapping[str, Sequence[float | int]],
-        mode: Literal["manual", "auto_weekly"] = "manual",
+        mode: Literal["manual", "auto_weekly"],
         *,
         inhibit_reason: str | None = None,
     ) -> dict[str, Any]:

@@ -339,7 +339,7 @@ def _lyapunov_van_loan_3x3(
     s_steps: int,
     h: float,
     c_diag_scaled: tuple[float, float, float],
-    a_h_init: Mat3 | None = None,
+    a_h_init: Mat3 | None,
 ) -> Mat3:
     """Integrates `Q_d` for scaled diagonal spectral density `c_diag_scaled`."""
     c_term: Mat3 = (
@@ -411,8 +411,8 @@ def _combine_qd_from_basis(
 
 def discretize_zoh_3x3(
     params: contracts.ZoneParameters,
-    dt_s: float = float(const.DT_STEP_S),
-    sigma_d_w: float = 110.0,
+    dt_s: float,
+    sigma_d_w: float,
     u_pump: float = 0.0,
     q_fh_w: float = 0.0,
     q_air_vent: float = 0.0,
@@ -560,10 +560,10 @@ def compute_cold_start_floor(
     t_air_c: float,
     exog: contracts.ExogenousStepInput,
     *,
-    q_fh_w: float = 0.0,
-    q_ac_w: float = 0.0,
-    u_pump: float = 0.0,
-    t_buf_top_c: float | None = None,
+    q_fh_w: float,
+    q_ac_w: float,
+    u_pump: float,
+    t_buf_top_c: float | None,
 ) -> tuple[float, float]:
     """Computes cold-start `(t_floor_0, p11_0)` on the slow eigenmode manifold."""
     t_air = float(t_air_c)
@@ -784,7 +784,7 @@ def tobit_equivalent_innovation(
     half_width_k: float,
     mu_minus: float,
     p00_minus: float,
-    sigma_eps_k: float = 0.03,
+    sigma_eps_k: float,
 ) -> tuple[float, float] | None:
     """Computes moment-matched `(e_eff, r_eff)` for `y` in deadband interval."""
     var_y = max(1e-10, p00_minus + sigma_eps_k * sigma_eps_k)

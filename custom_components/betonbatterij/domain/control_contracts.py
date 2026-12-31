@@ -403,7 +403,7 @@ class KpiSnapshot:
     comfort_active_7d_pct: float | None
     comfort_wk_7d_pct: float | None
     comfort_measured_quarters: int
-    comfort_per_zone_pct: Mapping[ZoneKey, float] = field(default_factory=dict)
+    comfort_per_zone_pct: Mapping[ZoneKey, float]
 
 
 @dataclass(frozen=True, slots=True)

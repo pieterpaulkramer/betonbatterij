@@ -558,7 +558,7 @@ class StubTwin:
         self,
         zone: contracts.ZoneId,
         exog_forecast: Sequence[contracts.ExogenousStepInput],
-        dt_s: float = 900.0,
+        dt_s: float,
     ) -> contracts.CompiledHorizonStepper:
         raise NotImplementedError
 

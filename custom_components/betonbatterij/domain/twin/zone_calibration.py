@@ -585,7 +585,7 @@ def _blend_zone_parameters(
     new_p: contracts.ZoneParameters,
     alpha_new: float,
     *,
-    keep_new_khx: bool = False,
+    keep_new_khx: bool,
 ) -> contracts.ZoneParameters:
     """Linearly blends `old_p` and `new_p` with weight `alpha_new`."""
     a = min(1.0, max(0.0, alpha_new))

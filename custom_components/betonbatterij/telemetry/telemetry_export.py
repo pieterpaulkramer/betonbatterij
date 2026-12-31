@@ -92,7 +92,7 @@ CSV_EXPORT_COLUMNS: tuple[str, ...] = (
 )
 
 
-def _fmt_csv_float(val: float | None, decimals: int = 3) -> str:
+def _fmt_csv_float(val: float | None, decimals: int) -> str:
     """Formats a finite float to `decimals` places, or `""` when missing."""
     if val is None or not math.isfinite(val):
         return ""

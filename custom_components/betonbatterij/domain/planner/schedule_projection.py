@@ -87,7 +87,7 @@ def _is_schedule_active(
     schedules_by_entity: Mapping[str, WeeklySchedule],
     ts_utc: int,
     *,
-    workdays_by_date: Mapping[date, bool] | None,
+    workdays_by_date: Mapping[date, bool],
     tz_name: str,
 ) -> bool:
     local_dt = time_utils.utc_to_local_dt(
@@ -96,9 +96,7 @@ def _is_schedule_active(
     )
     if zone_profile.use_workday:
         local_date = local_dt.date()
-        known = (
-            workdays_by_date.get(local_date) if workdays_by_date is not None else None
-        )
+        known = workdays_by_date.get(local_date)
         is_workday = bool(known) if known is not None else local_date.weekday() < 5
         if not is_workday:
             return False
@@ -118,8 +116,8 @@ def _is_schedule_active(
 def _estimate_unmodeled_raw_preheat_min(
     t_air_c: float | None,
     t_target_c: float,
-    heat_rate_c_per_h: float = DEFAULT_UNMODELED_HEAT_RATE_C_PER_H,
-    dead_time_min: int = 30,
+    heat_rate_c_per_h: float,
+    dead_time_min: int,
 ) -> float:
     parsed_rate = primitives.parse_finite_float(heat_rate_c_per_h)
     if parsed_rate is not None and parsed_rate > 0.0:
@@ -139,8 +137,8 @@ def _estimate_unmodeled_raw_preheat_min(
 def compute_unmodeled_preheat_lead_slots(
     t_air_c: float | None,
     t_target_c: float,
-    heat_rate_c_per_h: float = DEFAULT_UNMODELED_HEAT_RATE_C_PER_H,
-    dead_time_min: int = 30,
+    heat_rate_c_per_h: float,
+    dead_time_min: int,
 ) -> int:
     """Computes 15-min preheat lead slots in `[2, 24]` for unmodeled zones."""
     raw_lead_min = _estimate_unmodeled_raw_preheat_min(
@@ -161,8 +159,8 @@ def find_next_active_block_start_utc(
     ts_utc: int,
     *,
     schedules_by_entity: Mapping[str, WeeklySchedule],
-    workdays_by_date: Mapping[date, bool] | None = None,
-    tz_name: str = time_utils.DEFAULT_TZ_NAME,
+    workdays_by_date: Mapping[date, bool],
+    tz_name: str,
     max_lookahead_slots: int = HORIZON_MAX_SLOTS,
 ) -> int | None:
     """Returns the UTC start of the next active 15-min slot after `ts_utc`."""

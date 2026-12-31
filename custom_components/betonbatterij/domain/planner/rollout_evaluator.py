@@ -492,7 +492,7 @@ class RolloutEvaluator:
         baseline_eval: CandidateEval,
         *,
         check_sink: bool,
-        passive_cost_prefixes: PassiveCostPrefixes | None = None,
+        passive_cost_prefixes: PassiveCostPrefixes | None,
     ) -> RolloutEvaluator:
         """Returns a configured copy anchored on `baseline_eval`."""
         return dataclasses.replace(

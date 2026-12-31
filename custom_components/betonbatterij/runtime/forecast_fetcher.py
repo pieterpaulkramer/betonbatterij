@@ -44,7 +44,7 @@ from ..domain.control_contracts import (
 )
 from ..domain.forecast import horizon, prices, weather
 from ..domain.physics import building
-from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
+from ..house_config import HouseEntityConfig
 from .ha_reader import get_state, read_bool_state
 
 _LOGGER = logging.getLogger(__name__)
@@ -340,7 +340,7 @@ class ForecastFetcher:
     def __init__(
         self,
         hass: HomeAssistant,
-        entities: HouseEntityConfig = HOUSE_ENTITIES,
+        entities: HouseEntityConfig,
         *,
         tz_name: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,

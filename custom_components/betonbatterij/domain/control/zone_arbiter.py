@@ -108,7 +108,7 @@ def _build_zone_intent(
     display_target_c: float | None,
     internal_target_c: float | None,
     reason: ReasonCode,
-    zone_demand: ActiveTarget | None = None,
+    zone_demand: ActiveTarget | None,
 ) -> ZoneIntent:
     """Builds a `ZoneIntent`, forwarding `ActiveTarget` override metadata."""
     if zone_demand is not None:

@@ -83,9 +83,9 @@ def _build_intent(
     target_temp_c: float | None = None,
     fan_mode: FanModeLiteral = "quiet",
     request_floor_valve: bool = False,
-    send_command: bool = True,
+    send_command: bool,
     override_active: bool = False,
-    reason: ReasonCode = ReasonCode.ON_TARGET,
+    reason: ReasonCode,
     preheat_hold: bool = False,
 ) -> OfficeAcIntent:
     """Constructs an immutable `OfficeAcIntent`."""
@@ -110,7 +110,7 @@ def _floor_piggyback(
     was_floor_open: bool,
     ac_available: bool,
     idle_reason: ReasonCode,
-    preheat_hold: bool = False,
+    preheat_hold: bool,
 ) -> OfficeAcIntent:
     """Floor-only `FLOOR_PIGGYBACK` mode (keeps split-AC off while floor runs)."""
     needs_floor_heat = air_temp_c < setpoint_c or (
@@ -172,7 +172,7 @@ def _evaluate_defrost(
     floor_heat_available: bool,
     want_floor: bool,
     mhi_override_active: bool,
-    preheat_hold: bool = False,
+    preheat_hold: bool,
 ) -> OfficeAcIntent:
     """Handles MHI outdoor-unit defrost veto with optional floor piggyback."""
     floor_piggyback_ok = bool(floor_heat_available and want_floor)
@@ -296,7 +296,7 @@ def _evaluate_active_comfort_ac(
     previous_mode: OfficeMode,
     prev_ac_heating: bool,
     previous_fan_mode: FanModeLiteral | None,
-    preheat_hold: bool = False,
+    preheat_hold: bool,
 ) -> OfficeAcIntent:
     """Evaluates BOOST preheat and `AC_MAINTAIN` hysteresis during comfort."""
     # Cold BOOST triggers AC_PREHEAT on "medium".

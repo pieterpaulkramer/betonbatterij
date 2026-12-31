@@ -9,7 +9,7 @@ dataclasses, and `ThermalTwinProtocol` defines the read-only planner/control bou
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import dataclass, field, fields
 from typing import Literal, NamedTuple, Protocol, runtime_checkable
 
 from . import primitives
@@ -95,7 +95,7 @@ class ZoneParameters:
     tau_d_h: float
     eta_ac: float
     k_hx_w_k: float
-    h_up_w_k: float = 0.0
+    h_up_w_k: float
 
     def to_dict(self) -> dict[str, float]:
         """Serializes all scalar parameters to a plain `dict[str, float]`."""
@@ -134,8 +134,6 @@ class ZoneParameters:
                 kwargs[f.name] = parsed
             elif defaults is not None:
                 kwargs[f.name] = float(getattr(defaults, f.name))
-            elif f.default is not MISSING:
-                kwargs[f.name] = float(f.default)
             else:
                 raise ValueError(
                     f"Missing or non-finite ZoneParameters field '{f.name}'"
@@ -249,7 +247,7 @@ class SiteGeometry:
 
     latitude_deg: float
     longitude_deg: float
-    pv_geometry: PvGeometry | None = None
+    pv_geometry: PvGeometry | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,7 +454,7 @@ class ZoneEvaluationReport:
     zone: ZoneId
     ts_evaluated_utc: int
     overall_6h: RegimeHindcastMetrics
-    by_regime: dict[str, RegimeHindcastMetrics] = field(default_factory=dict)
+    by_regime: dict[str, RegimeHindcastMetrics]
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,7 +538,7 @@ class ThermalTwinProtocol(Protocol):
         self,
         zone: ZoneId,
         exog_forecast: Sequence[ExogenousStepInput],
-        dt_s: float = 900.0,
+        dt_s: float,
     ) -> CompiledHorizonStepper:
         """Compiles a zero-allocation ZOH stepper over `exog_forecast`."""
         ...

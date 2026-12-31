@@ -31,7 +31,7 @@ from ..domain.control_contracts import (
     WpOperatingModeCommand,
     ZoneKey,
 )
-from ..house_config import HOUSE_ENTITIES, HouseEntityConfig
+from ..house_config import HouseEntityConfig
 from .ha_reader import get_state
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ class ActuatorAdapter:
     def __init__(
         self,
         hass: HomeAssistant,
-        entities: HouseEntityConfig = HOUSE_ENTITIES,
+        entities: HouseEntityConfig,
     ) -> None:
         """Initialize the actuator adapter bound to `entities`."""
         self.hass = hass
@@ -439,7 +439,7 @@ class ActuatorAdapter:
         step_calls: Sequence[_ServiceCall],
         report: DispatchReport,
         *,
-        fail_fast: bool = False,
+        fail_fast: bool,
     ) -> bool:
         all_succeeded = True
         for call in step_calls:

@@ -426,8 +426,8 @@ def _step_outdoor_temp(
     columns: Mapping[str, Sequence[float | int]],
     idx: int,
     ts_i: int,
-    lat_deg: float = building.LATITUDE_DEG,
-    lon_deg: float = building.LONGITUDE_DEG,
+    lat_deg: float,
+    lon_deg: float,
 ) -> float:
     """Resolves outdoor temperature at row `idx`."""
     return solar_weather.select_outdoor_temp(
@@ -660,8 +660,8 @@ def _extract_single_dhw_run(
 def _extract_cop_runs(
     columns: Mapping[str, Sequence[float | int]],
     bias_ref_params: contracts.CopParameters,
-    lat_deg: float = building.LATITUDE_DEG,
-    lon_deg: float = building.LONGITUDE_DEG,
+    lat_deg: float,
+    lon_deg: float,
 ) -> tuple[list[_CvRunSample], list[_DhwRunSample]]:
     """Extracts qualifying CV (`>= 60 min`) and DHW (`<= 50.5 °C`) runs."""
     f_comp = columns.get("f_comp_hz", ())
