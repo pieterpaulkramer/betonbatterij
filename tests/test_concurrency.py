@@ -35,6 +35,7 @@ from homeassistant.util import dt as dt_util
 import custom_components.betonbatterij as betonbatterij
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.control import mhi_ac_guard
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.domain.twin import engine as twin_engine
 from custom_components.betonbatterij.domain.twin import episode_bank as episode_bank_mod
@@ -782,7 +783,7 @@ async def test_clear_all_overrides_serialized_with_inflight_mhi_call(
     now_utc = _now_utc(60)
     _hass, coord = await _setup_live_coord(now_utc)
     prev_cmd = cc.MhiAcCommand(hvac_mode="off", swing_mode="lowest")
-    coord._executor.mhi_guard.restore_override(None, prev_cmd)
+    coord._executor.mhi_guard = mhi_ac_guard.MhiAcGuard(last_sent_cmd=prev_cmd)
     coord.runtime_state = replace(
         coord.runtime_state,
         overrides=replace(

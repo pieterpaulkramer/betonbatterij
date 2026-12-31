@@ -242,52 +242,46 @@ class HpExecutor:
     def _clear_exercise(self) -> None:
         self._exercise = None
 
-    def restore_from_persistence(
-        self,
+    @classmethod
+    def from_persistence(
+        cls,
         persisted: ExecutionPersistenceState,
         utc_now: int,
         mono_now: float,
+        *,
+        options: UserPlannerOptions | None = None,
         live_telemetry: ExecutionTelemetry | None = None,
-    ) -> None:
-        """Restores physical guard timers with conservative `±60 s` NTP margins."""
-        self._clear_cv_state()
-        self._clear_dhw_state()
-        self._clear_exercise()
-        self._last_clock = (mono_now, utc_now)
-        self._pvc_ticks = 0
-        self._defrost = None
-        self._dhw_just_completed = False
-        self._dhw_completed_intent_utc = None
-        self._dhw_retry_after_mono = None
-        self._step_down_mono = None
-        self._drain_started_mono = None
-        self._valve_opened_mono = {}
-
-        self._cv_started_mono = hp_guards.reconstruct_min_guard_mono(
+    ) -> HpExecutor:
+        """Constructs an executor restored with conservative `±60 s` NTP margins."""
+        executor = cls(options)
+        executor._last_clock = (mono_now, utc_now)
+        executor._cv_started_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.run_started_utc, utc_now, mono_now
         )
-        self._comp_stopped_mono = hp_guards.reconstruct_min_guard_mono(
+        executor._comp_stopped_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.run_stopped_utc, utc_now, mono_now
         )
         restored_defrost_ended_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.defrost_ended_utc, utc_now, mono_now
         )
-        self._last_defrost_ended_mono = restored_defrost_ended_mono
-        self._last_z1_write_mono = hp_guards.reconstruct_min_guard_mono(
+        executor._last_defrost_ended_mono = restored_defrost_ended_mono
+        executor._last_z1_write_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.last_z1_write_utc, utc_now, mono_now
         )
-        self._last_z1_target_c = persisted.last_z1_target_c
-        self._last_exercise_utc = persisted.last_summer_exercise_utc
-        self._eeprom.restore(persisted.eeprom_write_timestamps_24h, utc_now)
+        executor._last_z1_target_c = persisted.last_z1_target_c
+        executor._last_exercise_utc = persisted.last_summer_exercise_utc
+        executor._eeprom = EepromBudget.from_persisted(
+            persisted.eeprom_write_timestamps_24h, utc_now
+        )
 
         in_defrost_recovery = restored_defrost_ended_mono is not None and not (
             elapsed_at_least(mono_now, restored_defrost_ended_mono, DEFROST_RECOVERY_S)
         )
         if live_telemetry is not None and live_telemetry.wp_defrosting:
-            self._defrost = _DefrostState(started_mono=mono_now, ended_mono=None)
-            self._last_defrost_ended_mono = None
+            executor._defrost = _DefrostState(started_mono=mono_now, ended_mono=None)
+            executor._last_defrost_ended_mono = None
         elif in_defrost_recovery:
-            self._defrost = _DefrostState(
+            executor._defrost = _DefrostState(
                 started_mono=mono_now,
                 ended_mono=restored_defrost_ended_mono,
             )
@@ -295,7 +289,7 @@ class HpExecutor:
         tel = live_telemetry
         open_online: list[zones.ZoneKey] = []
         if tel is None:
-            self._cv_active = persisted.wp_currently_running
+            executor._cv_active = persisted.wp_currently_running
             restore_harvest = persisted.harvest_started_utc is not None
         else:
             f_comp = (
@@ -322,17 +316,17 @@ class HpExecutor:
                 and tel.wp_heating_mode == "direct"
             ):
                 if tel.dhw.threeway_valve == "Tank":
-                    self._dhw_active = True
-                    self._dhw_started_mono = mono_now
-                    self._dhw_seen_tank = True
-                    self._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
+                    executor._dhw_active = True
+                    executor._dhw_started_mono = mono_now
+                    executor._dhw_seen_tank = True
+                    executor._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
                 elif tel.wp_heatpump_on is True and op_mode == "dhw_only":
-                    self._dhw_active = True
-                    self._dhw_started_mono = mono_now
-                    self._dhw_seen_tank = False
-                    self._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
-                elif self._defrost is not None:
-                    self._cv_active = persisted.wp_currently_running
+                    executor._dhw_active = True
+                    executor._dhw_started_mono = mono_now
+                    executor._dhw_seen_tank = False
+                    executor._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
+                elif executor._defrost is not None:
+                    executor._cv_active = persisted.wp_currently_running
                 elif (
                     tel.wp_heatpump_on is True
                     and op_mode in ("heat_only", "heat_dhw")
@@ -341,34 +335,34 @@ class HpExecutor:
                         or (tel.ec_pump_on is True and persisted.wp_currently_running)
                     )
                 ):
-                    self._cv_active = True
+                    executor._cv_active = True
                     if (
                         f_comp >= COMPRESSOR_RUNNING_HZ
-                        and self._cv_started_mono is None
+                        and executor._cv_started_mono is None
                     ):
-                        self._cv_started_mono = mono_now
+                        executor._cv_started_mono = mono_now
                 elif (
                     persisted.wp_currently_running
                     and tel.wp_heatpump_on is not True
                     and f_comp < COMPRESSOR_RUNNING_HZ
                 ):
-                    self._comp_stopped_mono = mono_now
-                    self._cv_started_mono = None
+                    executor._comp_stopped_mono = mono_now
+                    executor._cv_started_mono = None
             elif (
                 not tel.wp_cooling_active
-                and (self._defrost is not None or not heishamon_ready)
+                and (executor._defrost is not None or not heishamon_ready)
                 and persisted.wp_currently_running
             ):
-                self._cv_active = True
+                executor._cv_active = True
 
             restore_harvest = (
                 persisted.harvest_started_utc is not None
                 and tel.ec_pump_on is True
-                and not self._cv_active
+                and not executor._cv_active
                 and not tel.wp_cooling_active
             )
 
-        self._harvest.restore(
+        executor._harvest = BufferHarvestGuard.from_persisted(
             persisted.harvest_started_utc,
             persisted.harvest_stopped_utc,
             utc_now,
@@ -378,18 +372,19 @@ class HpExecutor:
         )
         if tel is not None:
             flow_active = (
-                self._defrost is not None
-                or self._dhw_active
-                or self._cv_active
-                or self._harvest.active
+                executor._defrost is not None
+                or executor._dhw_active
+                or executor._cv_active
+                or executor._harvest.active
                 or tel.ec_pump_on is True
             )
             anchor = mono_now - VALVE_PREOPEN_S if flow_active else mono_now
-            self._valve_opened_mono = {z: anchor for z in open_online}
+            executor._valve_opened_mono = {z: anchor for z in open_online}
 
-        self._primary_activity, self._secondary_activity = (
-            self._derive_restored_activities(mono_now, tel)
+        executor._primary_activity, executor._secondary_activity = (
+            executor._derive_restored_activities(mono_now, tel)
         )
+        return executor
 
     def _derive_restored_activities(
         self, mono_now: float, tel: ExecutionTelemetry | None

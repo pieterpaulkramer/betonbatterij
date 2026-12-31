@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.betonbatterij import const, house_config
 from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.control import mhi_ac_guard
 from custom_components.betonbatterij.domain.forecast import prices
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.runtime import coordinator, persistence, snapshot
@@ -593,7 +594,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     sent_ac = cc.MhiAcCommand(
         hvac_mode="heat", target_temp_c=21.0, fan_mode="medium", swing_mode="lowest"
     )
-    coord._executor.mhi_guard.restore_override(None, sent_ac)
+    coord._executor.mhi_guard = mhi_ac_guard.MhiAcGuard(last_sent_cmd=sent_ac)
     coord.runtime_state = replace(
         coord.runtime_state,
         execution=cc.ExecutionPersistenceState(
@@ -810,7 +811,9 @@ async def test_stale_kantoor_sensor_stops_ac_and_clears_mhi_override() -> None:
 
     # Healthy tick respects active MHI IR override.
     override_until = now_utc + 7200
-    coord._executor.mhi_guard.restore_override(override_until)
+    coord._executor.mhi_guard = mhi_ac_guard.MhiAcGuard(
+        override_until_utc=override_until
+    )
     coord.runtime_state = replace(
         coord.runtime_state,
         overrides=replace(

@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from .. import contracts, primitives, zones
 from ..control_contracts import (
@@ -159,8 +159,21 @@ class EepromBudget:
 
     __slots__ = ("_timestamps",)
 
-    def __init__(self) -> None:
-        self._timestamps: deque[int] = deque()
+    def __init__(self, timestamps: Sequence[int] = ()) -> None:
+        """Initializes the budget with pre-sorted, in-window timestamps.
+
+        Args:
+            timestamps: UTC epoch seconds sorted ascending and already pruned to
+                the rolling 24 h window. Use `from_persisted()` for raw persisted
+                data so `prune()` remains exact.
+        """
+        self._timestamps: deque[int] = deque(timestamps)
+
+    @classmethod
+    def from_persisted(cls, timestamps: Sequence[int], utc_now: int) -> EepromBudget:
+        """Constructs a budget from persisted timestamps within the 24 h window."""
+        cutoff_utc = utc_now - EEPROM_WINDOW_S
+        return cls(sorted(ts for ts in timestamps if ts > cutoff_utc))
 
     @property
     def writes_24h(self) -> int:
@@ -170,10 +183,6 @@ class EepromBudget:
         cutoff_utc = now_utc - EEPROM_WINDOW_S
         while self._timestamps and self._timestamps[0] <= cutoff_utc:
             self._timestamps.popleft()
-
-    def restore(self, timestamps: Sequence[int], utc_now: int) -> None:
-        cutoff_utc = utc_now - EEPROM_WINDOW_S
-        self._timestamps = deque(sorted(ts for ts in timestamps if ts > cutoff_utc))
 
     def export_timestamps(self, ref_utc: int | None) -> tuple[int, ...]:
         if ref_utc is not None:
@@ -214,10 +223,16 @@ class BufferHarvestGuard:
         "_stopped_mono",
     )
 
-    def __init__(self) -> None:
-        self._started_mono: float | None = None
-        self._stopped_mono: float | None = None
-        self._active_zones: set[zones.ZoneKey] = set()
+    def __init__(
+        self,
+        *,
+        started_mono: float | None = None,
+        stopped_mono: float | None = None,
+        active_zones: Iterable[zones.ZoneKey] = (),
+    ) -> None:
+        self._started_mono: float | None = started_mono
+        self._stopped_mono: float | None = stopped_mono
+        self._active_zones: set[zones.ZoneKey] = set(active_zones)
         self._post_cv_zones: set[zones.ZoneKey] = set()
         self._low_mono_by_zone: dict[zones.ZoneKey, float] = {}
 
@@ -253,8 +268,9 @@ class BufferHarvestGuard:
             self._stopped_mono = mono_s
         self.clear_active()
 
-    def restore(
-        self,
+    @classmethod
+    def from_persisted(
+        cls,
         harvest_started_utc: int | None,
         harvest_stopped_utc: int | None,
         utc_now: int,
@@ -262,17 +278,24 @@ class BufferHarvestGuard:
         *,
         active_on_restore: bool = False,
         open_zones: Sequence[zones.ZoneKey] = (),
-    ) -> None:
-        """Restores harvest timers conservatively (`+60 s` max / `-60 s` min)."""
-        self.clear_active()
-        self._stopped_mono = reconstruct_min_guard_mono(
+    ) -> BufferHarvestGuard:
+        """Constructs a guard with conservative NTP margins (`+60 s` / `-60 s`)."""
+        stopped_mono = reconstruct_min_guard_mono(
             harvest_stopped_utc, utc_now, mono_now
         )
         if harvest_started_utc is not None and active_on_restore:
-            self._started_mono = reconstruct_max_guard_mono(
+            started_mono = reconstruct_max_guard_mono(
                 harvest_started_utc, utc_now, mono_now
             )
-            self._active_zones = set(open_zones)
+            active_zones: tuple[zones.ZoneKey, ...] = tuple(open_zones)
+        else:
+            started_mono = None
+            active_zones = ()
+        return cls(
+            started_mono=started_mono,
+            stopped_mono=stopped_mono,
+            active_zones=active_zones,
+        )
 
     @staticmethod
     def filter_safe_valves(

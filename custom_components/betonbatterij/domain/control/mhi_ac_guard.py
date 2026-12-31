@@ -84,12 +84,19 @@ def _live_as_command(
 class MhiAcGuard:
     """Stateful MHI attic split-AC echo tracker, IR-override & defrost guard."""
 
-    def __init__(self) -> None:
-        self._last_sent_cmd: MhiAcCommand | None = None
+    def __init__(
+        self,
+        *,
+        override_until_utc: int | None = None,
+        last_sent_cmd: MhiAcCommand | None = None,
+    ) -> None:
+        self._last_sent_cmd: MhiAcCommand | None = last_sent_cmd
         self._sent_mono: float | None = None
-        self._observed_mode: str | None = None
+        self._observed_mode: str | None = (
+            last_sent_cmd.hvac_mode if last_sent_cmd is not None else None
+        )
         self._reacquire_pending: bool = False
-        self._override_until_utc: int | None = None
+        self._override_until_utc: int | None = override_until_utc
 
     @property
     def override_until_utc(self) -> int | None:
@@ -106,21 +113,6 @@ class MhiAcGuard:
         return (
             self._override_until_utc is not None and now_utc < self._override_until_utc
         )
-
-    def restore_override(
-        self,
-        override_until_utc: int | None,
-        last_sent_cmd: MhiAcCommand | None = None,
-    ) -> None:
-        """Restores persisted MHI override expiry and last command after restart."""
-        self._override_until_utc = override_until_utc
-        self._last_sent_cmd = last_sent_cmd
-        if last_sent_cmd is not None:
-            self._observed_mode = last_sent_cmd.hvac_mode
-        else:
-            self._observed_mode = None
-        self._sent_mono = None
-        self._reacquire_pending = False
 
     def clear_override(self) -> None:
         """Explicitly releases an active MHI override without self-relatching.

@@ -222,10 +222,11 @@ class ExecutionRunner:
         """Reconcile `hp_executor` and valve edge tracker from live telemetry."""
         tel = bundle.telemetry
         self._prev_threeway_valve = tel.dhw.threeway_valve
-        self.hp_executor.restore_from_persistence(
+        self.hp_executor = hp_executor.HpExecutor.from_persistence(
             runtime.execution,
             utc_now,
             t_mono,
+            options=self.hp_executor.options,
             live_telemetry=tel,
         )
         self._needs_live_restore = False
@@ -269,16 +270,17 @@ class ExecutionRunner:
             )
         else:
             self._needs_live_restore = True
-            self.hp_executor.restore_from_persistence(
+            self.hp_executor = hp_executor.HpExecutor.from_persistence(
                 loaded_runtime.execution,
                 now_utc,
                 t_mono,
+                options=self.hp_executor.options,
                 live_telemetry=None,
             )
             runtime = loaded_runtime
-        self.mhi_guard.restore_override(
-            runtime.overrides.mhi_override_until_utc,
-            runtime.overrides.mhi_last_sent_cmd,
+        self.mhi_guard = mhi_ac_guard.MhiAcGuard(
+            override_until_utc=runtime.overrides.mhi_override_until_utc,
+            last_sent_cmd=runtime.overrides.mhi_last_sent_cmd,
         )
         return runtime
 
@@ -583,9 +585,9 @@ class ExecutionRunner:
             t_mono=t_mono,
             bundle=bundle,
         )
-        self.mhi_guard.restore_override(
-            restored_runtime.overrides.mhi_override_until_utc,
-            restored_runtime.overrides.mhi_last_sent_cmd,
+        self.mhi_guard = mhi_ac_guard.MhiAcGuard(
+            override_until_utc=restored_runtime.overrides.mhi_override_until_utc,
+            last_sent_cmd=restored_runtime.overrides.mhi_last_sent_cmd,
         )
         return restored_runtime
 

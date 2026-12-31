@@ -1785,7 +1785,6 @@ class _ClosedLoopRunner:
                 None, scenario, t_start, epex_outage=False
             ),
         )
-        self.executor = hp_executor.HpExecutor(opts)
         self.mhi_guard = mhi_ac_guard.MhiAcGuard()
         self.twin_snap = self.twin.capture_planning_snapshot()
         self._refresh_twin_views()
@@ -1796,8 +1795,12 @@ class _ClosedLoopRunner:
             snap_kt=self.snap_kt,
             floor_proxies=self.floor_proxies,
         )
-        self.executor.restore_from_persistence(
-            runtime.execution, t_start, 0.0, live_telemetry=init_tel
+        self.executor = hp_executor.HpExecutor.from_persistence(
+            runtime.execution,
+            t_start,
+            0.0,
+            options=opts,
+            live_telemetry=init_tel,
         )
 
         self.ctrl = SimControl(runtime=runtime)

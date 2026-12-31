@@ -384,8 +384,7 @@ def test_executor_global_defrost_veto_all_activities_and_restart_survival(
 def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> None:
     """Post-defrost restart hold, heat+pump CV restore, and Start-Kick defrost shift."""
     # 1. Restart 60 s after defrost ended: conservative -60 s skew holds full 300 s!
-    ex_def = hp_executor.HpExecutor()
-    ex_def.restore_from_persistence(
+    ex_def = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True,
             run_started_utc=BASE_UTC - 600,
@@ -417,8 +416,7 @@ def test_executor_defrost_restart_recovery_cv_restore_and_start_kick_shift() -> 
 
     # 2. Restart with wp_currently_running=True, hp_on=True, pump=True, f_comp=0 Hz
     # restores CV_HEATING / CV_FLOW without emitting redundant mode or pump writes.
-    ex_re = hp_executor.HpExecutor()
-    ex_re.restore_from_persistence(
+    ex_re = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True,
             run_started_utc=BASE_UTC - 120,
@@ -565,8 +563,9 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
     tel_post = replace(tel_def, wp_defrosting=False)
 
     # Defrost ended during HA reboot: enforces full 300 s recovery hold.
-    ex_done = hp_executor.HpExecutor()
-    ex_done.restore_from_persistence(exp, boot_utc, boot_mono, live_telemetry=tel_post)
+    ex_done = hp_executor.HpExecutor.from_persistence(
+        exp, boot_utc, boot_mono, live_telemetry=tel_post
+    )
     assert ex_done.primary_activity is _PA.DEFROST_HOLD
     assert ex_done.secondary_activity is _SA.HOLD
     assert (
@@ -583,8 +582,9 @@ def test_executor_mid_defrost_export_and_restart_recovery() -> None:
     )
 
     # Still defrosting on boot: clears recovery timer until defrost actually ends.
-    ex_still = hp_executor.HpExecutor()
-    ex_still.restore_from_persistence(exp, boot_utc, boot_mono, live_telemetry=tel_def)
+    ex_still = hp_executor.HpExecutor.from_persistence(
+        exp, boot_utc, boot_mono, live_telemetry=tel_def
+    )
     assert ex_still.primary_activity is _PA.DEFROST_HOLD
     assert ex_still.secondary_activity is _SA.HOLD
 
@@ -658,9 +658,8 @@ def test_executor_cooling_passthrough_safe_hold_and_pvc_emergency_stop() -> None
     assert p_ok.primary_activity is _PA.IDLE
     assert p_ok.secondary_activity is _SA.IDLE
 
-    # restore_from_persistence with live telemetry: Tank+Harvest, Harvest, Cooling.
-    ex_r = hp_executor.HpExecutor()
-    ex_r.restore_from_persistence(
+    # from_persistence with live telemetry: Tank+Harvest, Harvest, Cooling.
+    ex_r = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 60),
         BASE_UTC,
         500.0,
@@ -671,7 +670,7 @@ def test_executor_cooling_passthrough_safe_hold_and_pvc_emergency_stop() -> None
     assert ex_r.primary_activity is _PA.DHW
     assert ex_r.secondary_activity is _SA.BUFFER_HARVEST
 
-    ex_r.restore_from_persistence(
+    ex_r = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 60),
         BASE_UTC,
         500.0,
@@ -680,7 +679,7 @@ def test_executor_cooling_passthrough_safe_hold_and_pvc_emergency_stop() -> None
     assert ex_r.primary_activity is _PA.IDLE
     assert ex_r.secondary_activity is _SA.BUFFER_HARVEST
 
-    ex_r.restore_from_persistence(
+    ex_r = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(),
         BASE_UTC,
         500.0,
@@ -693,14 +692,14 @@ def test_executor_cooling_passthrough_safe_hold_and_pvc_emergency_stop() -> None
 def test_executor_restore_wp_stopped_during_downtime_enforces_cooldown() -> None:
     """Restoring a previously running WP now stopped enters COOLDOWN for min_off_s."""
     opts = cc.UserPlannerOptions(min_off_s=1200)
-    ex = hp_executor.HpExecutor(opts)
-    ex.restore_from_persistence(
+    ex = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True,
             run_started_utc=BASE_UTC - 600,
         ),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(hp_on=False, f_comp=0.0, pump=False, open_valves=(_ZK.WK,)),
     )
     assert ex.primary_activity is _PA.COOLDOWN
@@ -1070,15 +1069,15 @@ def test_executor_min_run_min_off_and_frost_guard_bypass() -> None:
     assert p_blk.wp_heatpump_cmd is None
 
     # FROST_GUARD bypasses both min_off_s cooldown AND the 40/40 EEPROM cap!
-    ex_fr = hp_executor.HpExecutor(opts)
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
-    ex_fr.restore_from_persistence(
+    ex_fr = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             run_stopped_utc=BASE_UTC - 60,
             eeprom_write_timestamps_24h=full_log,
         ),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(open_valves=(_ZK.WK,), pump=True),
     )
     it_frost = _intent(
@@ -1232,11 +1231,11 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
 
     # 1. Warning triggers at 80% (32/40) while cap_hit stays False.
     warn_log = tuple(BASE_UTC - 100 - i for i in range(32))
-    ex_warn = hp_executor.HpExecutor(opts)
-    ex_warn.restore_from_persistence(
+    ex_warn = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(eeprom_write_timestamps_24h=warn_log),
         BASE_UTC,
         1000.0,
+        options=opts,
     )
     p_warn = ex_warn.step(_intent(), _tel(), BASE_UTC, 1000.0)
     assert p_warn.eeprom_warning is True
@@ -1245,8 +1244,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
 
     # 2. CV stop (z1="off") & PVC emergency stop bypass the 40/40 cap!
-    ex_stop = hp_executor.HpExecutor(opts)
-    ex_stop.restore_from_persistence(
+    ex_stop = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True,
             run_started_utc=BASE_UTC - 600,
@@ -1254,6 +1252,7 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
         ),
         BASE_UTC,
         1000.0,
+        options=opts,
     )
     p_pvc = ex_stop.step(
         _intent(cv_run=True, open_zones=(_ZK.WK,)),
@@ -1271,11 +1270,11 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     assert p_pvc.secondary_activity is _SA.DRAINING
 
     # 4. DHW stop (wp_heatpump_cmd=False) bypasses the 40/40 cap without heat_only!
-    ex_dhw = hp_executor.HpExecutor(opts)
-    ex_dhw.restore_from_persistence(
+    ex_dhw = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(eeprom_write_timestamps_24h=full_log),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(wp_threeway_valve="Tank", op_mode="DHW only", hp_on=True),
     )
     assert ex_dhw.primary_activity is _PA.DHW
@@ -1292,14 +1291,14 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
 
     # 4. Missing buffer top sensor (None) exits harvest immediately under 40/40 cap.
     it_cv = _intent(ts_utc=BASE_UTC, cv_run=True, open_zones=(_ZK.WK,))
-    ex_none = hp_executor.HpExecutor(opts)
-    ex_none.restore_from_persistence(
+    ex_none = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             harvest_started_utc=BASE_UTC - 60,
             eeprom_write_timestamps_24h=full_log,
         ),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(
             pump=True,
             open_valves=(_ZK.WK,),
@@ -1324,17 +1323,44 @@ def test_executor_stop_safety_exemptions_warning_and_harvest_failsafes_under_cap
     assert p_none.ec_pump_cmd is False
 
 
+def test_eeprom_budget_from_persisted_filters_and_sorts_for_prune() -> None:
+    """Filters expired entries (`<= cutoff`), sorts ascending, and prunes oldest."""
+    cutoff_utc = BASE_UTC - hp_guards.EEPROM_WINDOW_S
+    edge_valid = cutoff_utc + 1
+    raw = (
+        BASE_UTC - 10,
+        cutoff_utc,
+        BASE_UTC - 300,
+        cutoff_utc - 10,
+        edge_valid,
+        BASE_UTC - 100,
+    )
+
+    budget = hp_guards.EepromBudget.from_persisted(raw, BASE_UTC)
+    expected = (edge_valid, BASE_UTC - 300, BASE_UTC - 100, BASE_UTC - 10)
+    assert budget.writes_24h == len(expected)
+    assert budget.export_timestamps(BASE_UTC) == expected
+
+    budget.prune(BASE_UTC + 1)
+    assert budget.writes_24h == 3
+    assert budget.export_timestamps(None) == (
+        BASE_UTC - 300,
+        BASE_UTC - 100,
+        BASE_UTC - 10,
+    )
+
+
 def test_executor_eeprom_cap_prevents_waiting_valves_oscillation_allows_harvest() -> (
     None
 ):
     """EEPROM 24h cap avoids WAITING_VALVES valve cycling yet allows cold harvest."""
     opts = cc.UserPlannerOptions(eeprom_daily_cap=40)
     full_log = tuple(BASE_UTC - 100 - i for i in range(40))
-    ex = hp_executor.HpExecutor(opts)
-    ex.restore_from_persistence(
+    ex = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(eeprom_write_timestamps_24h=full_log),
         BASE_UTC,
         1000.0,
+        options=opts,
     )
 
     # With cap hit, frost guard off, Z1 off, CV requested, and WK closed:
@@ -1434,11 +1460,11 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
 
     opts = cc.UserPlannerOptions(min_off_s=1200)
     # Already running in "Heat+Tank" -> single dhw_only write, hp_on unchanged.
-    ex2 = hp_executor.HpExecutor(opts)
-    ex2.restore_from_persistence(
+    ex2 = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(run_stopped_utc=BASE_UTC - 1260),
         BASE_UTC,
         1260.0,
+        options=opts,
     )
     p2 = ex2.step(
         _intent(dhw_run=True),
@@ -1456,11 +1482,11 @@ def test_executor_dhw_defer_pending_target_op_mode_norm_and_none_op_mode() -> No
     assert p2.eeprom_writes_24h == 1
 
     # External Tank activation during COOLDOWN (dhw_run=False) enters DHW with 0 writes.
-    ex3 = hp_executor.HpExecutor(opts)
-    ex3.restore_from_persistence(
+    ex3 = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(run_stopped_utc=BASE_UTC - 300),
         BASE_UTC,
         300.0,
+        options=opts,
     )
     p3 = ex3.step(
         _intent(dhw_run=False),
@@ -1760,8 +1786,7 @@ def test_pipeline_dhw_veto_does_not_stamp_completion(
 def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None:
     """DHW 300 s force-pulse throttle, EEPROM cap guard, and CV->DHW min_off."""
     opts = cc.UserPlannerOptions(eeprom_daily_cap=2, min_run_s=600, min_off_s=1200)
-    ex = hp_executor.HpExecutor(opts)
-    ex.restore_from_persistence(
+    ex = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True,
             run_started_utc=BASE_UTC - 720,
@@ -1769,6 +1794,7 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
         ),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(
             ts_utc=BASE_UTC,
             hp_on=True,
@@ -1845,13 +1871,13 @@ def test_executor_dhw_pulse_throttle_cap_guard_and_cv_takeover_min_off() -> None
 
     # 3. CV -> planned DHW takeover (single dhw_only write) cancelled early
     # still enforces min_off_s and exits via wp_heatpump_cmd=False (no heat_only).
-    ex3 = hp_executor.HpExecutor(cc.UserPlannerOptions(min_run_s=600, min_off_s=1200))
-    ex3.restore_from_persistence(
+    ex3 = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(
             wp_currently_running=True, run_started_utc=BASE_UTC - 720
         ),
         BASE_UTC,
         1000.0,
+        options=cc.UserPlannerOptions(min_run_s=600, min_off_s=1200),
         live_telemetry=_tel(
             ts_utc=BASE_UTC,
             hp_on=True,
@@ -1994,7 +2020,6 @@ def test_executor_dhw_force_pulse_fallback_and_start_timeout_backoff() -> None:
 
 def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> None:
     """Preopened CV start from dormant `DHW only` sends `heat_only` 1 tick before Z1."""
-    ex = hp_executor.HpExecutor()
     dormant_tel = _tel(
         op_mode="DHW only",
         t_in_c=22.0,
@@ -2002,7 +2027,7 @@ def test_executor_cv_from_dormant_dhw_only_separates_heat_only_and_z1_heat() -> 
         open_valves=(_ZK.WK,),
         buf_top_raw=30.0,
     )
-    ex.restore_from_persistence(
+    ex = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 300),
         BASE_UTC,
         1000.0,
@@ -2040,25 +2065,30 @@ def test_executor_eeprom_blocked_demand_signal() -> None:
     )
     cv_intent = _intent(ts_utc=BASE_UTC, cv_run=True, open_zones=(_ZK.WK,))
 
-    ex_cv = hp_executor.HpExecutor(options)
-    ex_cv.restore_from_persistence(capped_state, BASE_UTC, 1000.0)
+    ex_cv = hp_executor.HpExecutor.from_persistence(
+        capped_state, BASE_UTC, 1000.0, options=options
+    )
     p_cv = ex_cv.step(cv_intent, _tel(buf_top_raw=20.0), BASE_UTC, 1000.0)
     assert p_cv.eeprom_cap_hit is True
     assert p_cv.eeprom_blocked_demand is True
 
-    ex_dhw = hp_executor.HpExecutor(options)
-    ex_dhw.restore_from_persistence(capped_state, BASE_UTC, 1000.0)
+    ex_dhw = hp_executor.HpExecutor.from_persistence(
+        capped_state, BASE_UTC, 1000.0, options=options
+    )
     p_dhw = ex_dhw.step(_intent(dhw_run=True), _tel(), BASE_UTC, 1000.0)
     assert p_dhw.eeprom_blocked_demand is True
 
-    ex_pvc = hp_executor.HpExecutor(options)
-    ex_pvc.restore_from_persistence(capped_state, BASE_UTC, 1000.0)
+    ex_pvc = hp_executor.HpExecutor.from_persistence(
+        capped_state, BASE_UTC, 1000.0, options=options
+    )
     p_pvc = ex_pvc.step(cv_intent, _tel(t_surface_wk=27.2), BASE_UTC, 1000.0)
     assert p_pvc.eeprom_blocked_demand is False
 
-    ex_cooldown = hp_executor.HpExecutor(options)
-    ex_cooldown.restore_from_persistence(
-        replace(capped_state, run_stopped_utc=BASE_UTC - 300), BASE_UTC, 1000.0
+    ex_cooldown = hp_executor.HpExecutor.from_persistence(
+        replace(capped_state, run_stopped_utc=BASE_UTC - 300),
+        BASE_UTC,
+        1000.0,
+        options=options,
     )
     p_cooldown = ex_cooldown.step(cv_intent, _tel(), BASE_UTC, 1000.0)
     assert p_cooldown.primary_activity is _PA.COOLDOWN
@@ -2590,11 +2620,11 @@ def test_executor_primary_secondary_decoupling_during_cooldown_and_dhw() -> None
 
     # 3. Uninterrupted buffer harvest across DHW ("Tank") -> "Room" completion:
     # primary transitions DHW -> COOLDOWN while secondary keeps BUFFER_HARVEST.
-    ex_cross = hp_executor.HpExecutor(opts)
-    ex_cross.restore_from_persistence(
+    ex_cross = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 60),
         BASE_UTC,
         1000.0,
+        options=opts,
         live_telemetry=_tel(
             wp_threeway_valve="Tank",
             op_mode="DHW only",
@@ -2744,8 +2774,7 @@ def test_executor_harvest_anti_oscillation_schmitt_cooldown_hysteresis_and_max()
     # Persistence round-trip of harvest_stopped_utc with conservative -60 s skew!
     exp = ex.export_persistence(utc_now=BASE_UTC + 1000, mono_now=1000.0)
     assert exp.harvest_stopped_utc == BASE_UTC + 460
-    ex_re = hp_executor.HpExecutor()
-    ex_re.restore_from_persistence(exp, BASE_UTC + 460 + 1500, 5000.0)
+    ex_re = hp_executor.HpExecutor.from_persistence(exp, BASE_UTC + 460 + 1500, 5000.0)
     # Conservative -60 s skew gives 1440 s < 1500 s: blocked at +1500 & +1559!
     assert (
         ex_re.step(it, tel_rebound, BASE_UTC + 460 + 1500, 5000.0).secondary_activity
@@ -2771,11 +2800,11 @@ def test_executor_harvest_anti_oscillation_schmitt_cooldown_hysteresis_and_max()
     )
 
     # 3. A new CV run clears the 25-min harvest cooldown immediately!
-    ex_clr = hp_executor.HpExecutor(cc.UserPlannerOptions(min_run_s=60, min_off_s=60))
-    ex_clr.restore_from_persistence(
+    ex_clr = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_stopped_utc=BASE_UTC - 60),
         BASE_UTC,
         1000.0,
+        options=cc.UserPlannerOptions(min_run_s=60, min_off_s=60),
     )
     # Confirm cooldown is active before CV runs.
     assert ex_clr.step(it, tel_rebound, BASE_UTC, 1000.0).secondary_activity is _SA.IDLE
@@ -3127,8 +3156,7 @@ def test_executor_harvest_restore_demand_gate_and_edge_guards() -> None:
     """Checks demand-gated restore, harvest_ok gate, +1.5 °C overheat & WK PVC."""
     # 1. Restored active cold harvest is demand-gated: >= t_set + 0.20 °C stops
     # to DRAINING; < t_set + 0.20 °C continues on the +1.5 °C stop margin.
-    ex_warm = hp_executor.HpExecutor()
-    ex_warm.restore_from_persistence(
+    ex_warm = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 60),
         BASE_UTC,
         1000.0,
@@ -3155,8 +3183,7 @@ def test_executor_harvest_restore_demand_gate_and_edge_guards() -> None:
     assert p_stop.ec_pump_cmd is False
     assert p_stop.harvest_zones == ()
 
-    ex_dem = hp_executor.HpExecutor()
-    ex_dem.restore_from_persistence(
+    ex_dem = hp_executor.HpExecutor.from_persistence(
         cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 60),
         BASE_UTC,
         1000.0,
@@ -3511,7 +3538,6 @@ def test_executor_active_cv_min_run_not_aborted_when_flex_margin_is_zero() -> No
 def test_executor_restored_harvest_preserved_across_startup_hold_intent() -> None:
     """Restored active BUFFER_HARVEST survives startup hold until real plan lands."""
     opts = cc.UserPlannerOptions()
-    ex = hp_executor.HpExecutor(opts)
     persisted_exec = cc.ExecutionPersistenceState(harvest_started_utc=BASE_UTC - 120)
     tel_live = _tel(
         pump=True,
@@ -3521,8 +3547,8 @@ def test_executor_restored_harvest_preserved_across_startup_hold_intent() -> Non
         proxies={"slaapkamer": 19.0, "badkamer": 19.0},
         t_air_overrides={_ZK.WK: 20.0, _ZK.SLAAPKAMER: 17.0, _ZK.BADKAMER: 17.0},
     )
-    ex.restore_from_persistence(
-        persisted_exec, BASE_UTC, 1000.0, live_telemetry=tel_live
+    ex = hp_executor.HpExecutor.from_persistence(
+        persisted_exec, BASE_UTC, 1000.0, options=opts, live_telemetry=tel_live
     )
     assert ex.primary_activity is _PA.IDLE
     assert ex.secondary_activity is _SA.BUFFER_HARVEST
@@ -3713,7 +3739,7 @@ def test_mhi_ac_guard_defrost_restart_fan_case_and_reacquire() -> None:
     assert r_exp.command == cc.MhiAcCommand(hvac_mode="off")
 
     # Reacquire via explicit clear_override=True while live is "heat" & intent is "off".
-    guard.restore_override(t_exp + 86400)
+    guard = mhi_mod.MhiAcGuard(override_until_utc=t_exp + 86400)
     r_clr = guard.step(
         it_off,
         _tel(ac_mode="heat", ac_temp=20.5, ac_fan="low"),
@@ -3821,9 +3847,8 @@ def test_mhi_ac_guard_post_apply_confirm_uncertain_and_restart_ir_detection() ->
     assert r_unc_off_retry.override_active is False
     assert r_unc_off_retry.command == exp_cmd_21
 
-    # 3. Cross-restart IR detection via restore_override(..., last_sent_cmd=...).
-    g_re = mhi_mod.MhiAcGuard()
-    g_re.restore_override(None, last_sent_cmd=exp_cmd)
+    # 3. Cross-restart IR detection via MhiAcGuard(last_sent_cmd=...).
+    g_re = mhi_mod.MhiAcGuard(last_sent_cmd=exp_cmd)
     assert g_re.last_sent_cmd == exp_cmd
     r_ir = g_re.step(it_heat, _tel(ac_mode="off"), t0 + 120, 120.0)
     assert r_ir.override_active is True
@@ -3831,8 +3856,7 @@ def test_mhi_ac_guard_post_apply_confirm_uncertain_and_restart_ir_detection() ->
     assert r_ir.command is None
     assert r_ir.reason is _RC.OFFICE_OVERRIDE
 
-    g_match = mhi_mod.MhiAcGuard()
-    g_match.restore_override(None, last_sent_cmd=exp_cmd)
+    g_match = mhi_mod.MhiAcGuard(last_sent_cmd=exp_cmd)
     r_ok = g_match.step(
         it_heat,
         _tel(ac_mode="heat", ac_temp=20.0, ac_fan="LOW"),
@@ -3905,8 +3929,7 @@ def test_mhi_ac_guard_none_readings_clear_and_reacquire_send_command() -> None:
         override_respected=False,
         reason=_RC.OFFICE_OVERRIDE,
     )
-    g_reacq = mhi_mod.MhiAcGuard()
-    g_reacq.restore_override(t0 + 60)
+    g_reacq = mhi_mod.MhiAcGuard(override_until_utc=t0 + 60)
     r_exp = g_reacq.step(
         it_off_nosend,
         replace(tel_heat, ts_utc=t0 + 60),
@@ -3916,7 +3939,7 @@ def test_mhi_ac_guard_none_readings_clear_and_reacquire_send_command() -> None:
     assert r_exp.override_active is False
     assert r_exp.command is None
 
-    g_reacq.restore_override(t0 + 3600)
+    g_reacq = mhi_mod.MhiAcGuard(override_until_utc=t0 + 3600)
     r_explicit = g_reacq.step(
         it_off_nosend,
         replace(tel_heat, ts_utc=t0 + 120),
