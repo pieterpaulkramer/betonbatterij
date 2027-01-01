@@ -29,7 +29,7 @@ from custom_components.betonbatterij.runtime import coordinator as coord_mod
 from custom_components.betonbatterij.runtime import maintenance
 from custom_components.betonbatterij.telemetry import telemetry_export
 from tests._snapshot_decoder import decode_telemetry_snapshot
-from tests.conftest import FakeHass, make_coordinator
+from tests.conftest import FakeHass, async_make_coordinator
 
 
 async def _call_snapshot(hass: FakeHass, data: Mapping[str, Any] | None = None) -> Any:
@@ -60,8 +60,10 @@ def _make_row(ts_utc: int, *, is_lts: bool = False, idx: int = 0) -> dict[str, A
     return row
 
 
-def _attach_coordinator(hass: FakeHass) -> coord_mod.BetonBatterijCoordinator:
-    _, entry, coord = make_coordinator(hass, entry_id="snap_entry")
+async def _attach_coordinator(hass: FakeHass) -> coord_mod.BetonBatterijCoordinator:
+    _, entry, coord = await async_make_coordinator(
+        hass, entry_id="snap_entry", start_runtime=False
+    )
     hass.config_entries.add(const.DOMAIN, entry)
     return coord
 
@@ -95,7 +97,7 @@ async def test_schema_validation_and_unloaded_or_shutdown_errors() -> None:
     assert exc1.value.translation_domain == const.DOMAIN
     assert exc1.value.translation_key == "entry_not_loaded"
 
-    coord = _attach_coordinator(hass)
+    coord = await _attach_coordinator(hass)
     await coord.async_shutdown()
     with pytest.raises(ServiceValidationError) as exc2:
         await _call_snapshot(hass)
@@ -107,7 +109,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     """Round-trips IEEE-754 float32 + NaN, LTS/days/gap filters, & engine state."""
     hass = FakeHass()
     await async_setup(hass, {})
-    coord = _attach_coordinator(hass)
+    coord = await _attach_coordinator(hass)
 
     # Empty RingBuffer round-trip first.
     empty_resp = await _call_snapshot(hass)
@@ -224,7 +226,7 @@ async def test_lock_released_during_executor_pii_redaction_and_corruption_guards
     """Verifies lock release in executor, PII redaction, and CRC32 guards."""
     hass = FakeHass(use_thread_executor=True)
     await async_setup(hass, {})
-    coord = _attach_coordinator(hass)
+    coord = await _attach_coordinator(hass)
     await coord.telemetry_store.async_append_row(_make_row(1_795_000_200, idx=1))
 
     # Gate inside `maintenance.encode_telemetry_snapshot` so single-hop

@@ -107,7 +107,7 @@ def test_backfill_swap_timestamp_utc_and_300s_alignment(tmp_path: Path) -> None:
     )
 
     eng = _StubEngine()
-    db = TelemetryDatabase(tmp_path / "swap.db")
+    db, _ = TelemetryDatabase.open(tmp_path / "swap.db")
 
     raw_start = 1_763_000_000
     end_ts = 1_763_001_200
@@ -251,7 +251,7 @@ def test_build_lts_row_at_flag_and_p_prim_th_nan_vs_finite(tmp_path: Path) -> No
     assert math.isclose(float(row_complete["p_prim_th_w"]), expected_w, rel_tol=1e-9)
 
     # End-to-end replay preserves FLAG_LTS_BACKFILL only on LTS rows
-    db = TelemetryDatabase(tmp_path / "lts.db")
+    db, _ = TelemetryDatabase.open(tmp_path / "lts.db")
     stub_eng = _StubEngine()
     lts_start = 1_763_000_100
     raw_start = 1_763_000_700
@@ -441,7 +441,9 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
         def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
             return {"episode_bank": {}} if include_episode_bank else {}
 
-    hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, start_runtime=False
+    )
     fake_engine = _DelayedThreePhaseEngine()
     coord._twin._engine = fake_engine  # type: ignore[assignment]
 
@@ -542,7 +544,9 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
             return {"episode_bank": {}} if include_episode_bank else {}
 
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    _hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, start_runtime=False
+    )
     stub_eng = _PureEvalEngineStub()
     coord._twin._engine = stub_eng  # type: ignore[assignment]
     await coord.telemetry_store.async_append_row(
@@ -642,7 +646,9 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
             return {"episode_bank": {}} if include_episode_bank else {}
 
     replan_flags: list[bool] = []
-    _hass, _entry, coord = make_coordinator(hass_logbook)
+    _hass, _entry, coord = await async_make_coordinator(
+        hass_logbook, start_runtime=False
+    )
     coord._twin._engine = _CalEngineStub()  # type: ignore[assignment]
     orig_publish = coord.publish_fit_update
     orig_flush = coord.async_flush_storage
@@ -675,8 +681,9 @@ async def test_rollback_and_reset_offload_eval_to_executor(
 ) -> None:
     """Rollback and reset offload 48h replay & 14d eval to executor, apply on-loop."""
     loop_tid = threading.get_ident()
-    hass_stub, _entry, coord = make_coordinator(gated_executor=True)
+    hass_stub = FakeHass(gated_executor=True)
     hass_stub.allow_job_finish.set()
+    _hass, _entry, coord = await async_make_coordinator(hass_stub, start_runtime=False)
     await hass_stub.async_add_executor_job(
         coord.telemetry_store.database.append_rows,
         [
@@ -811,7 +818,9 @@ async def test_coordinator_shutdown_cancels_active_backfill_holding_lock() -> No
 @pytest.mark.anyio
 async def test_6h_maintenance_prunes_rows_older_than_90_days() -> None:
     """6-hour maintenance prunes rows older than 90 days while keeping newer rows."""
-    hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, start_runtime=False
+    )
     latest_ts = 1_770_000_000
     cutoff_ts = latest_ts - TELEMETRY_RETENTION_DAYS * 86_400
 
@@ -898,7 +907,9 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     backfill_end_ts, backfill_payload = _make_sample_backfill_data(raw_start_ts)
 
     # Part 1: Direct commit swaps engine, updates `last_raw_row`, and updates stats.
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True)
+    _hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, start_runtime=False
+    )
     orig_engine = coord.engine
 
     async def _fake_fetch(**_kwargs: Any) -> RecorderBackfillData:
@@ -919,8 +930,9 @@ async def test_cold_start_maintenance_commits_backfill_and_guards_shutdown(
     assert cols["ts_utc"] == [raw_start_ts + DT_STEP_S, backfill_end_ts]
 
     # Part 2: Shutdown mid-backfill before commit aborts with 0 rows written.
-    _hass2, _entry2, coord2 = make_coordinator(use_thread_executor=True)
-    await coord2.telemetry_store.async_initialize()
+    _hass2, _entry2, coord2 = await async_make_coordinator(
+        use_thread_executor=True, start_runtime=False
+    )
     orig_reconstruct = backfill.reconstruct_backfill_rows
     reconstruct_started = threading.Event()
     allow_reconstruct_finish = threading.Event()
@@ -975,7 +987,9 @@ async def test_cold_start_backfill_waits_for_inflight_5m_tick_and_aborts_if_popu
     inflight_ts = 1_765_101_000
     skipped_ts = inflight_ts + DT_STEP_S
 
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True, seed_house=True)
+    _hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, seed_house=True, start_runtime=False
+    )
     coord._twin.accumulator.start()
     order: list[str] = []
     append_entered = asyncio.Event()
@@ -1089,11 +1103,12 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     t2 = t1 + DT_STEP_S
 
     # 1a. Transient OperationalError on 5m tick still advances state & keeps dt=300 s.
-    hass, entry, coord = make_coordinator(
+    hass, entry, coord = await async_make_coordinator(
         FakeHass(tmp_path=tmp_path / "live", use_thread_executor=True),
         entry_id="sqlite_live",
         now_utc=t0,
         seed_house=True,
+        start_runtime=False,
     )
     coord._twin.accumulator.start()
     await coord.telemetry_store.async_append_row(make_ringbuffer_row(t0, idx=0))
@@ -1152,7 +1167,9 @@ async def test_sqlite_transient_errors_and_shutdown_guards(
     # and tolerates transient TelemetryStorageError.
     monkeypatch.setattr(dt_util, "utcnow", lambda: datetime.fromtimestamp(t2, tz=UTC))
     hass_b = FakeHass(tmp_path=tmp_path / "boot", use_thread_executor=True)
-    store_b = HATelemetryStore(hass_b, Path(hass_b.config.path(TELEMETRY_DB_FILENAME)))
+    store_b, _ = await HATelemetryStore.async_open(
+        hass_b, Path(hass_b.config.path(TELEMETRY_DB_FILENAME))
+    )
     await store_b.async_append_row(make_ringbuffer_row(t2 - 600, idx=0))
 
     async def _always_locked_append(
@@ -1314,7 +1331,9 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
     """Calibration & rollback wait on an in-flight 5m tick with no extra 48h read."""
     t0 = 1_765_300_200
     inflight_ts = t0 + DT_STEP_S
-    _hass, _entry, coord = make_coordinator(use_thread_executor=True, seed_house=True)
+    _hass, _entry, coord = await async_make_coordinator(
+        use_thread_executor=True, seed_house=True, start_runtime=False
+    )
     coord._twin.accumulator.start()
     await coord.telemetry_store.async_append_row(make_ringbuffer_row(t0, idx=0))
 
@@ -1450,11 +1469,10 @@ async def test_shutdown_drains_inflight_5m_tick_before_flush(
     """`async_shutdown()` drains `async_drain_5m_tick()` before Layer-1 flush."""
     inflight_ts = 1_765_400_400
     hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _hass, _entry, coord = make_coordinator(
-        hass, entry_id="shut_drain", seed_house=True
+    _hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="shut_drain", seed_house=True, start_runtime=False
     )
     coord._twin.accumulator.start()
-    await coord.telemetry_store.async_initialize()
 
     order: list[str] = []
     append_entered = asyncio.Event()
@@ -1538,9 +1556,10 @@ async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
     t2 = t1 + DT_STEP_S
 
     hass = FakeHass(tmp_path=tmp_path / "skip", use_thread_executor=True)
-    _hass, _entry, coord = make_coordinator(hass, entry_id="skip_cal", seed_house=True)
+    _hass, _entry, coord = await async_make_coordinator(
+        hass, entry_id="skip_cal", seed_house=True, start_runtime=False
+    )
     coord._twin.accumulator.start()
-    await coord.telemetry_store.async_initialize()
 
     await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
     assert coord.telemetry_store.row_count == 1
@@ -1567,11 +1586,10 @@ async def test_5m_tick_skipped_during_cal_preserves_accum_and_shutdown(
     # On a fresh coordinator, the next tick after skipping closes with dt=600 s
     # and preserves the sensor sample recorded before the skipped tick.
     hass2 = FakeHass(tmp_path=tmp_path / "resume", use_thread_executor=True)
-    _hass2, _entry2, coord2 = make_coordinator(
-        hass2, entry_id="resume_cal", seed_house=True
+    _hass2, _entry2, coord2 = await async_make_coordinator(
+        hass2, entry_id="resume_cal", seed_house=True, start_runtime=False
     )
     coord2._twin.accumulator.start()
-    await coord2.telemetry_store.async_initialize()
     await coord2._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
     coord2._twin.accumulator.core.ingest_state(
         entity_id=coord2._twin.room_sensors["wk"].temp_entity_id,

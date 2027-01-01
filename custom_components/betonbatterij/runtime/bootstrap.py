@@ -212,18 +212,19 @@ async def async_build_coordinator_deps(
     await hass.async_add_executor_job(time_utils.get_zoneinfo, tz_name)
     entities, room_sensors, local_config_loaded = await _async_load_local_config(hass)
 
-    twin_persistence = persistence.BetonBatterijPersistence(hass)
     try:
         (
-            state_payload,
-            episodes_payload,
-            _telemetry_stats,
-            latest_row,
-        ) = await twin_persistence.async_load_all()
+            twin_persistence,
+            loaded_layer1,
+        ) = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     except TelemetryStorageError as err:
         raise ConfigEntryNotReady(
-            f"Failed loading BetonBatterij telemetry storage: {err}"
+            f"Telemetry storage unavailable during startup: {err}"
         ) from err
+
+    state_payload = loaded_layer1.state_payload
+    episodes_payload = loaded_layer1.episode_payload
+    latest_row = loaded_layer1.latest_row
 
     if isinstance(state_payload, Mapping):
         saved_ts_utc = int(state_payload.get("last_ts_utc", 0) or 0)
@@ -276,8 +277,7 @@ async def async_build_coordinator_deps(
             entities=entities,
         )
 
-    runtime_store = persistence.RuntimeStateStore(hass)
-    loaded_runtime = await runtime_store.async_load()
+    runtime_store, loaded_runtime = await persistence.RuntimeStateStore.async_open(hass)
 
     t_mono = time.monotonic()
     now_utc = int(dt_util.utcnow().timestamp())
@@ -297,9 +297,9 @@ async def async_build_coordinator_deps(
         entities=entities,
         room_sensors=room_sensors,
         deps=twin_runtime.TwinRuntimeDeps(
+            persistence=twin_persistence,
             engine=engine,
             clock_guard=clock_guard,
-            persistence=twin_persistence,
             last_raw_row=last_raw_row,
             auto_calibrate_enabled=auto_calibrate_enabled,
             has_persisted_auto_cal_pref=has_persisted_auto_cal_pref,

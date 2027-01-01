@@ -34,6 +34,7 @@ from custom_components.betonbatterij.house_config import (
 )
 from custom_components.betonbatterij.runtime.clock import ClockJumpGuard
 from custom_components.betonbatterij.telemetry import telemetry_db as telemetry_db_mod
+from custom_components.betonbatterij.telemetry.accumulator import HAWindowAccumulator
 from custom_components.betonbatterij.telemetry.accumulator_core import (
     HydraulicPowerAccumulator,
     StepSignalAccumulator,
@@ -505,9 +506,10 @@ def test_clock_jump_guard_ntp_immunity() -> None:
 
 def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> None:
     """SQLite DB enforces 60-col schema, NULL<->NaN coercion, & chronological slices."""
-    empty_db = TelemetryDatabase(tmp_path / "empty_init.db")
-    init_stats, init_latest = empty_db.initialize()
-    assert init_stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
+    empty_db, init_latest = TelemetryDatabase.open(tmp_path / "empty_init.db")
+    assert empty_db.stats == TelemetryStats(
+        row_count=0, oldest_ts_utc=0, latest_ts_utc=0
+    )
     assert init_latest is None
     assert empty_db.get_columns(max_rows=0) == {col: [] for col in RINGBUFFER_ALL_COLS}
     assert empty_db.prune_old_rows() == 0
@@ -537,8 +539,7 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
 
     # File-backed DB verifies WAL journal mode, empty prune, & raw SQL NULL storage.
     db_path = tmp_path / TELEMETRY_DB_FILENAME
-    db = TelemetryDatabase(db_path)
-    db.initialize()
+    db, _ = TelemetryDatabase.open(db_path)
     assert db.prune_old_rows() == 0
     with contextlib.closing(sqlite3.connect(str(db_path))) as mode_conn:
         journal_mode = mode_conn.execute("PRAGMA journal_mode").fetchone()
@@ -615,7 +616,7 @@ def test_telemetry_db_schema_null_nan_coercion_and_slicing(tmp_path: Path) -> No
 
 def test_telemetry_db_bulk_append_upserts_cleanly(tmp_path: Path) -> None:
     """`append_rows` bulk-upserts rows atomically and ignores invalid `ts_utc`."""
-    db = TelemetryDatabase(tmp_path / "bulk.db")
+    db, _ = TelemetryDatabase.open(tmp_path / "bulk.db")
     base_ts = 1_762_000_200
 
     live_rows = [
@@ -648,8 +649,7 @@ def test_telemetry_db_bulk_append_upserts_cleanly(tmp_path: Path) -> None:
 def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
     """Pruning enforces 90-day retention and reload picks up external SQLite edits."""
     db_path = tmp_path / TELEMETRY_DB_FILENAME
-    db = TelemetryDatabase(db_path)
-    db.initialize()
+    db, _ = TelemetryDatabase.open(db_path)
     assert db.prune_old_rows(TELEMETRY_RETENTION_DAYS) == 0
     latest_ts = 1_770_000_000
     cutoff_90d = latest_ts - TELEMETRY_RETENTION_DAYS * 86_400
@@ -673,7 +673,7 @@ def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="retention_days must be positive"):
         db.prune_old_rows(0)
 
-    # External SQLite Web UPDATE + DELETE is visible after reload / initialize().
+    # External SQLite Web UPDATE + DELETE is visible after reload / open().
     with contextlib.closing(sqlite3.connect(str(db_path))) as ext_conn, ext_conn:
         ext_conn.execute(
             f"UPDATE {TELEMETRY_DB_TABLE} SET t_air_wk_c = 23.45 WHERE ts_utc = ?",
@@ -684,9 +684,8 @@ def test_telemetry_db_retention_pruning_and_reload(tmp_path: Path) -> None:
             (cutoff_90d,),
         )
 
-    db_reloaded = TelemetryDatabase(db_path)
-    reloaded_stats, latest_row = db_reloaded.initialize()
-    assert reloaded_stats == TelemetryStats(
+    db_reloaded, latest_row = TelemetryDatabase.open(db_path)
+    assert db_reloaded.stats == TelemetryStats(
         row_count=2,
         oldest_ts_utc=latest_ts - 300,
         latest_ts_utc=latest_ts,
@@ -703,11 +702,10 @@ def test_telemetry_db_corrupt_file_quarantine_and_recovery(
     garbage = b"not-a-valid-sqlite-database-header-1234567890" * 4
     db_path.write_bytes(garbage)
 
-    db = TelemetryDatabase(db_path)
     with caplog.at_level(logging.WARNING):
-        stats, latest = db.initialize()
+        db, latest = TelemetryDatabase.open(db_path)
 
-    assert stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
+    assert db.stats == TelemetryStats(row_count=0, oldest_ts_utc=0, latest_ts_utc=0)
     assert latest is None
     assert "Corrupt BetonBatterij telemetry database" in caplog.text
 
@@ -727,10 +725,8 @@ async def test_ha_telemetry_store_async_lifecycle_off_loop(tmp_path: Path) -> No
     """`HATelemetryStore` runs all SQLite I/O off the event loop (BlockBuster-safe)."""
     hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
     db_path = tmp_path / TELEMETRY_DB_FILENAME
-    store = HATelemetryStore(hass, db_path)
-
-    stats0, latest0 = await store.async_initialize()
-    assert stats0 == TelemetryStats()
+    store, latest0 = await HATelemetryStore.async_open(hass, db_path)
+    assert store.stats == TelemetryStats()
     assert latest0 is None
 
     latest_ts = 1_770_000_000
@@ -773,8 +769,7 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
     """`SQLITE_BUSY` / `SQLITE_READONLY` raise TelemetryStorageError, no quarantine."""
     db_path = tmp_path / TELEMETRY_DB_FILENAME
     seed_ts = 1_769_000_300
-    db = TelemetryDatabase(db_path)
-    db.initialize()
+    db, _ = TelemetryDatabase.open(db_path)
     db.append_row(make_ringbuffer_row(seed_ts, idx=1))
 
     # 1. Real EXCLUSIVE lock on another connection -> SQLITE_BUSY, no quarantine.
@@ -785,9 +780,8 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
         # Rollback journal mode ensures BEGIN EXCLUSIVE blocks WAL upgrade & reads.
         lock_conn.execute("PRAGMA journal_mode = DELETE")
         lock_conn.execute("BEGIN EXCLUSIVE")
-        db_locked = TelemetryDatabase(db_path)
         with pytest.raises(TelemetryStorageError) as exc_busy:
-            db_locked.initialize()
+            TelemetryDatabase.open(db_path)
         assert isinstance(exc_busy.value.__cause__, sqlite3.OperationalError)
 
         # Public write/read/prune boundaries all wrap sqlite3.Error consistently.
@@ -817,22 +811,22 @@ def test_telemetry_db_busy_and_readonly_errors_never_quarantine(
     class _ReadOnlyError(sqlite3.OperationalError):
         sqlite_errorcode = sqlite3.SQLITE_READONLY
 
-    db_ro = TelemetryDatabase(db_path)
-
-    def _raise_readonly() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+    def _raise_readonly(
+        _self: TelemetryDatabase,
+    ) -> tuple[TelemetryStats, dict[str, float | int] | None]:
         raise _ReadOnlyError("attempt to write a readonly database")
 
-    monkeypatch.setattr(db_ro, "_init_schema_locked", _raise_readonly)
-    with pytest.raises(TelemetryStorageError, match="readonly") as exc_ro:
-        db_ro.initialize()
+    with monkeypatch.context() as mp:
+        mp.setattr(TelemetryDatabase, "_init_schema_locked", _raise_readonly)
+        with pytest.raises(TelemetryStorageError, match="readonly") as exc_ro:
+            TelemetryDatabase.open(db_path)
     assert isinstance(exc_ro.value.__cause__, sqlite3.OperationalError)
 
     assert list(tmp_path.glob(f"{TELEMETRY_DB_FILENAME}*.corrupt.*")) == []
 
     # Original data remains completely intact once lock is gone.
-    db_verify = TelemetryDatabase(db_path)
-    stats, latest = db_verify.initialize()
-    assert stats.row_count == 1
+    db_verify, latest = TelemetryDatabase.open(db_path)
+    assert db_verify.stats.row_count == 1
     assert latest is not None
     assert latest["ts_utc"] == seed_ts
 
@@ -854,22 +848,23 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
     for path, content in payloads.items():
         path.write_bytes(content)
 
-    db = TelemetryDatabase(db_path)
-    orig_init_schema = db._init_schema_locked
+    orig_init_schema = TelemetryDatabase._init_schema_locked
     init_calls = 0
 
-    def _corrupt_once() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+    def _corrupt_once(
+        self: TelemetryDatabase,
+    ) -> tuple[TelemetryStats, dict[str, float | int] | None]:
         nonlocal init_calls
         init_calls += 1
         if init_calls == 1:
             raise telemetry_db_mod._DatabaseCorruptError(
                 "simulated quick_check failure"
             )
-        return orig_init_schema()
+        return orig_init_schema(self)
 
-    monkeypatch.setattr(db, "_init_schema_locked", _corrupt_once)
-    stats, latest = db.initialize()
-    assert stats == TelemetryStats()
+    monkeypatch.setattr(TelemetryDatabase, "_init_schema_locked", _corrupt_once)
+    db, latest = TelemetryDatabase.open(db_path)
+    assert db.stats == TelemetryStats()
     assert latest is None
     assert init_calls == 2
 
@@ -896,17 +891,18 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
         return orig_replace(self, target)
 
     monkeypatch.setattr(Path, "replace", _fail_wal_replace)
-    db2 = TelemetryDatabase(db_path2)
     fail_init_calls = 0
 
-    def _always_corrupt() -> tuple[TelemetryStats, dict[str, float | int] | None]:
+    def _always_corrupt(
+        _self: TelemetryDatabase,
+    ) -> tuple[TelemetryStats, dict[str, float | int] | None]:
         nonlocal fail_init_calls
         fail_init_calls += 1
         raise telemetry_db_mod._DatabaseCorruptError("simulated quick_check failure")
 
-    monkeypatch.setattr(db2, "_init_schema_locked", _always_corrupt)
+    monkeypatch.setattr(TelemetryDatabase, "_init_schema_locked", _always_corrupt)
     with pytest.raises(OSError, match="simulated locked sidecar"):
-        db2.initialize()
+        TelemetryDatabase.open(db_path2)
     assert fail_init_calls == 1
 
     # Original corrupt `.db` and `-wal` stay untouched (no fresh DB next to orphan WAL).
@@ -920,19 +916,20 @@ def test_telemetry_db_corrupt_quarantine_moves_sidecars_and_guards_oserror(
     rep_dir.mkdir()
     db_path3 = rep_dir / TELEMETRY_DB_FILENAME
     db_path3.write_bytes(b"corrupt-db-bytes")
-    db3 = TelemetryDatabase(db_path3)
     rep_calls = 0
 
-    def _always_corrupt_repeat() -> tuple[
-        TelemetryStats, dict[str, float | int] | None
-    ]:
+    def _always_corrupt_repeat(
+        _self: TelemetryDatabase,
+    ) -> tuple[TelemetryStats, dict[str, float | int] | None]:
         nonlocal rep_calls
         rep_calls += 1
         raise telemetry_db_mod._DatabaseCorruptError("repeated quick_check failure")
 
-    monkeypatch.setattr(db3, "_init_schema_locked", _always_corrupt_repeat)
+    monkeypatch.setattr(
+        TelemetryDatabase, "_init_schema_locked", _always_corrupt_repeat
+    )
     with pytest.raises(TelemetryStorageError, match="repeated quick_check failure"):
-        db3.initialize()
+        TelemetryDatabase.open(db_path3)
     assert rep_calls == 2
     assert len(list(rep_dir.glob(f"{TELEMETRY_DB_FILENAME}.corrupt.*"))) == 1
 
@@ -941,8 +938,7 @@ def test_telemetry_db_empty_string_cells(tmp_path: Path) -> None:
     """Empty strings cleared from SQLite Web decode cleanly without ValueError."""
     db_path = tmp_path / "empty_cells.db"
     ts_val = 1_769_500_300
-    db = TelemetryDatabase(db_path)
-    db.initialize()
+    db, _ = TelemetryDatabase.open(db_path)
     db.append_row(make_ringbuffer_row(ts_val, idx=0))
 
     with contextlib.closing(sqlite3.connect(str(db_path))) as raw_conn, raw_conn:
@@ -952,9 +948,8 @@ def test_telemetry_db_empty_string_cells(tmp_path: Path) -> None:
             (ts_val,),
         )
 
-    db_reopen = TelemetryDatabase(db_path)
-    stats, init_latest = db_reopen.initialize()
-    assert stats.row_count == 1
+    db_reopen, init_latest = TelemetryDatabase.open(db_path)
+    assert db_reopen.stats.row_count == 1
     assert init_latest is not None
     assert init_latest["flags"] == 0
     assert math.isnan(float(init_latest["t_air_wk_c"]))
@@ -962,3 +957,23 @@ def test_telemetry_db_empty_string_cells(tmp_path: Path) -> None:
     cols = db_reopen.get_columns()
     assert cols["flags"] == [0]
     assert math.isnan(float(cols["t_air_wk_c"][0]))
+
+
+def test_ha_window_accumulator_requires_start_before_core_or_close(
+    tmp_path: Path,
+) -> None:
+    """`HAWindowAccumulator` fails loudly until `start()` allocates its core."""
+    hass = FakeHass(tmp_path=tmp_path)
+    acc = HAWindowAccumulator(hass, HOUSE_ENTITIES, ROOM_SENSORS)
+    with pytest.raises(RuntimeError):
+        _ = acc.core
+    with pytest.raises(RuntimeError):
+        acc.close_window(ts_utc=1_760_000_100)
+
+    acc.start()
+    try:
+        assert isinstance(acc.core, WindowAccumulatorCore)
+        res = acc.close_window(ts_utc=1_760_000_100, window_dt=300.0)
+        assert res.raw_row["ts_utc"] == 1_760_000_100
+    finally:
+        acc.stop()

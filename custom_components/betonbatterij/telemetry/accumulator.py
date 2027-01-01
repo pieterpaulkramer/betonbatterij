@@ -12,8 +12,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from ..house_config import (
-    HOUSE_ENTITIES,
-    ROOM_SENSORS,
     HouseEntityConfig,
     RoomSensorConfig,
 )
@@ -44,10 +42,10 @@ class HAWindowAccumulator:
     def __init__(
         self,
         hass: HomeAssistant,
-        entities: HouseEntityConfig = HOUSE_ENTITIES,
-        room_sensors: Mapping[str, RoomSensorConfig] = ROOM_SENSORS,
+        entities: HouseEntityConfig,
+        room_sensors: Mapping[str, RoomSensorConfig],
     ) -> None:
-        """Initialize the adapter lazily without pre-allocating a throwaway core."""
+        """Store Home Assistant handle and entity configuration prior to `start()`."""
         self._hass = hass
         self._entities = entities
         self._room_sensors = dict(room_sensors)
@@ -56,24 +54,12 @@ class HAWindowAccumulator:
 
     @property
     def core(self) -> WindowAccumulatorCore:
-        """Return the active pure-Python accumulator core, allocating on demand."""
+        """Return the active pure-Python accumulator core after `start()`."""
         if self._core is None:
-            self._core = WindowAccumulatorCore(
-                t_mono=time.monotonic(),
-                entities=self._entities,
-                room_sensors=self._room_sensors,
+            raise RuntimeError(
+                "HAWindowAccumulator.start() must be called before accessing core"
             )
         return self._core
-
-    def configure(
-        self,
-        entities: HouseEntityConfig,
-        room_sensors: Mapping[str, RoomSensorConfig],
-    ) -> None:
-        """Apply loaded entity and room-sensor mappings prior to `start()`."""
-        self._entities = entities
-        self._room_sensors = dict(room_sensors)
-        self._core = None
 
     def start(self) -> None:
         """Seed current Home Assistant states and subscribe to state events."""

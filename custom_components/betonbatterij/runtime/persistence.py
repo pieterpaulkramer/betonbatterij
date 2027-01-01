@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +35,7 @@ from ..domain import primitives, state_codec
 from ..domain.control import sonoff_guard
 from ..domain.control_contracts import RuntimePersistenceState
 from ..domain.primitives import to_jsonable
-from ..telemetry.telemetry_db import HATelemetryStore, TelemetryStats
+from ..telemetry.telemetry_db import HATelemetryStore
 
 if TYPE_CHECKING:
     from ..domain.twin.engine import DigitalTwinEngine
@@ -44,10 +44,20 @@ _LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "BetonBatterijPersistence",
+    "Layer1LoadedData",
     "RuntimeStateStore",
     "capture_engine_snapshot",
     "persisted_runtime_fingerprint",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class Layer1LoadedData:
+    """Loaded Layer-1 store payloads and latest telemetry row."""
+
+    state_payload: Mapping[str, Any] | None
+    episode_payload: Mapping[str, Any] | None
+    latest_row: dict[str, float | int] | None
 
 
 def persisted_runtime_fingerprint(
@@ -119,45 +129,54 @@ class BetonBatterijPersistence:
         episode_store: Dedicated store for the episode bank payload.
     """
 
-    def __init__(self, hass: HomeAssistant) -> None:
-        """Initialize the SQLite telemetry, state, and episode-bank stores."""
-        db_path = Path(hass.config.path(TELEMETRY_DB_FILENAME))
-        self.telemetry_store: HATelemetryStore = HATelemetryStore(hass, db_path)
-        self.state_store: Store[dict[str, Any]] = Store(
+    def __init__(
+        self,
+        telemetry_store: HATelemetryStore,
+        state_store: Store[dict[str, Any]],
+        episode_store: Store[dict[str, Any]],
+    ) -> None:
+        """Bind already-opened telemetry, state, and episode-bank stores."""
+        self.telemetry_store: HATelemetryStore = telemetry_store
+        self.state_store: Store[dict[str, Any]] = state_store
+        self.episode_store: Store[dict[str, Any]] = episode_store
+        self._save_lock = asyncio.Lock()
+
+    @classmethod
+    async def async_open_and_load(
+        cls,
+        hass: HomeAssistant,
+    ) -> tuple[BetonBatterijPersistence, Layer1LoadedData]:
+        """Open and load all 3 Layer-1 stores concurrently."""
+        state_store: Store[dict[str, Any]] = Store(
             hass,
             STORAGE_VERSION,
             STORAGE_KEY_STATE,
             atomic_writes=True,
             serialize_in_event_loop=False,
         )
-        self.episode_store: Store[dict[str, Any]] = Store(
+        episode_store: Store[dict[str, Any]] = Store(
             hass,
             STORAGE_VERSION,
             STORAGE_KEY_EPISODE_BANK,
             atomic_writes=True,
             serialize_in_event_loop=False,
         )
-        self._save_lock = asyncio.Lock()
-
-    async def async_load_all(
-        self,
-    ) -> tuple[
-        Mapping[str, Any] | None,
-        Mapping[str, Any] | None,
-        TelemetryStats,
-        dict[str, float | int] | None,
-    ]:
-        """Load state, episode bank, and initialize the SQLite telemetry store.
-
-        Returns:
-            Tuple `(state_payload, episode_payload, telemetry_stats, latest_row)`.
-        """
-        state_payload, episode_payload, (stats, latest_row) = await asyncio.gather(
-            self.state_store.async_load(),
-            self.episode_store.async_load(),
-            self.telemetry_store.async_initialize(),
+        db_path = Path(hass.config.path(TELEMETRY_DB_FILENAME))
+        (
+            state_payload,
+            episode_payload,
+            (telemetry_store, latest_row),
+        ) = await asyncio.gather(
+            state_store.async_load(),
+            episode_store.async_load(),
+            HATelemetryStore.async_open(hass, db_path),
         )
-        return state_payload, episode_payload, stats, latest_row
+        loaded = Layer1LoadedData(
+            state_payload=state_payload,
+            episode_payload=episode_payload,
+            latest_row=latest_row,
+        )
+        return cls(telemetry_store, state_store, episode_store), loaded
 
     async def async_save_snapshot(
         self,
@@ -192,26 +211,62 @@ class RuntimeStateStore:
 
     def __init__(
         self,
-        hass: HomeAssistant,
-        *,
-        key: str = RUNTIME_STORE_KEY,
-        version: int = RUNTIME_STORE_VERSION,
+        store: Store[dict[str, Any]],
+        initial_state: RuntimePersistenceState,
     ) -> None:
-        """Initialize the atomic store for runtime control state."""
-        self._store: Store[dict[str, Any]] = Store(
-            hass,
-            version,
-            key,
-            atomic_writes=True,
-            serialize_in_event_loop=False,
-        )
+        """Bind an atomic store and its already-loaded initial state."""
+        self._store: Store[dict[str, Any]] = store
         self._save_lock = asyncio.Lock()
-        self._latest_state: RuntimePersistenceState | None = None
+        self._latest_state: RuntimePersistenceState = initial_state
         self._dirty: bool = False
         self._inflight_fp: tuple[Any, ...] | None = None
         self._last_persisted_fp: tuple[Any, ...] = persisted_runtime_fingerprint(
-            RuntimePersistenceState(active_control=False)
+            initial_state
         )
+
+    @classmethod
+    async def async_open(
+        cls,
+        hass: HomeAssistant,
+    ) -> tuple[RuntimeStateStore, RuntimePersistenceState]:
+        """Load persisted runtime state, failing safe to `active_control=False`."""
+        store: Store[dict[str, Any]] = Store(
+            hass,
+            RUNTIME_STORE_VERSION,
+            RUNTIME_STORE_KEY,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        )
+        state = RuntimePersistenceState(active_control=False)
+        try:
+            raw = await store.async_load()
+        except Exception as err:
+            _LOGGER.warning(
+                "Failed to load %s store (%s); starting fail-safe paused "
+                "(active_control=False)",
+                store.key,
+                err,
+            )
+        else:
+            if not isinstance(raw, Mapping):
+                if raw is not None:
+                    _LOGGER.warning(
+                        "Corrupt non-mapping payload in %s (%s); starting "
+                        "fail-safe paused (active_control=False)",
+                        store.key,
+                        type(raw).__name__,
+                    )
+            else:
+                try:
+                    state = state_codec.decode_runtime_state(raw)
+                except Exception as err:
+                    _LOGGER.warning(
+                        "Failed to parse %s payload (%s); starting fail-safe paused "
+                        "(active_control=False)",
+                        store.key,
+                        err,
+                    )
+        return cls(store, state), state
 
     @property
     def store(self) -> Store[dict[str, Any]]:
@@ -224,56 +279,9 @@ class RuntimeStateStore:
         return self._dirty
 
     @property
-    def latest_state(self) -> RuntimePersistenceState | None:
+    def latest_state(self) -> RuntimePersistenceState:
         """Most recently loaded or staged `RuntimePersistenceState`."""
         return self._latest_state
-
-    async def async_load(self) -> RuntimePersistenceState:
-        """Load persisted runtime state, failing safe to `active_control=False`."""
-        try:
-            raw = await self._store.async_load()
-        except Exception as err:
-            _LOGGER.warning(
-                "Failed to load %s store (%s); starting fail-safe paused "
-                "(active_control=False)",
-                RUNTIME_STORE_KEY,
-                err,
-            )
-            state = RuntimePersistenceState(active_control=False)
-            self._latest_state = state
-            self._dirty = False
-            self._last_persisted_fp = persisted_runtime_fingerprint(state)
-            return state
-
-        if not isinstance(raw, Mapping):
-            if raw is not None:
-                _LOGGER.warning(
-                    "Corrupt non-mapping payload in %s (%s); starting "
-                    "fail-safe paused (active_control=False)",
-                    RUNTIME_STORE_KEY,
-                    type(raw).__name__,
-                )
-            state = RuntimePersistenceState(active_control=False)
-            self._latest_state = state
-            self._dirty = False
-            self._last_persisted_fp = persisted_runtime_fingerprint(state)
-            return state
-
-        try:
-            state = state_codec.decode_runtime_state(raw)
-        except Exception as err:
-            _LOGGER.warning(
-                "Failed to parse %s payload (%s); starting fail-safe paused "
-                "(active_control=False)",
-                RUNTIME_STORE_KEY,
-                err,
-            )
-            state = RuntimePersistenceState(active_control=False)
-
-        self._latest_state = state
-        self._dirty = False
-        self._last_persisted_fp = persisted_runtime_fingerprint(state)
-        return state
 
     async def _async_save_unlocked(self, state: RuntimePersistenceState) -> None:
         """Persist `state` atomically; caller must hold `_save_lock`."""
@@ -309,7 +317,7 @@ class RuntimeStateStore:
             self._latest_state = state
             self._dirty = True
         async with self._save_lock:
-            while self._dirty and self._latest_state is not None:
+            while self._dirty:
                 target = self._latest_state
                 await self._async_save_unlocked(target)
                 if self._latest_state is target:

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Event, State
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from custom_components.betonbatterij import const, house_config
@@ -39,10 +40,9 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
 ) -> None:
     """Verify strict-JSON 5-part roundtrip, NaN sanitization, & corrupt fail-safe."""
     hass = FakeHass()
-    store_wrap = persistence.RuntimeStateStore(hass)
 
     # Empty store fails safe to active_control=False
-    loaded_empty = await store_wrap.async_load()
+    store_wrap, loaded_empty = await persistence.RuntimeStateStore.async_open(hass)
     assert loaded_empty.active_control is False
 
     rich = cc.RuntimePersistenceState(
@@ -105,7 +105,8 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
         ),
     )
     await store_wrap.async_persist(rich)
-    assert await store_wrap.async_load() == rich
+    _, reloaded_rich = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded_rich == rich
 
     # NaN inside runtime state is sanitized via to_jsonable to strict JSON
     saved_payloads: list[dict[str, Any]] = []
@@ -122,7 +123,7 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     )
     await store_wrap.async_persist(nan_state)
     assert len(saved_payloads) == 1
-    reloaded_nan = await store_wrap.async_load()
+    _, reloaded_nan = await persistence.RuntimeStateStore.async_open(hass)
     assert reloaded_nan.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
 
     # Staged dirty state -> is_dirty -> async_persist
@@ -135,23 +136,23 @@ async def test_runtime_state_store_roundtrip_nan_sanitization_and_corrupt_failsa
     assert store_wrap.is_dirty is False
 
     # Corrupt non-mapping payload & storage read error fail safe to active_control=False
-    async def _return_corrupt() -> Any:
+    async def _return_corrupt(_self: Store[dict[str, Any]]) -> Any:
         return ["corrupt"]
 
-    monkeypatch.setattr(store_wrap.store, "async_load", _return_corrupt)
-    corrupt_loaded = await store_wrap.async_load()
+    monkeypatch.setattr(Store, "async_load", _return_corrupt)
+    corrupt_wrap, corrupt_loaded = await persistence.RuntimeStateStore.async_open(hass)
     assert corrupt_loaded.active_control is False
-    assert store_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
+    assert corrupt_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
         corrupt_loaded
     )
 
-    async def _raise_io_error() -> Any:
+    async def _raise_io_error(_self: Store[dict[str, Any]]) -> Any:
         raise OSError("corrupt json on disk")
 
-    monkeypatch.setattr(store_wrap.store, "async_load", _raise_io_error)
-    errored_loaded = await store_wrap.async_load()
+    monkeypatch.setattr(Store, "async_load", _raise_io_error)
+    errored_wrap, errored_loaded = await persistence.RuntimeStateStore.async_open(hass)
     assert errored_loaded.active_control is False
-    assert store_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
+    assert errored_wrap._last_persisted_fp == persistence.persisted_runtime_fingerprint(
         errored_loaded
     )
 
@@ -192,8 +193,7 @@ async def test_runtime_store_stage_if_dirty_and_shutdown_flush(
 ) -> None:
     """`stage_if_dirty` checks fingerprint; clean shutdown skips I/O & tracks errors."""
     hass = FakeHass()
-    store_wrap = persistence.RuntimeStateStore(hass)
-    loaded = await store_wrap.async_load()
+    store_wrap, loaded = await persistence.RuntimeStateStore.async_open(hass)
 
     saves: list[dict[str, Any]] = []
     orig_store_save = store_wrap.store.async_save
@@ -757,7 +757,7 @@ async def test_pause_and_cutover_transitions_sanitize_executor_mhi_and_honor_min
     hass2.states.set(e.wp_compressor_freq, "25.0", last_reported=ts_dt)
     hass2.states.set(e.pump_secondary_switch, "on", last_reported=ts_dt)
     hass2.states.set(e.valve_bg, "on", last_reported=ts_dt)
-    store2 = persistence.RuntimeStateStore(hass2)
+    store2, _ = await persistence.RuntimeStateStore.async_open(hass2)
     await store2.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
@@ -1078,7 +1078,7 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
     # Verify manual_summer_exit_utc & mhi_last_sent_cmd survive save/reload into boot.
     hass2 = FakeHass()
     seed_house_states(hass2, now_utc)
-    store = persistence.RuntimeStateStore(hass2)
+    store, _ = await persistence.RuntimeStateStore.async_open(hass2)
     sent_cmd = cc.MhiAcCommand(
         hvac_mode="heat", target_temp_c=21.5, fan_mode="low", swing_mode="lowest"
     )
@@ -1092,7 +1092,7 @@ async def test_monotonic_dt_exec_wall_clock_immunity_and_boot_restore() -> None:
         ),
     )
     await store.async_persist(persisted)
-    reloaded = await store.async_load()
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass2)
     assert reloaded.mode.manual_summer_exit_utc == now_utc - 600
     assert reloaded.overrides.mhi_last_sent_cmd == sent_cmd
 
@@ -1176,7 +1176,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
         price_forecast_fetched_utc=fetched_utc,
         price_forecast_rate_limit_reset_utc=lockout_a_utc,
     )
-    store = persistence.RuntimeStateStore(hass)
+    store, _ = await persistence.RuntimeStateStore.async_open(hass)
     await store.async_persist(
         cc.RuntimePersistenceState(forecast_cache=persisted_cache)
     )
@@ -1208,7 +1208,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
     assert after_swap.price_forecast_eur_kwh == cached_forecast
     assert after_swap.price_forecast_fetched_utc == fetched_utc
 
-    reloaded_rt = await coord.runtime_store.async_load()
+    _, reloaded_rt = await persistence.RuntimeStateStore.async_open(hass)
     assert reloaded_rt.forecast_cache is not None
     assert reloaded_rt.forecast_cache.price_forecast_rate_limit_reset_utc is None
     assert reloaded_rt.forecast_cache.price_forecast_eur_kwh == cached_forecast
@@ -1240,7 +1240,7 @@ async def test_jeroen_key_swap_clears_rate_limit_lockout_while_same_key_preserve
     assert cleared_cache.price_forecast_rate_limit_reset_utc is None
     assert cleared_cache.epex_prices_eur_kwh == {now_utc: 0.14}
 
-    reloaded_cleared = await coord.runtime_store.async_load()
+    _, reloaded_cleared = await persistence.RuntimeStateStore.async_open(hass)
     assert reloaded_cleared.forecast_cache is not None
     assert reloaded_cleared.forecast_cache.price_forecast_eur_kwh == {}
     assert reloaded_cleared.forecast_cache.price_forecast_fetched_utc is None
@@ -1547,7 +1547,7 @@ async def test_cold_ha_boot_skips_prestart_watchdog_and_restores_on_start(
     hass.states.set(wk_sensor, "unavailable")
     hass.states.set(entities.valve_bg, "unavailable")
     hass.states.set(entities.valve_werkkamer_1e, "unavailable")
-    store = persistence.RuntimeStateStore(hass)
+    store, _ = await persistence.RuntimeStateStore.async_open(hass)
     await store.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
@@ -1685,6 +1685,6 @@ async def test_wp_heatpump_cmd_triggers_immediate_critical_runtime_save(
     assert step.wp_heatpump_cmd is False
     assert not any(delay == pytest.approx(30.0) for delay, _ in timers)
     assert coord.runtime_store.is_dirty is False
-    reloaded = await coord.runtime_store.async_load()
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
     assert reloaded.execution.eeprom_write_timestamps_24h == (now_utc + 60,)
     await coord.async_shutdown()

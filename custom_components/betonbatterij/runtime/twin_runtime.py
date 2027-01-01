@@ -48,9 +48,9 @@ __all__ = [
 class TwinRuntimeDeps:
     """Pre-built Layer-1 state and stores injected into `TwinRuntime`."""
 
+    persistence: persistence.BetonBatterijPersistence
     engine: twin_engine.DigitalTwinEngine | None = None
     clock_guard: clock.ClockJumpGuard | None = None
-    persistence: persistence.BetonBatterijPersistence | None = None
     last_raw_row: Mapping[str, float | int] | None = None
     auto_calibrate_enabled: bool = True
     has_persisted_auto_cal_pref: bool = False
@@ -104,10 +104,9 @@ class TwinRuntime:
         longitude_deg: float | None,
         entities: house_config.HouseEntityConfig = house_config.HOUSE_ENTITIES,
         room_sensors: Mapping[str, house_config.RoomSensorConfig] | None = None,
-        deps: TwinRuntimeDeps | None = None,
+        deps: TwinRuntimeDeps,
     ) -> None:
         """Initialize twin engine, persistence stores, accumulator, and lock."""
-        resolved_deps = deps if deps is not None else TwinRuntimeDeps()
         self._hass = hass
         self._flow_rates_l_min: dict[str, float] = dict(flow_rates_l_min)
         self._entities = entities
@@ -115,8 +114,8 @@ class TwinRuntime:
             house_config.ROOM_SENSORS if room_sensors is None else room_sensors
         )
         self._engine = (
-            resolved_deps.engine
-            if resolved_deps.engine is not None
+            deps.engine
+            if deps.engine is not None
             else twin_engine.DigitalTwinEngine(
                 flow_rates_l_min=self._flow_rates_l_min,
                 latitude_deg=latitude_deg,
@@ -127,28 +126,18 @@ class TwinRuntime:
             )
         )
         self._clock_guard = (
-            resolved_deps.clock_guard
-            if resolved_deps.clock_guard is not None
-            else clock.ClockJumpGuard()
+            deps.clock_guard if deps.clock_guard is not None else clock.ClockJumpGuard()
         )
-        self._persistence = (
-            resolved_deps.persistence
-            if resolved_deps.persistence is not None
-            else persistence.BetonBatterijPersistence(hass)
-        )
+        self._persistence = deps.persistence
         self._telemetry_store = self._persistence.telemetry_store
         self._accumulator = accumulator.HAWindowAccumulator(
             hass, self._entities, self._room_sensors
         )
         self._last_raw_row: dict[str, float | int] = (
-            dict(resolved_deps.last_raw_row)
-            if resolved_deps.last_raw_row is not None
-            else {}
+            dict(deps.last_raw_row) if deps.last_raw_row is not None else {}
         )
-        self._auto_calibrate_enabled: bool = bool(resolved_deps.auto_calibrate_enabled)
-        self._has_persisted_auto_cal_pref: bool = bool(
-            resolved_deps.has_persisted_auto_cal_pref
-        )
+        self._auto_calibrate_enabled: bool = bool(deps.auto_calibrate_enabled)
+        self._has_persisted_auto_cal_pref: bool = bool(deps.has_persisted_auto_cal_pref)
 
         self._lock = asyncio.Lock()
         self._maintenance_waiters: int = 0

@@ -193,18 +193,30 @@ def _empty_columns() -> dict[str, list[float | int]]:
 class TelemetryDatabase:
     """Synchronous stdlib `sqlite3` storage for 90-day 5-minute telemetry.
 
-    All disk/SQLite methods are synchronous and must be invoked off the Home
-    Assistant event loop (directly in offline tests or via `HATelemetryStore`).
-    Cached summary properties (`row_count`, `latest_ts_utc`, `stats`) are safe
-    to read on the event loop in O(1).
+    Construct via `TelemetryDatabase.open(db_path)` so every instance points at
+    a validated, initialized schema. All disk/SQLite methods are synchronous
+    and must be invoked off the Home Assistant event loop (directly in offline
+    tests or via `HATelemetryStore`). Cached summary properties (`row_count`,
+    `latest_ts_utc`, `stats`) are safe to read on the event loop in O(1).
     """
 
-    def __init__(self, db_path: Path | str) -> None:
-        """Initialize the telemetry database handle without opening disk I/O."""
+    def __init__(self, db_path: Path | str, *, stats: TelemetryStats) -> None:
+        """Store path, lock, and cached stats; use `open()` to initialize."""
         self._db_path: Path = Path(db_path)
         self._lock = threading.Lock()
-        self._initialized: bool = False
-        self._stats: TelemetryStats = TelemetryStats()
+        self._stats: TelemetryStats = stats
+
+    @classmethod
+    def open(
+        cls, db_path: Path | str
+    ) -> tuple[TelemetryDatabase, dict[str, float | int] | None]:
+        """Validate/create schema, load startup stats, and return an open handle."""
+        db = cls(Path(db_path), stats=TelemetryStats())
+        try:
+            _, latest_row = db._initialize_locked()
+        except sqlite3.Error as err:
+            raise TelemetryStorageError(str(err)) from err
+        return db, latest_row
 
     @property
     def stats(self) -> TelemetryStats:
@@ -232,7 +244,7 @@ class TelemetryDatabase:
 
     @contextmanager
     def _open_write_conn(self) -> Iterator[sqlite3.Connection]:
-        """Yield a connection for writes/init (caller holds `self._lock`)."""
+        """Yield a connection for writes (caller holds `self._lock`) or `open()`."""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self._db_path),
@@ -247,8 +259,6 @@ class TelemetryDatabase:
     @contextmanager
     def _open_read_conn(self) -> Iterator[sqlite3.Connection]:
         """Yield a short-lived read connection without holding `_lock`."""
-        with self._lock:
-            self._ensure_initialized_locked()
         conn = sqlite3.connect(
             str(self._db_path),
             timeout=_SQLITE_CONNECT_TIMEOUT_S,
@@ -308,12 +318,7 @@ class TelemetryDatabase:
             latest_row = _tuple_to_row_dict(raw_latest) if raw_latest else None
 
         self._stats = stats
-        self._initialized = True
         return stats, latest_row
-
-    def _ensure_initialized_locked(self) -> None:
-        if not self._initialized:
-            self._initialize_locked()
 
     def _initialize_locked(
         self,
@@ -334,26 +339,16 @@ class TelemetryDatabase:
             self._quarantine_corrupt_files()
             return self._init_schema_locked()
 
-    def initialize(self) -> tuple[TelemetryStats, dict[str, float | int] | None]:
-        """Validate/create schema and read startup stats."""
-        try:
-            with self._lock:
-                return self._initialize_locked()
-        except sqlite3.Error as err:
-            raise TelemetryStorageError(str(err)) from err
-
     def append_row(self, row: Mapping[str, float | int | None]) -> TelemetryStats:
         """Upsert one 5-minute row (`INSERT OR REPLACE`) and refresh cached stats."""
         params = _row_to_params(row)
         if params is None:
             return self._stats
         try:
-            with self._lock:
-                self._ensure_initialized_locked()
-                with self._open_write_conn() as conn:
-                    with conn:
-                        conn.execute(_INSERT_REPLACE_SQL, params)
-                    stats = self._read_stats(conn)
+            with self._lock, self._open_write_conn() as conn:
+                with conn:
+                    conn.execute(_INSERT_REPLACE_SQL, params)
+                stats = self._read_stats(conn)
                 self._stats = stats
                 return stats
         except sqlite3.Error as err:
@@ -371,14 +366,12 @@ class TelemetryDatabase:
             return 0
 
         try:
-            with self._lock:
-                self._ensure_initialized_locked()
-                with self._open_write_conn() as conn:
-                    before_changes = conn.total_changes
-                    with conn:
-                        conn.executemany(_INSERT_REPLACE_SQL, param_rows)
-                    affected = conn.total_changes - before_changes
-                    self._stats = self._read_stats(conn)
+            with self._lock, self._open_write_conn() as conn:
+                before_changes = conn.total_changes
+                with conn:
+                    conn.executemany(_INSERT_REPLACE_SQL, param_rows)
+                affected = conn.total_changes - before_changes
+                self._stats = self._read_stats(conn)
                 return max(0, int(affected))
         except sqlite3.Error as err:
             raise TelemetryStorageError(str(err)) from err
@@ -434,21 +427,17 @@ class TelemetryDatabase:
         if retention_days <= 0:
             raise ValueError("retention_days must be positive")
         try:
-            with self._lock:
-                self._ensure_initialized_locked()
-                with self._open_write_conn() as conn:
-                    stats = self._read_stats(conn)
-                    cutoff_ts_utc = (
-                        stats.latest_ts_utc - retention_days * _SECONDS_PER_DAY
-                    )
-                    if stats.latest_ts_utc <= 0 or cutoff_ts_utc <= 0:
-                        self._stats = stats
-                        return 0
-                    with conn:
-                        cur = conn.execute(_DELETE_OLDER_SQL, (int(cutoff_ts_utc),))
-                        deleted = max(0, int(cur.rowcount or 0))
-                    self._stats = self._read_stats(conn)
-                    return deleted
+            with self._lock, self._open_write_conn() as conn:
+                stats = self._read_stats(conn)
+                cutoff_ts_utc = stats.latest_ts_utc - retention_days * _SECONDS_PER_DAY
+                if stats.latest_ts_utc <= 0 or cutoff_ts_utc <= 0:
+                    self._stats = stats
+                    return 0
+                with conn:
+                    cur = conn.execute(_DELETE_OLDER_SQL, (int(cutoff_ts_utc),))
+                    deleted = max(0, int(cur.rowcount or 0))
+                self._stats = self._read_stats(conn)
+                return deleted
         except sqlite3.Error as err:
             raise TelemetryStorageError(str(err)) from err
 
@@ -456,10 +445,20 @@ class TelemetryDatabase:
 class HATelemetryStore:
     """Thin async Home Assistant executor wrapper around `TelemetryDatabase`."""
 
-    def __init__(self, hass: HomeAssistant, db_path: Path | str) -> None:
-        """Bind `TelemetryDatabase` to Home Assistant's executor pool."""
+    def __init__(self, hass: HomeAssistant, database: TelemetryDatabase) -> None:
+        """Bind an initialized `TelemetryDatabase` to Home Assistant's executor."""
         self._hass = hass
-        self.database = TelemetryDatabase(db_path)
+        self.database = database
+
+    @classmethod
+    async def async_open(
+        cls, hass: HomeAssistant, db_path: Path | str
+    ) -> tuple[HATelemetryStore, dict[str, float | int] | None]:
+        """Open and validate SQLite telemetry off-loop and return `(store, latest)`."""
+        database, latest_row = await hass.async_add_executor_job(
+            TelemetryDatabase.open, db_path
+        )
+        return cls(hass, database), latest_row
 
     @property
     def stats(self) -> TelemetryStats:
@@ -475,15 +474,6 @@ class HATelemetryStore:
     def latest_ts_utc(self) -> int:
         """Cached latest UTC epoch timestamp (O(1), non-blocking)."""
         return self.database.latest_ts_utc
-
-    async def async_initialize(
-        self,
-    ) -> tuple[TelemetryStats, dict[str, float | int] | None]:
-        """Initialize SQLite schema and load initial stats + latest row off-loop."""
-        result: tuple[
-            TelemetryStats, dict[str, float | int] | None
-        ] = await self._hass.async_add_executor_job(self.database.initialize)
-        return result
 
     async def async_append_row(
         self, row: Mapping[str, float | int | None]

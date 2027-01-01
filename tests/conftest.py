@@ -39,6 +39,7 @@ except ImportError:
 
 from homeassistant.config_entries import ConfigEntry  # noqa: E402
 from homeassistant.core import State  # noqa: E402
+from homeassistant.helpers.storage import Store  # noqa: E402
 
 from custom_components.betonbatterij import const, house_config  # noqa: E402
 from custom_components.betonbatterij.domain import (  # noqa: E402
@@ -82,6 +83,9 @@ from custom_components.betonbatterij.runtime import (  # noqa: E402
 )
 from custom_components.betonbatterij.runtime import (  # noqa: E402
     watchdog as watchdog_mod,
+)
+from custom_components.betonbatterij.telemetry import (  # noqa: E402
+    telemetry_db,
 )
 
 
@@ -718,16 +722,34 @@ def seed_house_states(
     hass.states.set(entities.workday_sensor, "on", last_reported=ts_dt)
 
 
+class _EmptyTelemetryStore:
+    """Minimal read-only telemetry store stub for sync unit tests."""
+
+    def __init__(self) -> None:
+        self._stats = telemetry_db.TelemetryStats()
+
+    @property
+    def stats(self) -> telemetry_db.TelemetryStats:
+        return self._stats
+
+    @property
+    def row_count(self) -> int:
+        return 0
+
+    @property
+    def latest_ts_utc(self) -> int:
+        return 0
+
+
 def build_default_coordinator_deps(
     hass: FakeHass,
     entry: ConfigEntry,
 ) -> bootstrap_mod.CoordinatorDeps:
     """Build synchronous default dependencies without disk or network I/O.
 
-    Warning: The returned `RuntimeStateStore` is not yet loaded and the twin
-    uses Day-1 priors. Use only in isolated unit tests without shared or
-    disk-backed persistence, because `async_shutdown()` flushes unconditionally
-    and will persist those defaults.
+    Uses an in-memory telemetry stub and Day-1 defaults (without reading disk
+    stores). Use `async_make_coordinator()` for tests backed by SQLite or disk
+    persistence, because `async_shutdown()` flushes defaults unconditionally.
     """
     ha_config = hass.config
     raw_lat = primitives.parse_finite_float(ha_config.latitude)
@@ -748,6 +770,23 @@ def build_default_coordinator_deps(
 
     entities = house_config.HOUSE_ENTITIES
     room_sensors = dict(house_config.ROOM_SENSORS)
+    twin_persistence = persistence_mod.BetonBatterijPersistence(
+        telemetry_store=_EmptyTelemetryStore(),
+        state_store=Store(
+            hass,
+            const.STORAGE_VERSION,
+            const.STORAGE_KEY_STATE,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        ),
+        episode_store=Store(
+            hass,
+            const.STORAGE_VERSION,
+            const.STORAGE_KEY_EPISODE_BANK,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        ),
+    )
     twin = twin_runtime_mod.TwinRuntime(
         hass,
         flow_rates_l_min=flow_rates,
@@ -755,14 +794,26 @@ def build_default_coordinator_deps(
         longitude_deg=lon_deg,
         entities=entities,
         room_sensors=room_sensors,
+        deps=twin_runtime_mod.TwinRuntimeDeps(persistence=twin_persistence),
+    )
+    default_runtime_state = cc.RuntimePersistenceState(active_control=False)
+    runtime_store = persistence_mod.RuntimeStateStore(
+        Store(
+            hass,
+            const.RUNTIME_STORE_VERSION,
+            const.RUNTIME_STORE_KEY,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        ),
+        default_runtime_state,
     )
     return bootstrap_mod.CoordinatorDeps(
         tz_name=tz_name,
         planner_options=planner_options,
         local_config_loaded=False,
         twin=twin,
-        runtime_store=persistence_mod.RuntimeStateStore(hass),
-        runtime_state=cc.RuntimePersistenceState(active_control=False),
+        runtime_store=runtime_store,
+        runtime_state=default_runtime_state,
         planner=planning_runner_mod.PlanningRunner(
             hass,
             entities,
@@ -799,9 +850,10 @@ def make_coordinator(
 ) -> tuple[FakeHass, ConfigEntry, coord_mod.BetonBatterijCoordinator]:
     """Create a `FakeHass`, `ConfigEntry`, and attached DI coordinator.
 
-    Uses unloaded default stores from `build_default_coordinator_deps()`;
-    `async_shutdown()` will flush defaults, so use `async_make_coordinator()`
-    for tests backed by seeded or disk persistence.
+    Uses the in-memory telemetry stub and Day-1 defaults from
+    `build_default_coordinator_deps()`; `async_shutdown()` will flush defaults,
+    so use `async_make_coordinator()` for tests backed by SQLite or disk
+    persistence.
     """
     resolved_hass = (
         hass

@@ -29,6 +29,7 @@ from typing import Any, TypeVar
 
 import pytest
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -49,7 +50,11 @@ from custom_components.betonbatterij.runtime import (
     coordinator as coord_mod,
 )
 from custom_components.betonbatterij.telemetry import telemetry_export
-from custom_components.betonbatterij.telemetry.telemetry_db import TelemetryStorageError
+from custom_components.betonbatterij.telemetry.telemetry_db import (
+    HATelemetryStore,
+    TelemetryDatabase,
+    TelemetryStorageError,
+)
 from tests.conftest import (
     FakeHass,
     async_make_coordinator,
@@ -488,8 +493,7 @@ async def test_concurrent_async_persist_same_state_waits_without_duplicate_write
 ) -> None:
     """A second `async_persist(s1)` waits for the in-flight save without rewriting."""
     hass = FakeHass()
-    store_wrap = persistence.RuntimeStateStore(hass)
-    base = await store_wrap.async_load()
+    store_wrap, base = await persistence.RuntimeStateStore.async_open(hass)
     s1 = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=30.0))
 
     async with _TaskScope() as scope:
@@ -517,9 +521,8 @@ async def test_concurrent_async_persist_same_state_waits_without_duplicate_write
 
     assert saved_values == [30.0]
     assert store_wrap.is_dirty is False
-    assert (
-        await store_wrap.async_load()
-    ).mode.comfort_value_ct_per_c2h == pytest.approx(30.0)
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded.mode.comfort_value_ct_per_c2h == pytest.approx(30.0)
 
 
 @pytest.mark.anyio
@@ -528,8 +531,7 @@ async def test_stage_if_dirty_revert_during_inflight_persist_is_saved(
 ) -> None:
     """Reverting to the previous fingerprint mid-save must still persist."""
     hass = FakeHass()
-    store_wrap = persistence.RuntimeStateStore(hass)
-    base = await store_wrap.async_load()
+    store_wrap, base = await persistence.RuntimeStateStore.async_open(hass)
     s1 = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=50.0))
     reverted = replace(base, mode=replace(base.mode, comfort_value_ct_per_c2h=25.0))
 
@@ -557,9 +559,8 @@ async def test_stage_if_dirty_revert_during_inflight_persist_is_saved(
 
     assert saved_values == [50.0, 25.0]
     assert store_wrap.is_dirty is False
-    assert (
-        await store_wrap.async_load()
-    ).mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded.mode.comfort_value_ct_per_c2h == pytest.approx(25.0)
 
 
 @pytest.mark.anyio
@@ -639,9 +640,8 @@ async def test_dirty_runtime_save_flushes_under_lock(
             coord.runtime_store._last_persisted_fp
             == persistence.persisted_runtime_fingerprint(coord.runtime_state)
         )
-    assert (
-        await coord.runtime_store.async_load()
-    ).mode.comfort_value_ct_per_c2h == pytest.approx(expected)
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded.mode.comfort_value_ct_per_c2h == pytest.approx(expected)
 
 
 # --- Execution Lock Serialization, Post-Apply Confirm & Cancellation ---
@@ -1447,20 +1447,22 @@ async def test_partial_startup_failure_preserves_persisted_stores(
 
     seed_engine = twin_engine.DigitalTwinEngine()
     seed_engine.update_flow_rates({**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 5.5})
+    seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass),
+        seed_pers,
         seed_engine,
         last_ts_utc=_NOW_UTC - 600,
         auto_calibrate=False,
     )
-    await persistence.RuntimeStateStore(hass).async_persist(
+    seed_rt_store, _ = await persistence.RuntimeStateStore.async_open(hass)
+    await seed_rt_store.async_persist(
         cc.RuntimePersistenceState(
             active_control=True,
             mode=cc.ModeState(comfort_value_ct_per_c2h=47.0),
         )
     )
 
-    orig_rt_load = persistence.RuntimeStateStore.async_load
+    orig_rt_open = persistence.RuntimeStateStore.async_open
     orig_register_hub = device_info.register_hub_device
     hub_calls: list[str] = []
 
@@ -1480,7 +1482,9 @@ async def test_partial_startup_failure_preserves_persisted_stores(
             hass.config_entries, "async_forward_entry_setups", _fail, raising=False
         )
     else:
-        monkeypatch.setattr(persistence.RuntimeStateStore, "async_load", _fail)
+        monkeypatch.setattr(
+            persistence.RuntimeStateStore, "async_open", classmethod(_fail)
+        )
 
     with pytest.raises(expected_type):
         await betonbatterij.async_setup_entry(hass, entry)
@@ -1503,9 +1507,10 @@ async def test_partial_startup_failure_preserves_persisted_stores(
         assert coord._background_tasks == set()
         assert coord._twin.accumulator._unsub is None
 
-    reloaded_l1 = await persistence.BetonBatterijPersistence(
+    _, reloaded_data = await persistence.BetonBatterijPersistence.async_open_and_load(
         hass
-    ).state_store.async_load()
+    )
+    reloaded_l1 = reloaded_data.state_payload
     assert reloaded_l1 is not None
     assert reloaded_l1["last_ts_utc"] == _NOW_UTC - 600
     assert reloaded_l1["auto_calibrate_enabled"] is False
@@ -1520,7 +1525,7 @@ async def test_partial_startup_failure_preserves_persisted_stores(
         "wk"
     ] == pytest.approx(expected_wk_flow)
 
-    reloaded_rt = await orig_rt_load(persistence.RuntimeStateStore(hass))
+    _, reloaded_rt = await orig_rt_open(hass)
     assert reloaded_rt.active_control is True
     assert reloaded_rt.mode.comfort_value_ct_per_c2h == pytest.approx(47.0)
 
@@ -1548,8 +1553,9 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
             },
         )
     )
+    seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass),
+        seed_pers,
         seed_engine,
         last_ts_utc=_NOW_UTC - 300,
     )
@@ -1621,8 +1627,9 @@ async def test_corrupt_episode_bank_on_startup_leaves_clean_priors_engine(
     modified._zones["wk"].params = replace(
         baseline_wk, c_floor_wh_k=baseline_wk.c_floor_wh_k * 1.4
     )
+    seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass),
+        seed_pers,
         modified,
         last_ts_utc=_NOW_UTC - 300,
         episode_bank_override={"schema_version": 1, "buckets": {}, "corrupt": True},
@@ -1671,17 +1678,24 @@ async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_time
 
     async with _TaskScope() as scope:
         load_entered, allow_load = asyncio.Event(), scope.event()
-        orig_load_all = persistence.BetonBatterijPersistence.async_load_all
+        orig_open_and_load = persistence.BetonBatterijPersistence.async_open_and_load
 
-        async def _gated_load_all(
-            self: persistence.BetonBatterijPersistence,
-        ) -> tuple[Any, Any, Any, Any]:
+        async def _gated_open_and_load(
+            _cls: type[persistence.BetonBatterijPersistence],
+            hass_arg: Any,
+            **kwargs: Any,
+        ) -> tuple[
+            persistence.BetonBatterijPersistence,
+            persistence.Layer1LoadedData,
+        ]:
             load_entered.set()
             await allow_load.wait()
-            return await orig_load_all(self)
+            return await orig_open_and_load(hass_arg, **kwargs)
 
         monkeypatch.setattr(
-            persistence.BetonBatterijPersistence, "async_load_all", _gated_load_all
+            persistence.BetonBatterijPersistence,
+            "async_open_and_load",
+            classmethod(_gated_open_and_load),
         )
         create_task = scope.spawn(
             coord_mod.BetonBatterijCoordinator.async_create(
@@ -1719,7 +1733,8 @@ async def test_setup_and_unload_entry_full_lifecycle_persists_active_control() -
     assert await betonbatterij.async_unload_entry(hass, entry) is True
     assert hass.config_entries.unloaded_platforms == [(entry, betonbatterij.PLATFORMS)]
     assert coord.is_shut_down() is True
-    assert (await persistence.RuntimeStateStore(hass).async_load()).active_control
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded.active_control
 
 
 # --- Shutdown Semantics, Draining & External Cancellation ---
@@ -1731,7 +1746,7 @@ async def test_shutdown_external_cancellation_behavior(
     monkeypatch: pytest.MonkeyPatch, caller_mode: str
 ) -> None:
     """Cancelled `async_shutdown()` skips flush alone, or lets a 2nd caller flush."""
-    _hass, coord = await _setup_live_coord(_NOW_UTC, await_backfill=True)
+    hass, coord = await _setup_live_coord(_NOW_UTC, await_backfill=True)
     _set_comfort(coord, 41.0)
 
     async with _TaskScope() as scope:
@@ -1778,9 +1793,8 @@ async def test_shutdown_external_cancellation_behavior(
             await asyncio.wait_for(shutdown2, timeout=2.0)
             assert flush_calls[0] == 1
             assert coord._shutdown_completed is True
-            assert (
-                await coord.runtime_store.async_load()
-            ).mode.comfort_value_ct_per_c2h == pytest.approx(41.0)
+            _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+            assert reloaded.mode.comfort_value_ct_per_c2h == pytest.approx(41.0)
 
 
 @pytest.mark.anyio
@@ -1872,7 +1886,7 @@ async def test_shutdown_waits_for_inflight_runtime_state_save_and_calls_super(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`async_shutdown()` calls `super().async_shutdown()` and waits on `_save_lock`."""
-    _hass, coord = await _setup_live_coord(_NOW_UTC)
+    hass, coord = await _setup_live_coord(_NOW_UTC)
 
     async with _TaskScope() as scope:
         save_entered, allow_save = asyncio.Event(), scope.event()
@@ -1913,9 +1927,8 @@ async def test_shutdown_waits_for_inflight_runtime_state_save_and_calls_super(
     assert save_cancelled is False
     assert save_task.cancelled() is False
     assert coord.is_shut_down() is True
-    assert (
-        await coord.runtime_store.async_load()
-    ).mode.comfort_value_ct_per_c2h == pytest.approx(49.0)
+    _, reloaded = await persistence.RuntimeStateStore.async_open(hass)
+    assert reloaded.mode.comfort_value_ct_per_c2h == pytest.approx(49.0)
 
 
 # --- Concurrent CSV Export, Epoch Monotonicity, Replay Parity & Background Tasks ---
@@ -2075,11 +2088,13 @@ async def test_async_shutdown_marks_twin_closing_before_lock_and_flushes_layer1(
     """`async_shutdown()` marks closing before `_shutdown_lock` and still flushes."""
     t0 = 1_768_003_200
     hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _hass, _entry, coord = make_coordinator(
-        hass, entry_id="shutdown_fix_c", seed_house=True
+    _hass, _entry, coord = await async_make_coordinator(
+        hass,
+        entry_id="shutdown_fix_c",
+        seed_house=True,
+        start_runtime=False,
     )
     coord._twin.start_accumulator()
-    await coord.telemetry_store.async_initialize()
     coord._twin.set_auto_calibrate(enabled=False)
     await coord._async_on_5m_tick(datetime.fromtimestamp(t0, tz=UTC))
 
@@ -2118,8 +2133,9 @@ async def test_async_create_cancelled_mid_engine_restore_preserves_stores(
     hass, entry = _make_shared_hass("restore_cancel_entry")
     seed_engine = twin_engine.DigitalTwinEngine()
     seed_engine.update_flow_rates({**const.DEFAULT_FLOW_RATES_L_MIN, "wk": 5.5})
+    seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass),
+        seed_pers,
         seed_engine,
         last_ts_utc=t0,
         auto_calibrate=False,
@@ -2158,9 +2174,10 @@ async def test_async_create_cancelled_mid_engine_restore_preserves_stores(
     )
     assert created == []
     assert hub_calls == []
-    reloaded_l1 = await persistence.BetonBatterijPersistence(
+    _, reloaded_data = await persistence.BetonBatterijPersistence.async_open_and_load(
         hass
-    ).state_store.async_load()
+    )
+    reloaded_l1 = reloaded_data.state_payload
     assert isinstance(reloaded_l1, dict)
     assert reloaded_l1["last_ts_utc"] == t0
     assert reloaded_l1["auto_calibrate_enabled"] is False
@@ -2175,8 +2192,9 @@ async def test_bootstrap_restore_override_and_reload_waits_for_maintenance() -> 
     t0 = 1_768_003_200
     hass, _entry = _make_shared_hass("restore_reload_live")
     seed_engine = twin_engine.DigitalTwinEngine()
+    seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
-        persistence.BetonBatterijPersistence(hass),
+        seed_pers,
         seed_engine,
         last_ts_utc=t0,
     )
@@ -2233,13 +2251,20 @@ async def test_async_create_translates_telemetry_storage_error_only(
         hub_calls.append(1)
         return "hub_id"
 
-    async def _fail_load_all(
-        _self: persistence.BetonBatterijPersistence,
-    ) -> tuple[Any, Any, Any, Any]:
+    async def _fail_open_and_load(
+        _cls: type[persistence.BetonBatterijPersistence],
+        _hass_arg: Any,
+        **_kwargs: Any,
+    ) -> tuple[
+        persistence.BetonBatterijPersistence,
+        persistence.Layer1LoadedData,
+    ]:
         raise injected_exc
 
     monkeypatch.setattr(
-        persistence.BetonBatterijPersistence, "async_load_all", _fail_load_all
+        persistence.BetonBatterijPersistence,
+        "async_open_and_load",
+        classmethod(_fail_open_and_load),
     )
     with pytest.raises(expected_type) as exc_info:
         await coord_mod.BetonBatterijCoordinator.async_create(
@@ -2403,14 +2428,32 @@ def test_sync_unstarted_coordinator_skips_replan_without_event_loop() -> None:
     assert "plan_debounce" not in coord._named_unsubs
 
 
-def test_twin_runtime_default_engine_receives_pv_geometry() -> None:
+def test_twin_runtime_default_engine_receives_pv_geometry(tmp_path: Path) -> None:
     """`TwinRuntime` forwards entity PV geometry to its default engine."""
-    hass = FakeHass(use_thread_executor=False)
+    hass = FakeHass(tmp_path=tmp_path, use_thread_executor=False)
     entities = replace(
         house_config.HOUSE_ENTITIES,
         pv_forecast_peak_kwp=6.4,
         pv_forecast_tilt_deg=32.0,
         pv_forecast_azimuth_deg=195.0,
+    )
+    db, _ = TelemetryDatabase.open(tmp_path / "telemetry.db")
+    twin_persistence = persistence.BetonBatterijPersistence(
+        telemetry_store=HATelemetryStore(hass, db),
+        state_store=Store(
+            hass,
+            const.STORAGE_VERSION,
+            const.STORAGE_KEY_STATE,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        ),
+        episode_store=Store(
+            hass,
+            const.STORAGE_VERSION,
+            const.STORAGE_KEY_EPISODE_BANK,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        ),
     )
     twin = twin_runtime.TwinRuntime(
         hass,
@@ -2418,6 +2461,7 @@ def test_twin_runtime_default_engine_receives_pv_geometry() -> None:
         latitude_deg=52.0,
         longitude_deg=5.0,
         entities=entities,
+        deps=twin_runtime.TwinRuntimeDeps(persistence=twin_persistence),
     )
     assert twin.engine.pv_peak_kwp == pytest.approx(6.4)
     assert twin.engine.pv_tilt_deg == pytest.approx(32.0)
@@ -2444,11 +2488,13 @@ async def test_5m_tick_sets_flag_summer_for_summer_mode_or_floor_cooling(
     """`FLAG_SUMMER` is set iff `SystemMode.ZOMER` or `FLAG_FLOOR_COOL` is active."""
     t0 = 1_768_003_200
     hass = FakeHass(tmp_path=tmp_path, use_thread_executor=True)
-    _hass, _entry, coord = make_coordinator(
-        hass, entry_id=f"flag_summer_{system_mode.value}_{floor_cool}", seed_house=True
+    _hass, _entry, coord = await async_make_coordinator(
+        hass,
+        entry_id=f"flag_summer_{system_mode.value}_{floor_cool}",
+        seed_house=True,
+        start_runtime=False,
     )
     coord._twin.start_accumulator()
-    await coord.telemetry_store.async_initialize()
     coord._replace_mode(replace(coord.runtime_state.mode, system_mode=system_mode))
 
     if floor_cool:
