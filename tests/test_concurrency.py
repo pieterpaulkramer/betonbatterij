@@ -29,6 +29,10 @@ from typing import Any, TypeVar
 
 import pytest
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.event import (
+    async_track_time_change,
+    async_track_utc_time_change,
+)
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -1468,7 +1472,8 @@ async def test_partial_startup_failure_preserves_persisted_stores(
 
     def _spy_register_hub(hass_arg: Any, entry_arg: Any) -> str | None:
         hub_calls.append(entry_arg.entry_id)
-        return orig_register_hub(hass_arg, entry_arg)
+        result: str | None = orig_register_hub(hass_arg, entry_arg)
+        return result
 
     monkeypatch.setattr(device_info, "register_hub_device", _spy_register_hub)
 
@@ -1565,6 +1570,7 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
 
     def _spy_load(
         _cls: type[twin_engine.DigitalTwinEngine],
+        /,
         data: Any,
         **kwargs: Any,
     ) -> twin_engine.DigitalTwinEngine:
@@ -1682,6 +1688,7 @@ async def test_concurrent_shutdown_during_async_setup_leaks_no_listeners_or_time
 
         async def _gated_open_and_load(
             _cls: type[persistence.BetonBatterijPersistence],
+            /,
             hass_arg: Any,
             **kwargs: Any,
         ) -> tuple[
@@ -2253,6 +2260,7 @@ async def test_async_create_translates_telemetry_storage_error_only(
 
     async def _fail_open_and_load(
         _cls: type[persistence.BetonBatterijPersistence],
+        /,
         _hass_arg: Any,
         **_kwargs: Any,
     ) -> tuple[
@@ -2334,8 +2342,8 @@ async def test_async_create_mid_timer_registration_failure_unsubs_prior_timers(
     unsub_calls: list[str] = []
     utc_count = 0
     local_count = 0
-    orig_utc = coord_mod.async_track_utc_time_change
-    orig_local = coord_mod.async_track_time_change
+    orig_utc = async_track_utc_time_change
+    orig_local = async_track_time_change
 
     def _track_utc(*args: Any, **kwargs: Any) -> Any:
         nonlocal utc_count

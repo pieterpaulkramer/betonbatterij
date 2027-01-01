@@ -771,7 +771,7 @@ def build_default_coordinator_deps(
     entities = house_config.HOUSE_ENTITIES
     room_sensors = dict(house_config.ROOM_SENSORS)
     twin_persistence = persistence_mod.BetonBatterijPersistence(
-        telemetry_store=_EmptyTelemetryStore(),
+        telemetry_store=_EmptyTelemetryStore(),  # type: ignore[arg-type]
         state_store=Store(
             hass,
             const.STORAGE_VERSION,

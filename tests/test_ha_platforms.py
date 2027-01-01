@@ -1322,10 +1322,9 @@ def test_fit_sensors_sanitize_nan_and_inf_attributes_for_strict_json() -> None:
         "rmse_cop_14d": None,
         "nested": [1.0, None],
     }
-    assert (
-        cop_fit._attr_extra_state_attributes["buffer_offsets"]["buf_top_offset_c"]
-        is None
-    )
+    buf_offsets = cop_fit._attr_extra_state_attributes["buffer_offsets"]
+    assert isinstance(buf_offsets, dict)
+    assert buf_offsets["buf_top_offset_c"] is None
 
 
 def _fmt_mode(

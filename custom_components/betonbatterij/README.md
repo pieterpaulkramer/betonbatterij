@@ -145,8 +145,8 @@ names; instead, site-specific bindings live outside `custom_components/` in
   optional nullable sensors, forecast config-entry/entity bindings,
   `bg_manifold_return_offset_c`, and PV geometry fields); keys prefixed with `_`
   are ignored as comments.
-- `"entities.zone_valves"` overrides per-zone valve entity lists using
-  canonical zone keys.
+- `"entities.zone_valves"` overrides per-zone valve entity lists using canonical
+  zone keys.
 - Top-level `"room_sensors"` accepts an object containing `temp_entity_id`,
   optional `humidity_entity_id`, positive `resolution_c` (commonly `0.01` or
   `0.1`), and optional sensor-swap history (`pre_swap_temp_entity_id`,
