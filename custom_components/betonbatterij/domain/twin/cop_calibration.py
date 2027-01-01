@@ -1,10 +1,10 @@
 """Heat-pump COP telemetry extraction, P1 bias calibration, and Huber MAP fitter.
 
-Owns authoritative live expected CV-COP evaluation from raw telemetry
-(`predict_live_expected_cop_from_row`), nocturnal P1 electrical power bias
-identification (`calibrate_p1_power_bias`), and Huber IRLS/LM parameter fitting
+Owns nocturnal P1 electrical power bias identification
+(`calibrate_p1_power_bias`) and Huber IRLS/LM parameter fitting
 (`fit_cop_parameters`).
 
+Live expected CV-COP evaluation from raw telemetry lives in `raw_step.py`.
 Forward Carnot COP, frost penalty, T-CAP minimum thermal output, and electrical
 power correction live in `domain/physics/cop.py`. Does not own zone thermal
 2R2C dynamics (`zoh_kalman.py`), waterside manifold hydraulics
@@ -84,119 +84,6 @@ class _CopExtractContext:
     dt_h: float
     lat_deg: float
     lon_deg: float
-
-
-def predict_live_expected_cop_from_row(
-    cop_params: contracts.CopParameters,
-    raw_row: Mapping[str, Any],
-    buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
-    *,
-    lat_deg: float = building.LATITUDE_DEG,
-    lon_deg: float = building.LONGITUDE_DEG,
-) -> float:
-    """Computes authoritative live expected CV-COP from a raw telemetry row.
-
-    Applies the unified DHW, residual boiler-water, and idle `0 Hz` guard:
-    whenever `FLAG_DHW_TANK` is active, `t_wp_out_c > 40.0 °C`, or the
-    compressor is idle (`f_comp_hz <= 0.5 Hz`), the supply temperature is read
-    first from offset-calibrated `t_buf_top_end_c` / `t_buf_top_start_c` in
-    `(15.0, 40.0] °C`, falling back to `t_wp_out_c` in `(15.0, 40.0] °C` if
-    buffer columns are missing/invalid, else `30.0 °C`. During active CV
-    compressor runs, `t_wp_out_c` in `(15.0, 40.0] °C` is preferred over
-    offset-calibrated buffer columns.
-
-    Args:
-        cop_params: Active calibrated `CopParameters`.
-        raw_row: Latest raw 5-minute telemetry row mapping.
-        buffer_offsets: Active 1-Wire buffer tank sensor offsets.
-        lat_deg: Observer latitude in degrees North for solar sun-guard.
-        lon_deg: Observer longitude in degrees East for solar sun-guard.
-
-    Returns:
-        Expected live space-heating COP (`>= 1.0`).
-    """
-    t_dak = (
-        float(v)
-        if primitives.is_finite_float(v := raw_row.get("t_out_dak_c"))
-        else None
-    )
-    t_wea = (
-        float(v)
-        if primitives.is_finite_float(v := raw_row.get("t_out_weather_c"))
-        else None
-    )
-    t_hm = (
-        float(v) if primitives.is_finite_float(v := raw_row.get("t_out_hm_c")) else None
-    )
-    raw_ts = raw_row.get("ts_utc")
-    if (
-        (t_dak is not None or t_wea is not None or t_hm is not None)
-        and primitives.is_finite_float(raw_ts)
-        and float(raw_ts) > 0.0
-    ):
-        t_out = solar_weather.select_outdoor_temp(
-            ts_utc=int(raw_ts),
-            t_dak_c=t_dak,
-            t_weather_c=t_wea,
-            t_hm_ema_c=t_hm,
-            lat_deg=lat_deg,
-            lon_deg=lon_deg,
-        )
-    elif t_dak is not None:
-        t_out = t_dak
-    elif t_wea is not None:
-        t_out = t_wea
-    elif t_hm is not None:
-        t_out = t_hm
-    else:
-        t_out = 7.0
-
-    raw_flags = raw_row.get("flags", 0)
-    flags_val = int(raw_flags) if primitives.is_finite_float(raw_flags) else 0
-    is_dhw_tank = bool(flags_val & const.FLAG_DHW_TANK)
-
-    wp_out_raw = raw_row.get("t_wp_out_c")
-    wp_out_hot_dhw = primitives.is_finite_float(wp_out_raw) and float(wp_out_raw) > 40.0
-
-    f_comp_raw = raw_row.get("f_comp_hz")
-    comp_idle = primitives.is_finite_float(f_comp_raw) and float(f_comp_raw) <= 0.5
-
-    top_offset = float(buffer_offsets.buf_top_offset_c)
-    t_sup = 30.0
-    if is_dhw_tank or wp_out_hot_dhw or comp_idle:
-        found_buf = False
-        for col in ("t_buf_top_end_c", "t_buf_top_start_c"):
-            cand = raw_row.get(col)
-            if primitives.is_finite_float(cand):
-                cand_cal = float(cand) + top_offset
-                if 15.0 < cand_cal <= 40.0:
-                    t_sup = cand_cal
-                    found_buf = True
-                    break
-        if (
-            not found_buf
-            and primitives.is_finite_float(wp_out_raw)
-            and 15.0 < float(wp_out_raw) <= 40.0
-        ):
-            t_sup = float(wp_out_raw)
-    else:
-        if primitives.is_finite_float(wp_out_raw) and 15.0 < float(wp_out_raw) <= 40.0:
-            t_sup = float(wp_out_raw)
-        else:
-            for col in ("t_buf_top_end_c", "t_buf_top_start_c"):
-                cand = raw_row.get(col)
-                if primitives.is_finite_float(cand):
-                    cand_cal = float(cand) + top_offset
-                    if 15.0 < cand_cal <= 40.0:
-                        t_sup = cand_cal
-                        break
-
-    rh_out = 80.0
-    cand_rh = raw_row.get("rh_out_pct")
-    if primitives.is_finite_float(cand_rh) and 0.0 <= float(cand_rh) <= 100.0:
-        rh_out = float(cand_rh)
-
-    return cop.predict_cop_cv(cop_params, t_out, t_sup, rh_out)
 
 
 def _classify_nocturnal_p1_steps(

@@ -2,7 +2,6 @@
 
 Owns all pure-Python preprocessing steps shared across Kalman estimation,
 hindcast evaluation, COP calibration, and batch parameter identification:
-- Raw 5-minute step parsing (`parse_raw_step`),
 - LTS backfill detection (`detect_lts_and_missing_prim_rows`),
 - Chronological raw-aware train/holdout splitting (`compute_train_holdout_split`),
 - Full/incremental columnar history preprocessing (`PreprocessedHistory`,
@@ -11,8 +10,9 @@ hindcast evaluation, COP calibration, and batch parameter identification:
 - Single-source waterside `Q_fh` scaling/harvest (`compute_khx_scaling`,
   `compute_step_q_fh_w`, `step_q_fh_for_params`).
 
-Does not own Kalman filter recursion (`zoh_kalman.py`, `kalman_tape.py`),
-hindcast scoring (`evaluation.py`), or file/JSON I/O (`telemetry/telemetry_export.py`).
+Does not own single-row live telemetry parsing (`raw_step.py`), Kalman filter
+recursion (`zoh_kalman.py`, `kalman_tape.py`), hindcast scoring
+(`evaluation.py`), or file/JSON I/O (`telemetry/telemetry_export.py`).
 
 Units: timestamps in UTC seconds, temperatures in °C, thermal/electrical powers
 in W, wind speeds in m/s, irradiance in W/m².
@@ -37,6 +37,7 @@ from ..physics import (
 )
 from . import (
     hydraulics,
+    live_hindcast,
     priors,
 )
 
@@ -44,235 +45,7 @@ if TYPE_CHECKING:
     from . import kalman_tape
 
 EVAL_14D_STEPS: int = 14 * const.STEPS_PER_DAY  # 4,032 steps
-HORIZON_6H_STEPS: int = 72  # 6.0 hours
 COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
-
-
-def row_float(
-    raw_row: Mapping[str, Any],
-    key: str,
-    default: float,
-) -> float:
-    """Reads a finite float from `raw_row[key]`."""
-    val = raw_row.get(key)
-    return float(val) if primitives.is_finite_float(val) else default
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class RawStepParsed:
-    """Canonical parsed inputs for a single real-time 5-minute step.
-
-    Attributes:
-        ts_utc: Window-end Unix UTC timestamp [s].
-        has_flags: True when the raw row included an explicit `flags` bitmask.
-        flags: Status bitmask for this step.
-        aanwezig: Household occupancy flag.
-        t_dak_c: Optional primary roof/garden outdoor sensor [°C].
-        t_weather_c: Optional meteorological outdoor temperature [°C].
-        t_hm_c: Optional HeishaMon outdoor sensor [°C].
-        v_wind_ms: Non-negative outdoor wind speed [m/s].
-        p_pv_w: Measured PV inverter AC power [W] (NaN if explicitly `None`).
-        p_pv_forecast_w: Forecast.Solar power estimate [W].
-        epex_eur_kwh: Day-ahead electricity price [EUR/kWh].
-        screen_small_pos: Small exterior screen opening `[0..100]`.
-        screen_large_pos: Large exterior screen opening `[0..100]`.
-        t_air_wk_c: Living-room air temperature [°C].
-        t_air_kt_c: Attic-office air temperature [°C].
-        room_temps: Room air temperature mapping across all 10 groups [°C].
-        u_pump_sec: Secondary circulation pump duty `[0..1]`.
-        u_valves: Effective valve openings `[0..1]` across all 10 groups.
-        threeway_room: True when primary 3-way valve is set to `Room`.
-        wp_defrost: True when primary heat pump defrost is active.
-        v_prim_l_min: Primary heat-pump water flow rate [L/min].
-        p_prim_th_w: Integrated primary thermal power [W].
-        f_comp_hz: Compressor operating frequency [Hz].
-        t_buf_top_start_c: Raw buffer top temperature at step start [°C].
-        t_buf_top_end_c: Raw buffer top temperature at step end [°C].
-        t_buf_bot_start_c: Raw buffer bottom temperature at step start [°C].
-        t_buf_bot_end_c: Raw buffer bottom temperature at step end [°C].
-        t_bg_sup_c: Optional clamp-on BG manifold supply sensor [°C].
-        t_bg_ret_c: Optional clamp-on BG manifold return sensor [°C].
-        p_el_ac_kt_w: Split-AC electrical power [W].
-        ac_mode_code: Numeric AC mode code.
-        p_desk_kt_w: Non-negative desk smart-plug power [W], or `None` if
-            missing or negative (activating PIR fallback).
-        pir_occ_kt: Split-AC radar occupancy fraction `[0..1]`.
-        p_growlights_kt_w: Office grow-light electrical power [W].
-        ac_defrost: True when split-AC defrost is active.
-        t_surf_meas_wk_c: Optional PVC floor surface sensor reading in `wk` [°C].
-    """
-
-    ts_utc: int
-    has_flags: bool
-    flags: int
-    aanwezig: bool
-    t_dak_c: float | None
-    t_weather_c: float | None
-    t_hm_c: float | None
-    v_wind_ms: float
-    p_pv_w: float
-    p_pv_forecast_w: float
-    epex_eur_kwh: float
-    screen_small_pos: float
-    screen_large_pos: float
-    t_air_wk_c: float
-    t_air_kt_c: float
-    room_temps: dict[str, float | None]
-    u_pump_sec: float
-    u_valves: dict[str, float]
-    threeway_room: bool
-    wp_defrost: bool
-    v_prim_l_min: float
-    p_prim_th_w: float
-    f_comp_hz: float
-    t_buf_top_start_c: float
-    t_buf_top_end_c: float
-    t_buf_bot_start_c: float
-    t_buf_bot_end_c: float
-    t_bg_sup_c: float | None
-    t_bg_ret_c: float | None
-    p_el_ac_kt_w: float
-    ac_mode_code: float
-    p_desk_kt_w: float | None
-    pir_occ_kt: float
-    p_growlights_kt_w: float
-    ac_defrost: bool
-    t_surf_meas_wk_c: float | None
-
-
-def parse_raw_step(
-    raw_row: Mapping[str, Any],
-    *,
-    default_ts_utc: int = 0,
-    default_t_wk: float = 19.5,
-    default_t_kt: float = 19.0,
-) -> RawStepParsed:
-    """Parses one raw 5-minute row with unified bounds and glitch rejection.
-
-    Applies `primitives.opt_float(..., min_valid=0.0)` to `p_desk_kt_w` so
-    negative smart-plug glitches trigger PIR fallback consistently with
-    `preprocess_history_columns`.
-
-    Args:
-        raw_row: Raw 5-minute accumulator or RingBuffer row mapping.
-        default_ts_utc: Fallback UTC timestamp when `ts_utc` is omitted.
-        default_t_wk: Fallback living-room air temperature [°C].
-        default_t_kt: Fallback attic-office air temperature [°C].
-
-    Returns:
-        Frozen `RawStepParsed` structure.
-    """
-    ts_utc = int(raw_row.get("ts_utc", default_ts_utc))
-    has_flags = "flags" in raw_row
-    default_fl = const.FLAG_VALID_WK | const.FLAG_VALID_KT | const.FLAG_AANWEZIG
-    fl = int(raw_row["flags"]) if has_flags else default_fl
-    aanwezig = (
-        bool(fl & const.FLAG_AANWEZIG)
-        if has_flags
-        else bool(raw_row.get("aanwezig", True))
-    )
-
-    t_dak = primitives.opt_float(raw_row.get("t_out_dak_c"))
-    t_wea = primitives.opt_float(raw_row.get("t_out_weather_c"))
-    t_hm = primitives.opt_float(raw_row.get("t_out_hm_c"))
-
-    v_wind = max(0.0, row_float(raw_row, "v_wind_ms", 3.0))
-
-    if "p_pv_w" in raw_row:
-        raw_pv = raw_row["p_pv_w"]
-        p_pv = math.nan if raw_pv is None else float(raw_pv)
-    else:
-        p_pv = 0.0
-
-    t_wk = row_float(raw_row, "t_air_wk_c", default_t_wk)
-    t_kt = row_float(raw_row, "t_air_kantoor_c", default_t_kt)
-    room_temps: dict[str, float | None] = {
-        "wk": t_wk,
-        "gang": t_wk - 0.8,
-        "slaapkamer": primitives.opt_float(raw_row.get("t_air_slaapkamer_c")),
-        "badkamer": primitives.opt_float(raw_row.get("t_air_badkamer_c")),
-        "werkkamer_1e": primitives.opt_float(raw_row.get("t_air_werkkamer_1e_c")),
-        "kamer_1e_midden": primitives.opt_float(raw_row.get("t_air_kamer_1e_midden_c")),
-        "kamer_1e_zuid": primitives.opt_float(raw_row.get("t_air_kamer_1e_zuid_c")),
-        "kantoor": t_kt,
-        "badkamer_boven": primitives.opt_float(raw_row.get("t_air_badkamer_boven_c")),
-        "logeerkamer": primitives.opt_float(raw_row.get("t_air_logeerkamer_c")),
-    }
-
-    u_bg = min(1.0, max(0.0, row_float(raw_row, "u_eff_bg", 0.0)))
-    u_kt = min(1.0, max(0.0, row_float(raw_row, "u_eff_kantoor", 0.0)))
-    u_pump = min(1.0, max(0.0, row_float(raw_row, "u_pump_sec", 0.0)))
-    u_valves: dict[str, float] = {
-        "wk": u_bg,
-        "gang": u_bg,
-        "slaapkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_slaapkamer", 0.0))),
-        "badkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_badkamer", 0.0))),
-        "werkkamer_1e": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_werkkamer_1e", 0.0))
-        ),
-        "kamer_1e_midden": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_kamer_1e_midden", 0.0))
-        ),
-        "kamer_1e_zuid": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_kamer_1e_zuid", 0.0))
-        ),
-        "kantoor": u_kt,
-        "badkamer_boven": min(
-            1.0, max(0.0, row_float(raw_row, "u_eff_badkamer_boven", 0.0))
-        ),
-        "logeerkamer": min(1.0, max(0.0, row_float(raw_row, "u_eff_logeerkamer", 0.0))),
-    }
-
-    threeway_room = (
-        bool(raw_row["threeway_room"])
-        if "threeway_room" in raw_row
-        else ((fl & const.FLAG_DHW_TANK) == 0)
-    )
-    wp_defrost = bool(raw_row.get("wp_defrost", bool(fl & const.FLAG_DEFROST_WP)))
-
-    t_top_e = row_float(raw_row, "t_buf_top_end_c", 22.0)
-    t_top_s = row_float(raw_row, "t_buf_top_start_c", t_top_e)
-    t_bot_e = row_float(raw_row, "t_buf_bot_end_c", t_top_e - 1.0)
-    t_bot_s = row_float(raw_row, "t_buf_bot_start_c", t_bot_e)
-
-    return RawStepParsed(
-        ts_utc=ts_utc,
-        has_flags=has_flags,
-        flags=fl,
-        aanwezig=aanwezig,
-        t_dak_c=t_dak,
-        t_weather_c=t_wea,
-        t_hm_c=t_hm,
-        v_wind_ms=v_wind,
-        p_pv_w=p_pv,
-        p_pv_forecast_w=row_float(raw_row, "p_pv_forecast_w", 0.0),
-        epex_eur_kwh=row_float(raw_row, "epex_eur_kwh", 0.20),
-        screen_small_pos=row_float(raw_row, "screen_small_pos", 100.0),
-        screen_large_pos=row_float(raw_row, "screen_large_pos", 100.0),
-        t_air_wk_c=t_wk,
-        t_air_kt_c=t_kt,
-        room_temps=room_temps,
-        u_pump_sec=u_pump,
-        u_valves=u_valves,
-        threeway_room=threeway_room,
-        wp_defrost=wp_defrost,
-        v_prim_l_min=max(0.0, row_float(raw_row, "v_prim_l_min", 0.0)),
-        p_prim_th_w=row_float(raw_row, "p_prim_th_w", 0.0),
-        f_comp_hz=max(0.0, row_float(raw_row, "f_comp_hz", 0.0)),
-        t_buf_top_start_c=t_top_s,
-        t_buf_top_end_c=t_top_e,
-        t_buf_bot_start_c=t_bot_s,
-        t_buf_bot_end_c=t_bot_e,
-        t_bg_sup_c=primitives.opt_float(raw_row.get("t_bg_sup_c")),
-        t_bg_ret_c=primitives.opt_float(raw_row.get("t_bg_ret_c")),
-        p_el_ac_kt_w=max(0.0, row_float(raw_row, "p_el_ac_kt_w", 0.0)),
-        ac_mode_code=row_float(raw_row, "ac_mode_code", 0.0),
-        p_desk_kt_w=primitives.opt_float(raw_row.get("p_desk_kt_w"), min_valid=0.0),
-        pir_occ_kt=row_float(raw_row, "pir_occ_kt", 0.0),
-        p_growlights_kt_w=max(0.0, row_float(raw_row, "p_growlights_kt_w", 0.0)),
-        ac_defrost=bool(fl & const.FLAG_DEFROST_AC),
-        t_surf_meas_wk_c=primitives.opt_float(raw_row.get("t_floor_surf_meas_wk_c")),
-    )
 
 
 # ============================================================================
@@ -531,7 +304,7 @@ def compute_train_holdout_split(
 
     # Case C1: 1..4 days of raw data (with >= 4d total) -> 65/35 raw-tail split
     # so non-LTS rows are never buried 100% inside holdout.
-    min_holdout = HORIZON_6H_STEPS + 24
+    min_holdout = live_hindcast.HORIZON_6H_STEPS + 24
     if n_raw >= const.STEPS_PER_DAY and n_total >= 4 * const.STEPS_PER_DAY:
         holdout_raw = max(min_holdout, round(0.35 * n_raw))
         holdout_cap = max(min_holdout, n_raw - min_holdout)

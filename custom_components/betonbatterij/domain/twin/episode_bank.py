@@ -23,8 +23,8 @@ from .. import (
 )
 from ..physics import building
 from . import (
-    evaluation,
     kalman_tape,
+    live_hindcast,
     preprocessing,
     priors,
 )
@@ -210,7 +210,7 @@ def _extract_night_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
         all_off = pre_off_ok
 
         lw = 0
-        max_lw = min(evaluation.HORIZON_6H_STEPS, ctx.n - 1 - k0)
+        max_lw = min(live_hindcast.HORIZON_6H_STEPS, ctx.n - 1 - k0)
         for s in range(1, max_lw + 1):
             idx = k0 + s
             if ctx.mins_arr[idx] > 390 and ctx.hrs_arr[idx] < 12:
@@ -264,7 +264,7 @@ def _extract_heat_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
             continue
 
         lw = 0
-        max_lw = min(evaluation.HORIZON_6H_STEPS, ctx.n - 1 - k0)
+        max_lw = min(live_hindcast.HORIZON_6H_STEPS, ctx.n - 1 - k0)
         for s in range(1, max_lw + 1):
             idx = k0 + s
             if (
@@ -321,7 +321,7 @@ def _extract_solar_windows(ctx: _RegimeExtractContext) -> list[TrainingWindow]:
         all_off_s = pre_off_s
 
         lw = 0
-        max_lw = min(evaluation.HORIZON_6H_STEPS, ctx.n - 1 - k0)
+        max_lw = min(live_hindcast.HORIZON_6H_STEPS, ctx.n - 1 - k0)
         for s in range(1, max_lw + 1):
             idx = k0 + s
             if (

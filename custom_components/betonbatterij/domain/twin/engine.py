@@ -38,8 +38,10 @@ from . import (
     cop_calibration,
     evaluation,
     hydraulics,
+    live_hindcast,
     preprocessing,
     priors,
+    raw_step,
     zoh_kalman,
     zone_calibration,
 )
@@ -139,7 +141,7 @@ class ZoneRuntime:
     zone: contracts.ZoneId
     params: contracts.ZoneParameters
     estimator: zoh_kalman.ZoneKalmanEstimator
-    hindcast: evaluation.LiveHindcastTracker
+    hindcast: live_hindcast.LiveHindcastTracker
     eval_report: contracts.ZoneEvaluationReport | None = None
     last_q_fh_w: float = 0.0
     last_t_air_meas_c: float | None = None
@@ -357,7 +359,7 @@ class ZoneReplayResult:
     """Off-loop 48h Kalman and hindcast replay output for one thermal zone."""
 
     estimator: zoh_kalman.ZoneKalmanEstimator
-    hindcast: evaluation.LiveHindcastTracker
+    hindcast: live_hindcast.LiveHindcastTracker
     last_q_fh_w: float
     last_t_air_meas_c: float | None
 
@@ -1117,16 +1119,16 @@ class DigitalTwinEngine(_ThermalTwinBase):
                 zone="wk",
                 params=p_wk,
                 estimator=zoh_kalman.ZoneKalmanEstimator("wk", p_wk),
-                hindcast=evaluation.LiveHindcastTracker(
-                    horizon_steps=evaluation.HORIZON_6H_STEPS
+                hindcast=live_hindcast.LiveHindcastTracker(
+                    horizon_steps=live_hindcast.HORIZON_6H_STEPS
                 ),
             ),
             "kantoor": ZoneRuntime(
                 zone="kantoor",
                 params=p_kt,
                 estimator=zoh_kalman.ZoneKalmanEstimator("kantoor", p_kt),
-                hindcast=evaluation.LiveHindcastTracker(
-                    horizon_steps=evaluation.HORIZON_6H_STEPS
+                hindcast=live_hindcast.LiveHindcastTracker(
+                    horizon_steps=live_hindcast.HORIZON_6H_STEPS
                 ),
             ),
         }
@@ -1355,7 +1357,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
         """Processes one 5-minute telemetry window and updates online estimators."""
         rt_wk = self._zones["wk"]
         rt_kt = self._zones["kantoor"]
-        parsed = preprocessing.parse_raw_step(
+        parsed = raw_step.parse_raw_step(
             raw_row,
             default_ts_utc=self._last_ts_utc + round(dt_s),
             default_t_wk=(
@@ -1576,7 +1578,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             "wk": context.params_wk,
             "kantoor": context.params_kantoor,
         }
-        tail_start = max(0, hist.n_rows - (evaluation.HORIZON_6H_STEPS + 1))
+        tail_start = max(0, hist.n_rows - (live_hindcast.HORIZON_6H_STEPS + 1))
         zone_results: dict[contracts.ZoneId, ZoneReplayResult] = {}
         for zone in _ZONE_IDS:
             params = params_by_zone[zone]
@@ -1584,11 +1586,11 @@ class DigitalTwinEngine(_ThermalTwinBase):
             states, q_fh_arr, q_ac_arr, est = evaluation.reconstruct_kalman_states(
                 hist, zone, params, exog_list
             )
-            hindcast = evaluation.LiveHindcastTracker(
-                horizon_steps=evaluation.HORIZON_6H_STEPS
+            hindcast = live_hindcast.LiveHindcastTracker(
+                horizon_steps=live_hindcast.HORIZON_6H_STEPS
             )
             steps = [
-                evaluation.HindcastReseedStep(
+                live_hindcast.HindcastReseedStep(
                     posterior_state=states[k],
                     exog=exog_list[k],
                     q_fh_w=q_fh_arr[k],
@@ -2242,7 +2244,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
                     prev_snap.zone(zone).params.to_dict() if prev_snap else None
                 ),
                 "parameters_day1_prior": _day1_priors_for_zone(zone).to_dict(),
-                "evaluation_14d": evaluation.zone_eval_report_to_dict(
+                "evaluation_14d": live_hindcast.zone_eval_report_to_dict(
                     self._zones[zone].eval_report
                 ),
             }
@@ -2272,7 +2274,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
     # ========================================================================
     def predict_live_expected_cop(self, raw_row: Mapping[str, Any]) -> float:
         """Predicts authoritative live expected space-heating COP from `raw_row`."""
-        return cop_calibration.predict_live_expected_cop_from_row(
+        return raw_step.predict_live_expected_cop_from_row(
             self.cop_params,
             raw_row,
             buffer_offsets=self.hydraulics.buffer_offsets,
@@ -2438,7 +2440,7 @@ class DigitalTwinEngine(_ThermalTwinBase):
             raw_state[f"params_{zone}"] = rt.params.to_dict()
             raw_state[f"estimator_{zone}"] = rt.estimator.to_dict()
             raw_state[f"hindcast_{zone}"] = rt.hindcast.to_dict()
-            raw_state[f"eval_report_{zone}"] = evaluation.zone_eval_report_to_dict(
+            raw_state[f"eval_report_{zone}"] = live_hindcast.zone_eval_report_to_dict(
                 rt.eval_report
             )
             raw_state[f"last_q_fh_{zone}_w"] = rt.last_q_fh_w
@@ -2503,10 +2505,10 @@ class DigitalTwinEngine(_ThermalTwinBase):
 
             raw_hind = data.get(f"hindcast_{zone}")
             if isinstance(raw_hind, Mapping):
-                rt.hindcast = evaluation.LiveHindcastTracker.from_dict(raw_hind)
+                rt.hindcast = live_hindcast.LiveHindcastTracker.from_dict(raw_hind)
 
             if f"eval_report_{zone}" in data:
-                rt.eval_report = evaluation.zone_eval_report_from_dict(
+                rt.eval_report = live_hindcast.zone_eval_report_from_dict(
                     data[f"eval_report_{zone}"]
                 )
             if f"last_q_fh_{zone}_w" in data:

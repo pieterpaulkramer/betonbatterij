@@ -24,18 +24,23 @@ updated parameters before committing them to `DigitalTwinEngine`.
 
 ```mermaid
 flowchart LR
-    raw["RingBuffer telemetry rows"] --> prep["preprocessing.py<br/>ETL, HistoryCache, Q_fh SSOT"]
+    raw["RingBuffer telemetry rows"] --> rawstep["raw_step.py<br/>single-row parse + live COP"]
+    raw --> prep["preprocessing.py<br/>batch ETL, HistoryCache, Q_fh SSOT"]
+    rawstep --> kf["zoh_kalman.py<br/>online 3x3 ZOH + Tobit/Joseph KF"]
     prep --> sol["physics/solar_weather.py<br/>NOAA POA, IAM, interfloor"]
     prep --> hyd["hydraulics.py<br/>epsilon-NTU, buffer offsets, gamma_cal"]
-    sol --> kf["zoh_kalman.py<br/>online 3x3 ZOH + Tobit/Joseph KF"]
+    sol --> kf
     hyd --> kf
+    kf --> lh["live_hindcast.py<br/>6h live FIFO + report codec"]
     prep --> tape["kalman_tape.py<br/>PrecomputedZoneTape (fast_300)"]
     prep --> bank["episode_bank.py<br/>365d stratified clean windows"]
     tape --> cal["zone_calibration.py + huber_lm.py<br/>K_hx + Box Huber-LM MAP"]
     bank --> cal
     prep --> cop["cop_calibration.py<br/>P1 bias + Huber COP fit"]
-    cal --> eval["evaluation.py<br/>14d holdout + 6h live FIFO"]
+    cal --> eval["evaluation.py<br/>14d holdout"]
     kf --> eng["engine.py<br/>DigitalTwinEngine facade"]
+    lh --> eng
+    rawstep --> eng
     cal --> eng
     cop --> eng
     eval --> eng
@@ -178,13 +183,17 @@ two-stage pipeline, Fisher gating, and strict holdout vetoes:
   active heat sources remained verified OFF across the 2 h pre-window and
   rollout.
 
-## 6. `COP` Calibration & `DigitalTwinEngine` Concurrency (`cop_calibration.py`, `engine.py`)
+## 6. Online Row Parsing, `COP` Calibration & `DigitalTwinEngine` Concurrency (`raw_step.py`, `cop_calibration.py`, `live_hindcast.py`, `engine.py`)
 
-- **`COP` calibration (`cop_calibration.py`):** Evaluates live expected CV-`COP`
-  from raw telemetry rows (`predict_live_expected_cop_from_row`, using
-  offset-calibrated buffer top during `DHW`/idle/hot-boiler states) and
-  calibrates all 4 `CopParameters` with Fisher gating (`>= 5%` of Day-1 prior
-  precision):
+- **Online single-row interpreters (`raw_step.py`):** Holds `row_float()`,
+  `RawStepParsed` / `parse_raw_step()`, and authoritative live expected CV-`COP`
+  evaluation (`predict_live_expected_cop_from_row`, using offset-calibrated
+  buffer top during `DHW`/idle/hot-boiler states). Extracting these out of
+  `preprocessing.py` and `cop_calibration.py` keeps the live 5-minute path
+  decoupled from batch ETL and keeps `domain/physics/cop.py` free of `const` and
+  `solar_weather` imports.
+- **`COP` calibration (`cop_calibration.py`):** Calibrates all 4 `CopParameters`
+  with Fisher gating (`>= 5%` of Day-1 prior precision):
   - `delta_p_wp_bias_w` comes from clean nocturnal (`00:30–06:00`) compressor
     start/stop P1 flanks (`calibrate_p1_power_bias`), fused with the Day-1 prior
     (`sigma_obs = 10 W`).
@@ -214,9 +223,12 @@ two-stage pipeline, Fisher gating, and strict holdout vetoes:
 - **Bayesian priors & live evaluation:** `priors.py` holds Bayesian Day-1
   thermal/`COP`/hydraulic priors, buffer sensor offset priors, and calibration
   box bounds (while fixed physical building, glazing, water, and valve constants
-  live in `domain/physics/building.py`). `evaluation.py` also maintains a
-  rolling 6-hour (`72`-step) FIFO `LiveHindcastTracker` for online error
-  monitoring.
+  live in `domain/physics/building.py`). `live_hindcast.py` owns the canonical
+  horizon constants (`HORIZON_6H_STEPS`, `HORIZON_AC_1H_STEPS`), the rolling
+  6-hour (`72`-step) FIFO `LiveHindcastTracker` for online error monitoring, and
+  `ZoneEvaluationReport` dictionary serialization (`zone_eval_report_to_dict`,
+  `zone_eval_report_from_dict`). `episode_bank.py` imports `HORIZON_6H_STEPS`
+  from `live_hindcast.py` rather than `evaluation.py`.
 
 ## 7. Glossary
 

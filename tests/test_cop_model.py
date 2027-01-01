@@ -20,6 +20,7 @@ from custom_components.betonbatterij.domain.twin import (
     cop_calibration,
     engine,
     priors,
+    raw_step,
 )
 from tests.conftest import utc_ts as _utc_ts
 
@@ -511,7 +512,7 @@ class TestP1FlankAndCopCalibration:
         #    both must use raw 26.3 + 1.2 = 27.5 C top buffer temperature.
         expected_idle = cop.predict_cop_cv(day1, 5.0, 27.5, 82.0)
         for wp_stagnant in (36.0, 17.0):
-            cop_idle = cop_calibration.predict_live_expected_cop_from_row(
+            cop_idle = raw_step.predict_live_expected_cop_from_row(
                 day1,
                 {
                     "t_out_dak_c": 5.0,
@@ -527,7 +528,7 @@ class TestP1FlankAndCopCalibration:
 
         # 2. Idle 0 Hz with missing/invalid buffer columns falls back to
         #    t_wp_out_c in (15, 40], else 30.0 C.
-        cop_idle_fb_wp = cop_calibration.predict_live_expected_cop_from_row(
+        cop_idle_fb_wp = raw_step.predict_live_expected_cop_from_row(
             day1,
             {
                 "t_out_dak_c": 5.0,
@@ -540,7 +541,7 @@ class TestP1FlankAndCopCalibration:
         assert cop_idle_fb_wp == pytest.approx(
             cop.predict_cop_cv(day1, 5.0, 26.0, 80.0), rel=1e-9
         )
-        cop_idle_fb_30 = cop_calibration.predict_live_expected_cop_from_row(
+        cop_idle_fb_30 = raw_step.predict_live_expected_cop_from_row(
             day1,
             {
                 "t_out_dak_c": 5.0,
@@ -555,7 +556,7 @@ class TestP1FlankAndCopCalibration:
 
         # 3. Minimal row without `f_comp_hz` & active CV run (`20 Hz`) prefer
         #    un-offset `t_wp_out_c`, falling back to offset-calibrated buffer.
-        cop_minimal = cop_calibration.predict_live_expected_cop_from_row(
+        cop_minimal = raw_step.predict_live_expected_cop_from_row(
             day1,
             {"t_out_dak_c": 5.0, "t_wp_out_c": 29.0, "t_buf_top_end_c": 25.0},
             buffer_offsets=offsets,
@@ -563,7 +564,7 @@ class TestP1FlankAndCopCalibration:
         assert cop_minimal == pytest.approx(
             cop.predict_cop_cv(day1, 5.0, 29.0, 80.0), rel=1e-9
         )
-        cop_active_fb_buf = cop_calibration.predict_live_expected_cop_from_row(
+        cop_active_fb_buf = raw_step.predict_live_expected_cop_from_row(
             day1,
             {
                 "t_out_dak_c": 5.0,
@@ -578,7 +579,7 @@ class TestP1FlankAndCopCalibration:
         )
 
         # 4. Active DHW tank run ignores 58 C boiler water & uses offset buffer.
-        cop_dhw_guard = cop_calibration.predict_live_expected_cop_from_row(
+        cop_dhw_guard = raw_step.predict_live_expected_cop_from_row(
             day1,
             {
                 "flags": const.FLAG_DHW_TANK,
@@ -659,7 +660,7 @@ class TestP1FlankAndCopCalibration:
             "t_wp_out_c": 29.0,
         }
         expected_clamped = cop.predict_cop_cv(day1, 15.0, 29.0, 80.0)
-        assert cop_calibration.predict_live_expected_cop_from_row(
+        assert raw_step.predict_live_expected_cop_from_row(
             day1, morning_row
         ) == pytest.approx(expected_clamped, rel=1e-9)
 
@@ -670,14 +671,14 @@ class TestP1FlankAndCopCalibration:
 
         # Outside the morning solar window, the roof reading is used directly.
         noon_row = {**morning_row, "ts_utc": ts_noon}
-        assert cop_calibration.predict_live_expected_cop_from_row(
+        assert raw_step.predict_live_expected_cop_from_row(
             day1, noon_row
         ) == pytest.approx(cop.predict_cop_cv(day1, 24.0, 29.0, 80.0), rel=1e-9)
 
         # Missing outdoor columns still fall back to 7.0 °C (never 10.0 °C).
-        assert cop_calibration.predict_live_expected_cop_from_row(
-            day1, {}
-        ) == pytest.approx(cop.predict_cop_cv(day1, 7.0, 30.0, 80.0), rel=1e-9)
+        assert raw_step.predict_live_expected_cop_from_row(day1, {}) == pytest.approx(
+            cop.predict_cop_cv(day1, 7.0, 30.0, 80.0), rel=1e-9
+        )
 
     def test_cop_nan_inputs_return_safe_finite_values(self) -> None:
         """Non-finite inputs return safe finite values in frost & COP grid."""

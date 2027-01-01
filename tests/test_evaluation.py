@@ -34,6 +34,7 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     evaluation,
     hydraulics,
+    live_hindcast,
     preprocessing,
     priors,
     zoh_kalman,
@@ -81,7 +82,9 @@ def default_eval_cols_6d() -> dict[str, list[float | int]]:
 def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
     """Verifies `LiveHindcastTracker` matches offline 72-step ZOH bit-for-bit."""
     params = priors.DAY1_PRIORS_WK
-    tracker = evaluation.LiveHindcastTracker(horizon_steps=evaluation.HORIZON_6H_STEPS)
+    tracker = live_hindcast.LiveHindcastTracker(
+        horizon_steps=live_hindcast.HORIZON_6H_STEPS
+    )
 
     n_steps = 110
     posteriors: list[contracts.ThermalState] = []
@@ -121,17 +124,17 @@ def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
         pub_c, warmup_min = tracker.step(
             posteriors[k], params, exogs[k], q_fhs[k], 0.0, dt_s=300.0
         )
-        if k < evaluation.HORIZON_6H_STEPS:
+        if k < live_hindcast.HORIZON_6H_STEPS:
             assert pub_c is None
-            assert warmup_min == (evaluation.HORIZON_6H_STEPS - k) * 5
+            assert warmup_min == (live_hindcast.HORIZON_6H_STEPS - k) * 5
         else:
             assert warmup_min == 0
             assert pub_c is not None
-            assert len(tracker) == evaluation.HORIZON_6H_STEPS
+            assert len(tracker) == live_hindcast.HORIZON_6H_STEPS
 
-            k0 = k - evaluation.HORIZON_6H_STEPS
+            k0 = k - live_hindcast.HORIZON_6H_STEPS
             st_off = posteriors[k0]
-            for s in range(1, evaluation.HORIZON_6H_STEPS + 1):
+            for s in range(1, live_hindcast.HORIZON_6H_STEPS + 1):
                 st_off = zoh_kalman.propagate_open_loop_step(
                     state=st_off,
                     params=params,
@@ -147,7 +150,7 @@ def test_live_hindcast_tracker_warmup_and_bit_exact_rollout() -> None:
 def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     """Verifies `to_dict`/`from_dict`, `bridge_gap`, and `reseed_from_history`."""
     params = priors.DAY1_PRIORS_WK
-    tracker = evaluation.LiveHindcastTracker()
+    tracker = live_hindcast.LiveHindcastTracker()
     ex = contracts.ExogenousStepInput(
         t_out_c=4.0,
         v_wind_ms=2.0,
@@ -158,7 +161,7 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     )
     st = contracts.ThermalState(t_air_c=20.0, t_floor_c=21.5, d_est_w=0.0)
 
-    hist_records: list[evaluation.HindcastReseedStep] = []
+    hist_records: list[live_hindcast.HindcastReseedStep] = []
     pub: float | None = None
     rem = 0
     for _ in range(75):
@@ -172,7 +175,7 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
         )
         pub, rem = tracker.step(st, params, ex, 0.0, 0.0, 300.0)
         hist_records.append(
-            evaluation.HindcastReseedStep(
+            live_hindcast.HindcastReseedStep(
                 posterior_state=st,
                 exog=ex,
                 q_fh_w=0.0,
@@ -184,8 +187,8 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     assert pub is not None
     assert rem == 0
 
-    restored = evaluation.LiveHindcastTracker.from_dict(tracker.to_dict())
-    assert len(restored) == evaluation.HORIZON_6H_STEPS
+    restored = live_hindcast.LiveHindcastTracker.from_dict(tracker.to_dict())
+    assert len(restored) == live_hindcast.HORIZON_6H_STEPS
     assert restored.last_published_c == tracker.last_published_c
 
     # Short restart gap (15 min <= 3h) preserves the 6h comparison line
@@ -203,7 +206,7 @@ def test_live_hindcast_tracker_bridge_gap_reseed_and_persistence() -> None:
     params_new = dataclasses.replace(params, h_loss_w_k=85.0)
     reseeded_val = restored.reseed_from_history(hist_records, params_new)
     assert reseeded_val is not None
-    assert len(restored) == evaluation.HORIZON_6H_STEPS
+    assert len(restored) == live_hindcast.HORIZON_6H_STEPS
     assert reseeded_val < pub
 
 
@@ -966,7 +969,7 @@ def test_eval_report_from_dict_and_set_params_cache_invalidation() -> None:
             }
         },
     }
-    parsed = evaluation.zone_eval_report_from_dict(raw)
+    parsed = live_hindcast.zone_eval_report_from_dict(raw)
     assert parsed is not None
     assert parsed.zone == "wk"
     assert parsed.overall_6h.rmse_end_c is not None

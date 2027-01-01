@@ -21,6 +21,7 @@ from custom_components.betonbatterij.domain.twin import (
     engine,
     hydraulics,
     preprocessing,
+    raw_step,
     zoh_kalman,
 )
 from custom_components.betonbatterij.domain.twin import priors as domain_priors
@@ -564,7 +565,7 @@ class TestEngineColdStartAndPreprocessingGuards:
         self,
     ) -> None:
         ts0 = _utc_ts(2026, 1, 20, 6, 0)
-        parsed = preprocessing.parse_raw_step(
+        parsed = raw_step.parse_raw_step(
             {
                 "ts_utc": ts0,
                 "t_air_wk_c": 20.0,

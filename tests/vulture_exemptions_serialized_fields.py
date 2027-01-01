@@ -14,6 +14,6 @@ if TYPE_CHECKING:
     _ = (
         # RegimeHindcastMetrics.mae_end_c: exported via
         # engine.get_zone_fit_summary(), sensor.py BetonBatterijZoneFitSensor,
-        # diagnostics.py, and evaluation.zone_eval_report_to_dict().
+        # diagnostics.py, and live_hindcast.zone_eval_report_to_dict().
         _API.mae_end_c,
     )

@@ -47,6 +47,7 @@ from custom_components.betonbatterij.domain.twin import (
     huber_lm,
     hydraulics,
     kalman_tape,
+    live_hindcast,
     preprocessing,
     priors,
     zone_calibration,
@@ -441,7 +442,7 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     eng = engine.DigitalTwinEngine()
     eng.replay_48h_from_columns(cols)
     floor_before_cal = eng.get_zone_snapshot("wk").state.t_floor_c
-    assert len(eng.zone_runtime("wk").hindcast) == evaluation.HORIZON_6H_STEPS
+    assert len(eng.zone_runtime("wk").hindcast) == live_hindcast.HORIZON_6H_STEPS
     assert eng.get_zone_snapshot("wk").t_hindcast_6h_c is not None
 
     cal_res = eng.run_calibration(cols, mode="manual")
@@ -463,7 +464,7 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     assert learned_wk != priors.DAY1_PRIORS_WK
     floor_after_cal = eng.get_zone_snapshot("wk").state.t_floor_c
     assert abs(floor_after_cal - floor_before_cal) > 0.02
-    assert len(eng.zone_runtime("wk").hindcast) == evaluation.HORIZON_6H_STEPS
+    assert len(eng.zone_runtime("wk").hindcast) == live_hindcast.HORIZON_6H_STEPS
 
     eng.reset_parameters()
     eng.replay_48h_from_columns(cols)
@@ -1820,7 +1821,7 @@ def test_auto_weekly_khx_single_damping_consistency(
         j_val = 0.50 if is_before else 0.30
         metrics = contracts.RegimeHindcastMetrics(
             regime="overall_6h",
-            horizon_steps=preprocessing.HORIZON_6H_STEPS,
+            horizon_steps=live_hindcast.HORIZON_6H_STEPS,
             n_windows=24,
             rmse_end_c=j_val,
             rmse_path_c=j_val,
