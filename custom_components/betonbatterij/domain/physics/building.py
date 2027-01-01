@@ -24,7 +24,6 @@ DEFAULT_SITE_GEOMETRY: contracts.SiteGeometry = contracts.SiteGeometry(
     longitude_deg=LONGITUDE_DEG,
     pv_geometry=None,
 )
-WINDOW_WK_TILT_DEG: float = 90.0
 WINDOW_WK_AZIMUTH_DEG: float = 175.0
 ROOF_KT_TILT_DEG: float = 38.0
 
@@ -40,7 +39,6 @@ BETA_DOWN_1E_LEAK: float = 0.25  # 25% downward leak from active 1st-floor loops
 BASELOAD_WK_W: float = 50.0
 
 WATER_POWER_FACTOR_W_PER_LMIN_K: float = 69.73  # rho * c_p / 60 [W/(L/min*K)]
-BUFFER_VOLUME_L: float = 200.0
 C_BUF_J_K: float = primitives.C_BUF_WH_K * 3600.0  # 836,784 J/K
 WAX_VALVE_OPEN_TIME_S: float = 228.0
 WAX_VALVE_CLOSE_TIME_S: float = 228.0

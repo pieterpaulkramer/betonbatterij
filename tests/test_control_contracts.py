@@ -54,10 +54,11 @@ def test_all_contract_dataclasses_are_frozen_and_slotted() -> None:
             with pytest.raises(FrozenInstanceError):
                 setattr(inst, cls_fields[0].name, None)
         else:
+            dummy_attr = "_dummy"
             with pytest.raises((FrozenInstanceError, AttributeError)):
-                inst._dummy = 1
+                setattr(inst, dummy_attr, 1)
             with pytest.raises((FrozenInstanceError, AttributeError)):
-                delattr(inst, "_dummy")
+                delattr(inst, dummy_attr)
 
 
 def test_to_jsonable_sanitizes_nonfinite_enums_sets_and_dataclasses() -> None:

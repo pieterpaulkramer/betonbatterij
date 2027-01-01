@@ -17,6 +17,7 @@ dev = [
     "blockbuster==1.5.29",
     "numpy==2.5.5",
     "scipy==1.18.1",
+    "vulture==2.17",
 ]
 
 [tool.pytest.ini_options]
@@ -110,3 +111,12 @@ module = [
     "voluptuous.*",
 ]
 ignore_missing_imports = true
+
+[tool.vulture]
+min_confidence = 60
+paths = [
+    "custom_components/betonbatterij",
+    "tests",
+    "local_ha_test/scripts",
+    ".agents/skills/calibration-debugging/scripts/diagnose_calibration.py",
+]

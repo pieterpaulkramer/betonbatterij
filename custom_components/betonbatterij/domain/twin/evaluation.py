@@ -39,7 +39,6 @@ from . import (
 # Evaluation horizon, spin-up, and stride constants.
 SPINUP_48H_STEPS: int = 576  # 48h * 12 steps/h
 EVAL_14D_STEPS: int = preprocessing.EVAL_14D_STEPS  # 4,032 steps
-MAX_EVAL_SLICE_STEPS: int = SPINUP_48H_STEPS + EVAL_14D_STEPS  # 4,608 steps
 HORIZON_6H_STEPS: int = preprocessing.HORIZON_6H_STEPS  # 6.0 hours
 HORIZON_AC_1H_STEPS: int = 12  # 1.0 hour
 MIN_CLEAN_6H_STEPS: int = 48  # >= 4.0 hours clean before mid-window truncation

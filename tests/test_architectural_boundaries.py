@@ -1120,3 +1120,110 @@ def test_hassfest_translations_parity_and_no_title_placeholders() -> None:
                 assert not placeholder_re.search(title), (
                     f"{label} {section}.step.{step_id}.title={title!r}"
                 )
+
+
+def test_vulture_exemptions_are_strictly_scoped(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Enforce exact Vulture exemption files, no domain leaks, and no stale names."""
+    tests_dir = Path(__file__).resolve().parent
+    allowed_files = {
+        "vulture_exemptions_ha_apis.py",
+        "vulture_exemptions_pytest.py",
+        "vulture_exemptions_serialized_fields.py",
+    }
+    found_files = {
+        p.relative_to(tests_dir).as_posix()
+        for p in tests_dir.rglob("*vulture*")
+        if "__pycache__" not in p.parts
+    }
+    assert found_files == allowed_files
+
+    exempted_by_file: dict[str, list[str]] = {}
+    all_exempted: list[str] = []
+    for filename in sorted(allowed_files):
+        nodes = parsed_sources.nodes(tests_dir / filename)
+        wildcards = [
+            alias.name
+            for node in nodes
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if alias.name == "*"
+        ]
+        assert wildcards == [], f"{filename} has wildcard import"
+        names = [
+            node.attr
+            for node in nodes
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
+        ]
+        assert names, f"{filename} is empty"
+        assert len(names) == len(set(names)), f"{filename} has duplicate entries"
+        exempted_by_file[filename] = names
+        all_exempted.extend(names)
+
+    assert len(all_exempted) == len(set(all_exempted)), (
+        "Duplicate entries across Vulture exemption files"
+    )
+
+    domain_defs: set[str] = set()
+    domain_class_fields: set[str] = set()
+    for py_file in sorted(_DOMAIN_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        for node in parsed_sources.nodes(py_file):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                domain_defs.add(node.name)
+            elif isinstance(node, ast.Assign):
+                domain_defs.update(
+                    t.id for t in node.targets if isinstance(t, ast.Name)
+                )
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                domain_defs.add(node.target.id)
+        for node in parsed_sources.nodes(py_file):
+            if isinstance(node, ast.ClassDef):
+                domain_class_fields.update(
+                    stmt.target.id
+                    for stmt in node.body
+                    if isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                )
+
+    non_domain_exemptions = set(
+        exempted_by_file["vulture_exemptions_ha_apis.py"]
+    ) | set(exempted_by_file["vulture_exemptions_pytest.py"])
+    assert non_domain_exemptions.isdisjoint(domain_defs), (
+        "HA/pytest Vulture exemptions leaked into domain/: "
+        f"{sorted(non_domain_exemptions & domain_defs)}"
+    )
+
+    defined_everywhere = set(domain_defs)
+    exemption_paths = {tests_dir / name for name in allowed_files}
+    scan_files = [
+        p
+        for root in (_PKG_DIR, tests_dir)
+        for p in sorted(root.rglob("*.py"))
+        if "__pycache__" not in p.parts and p not in exemption_paths
+    ]
+    for py_file in scan_files:
+        for node in parsed_sources.nodes(py_file):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined_everywhere.add(node.name)
+            elif isinstance(node, ast.Assign):
+                defined_everywhere.update(
+                    t.id for t in node.targets if isinstance(t, ast.Name)
+                )
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined_everywhere.add(node.target.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                defined_everywhere.add(node.attr)
+            elif isinstance(node, ast.arg):
+                defined_everywhere.add(node.arg)
+
+    stale = sorted(set(all_exempted) - defined_everywhere)
+    assert stale == [], f"Stale Vulture exemptions not defined anywhere: {stale}"
+
+    serialized_fields = set(exempted_by_file["vulture_exemptions_serialized_fields.py"])
+    assert serialized_fields <= domain_class_fields, (
+        "Serialized-field exemptions missing from domain/ class fields: "
+        f"{sorted(serialized_fields - domain_class_fields)}"
+    )

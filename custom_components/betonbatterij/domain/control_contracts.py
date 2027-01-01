@@ -606,7 +606,6 @@ class BatteryChargeTelemetry:
     t_floor_empty_eff_c: float
     t_floor_max_eff_c: float
     t_floor_max_pvc_c: float
-    gamma_surf_wk: float
     coast_hours: float
     coast_horizon_capped: bool
     peak_coast_t_air_c: float
@@ -680,7 +679,6 @@ class DhwPlan:
     action: DhwActionKind
     reason: ReasonCode
     target_temp_c: float
-    guest_mode_active: bool
     block: ScheduledBlock | None = None
     pending_target_write_c: float | None = None
     estimated_start_temp_c: float | None = None
@@ -700,7 +698,6 @@ class LegionellaPlan:
     block: ScheduledBlock | None = None
     cutoff_temp_c: float = 62.0
     estimated_start_temp_c: float | None = None
-    estimated_energy_el_kwh: float = 0.0
     estimated_cost_eur: float = 0.0
     last_60c_utc: int | None = None
     due_deadline_utc: int | None = None

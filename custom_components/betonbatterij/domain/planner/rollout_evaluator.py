@@ -40,7 +40,6 @@ _DT_PLAN_S: float = float(DT_PLAN_S)
 _DT_PLAN_H: float = planner_objective.DT_PLAN_H
 _T_AIR_ABS_MAX_C: float = planner_objective.T_AIR_ABS_MAX_C
 _P_AUX_EC_PUMP_W: float = planner_objective.P_AUX_EC_PUMP_W
-_SLOT_AUX_ENERGY_KWH: float = _P_AUX_EC_PUMP_W * _DT_PLAN_H * 0.001
 _BUFFER_IDLE_DECAY_ALPHA: float = math.exp(-_DT_PLAN_H / 10.0)
 _SLOT_MAX_THERMAL_WH: float = P_WP_MAX_TH_W * _DT_PLAN_H
 _SLOT_BUFFER_LOSS_WH: float = Q_BUF_LOSS_W * _DT_PLAN_H
@@ -84,7 +83,6 @@ class _SlotThermalStep(NamedTuple):
     next_buffer_temp_c: float
     slot_cop: float
     thermal_energy_kwh: float = 0.0
-    reported_electric_kwh: float = 0.0
     slot_energy_ct: float = 0.0
     slot_switch_ct: float = 0.0
     harvest_active: bool = False
@@ -724,7 +722,6 @@ class RolloutEvaluator:
                 next_buffer_temp_c=next_buf,
                 slot_cop=cop,
                 thermal_energy_kwh=e_th_kwh,
-                reported_electric_kwh=(e_th_kwh / cop) + _SLOT_AUX_ENERGY_KWH,
                 slot_energy_ct=e_th_kwh * ctx.c_th_eff[slot_idx][sup_idx]
                 + ctx.c_aux_eff[slot_idx],
                 slot_switch_ct=switch_ct,
@@ -748,7 +745,6 @@ class RolloutEvaluator:
                 floor_heat_w=q_wk,
                 next_buffer_temp_c=next_buf,
                 slot_cop=ctx.cop_live_28[slot_idx],
-                reported_electric_kwh=_SLOT_AUX_ENERGY_KWH,
                 slot_energy_ct=ctx.c_aux_eff[slot_idx],
                 harvest_active=True,
             )

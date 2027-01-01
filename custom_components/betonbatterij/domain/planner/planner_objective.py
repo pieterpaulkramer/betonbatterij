@@ -371,7 +371,6 @@ def compute_battery_charge_telemetry(
         t_floor_empty_eff_c=floor_empty_temp_c,
         t_floor_max_eff_c=floor_max_effective_temp_c,
         t_floor_max_pvc_c=floor_max_pvc_temp_c,
-        gamma_surf_wk=gamma_surface,
         coast_hours=round(coast_estimate.coast_duration_min / 60.0, 2),
         coast_horizon_capped=coast_horizon_capped,
         peak_coast_t_air_c=coast_estimate.peak_t_air_overshoot_c,

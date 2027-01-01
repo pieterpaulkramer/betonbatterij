@@ -37,7 +37,6 @@ from .rollout_evaluator import (
     ScheduleBlocks,
 )
 
-PLANNER_ID: str = "block_evaluator_v1"
 HYSTERESIS_CT: float = 1.5
 
 _DT_PLAN_S: float = float(DT_PLAN_S)

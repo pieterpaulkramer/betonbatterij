@@ -285,8 +285,11 @@ class ConfigFlow(_FlowBase):
     def __init_subclass__(cls, **_kwargs: Any) -> None:
         super().__init_subclass__()
 
-    async def async_set_unique_id(self, unique_id: str | None = None) -> None:
-        self._unique_id = unique_id
+    async def async_set_unique_id(
+        self,
+        unique_id: str | None = None,  # noqa: ARG002
+    ) -> None:
+        return None
 
     def _abort_if_unique_id_configured(self) -> None:
         return None
@@ -471,21 +474,17 @@ class Store:
         self._backing: dict[str, Any] = _get_or_attach_registry(
             hass, "_bb_offline_storage", dict
         )
-        self.saved_data: Any = self._backing.get(self.key)
 
     def _store_validated(self, data: Any) -> None:
         validated = json.loads(json.dumps(data, cls=self._encoder, allow_nan=False))
-        self.saved_data = validated
         self._backing[self.key] = validated
 
     async def async_load(self) -> Any:
         await asyncio.sleep(0)
         raw = self._backing.get(self.key)
         if raw is None:
-            self.saved_data = None
             return None
         loaded = json.loads(json.dumps(raw, cls=self._encoder, allow_nan=False))
-        self.saved_data = loaded
         return loaded
 
     async def async_save(self, data: Any) -> None:

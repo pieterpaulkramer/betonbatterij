@@ -113,7 +113,6 @@ def _plan_active_sonoff_legionella(
         ),
         cutoff_temp_c=cutoff_temp_c,
         estimated_start_temp_c=base_tank_temp_c,
-        estimated_energy_el_kwh=SONOFF_SLOT_ENERGY_KWH * remaining_slots,
         last_60c_utc=last_60c_utc,
     )
 
@@ -445,7 +444,6 @@ def plan_legionella(
         block=scheduled_block,
         cutoff_temp_c=cutoff_temp_c,
         estimated_start_temp_c=selected_start_temp_c,
-        estimated_energy_el_kwh=electrical_energy_kwh,
         estimated_cost_eur=est_cost_eur,
         last_60c_utc=last_60c_utc,
         due_deadline_utc=due_utc,

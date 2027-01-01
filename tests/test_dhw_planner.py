@@ -883,7 +883,6 @@ def test_dhw_1_pass_vs_max_2_overlap_re_evals_and_hysteresis() -> None:
         action="schedule_wp",
         reason=_RC.DHW_PLANNED,
         target_temp_c=52.0,
-        guest_mode_active=False,
         block=prev_blk,
     )
     comb_hys = _call_plan_dhw_and_cv(
@@ -1000,7 +999,6 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
             action="skip_min_interval",
             reason=_RC.DHW_SKIPPED_INTERVAL,
             target_temp_c=52.0,
-            guest_mode_active=False,
         ),
         options=opts,
         now_utc=t0,
@@ -1020,7 +1018,6 @@ def test_dhw_vacation_7d_return_two_stage_and_weekly_legionella() -> None:
             action="skip_min_interval",
             reason=_RC.DHW_SKIPPED_INTERVAL,
             target_temp_c=52.0,
-            guest_mode_active=False,
         ),
         options=opts,
         now_utc=t0,
@@ -1112,7 +1109,6 @@ def test_dhw_and_legionella_guard_states_fallback_and_active_holds() -> None:
         action="skip_min_interval",
         reason=_RC.DHW_SKIPPED_INTERVAL,
         target_temp_c=52.0,
-        guest_mode_active=False,
     )
     assert (
         lp.plan_legionella(
@@ -1207,7 +1203,6 @@ def test_dhw_flat_price_cop_optimization_vs_anchor_and_legionella() -> None:
         action="skip_min_interval",
         reason=_RC.DHW_SKIPPED_INTERVAL,
         target_temp_c=52.0,
-        guest_mode_active=False,
     )
     leg = lp.plan_legionella(
         forecast=f_varying,
