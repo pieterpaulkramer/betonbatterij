@@ -5,13 +5,14 @@ Owns `MeasMode`, `WindowSpec`, `PrecomputedZoneTape`, `build_zone_tape`,
 `reconstruct_states_on_tape`, `reconstruct_states_tuples`, and
 `rollout_open_loop_window_fast`.
 
-This module is co-designed with `zoh_kalman.py` to execute the exact same 3x3
+This module is co-designed with `domain/twin/zoh_kalman.py` to execute the
+exact same 3x3
 ZOH Kalman recursion and 7-input open-loop rollout using pre-packed 1D arrays
 and unrolled scalar math so 90-day (25,920-row) Levenberg-Marquardt parameter
 identification runs in seconds on Raspberry Pi 4 and Windows.
 
 Does not own RingBuffer ETL (`preprocessing.py`), continuous matrix
-discretization (`zoh_kalman.py`), or multi-regime hindcast scoring
+discretization (`domain/twin/zoh_kalman.py`), or multi-regime hindcast scoring
 (`evaluation.py`).
 
 Units: temperatures in °C, thermal powers in W, conductances in W/K, time in s.
@@ -37,10 +38,8 @@ from ..physics import (
     building,
     solar_weather,
 )
-from . import (
-    preprocessing,
-    zoh_kalman,
-)
+from ..twin import zoh_kalman
+from . import preprocessing
 
 
 class MeasMode(enum.IntEnum):

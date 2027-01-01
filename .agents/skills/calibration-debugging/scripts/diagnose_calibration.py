@@ -3,8 +3,8 @@
 Decodes a compressed JSON snapshot returned by Home Assistant service
 `betonbatterij.get_telemetry_snapshot`, audits LTS/raw split, SeasonalEpisodeBank
 health, and raw-tail sensor coverage, and reproduces
-`DigitalTwinEngine.run_calibration(columns, mode="manual")` offline using
-exclusively public `custom_components.betonbatterij.domain` APIs.
+`pipeline.run_calibration(eng, columns, mode="manual", episode_bank=bank)`
+offline using exclusively public `custom_components.betonbatterij.domain` APIs.
 
 Also exposes `load_snapshot()` and `build_engine()` so ad-hoc scratch scripts
 can reuse verified snapshot decoding without duplicating boilerplate. Strictly
@@ -33,10 +33,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from custom_components.betonbatterij import const  # noqa: E402
 from custom_components.betonbatterij.domain import contracts  # noqa: E402
+from custom_components.betonbatterij.domain.calibration import (  # noqa: E402
+    episode_bank,
+    pipeline,
+    preprocessing,
+)
 from custom_components.betonbatterij.domain.twin import (  # noqa: E402
     engine,
-    episode_bank,
-    preprocessing,
     priors,
 )
 
@@ -140,14 +143,18 @@ def load_snapshot(
 
 def build_engine(
     sr: Mapping[str, Any], eb_dict: dict[str, Any] | None
-) -> engine.DigitalTwinEngine:
-    """Reconstructs a `DigitalTwinEngine` with exact snapshot state & bank."""
+) -> tuple[engine.DigitalTwinEngine, episode_bank.SeasonalEpisodeBank | None]:
+    """Reconstructs a `DigitalTwinEngine` and optional `SeasonalEpisodeBank`."""
     state = dict(sr["engine_state"])
-    if eb_dict is not None:
-        state["episode_bank"] = eb_dict
-    return engine.DigitalTwinEngine.from_state_dict(
+    eng = engine.DigitalTwinEngine.from_state_dict(
         state, flow_rates_l_min=sr["flow_rates_l_min"]
     )
+    bank = (
+        episode_bank.SeasonalEpisodeBank.from_dict(eb_dict)
+        if eb_dict is not None
+        else None
+    )
+    return eng, bank
 
 
 def _fmt_utc(ts_utc: int) -> str:
@@ -274,9 +281,9 @@ def run_summary(
 
     _print_column_coverage(columns, raw_start)
 
-    eng = build_engine(sr, eb_dict)
+    eng, bank = build_engine(sr, eb_dict)
     t0 = time.perf_counter()
-    res = eng.run_calibration(columns, mode="manual")
+    res = pipeline.run_calibration(eng, columns, mode="manual", episode_bank=bank)
     elapsed = time.perf_counter() - t0
     print(f"\n=== OFFLINE CALIBRATION RESULT ({elapsed:.2f}s) ===")
     print(

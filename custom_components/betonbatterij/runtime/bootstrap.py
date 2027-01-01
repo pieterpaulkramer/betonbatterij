@@ -177,7 +177,6 @@ def _restore_engine_state_sync(
         pv_tilt_deg=pv_tilt_deg,
         pv_azimuth_deg=pv_azimuth_deg,
         min_param_epoch=0,
-        warm_episode_cache=True,
     )
 
 
@@ -223,7 +222,6 @@ async def async_build_coordinator_deps(
         ) from err
 
     state_payload = loaded_layer1.state_payload
-    episodes_payload = loaded_layer1.episode_payload
     latest_row = loaded_layer1.latest_row
 
     if isinstance(state_payload, Mapping):
@@ -240,12 +238,6 @@ async def async_build_coordinator_deps(
         engine_dict = {}
         has_persisted_auto_cal_pref = False
         auto_calibrate_enabled = True
-
-    if (
-        isinstance(episodes_payload, Mapping)
-        and episodes_payload.get("episode_bank") is not None
-    ):
-        engine_dict["episode_bank"] = episodes_payload["episode_bank"]
 
     if engine_dict:
         try:

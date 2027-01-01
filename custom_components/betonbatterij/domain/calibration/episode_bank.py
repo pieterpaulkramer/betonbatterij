@@ -22,11 +22,13 @@ from .. import (
     time_utils,
 )
 from ..physics import building
+from ..twin import (
+    live_hindcast,
+    priors,
+)
 from . import (
     kalman_tape,
-    live_hindcast,
     preprocessing,
-    priors,
 )
 
 EPISODE_SPINUP_STEPS: int = 288  # 24h Kalman spin-up per stored episode
@@ -813,6 +815,8 @@ class SeasonalEpisodeBank:
             max_per_regime=int(data.get("max_per_regime", EPISODE_MAX_PER_REGIME))
         )
         raw_buckets = data.get("buckets", {})
+        if not isinstance(raw_buckets, Mapping):
+            raise ValueError("Episode bank 'buckets' must be a mapping.")
         for zone in ("wk", "kantoor"):
             z_id: contracts.ZoneId = "wk" if zone == "wk" else "kantoor"
             z_raw = raw_buckets.get(z_id, {})

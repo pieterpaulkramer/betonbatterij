@@ -7,8 +7,9 @@ Owns the real-time 5-minute row interpreters shared by `DigitalTwinEngine`:
   (`predict_live_expected_cop_from_row`), keeping `domain/physics/cop.py` free
   of `const` and `solar_weather` imports.
 
-Does not own batch columnar ETL (`preprocessing.py`), offline COP fitting
-(`cop_calibration.py`), or Home Assistant sensor publishing.
+Does not own batch columnar ETL (`domain/calibration/preprocessing.py`), offline
+COP fitting (`domain/calibration/cop_calibration.py`), or Home Assistant sensor
+publishing.
 
 Units: timestamps in UTC seconds, temperatures in °C, relative humidity in %,
 thermal/electrical powers in W, wind speeds in m/s, compressor frequency in Hz,

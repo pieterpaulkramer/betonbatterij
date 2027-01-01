@@ -1515,7 +1515,7 @@ class BetonBatterijCoordinator(DataUpdateCoordinator[CoordinatorSnapshot]):
         await self.runtime_store.async_persist(self.runtime_state)
 
     async def async_flush_storage(self) -> None:
-        """Capture and persist engine state & episode bank atomically."""
+        """Capture and persist twin engine state atomically."""
         await self._twin.async_flush()
 
     async def _async_on_ha_stop(self, _event: Event) -> None:

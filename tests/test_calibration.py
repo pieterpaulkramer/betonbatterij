@@ -35,22 +35,25 @@ from custom_components.betonbatterij.domain import (
     contracts,
     time_utils,
 )
+from custom_components.betonbatterij.domain.calibration import (
+    cop_calibration,
+    episode_bank,
+    evaluation,
+    huber_lm,
+    kalman_tape,
+    pipeline,
+    preprocessing,
+    zone_calibration,
+)
 from custom_components.betonbatterij.domain.physics import (
     building,
     cop,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_calibration,
     engine,
-    episode_bank,
-    evaluation,
-    huber_lm,
     hydraulics,
-    kalman_tape,
     live_hindcast,
-    preprocessing,
     priors,
-    zone_calibration,
 )
 from tests._synthetic_data import generate_synthetic_columns
 
@@ -440,25 +443,32 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     monkeypatch.setattr(huber_lm, "solve_box_huber_lm", _stub_lm)
 
     eng = engine.DigitalTwinEngine()
-    eng.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng, cols)
     floor_before_cal = eng.get_zone_snapshot("wk").state.t_floor_c
     assert len(eng.zone_runtime("wk").hindcast) == live_hindcast.HORIZON_6H_STEPS
     assert eng.get_zone_snapshot("wk").t_hindcast_6h_c is not None
 
-    cal_res = eng.run_calibration(cols, mode="manual")
+    cal_res = pipeline.run_calibration(eng, cols, mode="manual")
     assert cal_res["accepted_any"] is True
     assert cal_res["accepted_wk"] is True
     assert len(eng.snapshot_stack) == 1
 
-    # Strict RFC-8259 / orjson compliance (`allow_nan=False`) + episode_bank reload
+    # Strict RFC-8259 / orjson compliance (`allow_nan=False`) for engine & bank
     strict_state_json = json.dumps(eng.to_state_dict(), allow_nan=False)
     eng_reloaded = engine.DigitalTwinEngine.from_state_dict(
         json.loads(strict_state_json)
     )
-    assert len(eng_reloaded.episode_bank.get_episodes("wk")) == len(
-        eng.episode_bank.get_episodes("wk")
+    assert eng_reloaded.get_zone_snapshot("wk").params == (
+        eng.get_zone_snapshot("wk").params
     )
-    assert len(eng_reloaded.episode_bank.get_episodes("wk")) > 0
+    cal_bank = cal_res["episode_bank"]
+    assert cal_bank is not None
+    strict_bank_json = json.dumps(cal_bank.to_dict(), allow_nan=False)
+    bank_reloaded = episode_bank.SeasonalEpisodeBank.from_dict(
+        json.loads(strict_bank_json)
+    )
+    assert len(bank_reloaded.get_episodes("wk")) == len(cal_bank.get_episodes("wk"))
+    assert len(bank_reloaded.get_episodes("wk")) > 0
 
     learned_wk = eng.get_zone_snapshot("wk").params
     assert learned_wk != priors.DAY1_PRIORS_WK
@@ -467,7 +477,7 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     assert len(eng.zone_runtime("wk").hindcast) == live_hindcast.HORIZON_6H_STEPS
 
     eng.reset_parameters()
-    eng.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng, cols)
     assert len(eng.snapshot_stack) == 2
     assert eng.get_zone_snapshot("wk").params == priors.DAY1_PRIORS_WK
     assert math.isclose(
@@ -477,7 +487,7 @@ def test_engine_snapshot_stack_8_deep_rollback_reset_and_48h_replay(
     )
 
     ok_rb1 = eng.rollback_parameters()
-    eng.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng, cols)
     assert ok_rb1 is True
     assert len(eng.snapshot_stack) == 1
     assert eng.get_zone_snapshot("wk").params == learned_wk
@@ -639,7 +649,7 @@ def test_lts_detection_and_filtering_in_khx_windows_episode_bank_and_cop(
         ),
     )
     eng_cold = engine.DigitalTwinEngine()
-    eng_cold.run_calibration(cold_cop_cols, mode="manual")
+    pipeline.run_calibration(eng_cold, cold_cop_cols, mode="manual")
     assert eng_cold.cop_diagnostics["n_cv_runs"] >= 2
     assert abs(eng_cold.cop_params.eta_carnot_cv - 0.55) < 0.03
 
@@ -682,7 +692,7 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch(
     monkeypatch.setattr(huber_lm, "solve_box_huber_lm", _stub_lm)
 
     eng = engine.DigitalTwinEngine()
-    eng.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng, cols)
     epoch_0 = eng.param_epoch
     state_json_before = json.dumps(eng.to_state_dict(), sort_keys=True)
 
@@ -691,7 +701,8 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch(
     assert ctx.param_epoch == epoch_0
 
     # Phase 2: pure `compute_calibration_plan` must mutate `eng` 0%
-    plan = eng.compute_calibration_plan(cols, ctx, mode="manual")
+    run_res = pipeline.compute_calibration_plan(cols, ctx, mode="manual")
+    plan = run_res.plan
     assert eng.param_epoch == epoch_0
     assert json.dumps(eng.to_state_dict(), sort_keys=True) == state_json_before
 
@@ -724,7 +735,9 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch(
 
     # Stale epoch guard: concurrent `reset_parameters` between Phase 1 and Phase 3
     ctx_stale = eng.capture_calibration_context()
-    plan_stale = eng.compute_calibration_plan(recent_cols, ctx_stale, mode="manual")
+    plan_stale = pipeline.compute_calibration_plan(
+        recent_cols, ctx_stale, mode="manual"
+    ).plan
     eng.reset_parameters()
     epoch_after_reset = eng.param_epoch
     assert epoch_after_reset == epoch_0 + 2
@@ -737,10 +750,12 @@ def test_three_phase_lock_free_calibration_zero_mutation_live_ticks_and_epoch(
     assert eng.get_zone_snapshot("wk").params == priors.DAY1_PRIORS_WK
 
     # Empty plan safety
-    empty_plan = eng.compute_calibration_plan(
+    empty_run = pipeline.compute_calibration_plan(
         {"ts_utc": []}, eng.capture_calibration_context(), mode="manual"
     )
-    empty_res = eng.apply_calibration_plan(empty_plan, {"ts_utc": []})
+    assert empty_run.episode_bank is None
+    assert empty_run.episode_bank_dict is None
+    empty_res = eng.apply_calibration_plan(empty_run.plan, {"ts_utc": []})
     assert empty_res["empty"] is True
     assert empty_res["accepted_any"] is False
 
@@ -803,7 +818,7 @@ def test_28_day_calibration_reuses_14d_holdout_report(
 
     monkeypatch.setattr(evaluation, "evaluate_14d_hindcast", _spy_eval)
 
-    plan = eng.compute_calibration_plan(cols_28d, ctx, mode="manual")
+    plan = pipeline.compute_calibration_plan(cols_28d, ctx, mode="manual").plan
     assert plan.accepted_wk is True
     assert plan.accepted_kantoor is True
     # `can_reuse_14d == True`: zero redundant post-calibration evaluations.
@@ -896,7 +911,7 @@ def test_freeze_unexcited_params_bound_warnings_khx_cap_and_heat_guard(
             ),
         )
         eng_b = engine.DigitalTwinEngine()
-        res_b = eng_b.run_calibration(cols_bound, mode="manual")
+        res_b = pipeline.run_calibration(eng_b, cols_bound, mode="manual")
     out_kt_b: contracts.CalibrationZoneOutcome = res_b["outcome_kantoor"]
     assert out_kt_b.accepted is True
     assert any("h_loss_w_k" in w for w in out_kt_b.bound_warnings)
@@ -1199,7 +1214,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset(
     assert eng.buffer_offsets == priors.DAY1_BUFFER_OFFSETS
 
     # 1. `auto_weekly` blends 80% old + 20% raw on buffer offsets
-    eng.run_calibration(cols, mode="auto_weekly")
+    pipeline.run_calibration(eng, cols, mode="auto_weekly")
     assert math.isclose(eng.buffer_offsets.buf_top_offset_c, 0.20 * 0.80, abs_tol=1e-6)
     assert math.isclose(
         eng.buffer_offsets.buf_bot_offset_c,
@@ -1209,7 +1224,7 @@ def test_engine_buffer_offsets_calibration_damping_rollback_and_reset(
     assert eng.hydraulics.buffer_offsets == eng.buffer_offsets
 
     # 2. `manual` applies 100% raw offsets (+0.80, -0.60) & persists in state
-    eng.run_calibration(cols, mode="manual")
+    pipeline.run_calibration(eng, cols, mode="manual")
     assert math.isclose(eng.buffer_offsets.buf_top_offset_c, 0.80, abs_tol=1e-6)
     assert math.isclose(eng.buffer_offsets.buf_bot_offset_c, -0.60, abs_tol=1e-6)
 
@@ -1845,7 +1860,7 @@ def test_auto_weekly_khx_single_damping_consistency(
         lambda *_args, current_params, **_kwargs: (current_params, {}),
     )
 
-    plan = eng.compute_calibration_plan(cols, ctx, mode="auto_weekly")
+    plan = pipeline.compute_calibration_plan(cols, ctx, mode="auto_weekly").plan
     assert plan.accepted_wk is True
     assert plan.accepted_kantoor is True
     assert plan.next_k_hx["wk"] == pytest.approx(old_wk + 20.0)

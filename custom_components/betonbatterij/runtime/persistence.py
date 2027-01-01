@@ -2,9 +2,9 @@
 
 Encapsulates:
 - Twin 3-store lifecycle behind `BetonBatterijPersistence`: state store
-  (`betonbatterij.state`), episode bank store (`betonbatterij.episode_bank`),
-  and the dedicated SQLite telemetry database (`/config/betonbatterij.db` via
-  `HATelemetryStore`).
+  (`betonbatterij.state`), lazily accessed episode bank store
+  (`betonbatterij.episode_bank`), and the dedicated SQLite telemetry database
+  (`/config/betonbatterij.db` via `HATelemetryStore`).
 - Atomic runtime control store behind `RuntimeStateStore`
   (`betonbatterij.runtime_state`), failing safe to
   `RuntimePersistenceState(active_control=False)` (paused) whenever missing or
@@ -18,9 +18,10 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from ..const import (
@@ -37,26 +38,30 @@ from ..domain.control_contracts import RuntimePersistenceState
 from ..domain.primitives import to_jsonable
 from ..telemetry.telemetry_db import HATelemetryStore
 
-if TYPE_CHECKING:
-    from ..domain.twin.engine import DigitalTwinEngine
-
 _LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "BetonBatterijPersistence",
+    "EpisodeBankLoadResult",
     "Layer1LoadedData",
     "RuntimeStateStore",
-    "capture_engine_snapshot",
     "persisted_runtime_fingerprint",
 ]
 
 
 @dataclass(frozen=True, slots=True)
+class EpisodeBankLoadResult:
+    """Typed status and optional payload from loading `betonbatterij.episode_bank`."""
+
+    status: Literal["loaded", "missing", "io_error", "corrupt"]
+    data: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Layer1LoadedData:
-    """Loaded Layer-1 store payloads and latest telemetry row."""
+    """Loaded Layer-1 state store payload and latest telemetry row."""
 
     state_payload: Mapping[str, Any] | None
-    episode_payload: Mapping[str, Any] | None
     latest_row: dict[str, float | int] | None
 
 
@@ -104,29 +109,18 @@ def persisted_runtime_fingerprint(
     )
 
 
-def capture_engine_snapshot(
-    engine: DigitalTwinEngine,
-    *,
-    include_episode_bank: bool = True,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Capture `(engine_state_dict, episode_bank)` atomically from `engine`."""
-    engine_state = dict(engine.to_state_dict(include_episode_bank=include_episode_bank))
-    if not include_episode_bank:
-        return engine_state, None
-    episode_bank: dict[str, Any] | None = engine_state.pop("episode_bank", None)
-    if episode_bank is None:
-        episode_bank = engine.episode_bank.to_dict()
-    return engine_state, episode_bank
-
-
 class BetonBatterijPersistence:
     """Manage loading and atomic saving across the 3 BetonBatterij HA stores.
+
+    `state_store` and `telemetry_store` are opened and loaded eagerly at
+    startup; `episode_store` is loaded and saved lazily during calibration and
+    telemetry snapshots.
 
     Attributes:
         telemetry_store: Executor-offloaded SQLite telemetry store
             (`/config/betonbatterij.db`).
         state_store: Engine parameters, Kalman states, and preferences store.
-        episode_store: Dedicated store for the episode bank payload.
+        episode_store: Dedicated store for the lazily accessed episode bank.
     """
 
     def __init__(
@@ -146,7 +140,7 @@ class BetonBatterijPersistence:
         cls,
         hass: HomeAssistant,
     ) -> tuple[BetonBatterijPersistence, Layer1LoadedData]:
-        """Open and load all 3 Layer-1 stores concurrently."""
+        """Open Layer-1 stores and eagerly load state and telemetry only."""
         state_store: Store[dict[str, Any]] = Store(
             hass,
             STORAGE_VERSION,
@@ -162,31 +156,24 @@ class BetonBatterijPersistence:
             serialize_in_event_loop=False,
         )
         db_path = Path(hass.config.path(TELEMETRY_DB_FILENAME))
-        (
-            state_payload,
-            episode_payload,
-            (telemetry_store, latest_row),
-        ) = await asyncio.gather(
+        state_payload, (telemetry_store, latest_row) = await asyncio.gather(
             state_store.async_load(),
-            episode_store.async_load(),
             HATelemetryStore.async_open(hass, db_path),
         )
         loaded = Layer1LoadedData(
             state_payload=state_payload,
-            episode_payload=episode_payload,
             latest_row=latest_row,
         )
         return cls(telemetry_store, state_store, episode_store), loaded
 
-    async def async_save_snapshot(
+    async def async_save_twin_state(
         self,
         *,
         last_ts_utc: int,
         auto_calibrate_enabled: bool,
         engine_state: Mapping[str, Any],
-        episode_bank: Any = None,
     ) -> None:
-        """Persist a pre-captured atomic twin engine & episode snapshot."""
+        """Persist twin engine state atomically under `_save_lock`."""
         state_doc: dict[str, Any] = {
             "last_ts_utc": last_ts_utc,
             "auto_calibrate_enabled": auto_calibrate_enabled,
@@ -194,8 +181,60 @@ class BetonBatterijPersistence:
         }
         async with self._save_lock:
             await self.state_store.async_save(state_doc)
-            if episode_bank is not None:
-                await self.episode_store.async_save({"episode_bank": episode_bank})
+
+    async def async_load_episode_bank(self) -> EpisodeBankLoadResult:
+        """Lazily load the persisted episode bank with explicit failure status."""
+        try:
+            payload = await self.episode_store.async_load()
+        except (HomeAssistantError, OSError) as err:
+            if isinstance(err, HomeAssistantError) and isinstance(
+                err.__cause__, ValueError
+            ):
+                _LOGGER.warning(
+                    "Failed to parse %s store (%s); ignoring persisted episode bank",
+                    self.episode_store.key,
+                    err,
+                )
+                return EpisodeBankLoadResult(status="corrupt")
+            _LOGGER.warning(
+                "Failed to load %s store (%s); continuing without persisted "
+                "episode bank",
+                self.episode_store.key,
+                err,
+            )
+            return EpisodeBankLoadResult(status="io_error")
+        except (ValueError, TypeError) as err:
+            _LOGGER.warning(
+                "Failed to parse %s store (%s); ignoring persisted episode bank",
+                self.episode_store.key,
+                err,
+            )
+            return EpisodeBankLoadResult(status="corrupt")
+        if payload is None:
+            return EpisodeBankLoadResult(status="missing")
+        if isinstance(payload, Mapping):
+            raw = payload.get("episode_bank")
+            if raw is None:
+                return EpisodeBankLoadResult(status="missing")
+            if isinstance(raw, Mapping):
+                return EpisodeBankLoadResult(status="loaded", data=dict(raw))
+            _LOGGER.warning(
+                "Corrupt episode_bank field in %s (%s); ignoring persisted bank",
+                self.episode_store.key,
+                type(raw).__name__,
+            )
+            return EpisodeBankLoadResult(status="corrupt")
+        _LOGGER.warning(
+            "Corrupt non-mapping payload in %s (%s); ignoring persisted bank",
+            self.episode_store.key,
+            type(payload).__name__,
+        )
+        return EpisodeBankLoadResult(status="corrupt")
+
+    async def async_save_episode_bank(self, episode_bank: Mapping[str, Any]) -> None:
+        """Persist the episode bank mapping atomically under `_save_lock`."""
+        async with self._save_lock:
+            await self.episode_store.async_save({"episode_bank": dict(episode_bank)})
 
 
 class RuntimeStateStore:

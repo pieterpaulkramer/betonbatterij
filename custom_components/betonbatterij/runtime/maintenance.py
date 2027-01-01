@@ -1,7 +1,8 @@
 """Digital Twin maintenance runner decoupled from `BetonBatterijCoordinator`.
 
-Owns `MaintenanceRunner` (holding only `_export_lock` and `_closed`), the
-frozen `MaintenanceOutcome` dataclass, and `format_calibration_activity_message`. Speaks
+Owns `MaintenanceRunner` (holding `_export_lock`, `_closed`, and
+`_calibration_in_flight`), the frozen `MaintenanceOutcome` dataclass, and
+`format_calibration_activity_message`. Speaks
 strictly to `TwinRuntime` + `HomeAssistant` with zero `coordinator` imports and
 zero `hass.services.async_call` calls; callers handle `publish_fit_update()`,
 `async_flush_storage()`, and `logbook.log`. All SQLite telemetry reads,
@@ -20,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from ..const import (
@@ -31,12 +32,21 @@ from ..const import (
     RINGBUFFER_ROWS,
     STEPS_PER_DAY,
 )
+from ..domain.calibration import (
+    episode_bank as episode_bank_mod,
+)
+from ..domain.calibration import (
+    evaluation as calibration_eval,
+)
+from ..domain.calibration import (
+    pipeline as calibration_pipeline,
+)
 from ..domain.contracts import (
     CalibrationZoneOutcome,
     PvGeometry,
     ZoneEvaluationReport,
 )
-from ..domain.twin.engine import CalibrationPlan, DigitalTwinEngine, Replay48hResult
+from ..domain.twin.engine import DigitalTwinEngine, Replay48hResult
 from ..telemetry.backfill import (
     async_fetch_recorder_backfill_data,
     reconstruct_backfill_rows,
@@ -45,7 +55,6 @@ from ..telemetry.telemetry_export import (
     encode_telemetry_snapshot,
     export_engine_diagnostics,
 )
-from .persistence import capture_engine_snapshot
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -54,6 +63,22 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _DAYS_LOOKBACK_EXTRA_STEPS: int = 12
+
+
+def _decode_episode_bank_or_empty(
+    raw_bank: Mapping[str, Any] | None,
+) -> tuple[episode_bank_mod.SeasonalEpisodeBank, bool]:
+    """Decodes persisted episode bank or logs and returns an empty bank."""
+    if raw_bank is None:
+        return episode_bank_mod.SeasonalEpisodeBank(), False
+    try:
+        return episode_bank_mod.SeasonalEpisodeBank.from_dict(raw_bank), False
+    except (ValueError, TypeError, KeyError, OverflowError) as err:
+        _LOGGER.warning(
+            "Failed decoding persisted episode bank (%s); starting with an empty bank",
+            err,
+        )
+        return episode_bank_mod.SeasonalEpisodeBank(), True
 
 
 def _export_from_snapshot_sync(
@@ -74,6 +99,11 @@ def _export_from_snapshot_sync(
         pv_tilt_deg=pv_geometry.tilt_deg if pv_geometry is not None else None,
         pv_azimuth_deg=pv_geometry.azimuth_deg if pv_geometry is not None else None,
     )
+    if len(columns.get("ts_utc", ())) >= calibration_eval.SPINUP_48H_STEPS and (
+        isolated_engine.get_zone_eval_report("wk") is None
+        or isolated_engine.get_zone_eval_report("kantoor") is None
+    ):
+        calibration_pipeline.refresh_14d_evaluation(isolated_engine, columns)
     return export_engine_diagnostics(isolated_engine, export_dir, columns)
 
 
@@ -185,6 +215,7 @@ class MaintenanceRunner:
         self._hass = hass
         self._twin = twin
         self._export_lock = asyncio.Lock()
+        self._calibration_in_flight: bool = False
         self._closed: bool = False
 
     def close(self) -> None:
@@ -234,7 +265,6 @@ class MaintenanceRunner:
                     pv_tilt_deg=pv_tilt_deg,
                     pv_azimuth_deg=pv_azimuth_deg,
                     min_param_epoch=initial_epoch,
-                    warm_episode_cache=True,
                 )
                 rows = reconstruct_backfill_rows(
                     engine=staging_engine,
@@ -248,7 +278,9 @@ class MaintenanceRunner:
                     room_sensors=room_sensors,
                 )
                 if rows:
-                    staging_engine.refresh_14d_evaluation(_rows_to_columns(rows))
+                    calibration_pipeline.refresh_14d_evaluation(
+                        staging_engine, _rows_to_columns(rows)
+                    )
                 return staging_engine, rows
 
             try:
@@ -310,7 +342,7 @@ class MaintenanceRunner:
                 columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
                 if not columns.get("ts_utc"):
                     return (None, None)
-                return engine.compute_14d_evaluation_reports(
+                return calibration_pipeline.compute_14d_evaluation_reports(
                     columns, calibration_context
                 )
 
@@ -334,78 +366,141 @@ class MaintenanceRunner:
         mode: Literal["manual", "auto_weekly"],
         inhibit_reason: str | None,
     ) -> MaintenanceOutcome:
-        """Run 3-phase MAP calibration with direct `inhibit_reason` and epoch check."""
-        async with self._twin.maintenance_session():
-            if self.is_closed():
-                return MaintenanceOutcome(
-                    outcome=_shutdown_calibration_outcome(),
-                    fit_updated=False,
-                    replan_needed=False,
-                    should_flush=False,
-                )
-            if mode == "auto_weekly" and self._twin.telemetry_store.row_count == 0:
-                return MaintenanceOutcome(
-                    outcome={
-                        "accepted_wk": False,
-                        "accepted_kantoor": False,
-                        "reason": "Empty ringbuffer.",
-                    },
-                    fit_updated=False,
-                    replan_needed=False,
-                    should_flush=False,
-                )
-            engine = self._twin.engine
-            calibration_context = engine.capture_calibration_context()
-            epoch_before = engine.param_epoch
-            telemetry_db = self._twin.telemetry_store.database
-
-            start_perf_s = time.perf_counter()
-
-            def _extract_and_plan() -> CalibrationPlan:
-                columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
-                return engine.compute_calibration_plan(
-                    columns,
-                    calibration_context,
-                    mode,
-                    inhibit_reason=inhibit_reason,
-                )
-
-            calibration_result: CalibrationPlan = (
-                await self._hass.async_add_executor_job(_extract_and_plan)
-            )
-            elapsed_s = time.perf_counter() - start_perf_s
-            _LOGGER.info(
-                "BetonBatterij %s calibration solver completed in %.2f s",
-                mode,
-                elapsed_s,
-            )
-
-            if self.is_closed():
-                return MaintenanceOutcome(
-                    outcome=_shutdown_calibration_outcome(),
-                    fit_updated=False,
-                    replan_needed=False,
-                    should_flush=False,
-                )
-
-            outcome: dict[str, Any] = engine.apply_calibration_plan(calibration_result)
-
-            cop_diag = dict(engine.cop_diagnostics) if engine.cop_diagnostics else None
-            epoch_after = engine.param_epoch
-            accepted_any = bool(
-                outcome.get("accepted_wk") or outcome.get("accepted_kantoor")
-            )
-            activity_message = format_calibration_activity_message(
-                mode, elapsed_s, outcome, cop_diag
-            )
+        """Run 3-phase MAP calibration with single-flight episode-bank I/O."""
+        if self.is_closed() or self._twin.is_closed():
             return MaintenanceOutcome(
-                outcome=outcome,
-                fit_updated=True,
-                replan_needed=(epoch_after != epoch_before or accepted_any),
-                should_flush=True,
-                activity_message=activity_message,
-                activity_entity_id="button.betonbatterij_herbereken_parameters",
+                outcome=_shutdown_calibration_outcome(),
+                fit_updated=False,
+                replan_needed=False,
+                should_flush=False,
             )
+        if self._calibration_in_flight:
+            return MaintenanceOutcome(
+                outcome={
+                    "accepted_wk": False,
+                    "accepted_kantoor": False,
+                    "reason": "Kalibratie loopt al.",
+                },
+                fit_updated=False,
+                replan_needed=False,
+                should_flush=False,
+            )
+        self._calibration_in_flight = True
+        try:
+            load_result = await self._twin.persistence.async_load_episode_bank()
+            episode_bank_to_save: dict[str, Any] | None = None
+            result_outcome: MaintenanceOutcome
+
+            async with self._twin.maintenance_session():
+                if self.is_closed() or self._twin.is_closed():
+                    return MaintenanceOutcome(
+                        outcome=_shutdown_calibration_outcome(),
+                        fit_updated=False,
+                        replan_needed=False,
+                        should_flush=False,
+                    )
+                if mode == "auto_weekly" and self._twin.telemetry_store.row_count == 0:
+                    return MaintenanceOutcome(
+                        outcome={
+                            "accepted_wk": False,
+                            "accepted_kantoor": False,
+                            "reason": "Empty ringbuffer.",
+                        },
+                        fit_updated=False,
+                        replan_needed=False,
+                        should_flush=False,
+                    )
+                engine = self._twin.engine
+                calibration_context = engine.capture_calibration_context()
+                epoch_before = engine.param_epoch
+                telemetry_db = self._twin.telemetry_store.database
+
+                start_perf_s = time.perf_counter()
+
+                def _compute_calibration_sync() -> tuple[
+                    calibration_pipeline.CalibrationRunResult, bool, bool
+                ]:
+                    bank, decode_failed = _decode_episode_bank_or_empty(
+                        load_result.data
+                    )
+                    columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
+                    result = calibration_pipeline.compute_calibration_plan(
+                        columns,
+                        calibration_context,
+                        mode,
+                        episode_bank=bank,
+                        inhibit_reason=inhibit_reason,
+                    )
+                    effective_bank = result.episode_bank
+                    has_episodes = effective_bank is not None and bool(
+                        effective_bank.get_episodes("wk")
+                        or effective_bank.get_episodes("kantoor")
+                    )
+                    return result, decode_failed, has_episodes
+
+                (
+                    run_result,
+                    decode_failed,
+                    bank_has_episodes,
+                ) = await self._hass.async_add_executor_job(_compute_calibration_sync)
+                elapsed_s = time.perf_counter() - start_perf_s
+                _LOGGER.info(
+                    "BetonBatterij %s calibration solver completed in %.2f s",
+                    mode,
+                    elapsed_s,
+                )
+
+                if self.is_closed() or self._twin.is_closed():
+                    return MaintenanceOutcome(
+                        outcome=_shutdown_calibration_outcome(),
+                        fit_updated=False,
+                        replan_needed=False,
+                        should_flush=False,
+                    )
+
+                outcome: dict[str, Any] = engine.apply_calibration_plan(run_result.plan)
+                is_corrupt = load_result.status == "corrupt" or decode_failed
+                skip_save_for_load_error = load_result.status == "io_error" or (
+                    is_corrupt and not bank_has_episodes
+                )
+                if (
+                    not outcome.get("aborted_stale_epoch")
+                    and run_result.episode_bank_dict is not None
+                    and not skip_save_for_load_error
+                ):
+                    episode_bank_to_save = run_result.episode_bank_dict
+
+                cop_diag = (
+                    dict(engine.cop_diagnostics) if engine.cop_diagnostics else None
+                )
+                epoch_after = engine.param_epoch
+                accepted_any = bool(
+                    outcome.get("accepted_wk") or outcome.get("accepted_kantoor")
+                )
+                activity_message = format_calibration_activity_message(
+                    mode, elapsed_s, outcome, cop_diag
+                )
+                result_outcome = MaintenanceOutcome(
+                    outcome=outcome,
+                    fit_updated=True,
+                    replan_needed=(epoch_after != epoch_before or accepted_any),
+                    should_flush=True,
+                    activity_message=activity_message,
+                    activity_entity_id="button.betonbatterij_herbereken_parameters",
+                )
+
+            if episode_bank_to_save is not None and not (
+                self.is_closed() or self._twin.is_closed()
+            ):
+                try:
+                    await self._twin.persistence.async_save_episode_bank(
+                        episode_bank_to_save
+                    )
+                except (HomeAssistantError, OSError, ValueError, TypeError) as err:
+                    _LOGGER.warning("Failed saving persisted episode bank: %s", err)
+            return result_outcome
+        finally:
+            self._calibration_in_flight = False
 
     async def _async_param_mutation(
         self,
@@ -447,10 +542,10 @@ class MaintenanceRunner:
                     columns = telemetry_db.get_columns(RINGBUFFER_ROWS)
                     if not columns.get("ts_utc"):
                         return None, (None, None)
-                    computed_replay = DigitalTwinEngine.compute_48h_replay(
+                    computed_replay = calibration_pipeline.compute_48h_replay(
                         columns, calibration_context
                     )
-                    eval_reports = engine.compute_14d_evaluation_reports(
+                    eval_reports = calibration_pipeline.compute_14d_evaluation_reports(
                         columns, calibration_context
                     )
                     return computed_replay, eval_reports
@@ -514,7 +609,7 @@ class MaintenanceRunner:
             lat_deg = engine.latitude_deg
             lon_deg = engine.longitude_deg
             pv_geometry = engine.pv_geometry
-            engine_state_snapshot = engine.to_state_dict(include_episode_bank=False)
+            engine_state_snapshot = engine.to_state_dict()
             telemetry_db = self._twin.telemetry_store.database
 
             def _extract_and_export() -> tuple[str, str]:
@@ -550,17 +645,24 @@ class MaintenanceRunner:
             if days is None
             else min(RINGBUFFER_ROWS, days * STEPS_PER_DAY + _DAYS_LOOKBACK_EXTRA_STEPS)
         )
-        if self.is_closed():
+        if self.is_closed() or self._twin.is_closed():
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="entry_not_loaded",
             )
+        raw_bank: dict[str, Any] | None = None
+        if include_episode_bank:
+            load_result = await self._twin.persistence.async_load_episode_bank()
+            raw_bank = load_result.data
+            if self.is_closed() or self._twin.is_closed():
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="entry_not_loaded",
+                )
         stats = self._twin.telemetry_store.stats
         telemetry_db = self._twin.telemetry_store.database
         flow_rates_l_min = dict(self._twin.flow_rates_l_min)
-        engine_state, episode_bank = capture_engine_snapshot(
-            self._twin.engine, include_episode_bank=include_episode_bank
-        )
+        engine_state = self._twin.engine.to_state_dict()
         captured_at_utc = int(dt_util.utcnow().timestamp())
 
         def _extract_and_encode() -> dict[str, Any]:
@@ -570,6 +672,11 @@ class MaintenanceRunner:
                 )
             else:
                 columns = {col: [] for col in RINGBUFFER_ALL_COLS}
+            episode_bank = (
+                _decode_episode_bank_or_empty(raw_bank)[0].to_dict()
+                if include_episode_bank
+                else None
+            )
             return encode_telemetry_snapshot(
                 columns=columns,
                 total_ringbuffer_rows=stats.row_count,

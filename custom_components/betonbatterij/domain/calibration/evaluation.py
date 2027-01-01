@@ -5,7 +5,7 @@ Owns deterministic 14-day multi-regime open-loop hindcast evaluation
 reconstruction (`reconstruct_kalman_states`).
 
 Does not own live 6h FIFO hindcast tracking or `ZoneEvaluationReport` JSON
-serialization (`live_hindcast.py`), RingBuffer ETL (`preprocessing.py`),
+serialization (`domain/twin/live_hindcast.py`), RingBuffer ETL (`preprocessing.py`),
 unrolled calibration tapes (`kalman_tape.py`), or CSV/JSON file export
 (`telemetry/telemetry_export.py`).
 
@@ -26,22 +26,22 @@ from .. import (
     time_utils,
 )
 from ..physics import building
-from . import (
-    kalman_tape,
+from ..twin import (
     live_hindcast,
-    preprocessing,
     priors,
     zoh_kalman,
+)
+from . import (
+    kalman_tape,
+    preprocessing,
 )
 
 # Evaluation horizon, spin-up, and stride constants.
 SPINUP_48H_STEPS: int = 576  # 48h * 12 steps/h
 EVAL_14D_STEPS: int = preprocessing.EVAL_14D_STEPS  # 4,032 steps
-HORIZON_AC_1H_STEPS: int = live_hindcast.HORIZON_AC_1H_STEPS  # 1.0 hour
 MIN_CLEAN_6H_STEPS: int = 48  # >= 4.0 hours clean before mid-window truncation
 STRIDE_6H_STEPS: int = 6  # 30 minutes
 STRIDE_AC_1H_STEPS: int = 2  # 10 minutes
-COOLING_TAIL_STEPS: int = preprocessing.COOLING_TAIL_STEPS  # 2.0 hours
 
 
 def reconstruct_kalman_states(
@@ -419,7 +419,7 @@ def _collect_kt_1h_ac_errors(
 ) -> None:
     """Runs 1h split-AC heating rollouts for `kantoor` (`airco_heating_1h`)."""
     hist_eval = ctx.hist_eval
-    max_k0_ac = n_slice - 1 - HORIZON_AC_1H_STEPS
+    max_k0_ac = n_slice - 1 - live_hindcast.HORIZON_AC_1H_STEPS
     cand_k0_set: set[int] = set(range(spinup_steps, max_k0_ac + 1, STRIDE_AC_1H_STEPS))
     for k in range(spinup_steps, max_k0_ac + 1):
         if hist_eval.p_el_ac_kt_w[k] <= 80.0 and hist_eval.p_el_ac_kt_w[k + 1] > 80.0:
@@ -449,20 +449,20 @@ def _collect_kt_1h_ac_errors(
             hist_eval,
             ctx.zone,
             k0,
-            HORIZON_AC_1H_STEPS,
+            live_hindcast.HORIZON_AC_1H_STEPS,
             ctx.d_act,
             ctx.tau_d_s,
             ctx.t_meas,
             is_ac_window=True,
             d_act_alt=ctx.d_act_alt,
         )
-        if lw_ac < HORIZON_AC_1H_STEPS:
+        if lw_ac < live_hindcast.HORIZON_AC_1H_STEPS:
             continue
 
         e_eval_ac, q_fh_ac = kalman_tape.rollout_open_loop_window_fast(
             ctx.tape_eval,
             k0,
-            HORIZON_AC_1H_STEPS,
+            live_hindcast.HORIZON_AC_1H_STEPS,
             ctx.states_eval[k0],
             ctx.params_eval,
             ctx.ad_eval,
@@ -475,7 +475,7 @@ def _collect_kt_1h_ac_errors(
         e_prior_ac, _ = kalman_tape.rollout_open_loop_window_fast(
             ctx.tape_prior,
             k0,
-            HORIZON_AC_1H_STEPS,
+            live_hindcast.HORIZON_AC_1H_STEPS,
             ctx.states_prior[k0],
             ctx.params_prior,
             ctx.ad_prior,
@@ -527,7 +527,7 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
         by_reg = {
             r: _empty_regime_metrics(
                 r,
-                HORIZON_AC_1H_STEPS
+                live_hindcast.HORIZON_AC_1H_STEPS
                 if r == "airco_heating_1h"
                 else live_hindcast.HORIZON_6H_STEPS,
             )
@@ -648,7 +648,7 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
     by_regime_metrics = {
         r: _compute_regime_metrics(
             r,
-            HORIZON_AC_1H_STEPS
+            live_hindcast.HORIZON_AC_1H_STEPS
             if r == "airco_heating_1h"
             else live_hindcast.HORIZON_6H_STEPS,
             reg_eval[r],

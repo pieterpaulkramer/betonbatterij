@@ -21,14 +21,14 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.event import (
     async_track_time_change,
     async_track_utc_time_change,
@@ -39,11 +39,20 @@ from homeassistant.util import dt as dt_util
 
 import custom_components.betonbatterij as betonbatterij
 from custom_components.betonbatterij import const, device_info, house_config
+from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain import control_contracts as cc
+from custom_components.betonbatterij.domain.calibration import (
+    episode_bank as episode_bank_mod,
+)
+from custom_components.betonbatterij.domain.calibration import (
+    evaluation as calibration_eval,
+)
+from custom_components.betonbatterij.domain.calibration import (
+    pipeline as calibration_pipeline,
+)
 from custom_components.betonbatterij.domain.control import mhi_ac_guard
 from custom_components.betonbatterij.domain.planner import planning_pipeline
 from custom_components.betonbatterij.domain.twin import engine as twin_engine
-from custom_components.betonbatterij.domain.twin import episode_bank as episode_bank_mod
 from custom_components.betonbatterij.runtime import (
     bootstrap,
     maintenance,
@@ -59,6 +68,7 @@ from custom_components.betonbatterij.telemetry.telemetry_db import (
     TelemetryDatabase,
     TelemetryStorageError,
 )
+from tests._snapshot_decoder import decode_telemetry_snapshot
 from tests.conftest import (
     FakeHass,
     async_make_coordinator,
@@ -169,14 +179,14 @@ async def _save_engine_snapshot(
     auto_calibrate: bool = True,
     episode_bank_override: dict[str, Any] | None = None,
 ) -> None:
-    """Capture and persist a Layer 1 twin snapshot with optional corrupt bank."""
-    state, bank = persistence.capture_engine_snapshot(engine)
-    await pers.async_save_snapshot(
+    """Persist a Layer 1 twin snapshot with optional episode bank payload."""
+    await pers.async_save_twin_state(
         last_ts_utc=last_ts_utc,
         auto_calibrate_enabled=auto_calibrate,
-        engine_state=state,
-        episode_bank=episode_bank_override if episode_bank_override else bank,
+        engine_state=engine.to_state_dict(),
     )
+    if episode_bank_override is not None:
+        await pers.async_save_episode_bank(episode_bank_override)
 
 
 def _make_cv_and_ac_intent(now_utc: int) -> cc.ControlIntent:
@@ -1395,22 +1405,33 @@ async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch
     epoch_before = coord.engine.param_epoch
 
     async with _TaskScope() as scope:
-        worker_entered, _worker_release, block_worker = scope.thread_gate()
+        worker_entered, worker_release, block_worker = scope.thread_gate()
 
         def _gated_plan(
-            _cols: Any, ctx: twin_engine.CalibrationContext, *_a: Any, **_kw: Any
-        ) -> twin_engine.CalibrationPlan:
+            _cols: Any,
+            ctx: twin_engine.CalibrationContext,
+            *_a: Any,
+            **_kw: Any,
+        ) -> calibration_pipeline.CalibrationRunResult:
             block_worker()
-            return twin_engine.CalibrationPlan(
-                param_epoch=ctx.param_epoch,
-                accepted_any=False,
-                accepted_wk=False,
-                accepted_kantoor=False,
-                empty=True,
-                reason="Test stub.",
+            return calibration_pipeline.CalibrationRunResult(
+                plan=twin_engine.CalibrationPlan(
+                    param_epoch=ctx.param_epoch,
+                    accepted_any=False,
+                    accepted_wk=False,
+                    accepted_kantoor=False,
+                    empty=True,
+                    reason="Test stub.",
+                ),
+                episode_bank=None,
+                episode_bank_dict=None,
             )
 
-        monkeypatch.setattr(coord.engine, "compute_calibration_plan", _gated_plan)
+        monkeypatch.setattr(
+            calibration_pipeline,
+            "compute_calibration_plan",
+            _gated_plan,
+        )
         cal_task = scope.spawn(coord.async_trigger_manual_calibration())
         await _wait_thread(worker_entered)
         assert coord._twin._lock.locked() is True
@@ -1424,6 +1445,12 @@ async def test_manual_calibration_cancellation_releases_lock_and_preserves_epoch
         async with coord._twin.maintenance_session():
             assert coord._twin._lock.locked() is True
         assert coord._twin._lock.locked() is False
+
+        worker_release.set()
+        follow_up = await asyncio.wait_for(
+            coord.async_trigger_manual_calibration(), timeout=5.0
+        )
+        assert follow_up.get("reason") != "Kalibratie loopt al."
 
 
 # --- Startup, Partial Failure & Entry Lifecycle ---
@@ -1539,10 +1566,11 @@ async def test_partial_startup_failure_preserves_persisted_stores(
 async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excluded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Engine restore runs off-loop; `include_episode_bank=False` skips bank dump."""
+    """Boot skips `episode_store`; `include_episode_bank=False` never reads it."""
     hass, _entry = _make_shared_hass("offloop_restore_entry")
     seed_engine = twin_engine.DigitalTwinEngine()
-    seed_engine.episode_bank._buckets["wk"]["night"].append(
+    seed_bank = episode_bank_mod.SeasonalEpisodeBank()
+    seed_bank._buckets["wk"]["night"].append(
         episode_bank_mod.StoredEpisode(
             zone="wk",
             regime="night",
@@ -1563,10 +1591,12 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
         seed_pers,
         seed_engine,
         last_ts_utc=_NOW_UTC - 300,
+        episode_bank_override=seed_bank.to_dict(),
     )
 
-    loop_tid, load_tids = threading.get_ident(), []
+    loop_tid, load_tids, ep_loads = threading.get_ident(), [], []
     orig_load = twin_engine.DigitalTwinEngine.from_state_dict
+    orig_store_load = Store.async_load
 
     def _spy_load(
         _cls: type[twin_engine.DigitalTwinEngine],
@@ -1577,11 +1607,17 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
         load_tids.append(threading.get_ident())
         return orig_load(data, **kwargs)
 
+    async def _spy_store_load(self: Store[Any]) -> Any:
+        if self.key == const.STORAGE_KEY_EPISODE_BANK:
+            ep_loads.append(1)
+        return await orig_store_load(self)
+
     monkeypatch.setattr(
         twin_engine.DigitalTwinEngine,
         "from_state_dict",
         classmethod(_spy_load),
     )
+    monkeypatch.setattr(Store, "async_load", _spy_store_load)
     _hass, _entry, coord = await async_make_coordinator(
         hass,
         entry_id="offloop_restore_entry",
@@ -1592,79 +1628,139 @@ async def test_startup_restores_engine_off_loop_and_skips_episode_bank_when_excl
 
     assert load_tids
     assert all(tid != loop_tid for tid in load_tids)
-    assert (
-        sum(
-            1
-            for ep in coord.engine.episode_bank.get_episodes("wk")
-            if ep.regime == "night"
-        )
-        == 1
-    )
-    assert coord.engine.episode_bank._cached_dict is not None
+    assert ep_loads == []
+    assert "episode_bank" not in coord.engine.to_state_dict()
 
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            coord.engine.episode_bank,
-            "to_dict",
-            lambda: pytest.fail("episode_bank.to_dict should not be called"),
-        )
-        assert "episode_bank" not in coord.engine.to_state_dict(
-            include_episode_bank=False
-        )
-        snapshot = await coord.async_get_telemetry_snapshot(include_episode_bank=False)
-        assert snapshot["episode_bank"] is None
-        assert snapshot["filters"]["include_episode_bank"] is False
+    snapshot = await coord.async_get_telemetry_snapshot(include_episode_bank=False)
+    assert snapshot["episode_bank"] is None
+    assert snapshot["filters"]["include_episode_bank"] is False
+    assert ep_loads == []
+
+    snapshot_full = await coord.async_get_telemetry_snapshot(include_episode_bank=True)
+    assert snapshot_full["episode_bank"] is not None
+    dec_full = decode_telemetry_snapshot(snapshot_full)
+    assert dec_full["episode_bank"] is not None
+    restored_bank = episode_bank_mod.SeasonalEpisodeBank.from_dict(
+        dec_full["episode_bank"]
+    )
+    wk_eps = restored_bank.get_episodes("wk")
+    assert len(wk_eps) == 1
+    assert wk_eps[0].regime == "night"
+    assert wk_eps[0].start_ts_utc == _NOW_UTC - 7200
+    assert ep_loads == [1]
 
 
 @pytest.mark.anyio
-async def test_corrupt_episode_bank_on_startup_leaves_clean_priors_engine(
+async def test_corrupt_episode_bank_during_calibration_falls_back_cleanly(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Corrupt `episode_bank` during startup restore leaves `coord.engine` on priors."""
-    hass, _entry = _make_shared_hass("corrupt_bank_startup_entry")
+    """Corrupt `episode_bank` logs warning & falls back without touching engine."""
+    hass, _entry = _make_shared_hass("corrupt_bank_cal_entry")
     baseline_engine = twin_engine.DigitalTwinEngine()
     baseline_wk = baseline_engine.get_zone_snapshot("wk").params
-    baseline_last_ts = baseline_engine._last_ts_utc
+    modified_c_floor = baseline_wk.c_floor_wh_k * 1.4
 
     modified = twin_engine.DigitalTwinEngine(
         flow_rates_l_min=dict(baseline_engine.hydraulics.flow_rates_l_min)
     )
     modified._last_ts_utc = _NOW_UTC - 300
-    modified._zones["wk"].params = replace(
-        baseline_wk, c_floor_wh_k=baseline_wk.c_floor_wh_k * 1.4
-    )
+    modified._zones["wk"].params = replace(baseline_wk, c_floor_wh_k=modified_c_floor)
     seed_pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
     await _save_engine_snapshot(
         seed_pers,
         modified,
         last_ts_utc=_NOW_UTC - 300,
-        episode_bank_override={"schema_version": 1, "buckets": {}, "corrupt": True},
+        episode_bank_override={
+            "schema_version": 1,
+            "max_per_regime": "not-an-int",
+            "buckets": {},
+        },
     )
 
-    orig_from_dict = episode_bank_mod.SeasonalEpisodeBank.from_dict
-
-    def _maybe_boom(
-        _cls: type[episode_bank_mod.SeasonalEpisodeBank], data: Any
-    ) -> episode_bank_mod.SeasonalEpisodeBank:
-        if isinstance(data, dict) and data.get("corrupt"):
-            raise ValueError("corrupt episode bank payload")
-        return orig_from_dict(data)
-
-    monkeypatch.setattr(
-        episode_bank_mod.SeasonalEpisodeBank, "from_dict", classmethod(_maybe_boom)
-    )
     _hass, _entry, coord = await async_make_coordinator(
         hass,
-        entry_id="corrupt_bank_startup_entry",
+        entry_id="corrupt_bank_cal_entry",
         now_utc=_NOW_UTC,
         seed_house=False,
     )
     await _first_refresh_and_settle(coord)
 
-    assert coord.engine._last_ts_utc == baseline_last_ts
-    expected_c_floor = pytest.approx(baseline_wk.c_floor_wh_k)
-    assert coord.engine.get_zone_snapshot("wk").params.c_floor_wh_k == expected_c_floor
-    assert coord.engine._zones["wk"].params.c_floor_wh_k == expected_c_floor
+    # Boot never reads episode_store, so persisted engine parameters remain intact.
+    assert coord.engine._last_ts_utc == _NOW_UTC - 300
+    assert coord.engine.get_zone_snapshot("wk").params.c_floor_wh_k == pytest.approx(
+        modified_c_floor
+    )
+
+    cols = _make_synthetic_columns(20)
+    rows = [
+        {col: cols[col][idx] for col in const.RINGBUFFER_ALL_COLS} for idx in range(20)
+    ]
+    await hass.async_add_executor_job(coord.telemetry_store.database.append_rows, rows)
+
+    seen_banks: list[episode_bank_mod.SeasonalEpisodeBank | None] = []
+    orig_compute = calibration_pipeline.compute_calibration_plan
+
+    def _spy_compute(
+        columns: Any,
+        context: Any,
+        mode: Any = "manual",
+        *,
+        episode_bank: episode_bank_mod.SeasonalEpisodeBank | None = None,
+        inhibit_reason: str | None = None,
+    ) -> calibration_pipeline.CalibrationRunResult:
+        seen_banks.append(episode_bank)
+        return orig_compute(
+            columns,
+            context,
+            mode,
+            episode_bank=episode_bank,
+            inhibit_reason=inhibit_reason,
+        )
+
+    monkeypatch.setattr(calibration_pipeline, "compute_calibration_plan", _spy_compute)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        snap_corrupt = await coord.async_get_telemetry_snapshot(
+            include_episode_bank=True
+        )
+    assert "Failed decoding persisted episode bank" in caplog.text
+    dec_corrupt = decode_telemetry_snapshot(snap_corrupt)
+    assert dec_corrupt["episode_bank"] is not None
+    empty_bank = episode_bank_mod.SeasonalEpisodeBank.from_dict(
+        dec_corrupt["episode_bank"]
+    )
+    assert empty_bank.get_episodes("wk") == []
+    assert empty_bank.get_episodes("kantoor") == []
+
+    save_calls_on_corrupt: list[int] = []
+    orig_save_bank = coord._twin.persistence.async_save_episode_bank
+
+    async def _spy_save_bank(payload: Mapping[str, Any]) -> None:
+        save_calls_on_corrupt.append(1)
+        await orig_save_bank(payload)
+
+    monkeypatch.setattr(
+        coord._twin.persistence, "async_save_episode_bank", _spy_save_bank
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await coord.async_trigger_manual_calibration()
+
+    assert "Failed decoding persisted episode bank" in caplog.text
+    assert save_calls_on_corrupt == []
+    assert len(seen_banks) == 1
+    assert isinstance(seen_banks[0], episode_bank_mod.SeasonalEpisodeBank)
+    assert seen_banks[0].get_episodes("wk") == []
+    assert seen_banks[0].get_episodes("kantoor") == []
+    assert coord.engine.get_zone_snapshot("wk").params.c_floor_wh_k == pytest.approx(
+        modified_c_floor
+    )
+    assert coord.engine._zones["wk"].params.c_floor_wh_k == pytest.approx(
+        modified_c_floor
+    )
 
 
 @pytest.mark.anyio
@@ -2024,6 +2120,76 @@ async def test_concurrent_csv_exports_produce_valid_files_without_tmp_leftovers(
     with pytest.raises(OSError, match="simulated replace failure"):
         await coord.async_trigger_export_csv(export_dir=str(fail_dir))
     assert _tmp_files(fail_dir) == []
+
+
+def test_export_from_snapshot_sync_lazy_14d_eval_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`_export_from_snapshot_sync()` refreshes 14d eval only when due and missing."""
+    empty_metric = contracts.RegimeHindcastMetrics(
+        "overall_6h", 72, 0, None, None, None, None, None, None, None
+    )
+    rep_wk = contracts.ZoneEvaluationReport("wk", 1000, empty_metric, {})
+    rep_kt = contracts.ZoneEvaluationReport("kantoor", 1000, empty_metric, {})
+
+    refresh_calls: list[int] = []
+
+    def _stub_refresh(
+        eng: twin_engine.DigitalTwinEngine,
+        _cols: Mapping[str, Any],
+    ) -> dict[contracts.ZoneId, contracts.ZoneEvaluationReport]:
+        refresh_calls.append(1)
+        eng.apply_14d_evaluation_reports(rep_wk, rep_kt)
+        return {"wk": rep_wk, "kantoor": rep_kt}
+
+    monkeypatch.setattr(calibration_pipeline, "refresh_14d_evaluation", _stub_refresh)
+
+    long_cols = _make_synthetic_columns(calibration_eval.SPINUP_48H_STEPS)
+    short_cols = _make_synthetic_columns(calibration_eval.SPINUP_48H_STEPS - 1)
+    flows = dict(const.DEFAULT_FLOW_RATES_L_MIN)
+
+    # 1. >= SPINUP_48H_STEPS with one zone missing -> refreshes isolated copy only.
+    live_partial = twin_engine.DigitalTwinEngine()
+    live_partial._zones["wk"].eval_report = rep_wk
+    maintenance._export_from_snapshot_sync(
+        str(tmp_path / "partial"),
+        long_cols,
+        live_partial.to_state_dict(),
+        flows,
+        52.0,
+        5.0,
+        None,
+    )
+    assert len(refresh_calls) == 1
+    assert live_partial.get_zone_eval_report("kantoor") is None
+
+    # 2. >= SPINUP_48H_STEPS with both zones already present -> skips refresh.
+    live_full = twin_engine.DigitalTwinEngine()
+    live_full.apply_14d_evaluation_reports(rep_wk, rep_kt)
+    maintenance._export_from_snapshot_sync(
+        str(tmp_path / "full"),
+        long_cols,
+        live_full.to_state_dict(),
+        flows,
+        52.0,
+        5.0,
+        None,
+    )
+    assert len(refresh_calls) == 1
+
+    # 3. < SPINUP_48H_STEPS with both zones missing -> skips refresh.
+    live_empty = twin_engine.DigitalTwinEngine()
+    maintenance._export_from_snapshot_sync(
+        str(tmp_path / "short"),
+        short_cols,
+        live_empty.to_state_dict(),
+        flows,
+        52.0,
+        5.0,
+        None,
+    )
+    assert len(refresh_calls) == 1
 
 
 @pytest.mark.anyio
@@ -2584,8 +2750,8 @@ def test_replay_48h_catchup_parity_and_calibration_episode_bank_prewarm() -> Non
         twin_engine.DigitalTwinEngine(),
         twin_engine.DigitalTwinEngine(),
     )
-    engine_ref.replay_48h_from_columns(full_cols)
-    replay = twin_engine.DigitalTwinEngine.compute_48h_replay(
+    calibration_pipeline.replay_48h_from_columns(engine_ref, full_cols)
+    replay = calibration_pipeline.compute_48h_replay(
         prefix_cols, engine_split.capture_calibration_context()
     )
     assert replay is not None
@@ -2602,12 +2768,353 @@ def test_replay_48h_catchup_parity_and_calibration_episode_bank_prewarm() -> Non
         assert split.ts_utc == ref.ts_utc
         assert _state_vec(split) == pytest.approx(_state_vec(ref), abs=1e-6)
 
-    plan = twin_engine.DigitalTwinEngine.compute_calibration_plan(
+    run_result = calibration_pipeline.compute_calibration_plan(
         full_cols, engine_split.capture_calibration_context(), mode="manual"
     )
-    assert plan.empty is False
-    assert plan.episode_bank is not None
-    assert plan.episode_bank._cached_dict is not None
+    assert run_result.plan.empty is False
+    assert run_result.episode_bank is not None
+    assert run_result.episode_bank_dict is not None
+    assert run_result.episode_bank._cached_dict is not None
+
+
+@pytest.mark.anyio
+async def test_calibration_offloop_bank_save_outside_lock_and_single_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bank pre-warms off-loop, saves outside lock, and skips overlapping runs."""
+    hass, coord = await _setup_live_coord(
+        _NOW_UTC,
+        entry_id="cal_single_flight_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    cols = _make_synthetic_columns(20)
+    rows = [
+        {col: cols[col][idx] for col in const.RINGBUFFER_ALL_COLS} for idx in range(20)
+    ]
+    await hass.async_add_executor_job(coord.telemetry_store.database.append_rows, rows)
+
+    loop_tid = threading.get_ident()
+    compute_records: list[tuple[int, bool, bool]] = []
+    save_lock_states: list[bool] = []
+    orig_compute = calibration_pipeline.compute_calibration_plan
+    orig_save_bank = coord._twin.persistence.async_save_episode_bank
+    orig_store_load = coord._twin.persistence.episode_store.async_load
+    episode_load_calls: list[int] = []
+
+    async def _spy_store_load() -> Any:
+        episode_load_calls.append(1)
+        return await orig_store_load()
+
+    def _spy_compute(
+        columns: Any,
+        context: Any,
+        mode: Any = "manual",
+        *,
+        episode_bank: episode_bank_mod.SeasonalEpisodeBank | None = None,
+        inhibit_reason: str | None = None,
+    ) -> calibration_pipeline.CalibrationRunResult:
+        res = orig_compute(
+            columns,
+            context,
+            mode,
+            episode_bank=episode_bank,
+            inhibit_reason=inhibit_reason,
+        )
+        compute_records.append(
+            (
+                threading.get_ident(),
+                res.episode_bank_dict is not None,
+                res.episode_bank is not None
+                and res.episode_bank._cached_dict is not None,
+            )
+        )
+        return res
+
+    async with _TaskScope() as scope:
+        save_entered, allow_save = asyncio.Event(), scope.event()
+
+        async def _gated_save_bank(payload: Mapping[str, Any]) -> None:
+            save_lock_states.append(coord._twin._lock.locked())
+            if len(save_lock_states) == 1:
+                save_entered.set()
+                await allow_save.wait()
+            await orig_save_bank(payload)
+
+        monkeypatch.setattr(
+            calibration_pipeline, "compute_calibration_plan", _spy_compute
+        )
+        monkeypatch.setattr(
+            coord._twin.persistence, "async_save_episode_bank", _gated_save_bank
+        )
+        monkeypatch.setattr(
+            coord._twin.persistence.episode_store, "async_load", _spy_store_load
+        )
+
+        cal1_task = scope.spawn(coord.async_trigger_manual_calibration())
+        await asyncio.wait_for(save_entered.wait(), timeout=5.0)
+        assert coord._twin._lock.locked() is False
+        assert len(episode_load_calls) == 1
+
+        cal2_outcome = await coord.async_trigger_manual_calibration()
+        assert cal2_outcome["accepted_wk"] is False
+        assert cal2_outcome["accepted_kantoor"] is False
+        assert cal2_outcome["reason"] == "Kalibratie loopt al."
+        assert len(episode_load_calls) == 1
+
+        allow_save.set()
+        await asyncio.wait_for(cal1_task, timeout=5.0)
+
+        # Single-flight flag resets after completion so a later run proceeds.
+        cal3_outcome = await asyncio.wait_for(
+            coord.async_trigger_manual_calibration(),
+            timeout=5.0,
+        )
+        assert cal3_outcome.get("reason") != "Kalibratie loopt al."
+        assert len(episode_load_calls) == 2
+
+    assert len(compute_records) == 2
+    assert all(tid != loop_tid for tid, _, _ in compute_records)
+    assert all(has_dict and has_cache for _, has_dict, has_cache in compute_records)
+    assert save_lock_states == [False, False]
+
+
+@pytest.mark.anyio
+async def test_episode_bank_save_failure_and_shutdown_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bank save errors keep publish/flush intact; closing skips post-commit save."""
+    hass, coord = await _setup_live_coord(
+        _NOW_UTC,
+        entry_id="cal_save_err_entry",
+        active_control=False,
+        await_backfill=True,
+    )
+    cols = _make_synthetic_columns(20)
+    rows = [
+        {col: cols[col][idx] for col in const.RINGBUFFER_ALL_COLS} for idx in range(20)
+    ]
+    await hass.async_add_executor_job(coord.telemetry_store.database.append_rows, rows)
+
+    publish_calls: list[bool] = []
+    flush_calls: list[bool] = []
+    orig_publish = coord.publish_fit_update
+    orig_flush = coord.async_flush_storage
+
+    def _spy_publish(*, replan: bool = False) -> None:
+        publish_calls.append(replan)
+        orig_publish(replan=replan)
+
+    async def _spy_flush() -> None:
+        flush_calls.append(True)
+        await orig_flush()
+
+    async def _boom_save(_payload: Mapping[str, Any]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(coord, "publish_fit_update", _spy_publish)
+    monkeypatch.setattr(coord, "async_flush_storage", _spy_flush)
+    monkeypatch.setattr(coord._twin.persistence, "async_save_episode_bank", _boom_save)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        outcome = await coord.async_trigger_manual_calibration()
+
+    assert "Failed saving persisted episode bank" in caplog.text
+    assert len(publish_calls) == 1
+    assert len(flush_calls) == 1
+    assert outcome["accepted_wk"] is False
+    assert coord._maintenance._calibration_in_flight is False
+
+    # Closing during calibration skips post-commit episode_bank persistence.
+    save_calls: list[int] = []
+    pre_close_has_bank_dict: list[bool] = []
+    orig_compute = calibration_pipeline.compute_calibration_plan
+    orig_apply = coord.engine.apply_calibration_plan
+
+    def _spy_compute(
+        columns: Any,
+        context: Any,
+        mode: Any,
+        *,
+        episode_bank: episode_bank_mod.SeasonalEpisodeBank | None = None,
+        inhibit_reason: str | None = None,
+    ) -> calibration_pipeline.CalibrationRunResult:
+        res = orig_compute(
+            columns,
+            context,
+            mode,
+            episode_bank=episode_bank,
+            inhibit_reason=inhibit_reason,
+        )
+        pre_close_has_bank_dict.append(res.episode_bank_dict is not None)
+        return res
+
+    def _apply_then_close(plan: Any, recent_columns: Any = None) -> dict[str, Any]:
+        res = orig_apply(plan, recent_columns)
+        coord._maintenance.close()
+        return res
+
+    async def _spy_save(_payload: Mapping[str, Any]) -> None:
+        save_calls.append(1)
+
+    monkeypatch.setattr(calibration_pipeline, "compute_calibration_plan", _spy_compute)
+    monkeypatch.setattr(coord.engine, "apply_calibration_plan", _apply_then_close)
+    monkeypatch.setattr(coord._twin.persistence, "async_save_episode_bank", _spy_save)
+
+    await coord.async_trigger_manual_calibration()
+    assert pre_close_has_bank_dict == [True]
+    assert save_calls == []
+
+
+def _ha_json_decode_error() -> HomeAssistantError:
+    err = HomeAssistantError("corrupt json")
+    err.__cause__ = json.JSONDecodeError("bad", "{", 0)
+    return err
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("bad_payload_or_exc", "expected_status"),
+    [
+        (["not", "a", "mapping"], "corrupt"),
+        ({"episode_bank": "not-a-mapping"}, "corrupt"),
+        (_ha_json_decode_error(), "corrupt"),
+        (HomeAssistantError("ha store error"), "io_error"),
+        (OSError("io error"), "io_error"),
+        (ValueError("bad json"), "corrupt"),
+        (TypeError("bad type"), "corrupt"),
+    ],
+)
+async def test_async_load_episode_bank_handles_corrupt_payloads_and_errors(
+    bad_payload_or_exc: Any,
+    expected_status: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`async_load_episode_bank()` reports distinct status and warns on failures."""
+    hass = FakeHass()
+    pers, _ = await persistence.BetonBatterijPersistence.async_open_and_load(hass)
+
+    async def _fake_load() -> Any:
+        if isinstance(bad_payload_or_exc, Exception):
+            raise bad_payload_or_exc
+        return bad_payload_or_exc
+
+    monkeypatch.setattr(pers.episode_store, "async_load", _fake_load)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        result = await pers.async_load_episode_bank()
+
+    assert result.status == expected_status
+    assert result.data is None
+    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_calibration_skips_episode_bank_save_on_io_error_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`io_error` always skips saving; `OverflowError` decodes as corrupt."""
+    hass, coord = await _setup_live_coord(
+        _NOW_UTC,
+        entry_id="cal_io_err_no_overwrite",
+        active_control=False,
+        await_backfill=True,
+    )
+    cols = _make_synthetic_columns(20)
+    rows = [
+        {col: cols[col][idx] for col in const.RINGBUFFER_ALL_COLS} for idx in range(20)
+    ]
+    await hass.async_add_executor_job(coord.telemetry_store.database.append_rows, rows)
+
+    save_calls: list[int] = []
+
+    async def _spy_save(_payload: Mapping[str, Any]) -> None:
+        save_calls.append(1)
+
+    async def _io_error_load() -> Any:
+        raise OSError("temporary read failure")
+
+    orig_compute = calibration_pipeline.compute_calibration_plan
+
+    def _compute_with_seeded_episode(
+        columns: Any,
+        context: Any,
+        mode: Any,
+        *,
+        episode_bank: episode_bank_mod.SeasonalEpisodeBank | None = None,
+        inhibit_reason: str | None = None,
+    ) -> calibration_pipeline.CalibrationRunResult:
+        bank = (
+            episode_bank
+            if episode_bank is not None
+            else episode_bank_mod.SeasonalEpisodeBank()
+        )
+        bank._buckets["wk"]["night"].append(
+            episode_bank_mod.StoredEpisode(
+                zone="wk",
+                regime="night",
+                start_ts_utc=_NOW_UTC - 7200,
+                end_ts_utc=_NOW_UTC - 3600,
+                spinup_steps=2,
+                window_steps=2,
+                quality_score=1.5,
+                columns={
+                    "ts_utc": [_NOW_UTC - 7800 + 300 * i for i in range(4)],
+                    "flags": [const.FLAG_VALID_WK] * 4,
+                    "t_air_wk_c": [20.0, 19.9, 19.8, 19.7],
+                },
+            )
+        )
+        res = orig_compute(
+            columns,
+            context,
+            mode,
+            episode_bank=bank,
+            inhibit_reason=inhibit_reason,
+        )
+        return res
+
+    monkeypatch.setattr(coord._twin.persistence, "async_save_episode_bank", _spy_save)
+    monkeypatch.setattr(
+        coord._twin.persistence.episode_store, "async_load", _io_error_load
+    )
+    monkeypatch.setattr(
+        calibration_pipeline, "compute_calibration_plan", _compute_with_seeded_episode
+    )
+
+    # Even when calibration produces a non-empty bank, io_error must not overwrite.
+    await coord.async_trigger_manual_calibration()
+    assert save_calls == []
+
+    # OverflowError (non-strict +/-inf) is caught as corrupt and skips empty save.
+    async def _inf_load() -> Any:
+        return {"episode_bank": {"max_per_regime": float("inf"), "buckets": {}}}
+
+    monkeypatch.setattr(coord._twin.persistence.episode_store, "async_load", _inf_load)
+    monkeypatch.setattr(calibration_pipeline, "compute_calibration_plan", orig_compute)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await coord.async_trigger_manual_calibration()
+
+    assert "Failed decoding persisted episode bank" in caplog.text
+    assert save_calls == []
+
+    # Corrupt HA Store JSON with a non-empty rebuilt bank recovers and saves once.
+    async def _corrupt_json_load() -> Any:
+        raise _ha_json_decode_error()
+
+    monkeypatch.setattr(
+        coord._twin.persistence.episode_store, "async_load", _corrupt_json_load
+    )
+    monkeypatch.setattr(
+        calibration_pipeline, "compute_calibration_plan", _compute_with_seeded_episode
+    )
+    await coord.async_trigger_manual_calibration()
+    assert save_calls == [1]
 
 
 @pytest.mark.anyio

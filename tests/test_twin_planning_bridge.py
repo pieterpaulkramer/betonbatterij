@@ -25,6 +25,14 @@ from custom_components.betonbatterij.domain import (
     time_utils,
     zones,
 )
+from custom_components.betonbatterij.domain.calibration import (
+    cop_calibration,
+    episode_bank,
+    huber_lm,
+    pipeline,
+    preprocessing,
+    zone_calibration,
+)
 from custom_components.betonbatterij.domain.physics import (
     building,
     cop,
@@ -32,15 +40,10 @@ from custom_components.betonbatterij.domain.physics import (
     solar_weather,
 )
 from custom_components.betonbatterij.domain.twin import (
-    cop_calibration,
     engine,
-    episode_bank,
-    huber_lm,
     hydraulics,
-    preprocessing,
     priors,
     zoh_kalman,
-    zone_calibration,
 )
 from tests.conftest import utc_ts as _utc_ts
 
@@ -491,9 +494,12 @@ class TestExternalInhibitAndFlagSummerFiltering:
         monkeypatch.setattr(huber_lm, "solve_box_huber_lm", _fail_if_called)
 
         ctx = eng.capture_calibration_context()
-        plan = eng.compute_calibration_plan(
+        run_res = pipeline.compute_calibration_plan(
             cols, ctx, mode="auto_weekly", inhibit_reason="Zomer"
         )
+        assert run_res.episode_bank is None
+        assert run_res.episode_bank_dict is None
+        plan = run_res.plan
         assert plan.blocked_by_seasonal_gate is True
         assert plan.accepted_any is False
         assert "External inhibit: Zomer" in plan.reason

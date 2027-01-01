@@ -1,1 +1,1 @@
-"""Thermal digital twin, Kalman filter, hydraulics, and calibration."""
+"""Online thermal digital twin, Kalman filter, hydraulics, and priors."""

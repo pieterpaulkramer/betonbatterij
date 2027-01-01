@@ -13,7 +13,8 @@ BetonBatterij is gebouwd en live getest op één specifieke referentie-installat
 (warmtepomp via **HeishaMon**, parallel CV-buffervat, SWW-boiler met extern
 legionella-element, multizone vloerverwarming en een hybride werkkamer met
 split-airco). Zie [`REFERENCE_SETUP.md`](REFERENCE_SETUP.md) voor de exacte
-hardware, hydrauliek en huidige installatie-specifieke aannames.
+hardware, hydrauliek en huidige installatie-specifieke aannames. De regelaar
+omvat vier hoofdonderdelen:
 
 - **Warmtepompsturing (Direct-mode):** Stuurt een lucht-water warmtepomp met
   soft-standby (zodat de vorstbeveiliging actief blijft), gescheiden
@@ -41,20 +42,26 @@ ______________________________________________________________________
 BetonBatterij scheidt de pure fysica strikt van Home Assistant. Onder de UI
 werken daarom drie gescheiden lagen samen: een zuiver-Python fysicakern
 (`domain/`), een zelfstandige 5-minuten telemetrie- en SQLite-laag
-(`telemetry/`) en een asynchrone Home Assistant-runtime (`runtime/`):
+(`telemetry/`) en een asynchrone Home Assistant-runtime (`runtime/`).
+Functioneel verdelen die lagen zich over drie onderdelen:
 
-1. **Thermische Digital Twin (`domain/twin/`):** Schat continu de thermische
-   toestand van het huis en kalibreert de modelparameters zelf bij.
-   - Voor woonkamer (`wk`) en zolderkantoor (`kantoor`) gebruikt de twin een
-     exact 3×3 **ZOH Kalman**-filter.
-   - De 10 hydraulische groepen werken via een **epsilon-NTU**-model met
-     dynamisch gekalibreerde 1-Wire buffer-offsets (`0 Hz` sniffing) en Carnot
-     CV/SWW **COP**-modellen.
+1. **Thermische Digital Twin (`domain/twin/` & `domain/calibration/`):** Schat
+   continu de thermische toestand van het huis en kalibreert de modelparameters
+   zelf bij in een strikt gescheiden offline-laag.
+   - `domain/twin/` (6 online modules) draait een exact 3×3 **ZOH
+     Kalman**-filter voor woonkamer (`wk`) en zolderkantoor (`kantoor`), 10
+     hydraulische groepen via een **epsilon-NTU**-model en live 6u-hindcasts,
+     zonder `calibration`- of `SeasonalEpisodeBank`-koppeling.
+   - `domain/calibration/` (9 offline modules) bevat de `0 Hz` buffer-offsets,
+     batch-ETL, snelle Kalman-tape, 365-dagen `SeasonalEpisodeBank`, Carnot
+     CV/SWW **COP**-fits en 14-daagse holdout-validatie. Die
+     `SeasonalEpisodeBank` wordt alleen lui geladen tijdens kalibratie of
+     snapshots, en nooit bij opstart.
    - Alle metingen landen in een 90-dagen SQLite-telemetriedatabase
      (`/config/betonbatterij.db`, stdlib `sqlite3`) als enige bron van waarheid
      op schijf, zonder dubbele RAM-kopie.
-   - Een wekelijkse (of handmatige) 3-fase lock-free MAP-kalibratie toetst elke
-     update tegen een 14-daagse out-of-sample holdout-poort en bewaart een
+   - Een wekelijkse (of handmatige) single-flight 3-fase MAP-kalibratie toetst
+     elke update tegen een 14-daagse out-of-sample holdout-poort en bewaart een
      8-diepe 1-klik Rollback.
 1. **15-minuten Receding-Horizon Planner (`domain/planner/`):** Berekent het
    optimale stook- en laadplan op een 15-minuten UTC-grid (tot 36 uur vooruit).
@@ -73,8 +80,8 @@ werken daarom drie gescheiden lagen samen: een zuiver-Python fysicakern
    - De 3-laags doel- en toestandsgestuurde warmtepomp-executor (`HpExecutor`)
      scheidt `PrimaryActivity` en `SecondaryActivity`, stuurt de universele
      hydraulische sequencer en verzorgt koudstart- en post-CV
-     **Buffer-Harvesting**. Een **MHI** airco-bewaker en
-     **Sonoff**-veiligheidswacht vullen deze aansturing aan.
+     **Buffer-Harvesting**. Daarnaast vullen een **MHI** airco-bewaker en een
+     **Sonoff**-veiligheidswacht deze aansturing aan.
    - Alle fysieke service-calls lopen via één `active_control`-poort
      (`Actieve sturing`) met 4 harde uitvoerbarrières. Bij eerste start,
      corrupte opslag of een versieverschil valt deze poort fail-safe terug op
@@ -98,8 +105,8 @@ sub-device **BetonBatterij Warmtapwater** en per-zone sub-devices:
 
 Daarnaast biedt de integratie een **Diagnostics**-export zonder privégegevens en
 de admin-only, read-only actie **`betonbatterij.get_telemetry_snapshot`**
-(`SupportsResponse.ONLY`). Die actie levert PII-vrije, gecomprimeerde
-(gzip+base64 columnaire) snapshots van de 90-dagen SQLite-telemetrie, de
+(`SupportsResponse.ONLY`). Die actie levert PII-vrije snapshots in gecomprimeerd
+(gzip+base64) columnair formaat van de 90-dagen SQLite-telemetrie, de
 engine-state en de episodebank.
 
 ______________________________________________________________________
@@ -114,10 +121,10 @@ ______________________________________________________________________
    `/config/betonbatterij_local.json` (op HA OS:
    `/homeassistant/betonbatterij_local.json`). Omdat dit bestand buiten
    `custom_components/` staat, overschrijven HACS-updates je mapping nooit. Vul
-   daarna onder `"entities"` en `"room_sensors"` jouw eigen HeishaMon-, 1-Wire-,
-   ZHA-, ESPHome-, Sonoff- en airco-entiteiten in. Zonder dit bestand gebruikt
-   de integratie neutrale placeholder-entiteiten en plaatst een melding in het
-   HA-logboek.
+   daarna jouw eigen HeishaMon-, 1-Wire-, ZHA-, ESPHome-, Sonoff- en
+   airco-entiteiten in onder `"entities"` en `"room_sensors"`. Ontbreekt dit
+   bestand, dan gebruikt de integratie neutrale placeholder-entiteiten en
+   plaatst zij een melding in het HA-logboek.
 1. **Activeren & configureren:** Herstart Home Assistant en voeg
    **BetonBatterij** toe via **Instellingen → Apparaten & diensten → Integratie
    toevoegen** (1-click `ConfigFlow`). Stel daarna via **Configureren** (4-menu
@@ -133,18 +140,18 @@ ______________________________________________________________________
 
 ## Opbouw van deze Repository
 
-| Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                                            |
-| :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration: platforms, Hub-/device-indeling, 4-menu `OptionsFlow`, admin-only service en diagnostics.                                                                                         |
-| [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | Pure-Python kern zonder HA- of externe imports: gedeelde fysica (`physics/`), voorspellingen (`forecast/`), 1-minuten regeling (`control/`), 15-minuten planning (`planner/`) en Digital Twin (`twin/`). |
-| [`custom_components/betonbatterij/runtime/`](custom_components/betonbatterij/runtime/README.md)     | Asynchrone HA-runtime: coördinator, uitvoer- en planningsrunners, HA-reader en -actuator (met 4 uitvoerbarrières), forecast-fetcher, persistentie en watchdog.                                           |
-| [`custom_components/betonbatterij/telemetry/`](custom_components/betonbatterij/telemetry/README.md) | Zelfstandige telemetrie- en opslaglaag: 5-minuten accumulatie, Recorder/LTS-backfill, 90-dagen SQLite-opslag (`telemetry_db.py`) en CSV/JSON/snapshot-export.                                            |
-| [`REFERENCE_SETUP.md`](REFERENCE_SETUP.md)                                                          | Hardware, hydrauliek en installatie-specifieke aannames van de huidige referentie-installatie.                                                                                                           |
-| [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                                      |
-| [`tests/`](tests/)                                                                                  | Offline `pytest`-unit- en simulatiesuite plus architectuur-/PII-bewakers (`test_architectural_boundaries.py`) en Docker E2E (`tests/e2e/`).                                                              |
-| [`local_ha_test/`](local_ha_test/README.md)                                                         | Lokale Docker Home Assistant Core testomgeving (`docker-compose.yml`, virtueel huis en productie-DB import).                                                                                             |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)                                              | CI: Ruff format/lint, `flake8-async`, Mypy (hele repo), `mdformat --check`, offline unit tests (ondersteunde Python-versies uit `ci.yml`), Hassfest, HACS en Docker HA E2E.                              |
-| [`.github/workflows/release.yml`](.github/workflows/release.yml)                                    | Automatische git-tag (`v<version>`) en GitHub Release zodra een `CI`-run op `main` slaagt met een nieuwe `"version"` in `manifest.json`.                                                                 |
+| Map / Bestand                                                                                       | Doel & Inhoud                                                                                                                                                                                                                                        |
+| :-------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`custom_components/betonbatterij/`](custom_components/betonbatterij/README.md)                     | HA Custom Integration: platforms, Hub-/device-indeling, 4-menu `OptionsFlow`, admin-only service en diagnostics.                                                                                                                                     |
+| [`custom_components/betonbatterij/domain/`](custom_components/betonbatterij/domain/README.md)       | Pure-Python kern zonder HA- of externe imports: gedeelde fysica (`physics/`), voorspellingen (`forecast/`), 1-minuten regeling (`control/`), 15-minuten planning (`planner/`), online Digital Twin (`twin/`) en offline kalibratie (`calibration/`). |
+| [`custom_components/betonbatterij/runtime/`](custom_components/betonbatterij/runtime/README.md)     | Asynchrone HA-runtime: coördinator, uitvoer- en planningsrunners, HA-reader en -actuator (met 4 uitvoerbarrières), forecast-fetcher, persistentie en watchdog.                                                                                       |
+| [`custom_components/betonbatterij/telemetry/`](custom_components/betonbatterij/telemetry/README.md) | Zelfstandige telemetrie- en opslaglaag: 5-minuten accumulatie, Recorder/LTS-backfill, 90-dagen SQLite-opslag (`telemetry_db.py`) en CSV/JSON/snapshot-export.                                                                                        |
+| [`REFERENCE_SETUP.md`](REFERENCE_SETUP.md)                                                          | Hardware, hydrauliek en installatie-specifieke aannames van de huidige referentie-installatie.                                                                                                                                                       |
+| [`betonbatterij_local.example.json`](betonbatterij_local.example.json)                              | Sjabloon voor `/config/betonbatterij_local.json` met neutrale placeholder `entity_id`'s voor alle sensoren, kleppen en schakelaars.                                                                                                                  |
+| [`tests/`](tests/)                                                                                  | Offline `pytest`-unit- en simulatiesuite plus architectuur-/PII-bewakers (`test_architectural_boundaries.py`) en Docker E2E (`tests/e2e/`).                                                                                                          |
+| [`local_ha_test/`](local_ha_test/README.md)                                                         | Lokale Docker Home Assistant Core testomgeving (`docker-compose.yml`, virtueel huis en productie-DB import).                                                                                                                                         |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml)                                              | CI: Ruff format/lint, `flake8-async`, Mypy (hele repo), `mdformat --check`, offline unit tests (ondersteunde Python-versies uit `ci.yml`), Hassfest, HACS en Docker HA E2E.                                                                          |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml)                                    | Automatische git-tag (`v<version>`) en GitHub Release zodra een `CI`-run op `main` slaagt met een nieuwe `"version"` in `manifest.json`.                                                                                                             |
 
 ______________________________________________________________________
 
@@ -164,7 +171,7 @@ python -m ruff format --check custom_components tests local_ha_test/scripts
 python -m ruff check custom_components tests local_ha_test/scripts
 python tests/check_flake8_async.py
 python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
-python -m mdformat --check --wrap 80 README.md REFERENCE_SETUP.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/forecast/README.md custom_components/betonbatterij/domain/physics/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/runtime/README.md custom_components/betonbatterij/telemetry/README.md
+python -m mdformat --check --wrap 80 README.md REFERENCE_SETUP.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/calibration/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/forecast/README.md custom_components/betonbatterij/domain/physics/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/runtime/README.md custom_components/betonbatterij/telemetry/README.md
 python -m pytest -q
 ```
 
@@ -189,8 +196,8 @@ Docker-profielen, scenario's en PowerShell-commando's.
 ### Uitbrengen van een Release
 
 De release-workflow leest het versienummer uit
-[`custom_components/betonbatterij/manifest.json`](custom_components/betonbatterij/manifest.json).
-Unit tests bewaken dat `const.VERSION` en `pyproject.toml` hiermee gelijk
+[`custom_components/betonbatterij/manifest.json`](custom_components/betonbatterij/manifest.json),
+en unit tests bewaken dat `const.VERSION` en `pyproject.toml` daaraan gelijk
 blijven:
 
 1. Verhoog het versienummer in `manifest.json`, `const.py` en `pyproject.toml`.

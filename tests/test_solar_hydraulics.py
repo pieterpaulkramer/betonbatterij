@@ -17,6 +17,12 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.calibration import (
+    buffer_calibration,
+    kalman_tape,
+    pipeline,
+    preprocessing,
+)
 from custom_components.betonbatterij.domain.physics import (
     building,
     solar_geometry,
@@ -25,8 +31,6 @@ from custom_components.betonbatterij.domain.physics import (
 from custom_components.betonbatterij.domain.twin import (
     engine,
     hydraulics,
-    kalman_tape,
-    preprocessing,
     priors,
     zoh_kalman,
 )
@@ -387,8 +391,6 @@ class TestOutdoorInterfloorAndInternalLoads:
 
     def test_stuck_pir_occupancy_guard_realtime_and_history(self) -> None:
         """Stuck 20+ hour `pir_occ` is muted; normal 8h schedule passes."""
-        from custom_components.betonbatterij.domain.twin import preprocessing
-
         state: dict[str, object] = {}
         # 8h active schedule (96 steps) stays active.
         for _ in range(96):
@@ -773,7 +775,7 @@ class TestHydraulicsModel:
             "t_buf_bot_end_c": t_bot_e,
         }
         # Qualifying steps: k=4..10 (7 steps) and k=15..18 (4 steps) = 11 >= 6.
-        fitted = hydraulics.calibrate_buffer_sensor_offsets(cols)
+        fitted = buffer_calibration.calibrate_buffer_sensor_offsets(cols)
         assert fitted.buf_top_offset_c == pytest.approx(-1.13, abs=1e-6)
         assert fitted.buf_bot_offset_c == pytest.approx(-1.63, abs=1e-6)
 
@@ -783,7 +785,7 @@ class TestHydraulicsModel:
         )
         short_cols = preprocessing.slice_columns(cols, 0, 9)  # k=4..8 -> 5 < 6
         assert (
-            hydraulics.calibrate_buffer_sensor_offsets(
+            buffer_calibration.calibrate_buffer_sensor_offsets(
                 short_cols, current_offsets=custom_prev
             )
             == custom_prev
@@ -792,7 +794,7 @@ class TestHydraulicsModel:
         # LTS mask & clamping to [-3.0, 3.0] deg C.
         lts_mask = [True] * 15 + [False] * 5
         assert (
-            hydraulics.calibrate_buffer_sensor_offsets(
+            buffer_calibration.calibrate_buffer_sensor_offsets(
                 cols, current_offsets=custom_prev, is_lts_row=lts_mask
             )
             == custom_prev
@@ -802,7 +804,7 @@ class TestHydraulicsModel:
         extreme_cols["t_buf_top_end_c"] = [33.0] * n
         extreme_cols["t_buf_bot_start_c"] = [22.0] * n
         extreme_cols["t_buf_bot_end_c"] = [22.0] * n
-        clamped = hydraulics.calibrate_buffer_sensor_offsets(extreme_cols)
+        clamped = buffer_calibration.calibrate_buffer_sensor_offsets(extreme_cols)
         assert clamped.buf_top_offset_c == pytest.approx(priors.BUF_SENSOR_OFFSET_MIN_C)
         assert clamped.buf_bot_offset_c == pytest.approx(priors.BUF_SENSOR_OFFSET_MAX_C)
 
@@ -1040,7 +1042,7 @@ class TestHydraulicsModel:
             "t_out_dak_c": [5.0] * 6,
         }
         eng = engine.DigitalTwinEngine()
-        eng.replay_48h_from_columns(cols)
+        pipeline.replay_48h_from_columns(eng, cols)
         assert "badkamer" in eng.hydraulics._proxy_initialized
         assert "logeerkamer" not in eng.hydraulics._proxy_initialized
 

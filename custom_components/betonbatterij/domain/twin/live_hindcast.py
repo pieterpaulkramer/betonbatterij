@@ -6,8 +6,9 @@ constants (`HORIZON_6H_STEPS`, `HORIZON_AC_1H_STEPS`), and JSON-safe
 serialization/deserialization for `ZoneEvaluationReport`
 (`zone_eval_report_to_dict`, `zone_eval_report_from_dict`).
 
-Does not own offline 14-day multi-regime evaluation (`evaluation.py`) or
-RingBuffer ETL (`preprocessing.py`).
+Does not own offline 14-day multi-regime evaluation
+(`domain/calibration/evaluation.py`) or RingBuffer ETL
+(`domain/calibration/preprocessing.py`).
 
 Units: temperatures in °C, thermal powers in W, time in s (or 5-minute steps).
 """

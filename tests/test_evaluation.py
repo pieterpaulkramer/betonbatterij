@@ -29,13 +29,16 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.calibration import (
+    evaluation,
+    pipeline,
+    preprocessing,
+)
 from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.twin import (
     engine,
-    evaluation,
     hydraulics,
     live_hindcast,
-    preprocessing,
     priors,
     zoh_kalman,
 )
@@ -312,7 +315,7 @@ def test_airco_heating_1h_hindcast_sensitivity_and_flank_trigger() -> None:
     ac_true = rep_true.by_regime["airco_heating_1h"]
     ac_wrong = rep_wrong.by_regime["airco_heating_1h"]
 
-    assert ac_true.horizon_steps == evaluation.HORIZON_AC_1H_STEPS == 12
+    assert ac_true.horizon_steps == live_hindcast.HORIZON_AC_1H_STEPS == 12
     assert ac_true.n_windows >= 2
     assert ac_true.rmse_end_c is not None
     assert ac_wrong.rmse_end_c is not None
@@ -329,7 +332,8 @@ def test_atomic_export_csv_31_columns_and_fit_report_json(
     """Verifies atomic export writes 31 CSV columns + `fit_report.json`."""
     cols = _slice_cols(default_eval_cols_6d, 3 * const.STEPS_PER_DAY)
     eng = engine.DigitalTwinEngine()
-    eng.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng, cols)
+    pipeline.refresh_14d_evaluation(eng, cols)
 
     csv_path, json_path = telemetry_export.export_engine_diagnostics(
         eng, tmp_path, cols
@@ -565,7 +569,6 @@ def test_from_state_dict_rescales_khx_for_live_flow_override() -> None:
         saved,
         flow_rates_l_min=live_flows,
         min_param_epoch=7,
-        warm_episode_cache=True,
     )
     expected_wk_khx = hydraulics.scale_k_hx_eps_ntu(saved_wk_khx, 4.0, 6.0)
     assert restored.hydraulics.flow_rates_l_min["wk"] == pytest.approx(6.0)
@@ -577,7 +580,6 @@ def test_from_state_dict_rescales_khx_for_live_flow_override() -> None:
         saved_kt_khx
     )
     assert restored.param_epoch > 7
-    assert restored.episode_bank._cached_dict is not None
 
 
 def test_compute_train_holdout_split_80d_lts_plus_10d_raw() -> None:
@@ -672,7 +674,7 @@ def test_simulate_step_gamma_cal_and_horizon_stepper_scaling(
     # Public pure wrapper compute_14d_evaluation_reports
     cols = _slice_cols(default_eval_cols_6d, 4 * const.STEPS_PER_DAY)
     ctx = eng.capture_calibration_context()
-    rep_wk, rep_kt = eng.compute_14d_evaluation_reports(cols, ctx)
+    rep_wk, rep_kt = pipeline.compute_14d_evaluation_reports(cols, ctx)
     assert rep_wk.zone == "wk"
     assert rep_kt.zone == "kantoor"
     assert rep_wk.overall_6h.n_windows > 0
@@ -737,7 +739,7 @@ def test_engine_migration_48h_replay_gamma_cal_and_solver_export(
     assert hist_ref.final_gamma_cal > 1.05
 
     eng_replay = engine.DigitalTwinEngine()
-    eng_replay.replay_48h_from_columns(cols)
+    pipeline.replay_48h_from_columns(eng_replay, cols)
     assert math.isclose(
         eng_replay.hydraulics.gamma_cal,
         hist_ref.final_gamma_cal,

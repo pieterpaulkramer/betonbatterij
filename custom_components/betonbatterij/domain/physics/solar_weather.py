@@ -7,8 +7,9 @@ boundaries, and attic-office internal/split-AC thermal power modeling
 (`compute_ac_heating_power_w`, `compute_internal_and_ac_loads_kt`).
 
 Does not own NOAA solar geometry (`solar_geometry.py`), timezone conversions
-(`twin/preprocessing.py`), PVC floor surface temperature estimation
-(`twin/zoh_kalman.py`), or RingBuffer ETL (`twin/preprocessing.py`).
+(`domain/calibration/preprocessing.py`), PVC floor surface temperature
+estimation (`domain/twin/zoh_kalman.py`), or RingBuffer ETL
+(`domain/calibration/preprocessing.py`).
 
 Units: angles in degrees, irradiance in W/m², temperatures in °C, thermal and
 electrical powers in W, time in s.

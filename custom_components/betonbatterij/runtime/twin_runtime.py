@@ -386,16 +386,14 @@ class TwinRuntime:
         return ts_utc, raw_row
 
     async def async_flush(self) -> None:
-        """Persist engine state and episode bank atomically (allowed when closing)."""
+        """Persist twin engine state (allowed when closing)."""
         last_ts_utc = max(
             self._clock_guard.last_accepted_utc, self._telemetry_store.latest_ts_utc
         )
-        engine_state, episode_bank = persistence.capture_engine_snapshot(self._engine)
-        await self._persistence.async_save_snapshot(
+        await self._persistence.async_save_twin_state(
             last_ts_utc=last_ts_utc,
             auto_calibrate_enabled=self._auto_calibrate_enabled,
-            engine_state=engine_state,
-            episode_bank=episode_bank,
+            engine_state=self._engine.to_state_dict(),
         )
 
     async def async_prune_old_rows(self) -> None:

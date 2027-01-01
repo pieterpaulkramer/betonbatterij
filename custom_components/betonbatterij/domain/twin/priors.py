@@ -1,10 +1,10 @@
 """Bayesian Day-1 priors, hydraulic group priors, and calibration box bounds.
 
 Single source of truth for all Day-1 thermal/COP/hydraulic priors and Bayesian
-calibration box bounds used inside `domain/twin/`. Fixed physical building,
-water, and valve constants live in `domain/physics/building.py`. Contains zero
-Home Assistant entity IDs, zero disk/JSON loading, and zero external
-dependencies.
+calibration box bounds shared by `domain/twin/` and `domain/calibration/`.
+Fixed physical building, water, and valve constants live in
+`domain/physics/building.py`. Contains zero Home Assistant entity IDs, zero
+disk/JSON loading, and zero external dependencies.
 """
 
 from __future__ import annotations

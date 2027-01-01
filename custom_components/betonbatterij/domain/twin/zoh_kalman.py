@@ -7,9 +7,9 @@ PVC floor surface temperature division (`estimate_surface_temp`,
 `estimate_zone_surface_temp`), ZHA resolution detection, Tobit deadband
 pseudo-updates, Joseph-form scalar updates, and `ZoneKalmanEstimator`.
 
-Does not own raw RingBuffer ETL (`preprocessing.py`), unrolled batch tape
-evaluation (`kalman_tape.py`), or multi-regime hindcast scoring
-(`evaluation.py`).
+Does not own raw RingBuffer ETL (`domain/calibration/preprocessing.py`),
+unrolled batch tape evaluation (`domain/calibration/kalman_tape.py`), or
+multi-regime hindcast scoring (`domain/calibration/evaluation.py`).
 
 Units: temperatures in °C, thermal capacities in Wh/K (converted to J/K),
 resistances in K/kW, conductances in W/K, powers in W, time in s.

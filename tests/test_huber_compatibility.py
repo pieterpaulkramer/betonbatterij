@@ -1,4 +1,4 @@
-"""Cross-implementation compatibility tests for `domain.twin.huber_lm` vs SciPy.
+"""Cross-implementation compatibility tests for `domain.calibration.huber_lm` vs SciPy.
 
 Verifies `huber_lm.solve_box_huber_lm` against `scipy.optimize.least_squares`
 (pure linear / Huber box-constrained least squares) and `scipy.optimize.minimize`
@@ -18,7 +18,7 @@ import pytest
 from numpy.typing import NDArray
 from scipy import optimize as scipy_optimize  # type: ignore[import-untyped]
 
-from custom_components.betonbatterij.domain.twin import huber_lm
+from custom_components.betonbatterij.domain.calibration import huber_lm
 
 type SolverImpl = Literal["ours", "scipy"]
 type LossKind = Literal["linear", "huber"]

@@ -59,7 +59,7 @@ thermal inputs for the Digital Twin and planner:
 
 `cop.py` implements deterministic heat-pump performance curves, whereas P1
 flank-bias identification and Huber MAP calibration live in
-`domain/twin/cop_calibration.py`:
+`domain/calibration/cop_calibration.py`:
 
 - **Evaporator frost penalty (`frost_penalty_factor`):** Applies an asymmetric
   Gaussian penalty peaking at `0.0 °C` in humid air (`RH` ramped `70..92%`). The
@@ -83,8 +83,8 @@ AST tests in
 enforce the module boundaries below:
 
 - **Forbidden imports:** No module in `domain/physics/` may import `twin/`,
-  `forecast/`, `planner/`, `control/`, `runtime/`, `telemetry/`, `house_config`,
-  `homeassistant.*`, `numpy`, or `scipy`.
+  `calibration/`, `forecast/`, `planner/`, `control/`, `runtime/`, `telemetry/`,
+  `house_config`, `homeassistant.*`, `numpy`, or `scipy`.
 - **Minimal actual footprint:** Modules import only the Python standard library,
   the `contracts` and `primitives` leafs, sibling `physics/` modules, and root
   `const.py` (`solar_weather.py` only, for `AC_MODE_*` / `DT_STEP_S`).

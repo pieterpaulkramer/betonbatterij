@@ -20,9 +20,9 @@ from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.betonbatterij import async_setup, const, services
+from custom_components.betonbatterij.domain.calibration import episode_bank
 from custom_components.betonbatterij.domain.twin import (
     engine,
-    episode_bank,
     priors,
 )
 from custom_components.betonbatterij.runtime import coordinator as coord_mod
@@ -118,6 +118,10 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     )
     assert empty_dec["ringbuffer_meta"]["row_count"] == 0
     assert set(empty_dec["columns"]) == set(const.RINGBUFFER_ALL_COLS)
+    assert empty_dec["episode_bank"] is not None
+    empty_bank = episode_bank.SeasonalEpisodeBank.from_dict(empty_dec["episode_bank"])
+    assert empty_bank.get_episodes("wk") == []
+    assert empty_bank.get_episodes("kantoor") == []
 
     # Seed 2 LTS days + 1 raw day + custom params/flows + 1 episode.
     base_ts = 1_795_000_200
@@ -141,7 +145,8 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
     ep_cols = await hass.async_add_executor_job(
         coord.telemetry_store.database.get_columns, 20
     )
-    coord.engine.episode_bank._buckets["wk"]["night"].append(
+    seeded_bank = episode_bank.SeasonalEpisodeBank()
+    seeded_bank._buckets["wk"]["night"].append(
         episode_bank.StoredEpisode(
             zone="wk",
             regime="night",
@@ -154,7 +159,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
             clean_verified=True,
         )
     )
-    coord.engine.episode_bank._cached_dict = None
+    await coord._twin.persistence.async_save_episode_bank(seeded_bank.to_dict())
 
     # Full default snapshot: strict JSON + bit-exact float32 & NaN check.
     resp = await _call_snapshot(hass)
@@ -174,11 +179,12 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
             else:
                 assert struct.pack("<f", got_v) == struct.pack("<f", exp_v)
 
-    # Replay directly into a fresh DigitalTwinEngine.
+    # Replay directly into a fresh DigitalTwinEngine + SeasonalEpisodeBank.
     replayed = engine.DigitalTwinEngine.from_state_dict(
-        {**dec["engine_state"], "episode_bank": dec["episode_bank"]},
+        dec["engine_state"],
         flow_rates_l_min=dec["flow_rates_l_min"],
     )
+    replayed_bank = episode_bank.SeasonalEpisodeBank.from_dict(dec["episode_bank"])
     assert (
         replayed.get_zone_snapshot("wk").params
         == coord.engine.zone_runtime("wk").params
@@ -187,10 +193,7 @@ async def test_bit_exact_roundtrip_filters_gaps_and_engine_replay() -> None:
         "wk"
     ] == pytest.approx(6.25)
     assert (
-        sum(
-            1 for ep in replayed.episode_bank.get_episodes("wk") if ep.regime == "night"
-        )
-        == 1
+        sum(1 for ep in replayed_bank.get_episodes("wk") if ep.regime == "night") == 1
     )
 
     # Filter permutations: include_lts=False, days=2, include_episode_bank=False.

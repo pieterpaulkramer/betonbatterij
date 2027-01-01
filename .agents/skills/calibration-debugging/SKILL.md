@@ -75,7 +75,10 @@ Top-level keys under `service_response`:
   `hydraulics` with `flow_rates_l_min`/`k_hx_by_group_w_k`/`buffer_offsets`,
   posterior memory, calibration history)
 - `episode_bank`: `encoding: "json_gzip_b64"`, `crc32` (of compressed gzip
-  bytes), `data_gzip_b64`
+  bytes), `data_gzip_b64` (encodes a valid empty
+  `SeasonalEpisodeBank().to_dict()` as `json_gzip_b64` on fresh install when
+  `include_episode_bank: true`; `null` when `include_episode_bank: false`,
+  which skips loading `episode_store`)
 
 ---
 
@@ -96,8 +99,10 @@ The CLI uses exclusively public `custom_components.betonbatterij.domain` APIs:
 - Reports LTS vs. raw row counts, `compute_train_holdout_split(...)`,
   `SeasonalEpisodeBank` bucket counts before/after `from_dict()`, and raw-tail
   column coverage.
-- Reconstructs `DigitalTwinEngine` from `engine_state`, runs
-  `eng.run_calibration(columns, mode="manual")`, and prints old vs. candidate
+- Reconstructs `DigitalTwinEngine` from `engine_state` via `build_engine`
+  (without embedding `episode_bank` inside `DigitalTwinEngine`), decodes
+  `episode_bank` via `domain.calibration.episode_bank.SeasonalEpisodeBank`, runs
+  `domain.calibration.pipeline.run_calibration`, and prints old vs. candidate
   parameters, candidate box-bound hits, and the full per-regime holdout table
   (`overall_6h`, `night_cooling`, `heating_and_coast`, `sunny_afternoon`,
   `airco_heating_1h`).
@@ -105,13 +110,15 @@ The CLI uses exclusively public `custom_components.betonbatterij.domain` APIs:
 For deeper follow-up checks (window dumps, 1D sweeps, or counterfactuals), write
 a short disposable script in your scratch directory that imports
 `load_snapshot` and `build_engine` directly from `diagnose_calibration.py`
-rather than duplicating binary decoding logic.
+(alongside `episode_bank`, `pipeline`, and `preprocessing` from
+`custom_components.betonbatterij.domain.calibration`) rather than duplicating
+binary decoding logic.
 
 > **Tip:** Always inspect `outcome.params_candidate` against
-> `priors.PARAM_BOUNDS_WK` / `priors.PARAM_BOUNDS_KT` directly.
-> `outcome.bound_warnings` is computed on `params_applied` (`params_old` when
-> rejected), so candidate wall-hits will not appear in `bound_warnings` on a
-> rejected run.
+> `domain.twin.priors.PARAM_BOUNDS_WK` / `domain.twin.priors.PARAM_BOUNDS_KT`
+> directly. `outcome.bound_warnings` is computed on `params_applied`
+> (`params_old` when rejected), so candidate wall-hits will not appear in
+> `bound_warnings` on a rejected run.
 
 ---
 
@@ -121,10 +128,10 @@ Work top-down so data artifacts are eliminated before tuning math or gates:
 
 1. **LTS Backfill & `SeasonalEpisodeBank` Contamination**
    - Compare `FLAG_LTS_BACKFILL` counts against
-     `preprocessing.detect_lts_and_missing_prim_rows(columns)` — legacy
-     backfill rows may lack `FLAG_LTS_BACKFILL`.
-   - Verify `compute_train_holdout_split(columns, is_lts_row=is_lts)` has
-     sufficient raw (non-LTS) days in both train and holdout.
+     `domain.calibration.preprocessing.detect_lts_and_missing_prim_rows(columns)`
+     — legacy backfill rows may lack `FLAG_LTS_BACKFILL`.
+   - Verify `domain.calibration.preprocessing.compute_train_holdout_split(columns, is_lts_row=is_lts)`
+     has sufficient raw (non-LTS) days in both train and holdout.
    - Check whether saved `episode_bank` buckets contain stale LTS episodes
      that get purged on reload or still leak into `solar`/`night` training.
 2. **Exogenous Sensor Coverage & Train/Holdout Regime Shifts**
@@ -137,15 +144,16 @@ Work top-down so data artifacts are eliminated before tuning math or gates:
      internal-gain plug). Missing daytime internal gains during training are
      typically absorbed into `a_sol_m2` and then double-counted in holdout.
 3. **Mixed-Excitation Training Windows & LM Cost Imbalance**
-   - In a scratch script, inspect `episode_bank.extract_clean_regime_windows`
-     and `episode_bank` episodes to verify each regime isolates its target
-     physics. In particular, check whether `"solar"` windows contain heavy
-     active floor heating (`e_fh_wh`), which double-counts heating runs in both
-     `heat` and `solar` and distorts `a_sol_m2`, `c_floor_wh_k`, and
-     `r_fh_k_kw`.
+   - In a scratch script, inspect
+     `domain.calibration.episode_bank.extract_clean_regime_windows` and
+     `episode_bank` episodes to verify each regime isolates its target physics.
+     In particular, check whether `"solar"` windows contain heavy active floor
+     heating (`e_fh_wh`), which double-counts heating runs in both `heat` and
+     `solar` and distorts `a_sol_m2`, `c_floor_wh_k`, and `r_fh_k_kw`.
    - Compare per-regime residuals and prior penalties (matching the exact
-     `huber_delta` and `fit_param_names` in `domain/twin/zone_calibration.py`)
-     between `params_old`, `params_candidate`, and physical alternatives.
+     `huber_delta` and `fit_param_names` in
+     `domain/calibration/zone_calibration.py`) between `params_old`,
+     `params_candidate`, and physical alternatives.
 4. **Holdout Veto Anatomy & Error Cancellation**
    - When a sub-regime vetoes calibration, inspect the individual holdout
      rollout windows in a scratch script and count **distinct calendar days**,

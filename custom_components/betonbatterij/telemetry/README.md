@@ -45,9 +45,18 @@ integrator into SQLite, which feeds diagnostic exports and telemetry snapshots:
   on disk with no duplicate in-memory row buffer.
 - **Exports & snapshot encoder (`telemetry_export.py`):** Exports write
   Syncthing-safe `telemetry_5m.csv` and `fit_report.json` atomically (`.tmp` →
-  `flush()` → `fsync()` → `os.replace()`). This module also encodes redacted
-  gzip+base64 columnar snapshots (`columnar_le_u32_f32_gzip_b64` plus
-  `json_gzip_b64` episode bank) for `betonbatterij.get_telemetry_snapshot`.
+  `flush()` → `fsync()` → `os.replace()`). `export_engine_diagnostics()` is 100%
+  read-only; lazy 14-day evaluation refresh lives solely in
+  `runtime/maintenance.py::_export_from_snapshot_sync()`. Outside `runtime/`,
+  `telemetry_export.py` is the sole module permitted to import
+  `domain/calibration/`, restricted strictly to read-only
+  `calibration.preprocessing`. It also encodes redacted gzip+base64 columnar
+  snapshots (`columnar_le_u32_f32_gzip_b64` plus `json_gzip_b64` episode bank)
+  for `betonbatterij.get_telemetry_snapshot`: `encode_telemetry_snapshot()`
+  encodes the supplied mapping to `json_gzip_b64` (or emits `null` when
+  `episode_bank` is `None` or `include_episode_bank=False`). Lazy loading of
+  `episode_store` and the empty `SeasonalEpisodeBank().to_dict()` fallback live
+  solely in `runtime/maintenance.py::async_build_telemetry_snapshot()`.
 
 ______________________________________________________________________
 
@@ -78,12 +87,13 @@ ______________________________________________________________________
 - **Raw column & DHW power parity:**
   - *Buffer boundary temperatures:* `t_buf_top_start/end_c` and
     `t_buf_bot_start/end_c` remain raw in SQLite so dynamic
-    `BufferSensorOffsets` apply once downstream in `domain/twin/`.
+    `BufferSensorOffsets` apply once downstream in `domain/twin/hydraulics.py`
+    and `domain/calibration/preprocessing.py`.
   - *Manifold return offset:* By contrast, `t_bg_ret_c` pre-applies
     `bg_manifold_return_offset_c` on ingestion.
   - *DHW primary power:* Under `FLAG_DHW_TANK`, `p_prim_th_w` keeps raw primary
     thermal power (`hyd.p_prim_raw_w`) so DHW COP fitting retains output;
-    downstream, `domain/twin/preprocessing.py` sets
+    downstream, `domain/calibration/preprocessing.py` sets
     `threeway_room = (flags & FLAG_DHW_TANK) == 0` and
     `domain/twin/hydraulics.py` zeroes CV buffer injection when `threeway_room`
     is false.

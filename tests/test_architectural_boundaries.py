@@ -173,7 +173,7 @@ def _domain_mod_id(py_file: Path) -> str:
 
 
 _DOMAIN_SUBPACKAGES: frozenset[str] = frozenset(
-    {"physics", "twin", "forecast", "planner", "control"}
+    {"physics", "twin", "calibration", "forecast", "planner", "control"}
 )
 
 
@@ -266,7 +266,7 @@ def _in_subpkg(dep: str, prefixes: tuple[str, ...]) -> bool:
 def _check_subpackage_direction(
     mod_id: str, rel_label: str, all_deps: set[str]
 ) -> list[str]:
-    """Enforce DAG across `domain/{leafs,physics,twin,forecast,planner,control}`."""
+    """Enforce DAG across `domain/{leafs,physics,twin,calibration,forecast,planner}`."""
     if mod_id in _DOMAIN_LEAF_ALLOWED_DEPS:
         extra = all_deps - _DOMAIN_LEAF_ALLOWED_DEPS[mod_id]
         return (
@@ -283,28 +283,44 @@ def _check_subpackage_direction(
         bad = {
             d
             for d in all_deps
-            if _in_subpkg(d, ("twin", "forecast", "planner", "control"))
+            if _in_subpkg(d, ("twin", "calibration", "forecast", "planner", "control"))
         }
         if bad:
             violations.append(
-                f"Physics {rel_label} imports twin/forecast/planner/control: "
-                f"{sorted(bad)}"
+                f"Physics {rel_label} imports twin/calibration/forecast/planner/"
+                f"control: {sorted(bad)}"
             )
     elif mod_id.startswith("twin."):
+        bad = {
+            d
+            for d in all_deps
+            if _in_subpkg(d, ("calibration", "forecast", "planner", "control"))
+        }
+        if bad:
+            violations.append(
+                f"Twin {rel_label} imports calibration/forecast/planner/control: "
+                f"{sorted(bad)}"
+            )
+    elif mod_id.startswith("calibration."):
         bad = {d for d in all_deps if _in_subpkg(d, ("forecast", "planner", "control"))}
         if bad:
             violations.append(
-                f"Twin {rel_label} imports forecast/planner/control: {sorted(bad)}"
+                f"Calibration {rel_label} imports forecast/planner/control: "
+                f"{sorted(bad)}"
             )
     elif mod_id.startswith("control."):
-        bad = {d for d in all_deps if _in_subpkg(d, ("twin", "forecast", "planner"))}
+        bad = {
+            d
+            for d in all_deps
+            if _in_subpkg(d, ("twin", "calibration", "forecast", "planner"))
+        }
         if bad:
             violations.append(f"Control {rel_label} imports forbidden: {sorted(bad)}")
     elif mod_id.startswith("forecast."):
         bad = {
             d
             for d in all_deps
-            if _in_subpkg(d, ("twin", "planner", "control"))
+            if _in_subpkg(d, ("twin", "calibration", "planner", "control"))
             or (_in_subpkg(d, ("physics",)) and d != "physics.solar_geometry")
             or (mod_id != "forecast.horizon" and _in_subpkg(d, ("forecast",)))
         }
@@ -319,7 +335,7 @@ def _check_subpackage_direction(
         bad = {
             d
             for d in all_deps
-            if _in_subpkg(d, ("twin",))
+            if _in_subpkg(d, ("twin", "calibration"))
             or (_in_subpkg(d, ("control",)) and d not in allowed_ctrl)
         }
         if bad:
@@ -558,14 +574,16 @@ def test_telemetry_and_runtime_layer_boundaries(
         {"coordinator", "maintenance", "planning_runner", "execution_runner"}
     )
 
-    # 4. Top-level integration/platform modules: zero telemetry/ or twin/ imports and
-    # strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
+    # 4. Top-level integration/platform modules: zero telemetry/twin/calibration imports
+    # and strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
     root_layer_violations: list[str] = []
     root_runtime_violations: list[str] = []
     for py_file in sorted(_PKG_DIR.glob("*.py")):
         nodes = parsed_sources.nodes(py_file)
         root_layer_violations.extend(
-            _find_forbidden_imports(nodes, py_file.name, {"telemetry", "twin"})
+            _find_forbidden_imports(
+                nodes, py_file.name, {"telemetry", "twin", "calibration"}
+            )
         )
         for lineno, submod in _extract_root_runtime_submodules(nodes, runtime_pkg):
             if submod not in _ROOT_ALLOWED_RUNTIME_MODULES:
@@ -607,10 +625,111 @@ def test_telemetry_and_runtime_layer_boundaries(
             _find_forbidden_imports(
                 parsed_sources.nodes(sim_path),
                 f"tests/{sim_name}",
-                {"runtime", "telemetry", "homeassistant"},
+                {"runtime", "telemetry", "calibration", "homeassistant"},
             )
         )
     assert sim_violations == []
+
+
+def _extract_calibration_import_targets(
+    tree: ast.Module, py_file: Path
+) -> list[tuple[int, str]]:
+    """Return `(lineno, subtarget)` pairs importing `domain.calibration`."""
+    pkg_root = "custom_components.betonbatterij"
+    cal_pkg = f"{pkg_root}.domain.calibration"
+    cur_pkg_parts = list(py_file.relative_to(_PKG_DIR).parts[:-1])
+    hits: list[tuple[int, str]] = []
+
+    def _classify(resolved: str) -> str | None:
+        if resolved == cal_pkg:
+            return "<package>"
+        if resolved.startswith(f"{cal_pkg}."):
+            return resolved[len(cal_pkg) + 1 :]
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                sub = _classify(alias.name)
+                if sub is not None:
+                    hits.append((node.lineno, sub))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                full_mod = node.module or ""
+            else:
+                full_cur = [*pkg_root.split("."), *cur_pkg_parts]
+                up = node.level - 1
+                if up > len(full_cur):
+                    continue
+                prefix = full_cur[: len(full_cur) - up]
+                mod_parts = node.module.split(".") if node.module else []
+                full_mod = ".".join([*prefix, *mod_parts])
+            for alias in node.names:
+                resolved = f"{full_mod}.{alias.name}" if full_mod else alias.name
+                sub = _classify(resolved)
+                if sub is not None:
+                    hits.append((node.lineno, sub))
+                elif (base_sub := _classify(full_mod)) is not None:
+                    hits.append((node.lineno, base_sub))
+    return hits
+
+
+def test_single_point_calibration_isolation(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Enforce calibration package allowlist and zero episode_bank refs in twin/boot."""
+    cal_dir = _DOMAIN_DIR / "calibration"
+    allowlist = {"runtime/maintenance.py", "telemetry/telemetry_export.py"}
+    seen_allowlisted: set[str] = set()
+    violations: list[str] = []
+
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts or cal_dir in py_file.parents:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        targets = _extract_calibration_import_targets(
+            parsed_sources.tree(py_file), py_file
+        )
+        if not targets:
+            continue
+        if rel not in allowlist:
+            violations.extend(
+                f"{rel}:{lineno} forbidden calibration import ({sub})"
+                for lineno, sub in targets
+            )
+            continue
+        seen_allowlisted.add(rel)
+        if rel == "telemetry/telemetry_export.py":
+            for lineno, sub in targets:
+                if sub != "preprocessing" and not sub.startswith("preprocessing."):
+                    violations.append(
+                        f"{rel}:{lineno} may only import calibration.preprocessing, "
+                        f"got {sub!r}"
+                    )
+
+    assert seen_allowlisted == allowlist
+    assert violations == []
+
+    ep_token_re = re.compile(r"episode_bank|SeasonalEpisodeBank")
+    ep_targets = [
+        *sorted(
+            p
+            for p in (_DOMAIN_DIR / "twin").rglob("*.py")
+            if "__pycache__" not in p.parts
+        ),
+        _PKG_DIR / "runtime" / "bootstrap.py",
+    ]
+    ep_violations: list[str] = []
+    for target in ep_targets:
+        rel = target.relative_to(_PKG_DIR).as_posix()
+        for line_no, line in enumerate(
+            parsed_sources.text(target).splitlines(), start=1
+        ):
+            if match := ep_token_re.search(line):
+                ep_violations.append(
+                    f"{rel}:{line_no} references forbidden token {match.group(0)!r}"
+                )
+    assert ep_violations == []
 
 
 def _ast_const_str(node: ast.AST | None) -> str | None:

@@ -8,7 +8,7 @@ evaporator frost penalty (`frost_penalty_factor`), space-heating Carnot COP
 (`corrected_wp_electrical_power_w`).
 
 Does not own P1 flank-bias identification, Huber MAP calibration, or live
-telemetry row extraction (`domain/twin/cop_calibration.py`).
+telemetry row extraction (`domain/calibration/cop_calibration.py`).
 
 Units: temperatures in °C, relative humidity in %, electrical/thermal powers in
 W, compressor frequency in Hz, COP dimensionless (`>= 1.0`).

@@ -69,11 +69,20 @@ flowchart LR
     plans), stale forecast-cache reconciliation, and one-shot lockout-recovery
     replan detection.
   - `MaintenanceRunner` talks strictly to `TwinRuntime` and `HomeAssistant`
-    (zero `coordinator` imports, zero `hass.services.async_call` calls) and runs
-    jobs off the event loop: cold-start backfill, 3-phase MAP calibration,
-    14-day hindcast refresh, parameter rollback/reset, diagnostic export, and
-    snapshot encoding. It returns frozen outcomes so the coordinator can
-    sequence UI publish, store flush, and logbook writes.
+    (zero `coordinator` imports, zero `hass.services.async_call` calls) and is
+    the sole `runtime/` module permitted to import `domain/calibration/` (the
+    isolated offline batch package, enforced by
+    `tests/test_architectural_boundaries.py::test_single_point_calibration_isolation`).
+    It runs heavy jobs off the event loop: cold-start backfill, 3-phase MAP
+    calibration (`pipeline.py`, returning
+    `CalibrationRunResult(plan, episode_bank, episode_bank_dict)` with
+    `episode_bank_dict` pre-warmed off-loop), lazy 14-day hindcast refresh in
+    `_export_from_snapshot_sync()`, parameter rollback/reset, read-only
+    diagnostic export, and snapshot encoding.
+    `MaintenanceRunner.async_run_calibration()` guards against overlapping
+    calibration runs with a single-flight `_calibration_in_flight` flag and
+    returns frozen outcomes so the coordinator can sequence UI publish, store
+    flush, and logbook writes.
 - **HA I/O & health (`ha_reader.py`, `forecast_fetcher.py`, `watchdog.py`,
   `clock.py`):**
   - `ha_reader.py` performs single-pass O(1) live state reads.
@@ -88,15 +97,36 @@ flowchart LR
     elapsed time.
 - **Persistence & UI projection (`persistence.py`, `snapshot.py`,
   `status_formatting.py`):**
-  - Persistence coordinates SQLite (via `HATelemetryStore`) alongside 3 atomic
-    `.storage` JSON stores: `betonbatterij.state`, `betonbatterij.episode_bank`,
-    and `betonbatterij.runtime_state` (v2). The runtime state store fails safe
-    to `active_control=False` whenever it is missing, corrupt, or
-    version-mismatched. To avoid unnecessary disk writes on routine 1-minute
-    ticks, `RuntimeStateStore` fingerprints persisted fields with quantized DHW
-    streaks and omits `t_out_72h_ring`.
-  - For UI projection, `CoordinatorSnapshot` exposes frozen state to the
-    platforms while `status_formatting.py` owns all Dutch status strings and
+  - *Store layout & boot:* Persistence coordinates SQLite (via
+    `HATelemetryStore`) alongside 3 atomic `.storage` JSON stores:
+    `betonbatterij.state`, `betonbatterij.episode_bank`, and
+    `betonbatterij.runtime_state` (v2).
+    `BetonBatterijPersistence.async_open_and_load()` loads `state_store` only at
+    boot (skipping `episode_store`), returning
+    `Layer1LoadedData(state_payload, latest_row)`, and `runtime/bootstrap.py`
+    contains zero `episode_bank` / `SeasonalEpisodeBank` references.
+    `async_save_twin_state()` writes `state_store` only.
+  - *Lazy episode bank:* `async_load_episode_bank()` and
+    `async_save_episode_bank()` serve `MaintenanceRunner` exclusively.
+    `async_load_episode_bank()` returns
+    `EpisodeBankLoadResult(status="loaded" | "missing" | "io_error" | "corrupt", data=...)`,
+    classifying a `HomeAssistantError` with a `ValueError` `__cause__` as
+    `"corrupt"` and other read errors as `"io_error"`.
+    `MaintenanceRunner._decode_episode_bank_or_empty()` logs a warning and falls
+    back to an empty `SeasonalEpisodeBank()` without affecting boot, while
+    `skip_save_for_load_error` prevents overwriting `betonbatterij.episode_bank`
+    on `io_error` or on `corrupt` with no episodes.
+    `get_telemetry_snapshot(include_episode_bank=True)` encodes a valid empty
+    `SeasonalEpisodeBank().to_dict()` in `json_gzip_b64` on fresh install, while
+    `include_episode_bank=False` sets `episode_bank` to `null` and skips loading
+    `episode_store`.
+  - *Fail-safe runtime state:* `RuntimeStateStore` fails safe to
+    `active_control=False` whenever `betonbatterij.runtime_state` is missing,
+    corrupt, or version-mismatched. To avoid unnecessary disk writes on routine
+    1-minute ticks, it fingerprints persisted fields with quantized DHW streaks
+    and omits `t_out_72h_ring`.
+  - *UI projection:* `CoordinatorSnapshot` exposes frozen state to the platforms
+    while `status_formatting.py` owns all Dutch status strings and
     `BUFFER_HARVEST` display rules.
 
 ______________________________________________________________________
@@ -110,24 +140,31 @@ ______________________________________________________________________
     live 5-minute ticks skip without closing the accumulator when held or
     awaited.
   - `MaintenanceRunner._export_lock` — leaf lock serializing diagnostic disk
-    exports.
+    exports. `MaintenanceRunner.async_run_calibration()` uses a single-flight
+    `_calibration_in_flight` guard (no nested locks; skips overlapping runs
+    cleanly), and `async_load_episode_bank()` / `async_save_episode_bank()` run
+    strictly outside `TwinRuntime._lock`.
   - `ExecutionRunner._lock` — held across `ActuatorAdapter.async_apply` (bounded
     by its 20 s apply budget) and post-apply confirmation; Repairs
     reconciliation and runtime persistence run outside it.
   - `PlanningRunner._lock` — independent of `ExecutionRunner._lock`.
   - `RuntimeStateStore._save_lock` & `BetonBatterijPersistence._save_lock` —
-    leaf locks in `persistence.py`, always acquired outside runner/twin locks.
+    pure leaf locks in `persistence.py`, always acquired outside runner/twin
+    locks (including `TwinRuntime._lock`).
 - **Executor-offloaded I/O & CPU:**
-  - *Startup:* Loads `state`, `episode_bank`, and SQLite initialization
-    concurrently via `asyncio.gather()`.
+  - *Startup:* Loads `state` and initializes SQLite concurrently via
+    `asyncio.gather()` (skipping lazy `episode_bank` at boot).
   - *Live ticks & pruning:* Live 5-minute ticks append rows off-loop, mark
     elapsed intervals `> 330 s` with `FLAG_GAP_BRIDGED` (bridging restart gaps
     without synthetic boot writes), and log-and-continue on
     `TelemetryStorageError`. Six-hour pruning similarly tolerates transient
     SQLite lock contention.
-  - *Heavy domain jobs:* History reads, 48 h replay, calibration, 14-day
-    hindcast, planning pipeline, exports, and snapshot encoding all run in HA's
-    executor.
+  - *Heavy domain jobs:* History reads, 48 h replay, calibration (with off-loop
+    `local_bank.to_dict()` pre-warming), 14-day hindcast, planning pipeline,
+    exports, and snapshot encoding all run in HA's executor.
+    `export_engine_diagnostics()` is 100% read-only; lazy 14-day evaluation
+    refresh lives solely in
+    `runtime/maintenance.py::_export_from_snapshot_sync()`.
 - **Prompt shutdown:** `async_shutdown()` executes in order:
   1. Marks the coordinator, planner, twin, and maintenance runner closing before
      acquiring `_shutdown_lock`.
@@ -151,9 +188,9 @@ ______________________________________________________________________
 - **Single-point actuator writer & 4 physical barriers (`ha_actuator.py`):**
   When `active_control=False`, `ActuatorAdapter.async_apply()` performs zero HA
   service calls. When `active_control=True`, calls obey a `15 s` per-call
-  timeout within a `20 s` overall apply budget, `wp_z1_target_cmd` is hard
-  clamped to `[24, 34] °C`, and Panasonic/HeishaMon on/off and operating mode
-  use `wp_heatpump_state_switch` and `wp_operating_mode` (`Heat only` /
+  timeout within a `20 s` overall apply budget, `wp_z1_target_cmd` is
+  hard-clamped to `[24, 34] °C`, and Panasonic/HeishaMon on/off and operating
+  mode use `wp_heatpump_state_switch` and `wp_operating_mode` (`Heat only` /
   `DHW only`, never `Heat+DHW`). Ordered heat-pump buckets (`dhw_start`,
   `dhw_safe`, `z1_heat`) dispatch fail-fast. After initial safety shutdowns
   (`sonoff_off` → `hp_off` → `pump_off`), four barriers protect hardware:

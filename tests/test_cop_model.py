@@ -15,9 +15,9 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.calibration import cop_calibration
 from custom_components.betonbatterij.domain.physics import cop
 from custom_components.betonbatterij.domain.twin import (
-    cop_calibration,
     engine,
     priors,
     raw_step,

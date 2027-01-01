@@ -16,11 +16,11 @@ import pytest
 
 from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.calibration import preprocessing
 from custom_components.betonbatterij.domain.physics import building
 from custom_components.betonbatterij.domain.twin import (
     engine,
     hydraulics,
-    preprocessing,
     raw_step,
     zoh_kalman,
 )

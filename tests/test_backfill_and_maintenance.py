@@ -38,6 +38,7 @@ from custom_components.betonbatterij.const import (
     TELEMETRY_RETENTION_DAYS,
 )
 from custom_components.betonbatterij.domain import contracts
+from custom_components.betonbatterij.domain.calibration import pipeline
 from custom_components.betonbatterij.domain.twin.engine import DigitalTwinEngine
 from custom_components.betonbatterij.house_config import (
     HOUSE_ENTITIES,
@@ -379,9 +380,9 @@ async def test_backfill_does_not_call_hass_states_get_from_executor_thread(
 
 
 @pytest.mark.anyio
-async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick() -> (
-    None
-):
+async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Calibration offloads solver to executor while skipping concurrent 5m ticks."""
     real_eng_for_snaps = DigitalTwinEngine()
 
@@ -401,26 +402,6 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
             self.context_calls += 1
             return {"ctx_version": self.context_calls}
 
-        def compute_calibration_plan(
-            self,
-            columns: Mapping[str, Sequence[float | int]],
-            context: Mapping[str, Any],
-            mode: str,
-            *,
-            inhibit_reason: str | None = None,
-        ) -> Any:
-            _ = inhibit_reason
-            self.solver_input_ts = [int(ts) for ts in columns["ts_utc"]]
-            self.solver_modes.append(mode)
-            self.solver_started.set()
-            assert self.allow_solver_finish.wait(timeout=5.0)
-            return SimpleNamespace(
-                ctx_version=context["ctx_version"],
-                mode=mode,
-                n_train_rows=len(self.solver_input_ts),
-                accepted_any=True,
-            )
-
         def apply_calibration_plan(
             self,
             plan: Any,
@@ -438,14 +419,44 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
         def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
             return real_eng_for_snaps.get_zone_snapshot(zone)
 
-        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
-            return {"episode_bank": {}} if include_episode_bank else {}
+        def to_state_dict(self) -> dict[str, Any]:
+            return {}
 
     hass, _entry, coord = await async_make_coordinator(
         use_thread_executor=True, start_runtime=False
     )
     fake_engine = _DelayedThreePhaseEngine()
     coord._twin._engine = fake_engine  # type: ignore[assignment]
+
+    def _delayed_compute(
+        columns: Mapping[str, Sequence[float | int]],
+        context: Mapping[str, Any],
+        mode: str = "manual",
+        *,
+        episode_bank: Any = None,
+        inhibit_reason: str | None = None,
+    ) -> pipeline.CalibrationRunResult:
+        _ = (episode_bank, inhibit_reason)
+        fake_engine.solver_input_ts = [int(ts) for ts in columns["ts_utc"]]
+        fake_engine.solver_modes.append(mode)
+        fake_engine.solver_started.set()
+        assert fake_engine.allow_solver_finish.wait(timeout=5.0)
+        return pipeline.CalibrationRunResult(
+            plan=SimpleNamespace(  # type: ignore[arg-type]
+                ctx_version=context["ctx_version"],
+                mode=mode,
+                n_train_rows=len(fake_engine.solver_input_ts),
+                accepted_any=True,
+            ),
+            episode_bank=None,
+            episode_bank_dict=None,
+        )
+
+    monkeypatch.setattr(
+        pipeline,
+        "compute_calibration_plan",
+        _delayed_compute,
+    )
 
     # Sunday 03:15 auto_weekly with empty ringbuffer exits cleanly
     sunday_dt = datetime(2026, 11, 22, 3, 15, 0, tzinfo=UTC)
@@ -501,7 +512,9 @@ async def test_manual_calibration_offloads_solver_and_skips_concurrent_5m_tick()
 
 
 @pytest.mark.anyio
-async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
+async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify 6h evaluation forwards full context including calibrated `gang`."""
     base_eng = DigitalTwinEngine()
     base_eng.hydraulics.update_k_hx({"gang": 142.5})
@@ -518,14 +531,6 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         def capture_calibration_context(self) -> Any:
             return base_eng.capture_calibration_context()
 
-        def compute_14d_evaluation_reports(
-            self,
-            _cols: Mapping[str, Sequence[float | int]],
-            ctx: Any = None,
-        ) -> tuple[Any, Any]:
-            self.captured_ctx = ctx
-            return ("rep_wk_stub", "rep_kt_stub")
-
         def apply_14d_evaluation_reports(
             self,
             rep_wk: Any,
@@ -541,14 +546,27 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
         def get_zone_snapshot(self, zone: contracts.ZoneId) -> Any:
             return base_eng.get_zone_snapshot(zone)
 
-        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
-            return {"episode_bank": {}} if include_episode_bank else {}
+        def to_state_dict(self) -> dict[str, Any]:
+            return {}
 
     _hass, _entry, coord = await async_make_coordinator(
         use_thread_executor=True, start_runtime=False
     )
     stub_eng = _PureEvalEngineStub()
     coord._twin._engine = stub_eng  # type: ignore[assignment]
+
+    def _stub_eval_reports(
+        _cols: Mapping[str, Sequence[float | int]],
+        ctx: Any,
+    ) -> tuple[Any, Any]:
+        stub_eng.captured_ctx = ctx
+        return ("rep_wk_stub", "rep_kt_stub")
+
+    monkeypatch.setattr(
+        pipeline,
+        "compute_14d_evaluation_reports",
+        _stub_eval_reports,
+    )
     await coord.telemetry_store.async_append_row(
         make_ringbuffer_row(1_763_670_000, idx=0)
     )
@@ -567,7 +585,9 @@ async def test_coordinator_refresh_14d_eval_preserves_gang_k_hx() -> None:
 
 
 @pytest.mark.anyio
-async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
+async def test_coordinator_calibration_logs_activity_to_ha_logbook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify calibration summaries format cleanly and emit `logbook.log` calls."""
     wk_out = SimpleNamespace(
         accepted=False,
@@ -617,17 +637,6 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def capture_calibration_context(self) -> dict[str, Any]:
             return {}
 
-        def compute_calibration_plan(
-            self,
-            _cols: Any,
-            _ctx: Any,
-            _mode: str,
-            *,
-            inhibit_reason: str | None = None,
-        ) -> Any:
-            _ = inhibit_reason
-            return SimpleNamespace(ok=True, accepted_any=True)
-
         def apply_calibration_plan(
             self, _plan: Any, _recent_cols: Any = None
         ) -> dict[str, Any]:
@@ -642,14 +651,35 @@ async def test_coordinator_calibration_logs_activity_to_ha_logbook() -> None:
         def get_zone_snapshot(self, zone: str) -> Any:
             return SimpleNamespace(zone=zone)
 
-        def to_state_dict(self, *, include_episode_bank: bool = True) -> dict[str, Any]:
-            return {"episode_bank": {}} if include_episode_bank else {}
+        def to_state_dict(self) -> dict[str, Any]:
+            return {}
 
     replan_flags: list[bool] = []
     _hass, _entry, coord = await async_make_coordinator(
         hass_logbook, start_runtime=False
     )
     coord._twin._engine = _CalEngineStub()  # type: ignore[assignment]
+
+    def _stub_compute_plan(
+        _cols: Any,
+        _ctx: Any,
+        _mode: str = "manual",
+        *,
+        episode_bank: Any = None,
+        inhibit_reason: str | None = None,
+    ) -> pipeline.CalibrationRunResult:
+        _ = (episode_bank, inhibit_reason)
+        return pipeline.CalibrationRunResult(
+            plan=SimpleNamespace(ok=True, accepted_any=True),  # type: ignore[arg-type]
+            episode_bank=None,
+            episode_bank_dict=None,
+        )
+
+    monkeypatch.setattr(
+        pipeline,
+        "compute_calibration_plan",
+        _stub_compute_plan,
+    )
     orig_publish = coord.publish_fit_update
     orig_flush = coord.async_flush_storage
 
@@ -695,7 +725,7 @@ async def test_rollback_and_reset_offload_eval_to_executor(
     hass_stub.allow_job_finish.clear()
     compute_replay_calls: list[tuple[int, int]] = []
     apply_replay_threads: list[int] = []
-    orig_compute = DigitalTwinEngine.compute_48h_replay
+    orig_compute = pipeline.compute_48h_replay
     orig_apply = coord.engine.apply_48h_replay
 
     def _tracked_compute(
@@ -715,9 +745,7 @@ async def test_rollback_and_reset_offload_eval_to_executor(
         apply_replay_threads.append(threading.get_ident())
         orig_apply(replay, catchup_columns=catchup_columns)
 
-    monkeypatch.setattr(
-        DigitalTwinEngine, "compute_48h_replay", staticmethod(_tracked_compute)
-    )
+    monkeypatch.setattr(pipeline, "compute_48h_replay", _tracked_compute)
     monkeypatch.setattr(coord.engine, "apply_48h_replay", _tracked_apply)
 
     flush_calls = 0
@@ -1348,14 +1376,19 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
         def _spy_compute(
             cols: Mapping[str, Sequence[float | int]],
             _ctx: Any,
-            _mode: str,
+            _mode: str = "manual",
             *,
+            episode_bank: Any = None,
             inhibit_reason: str | None = None,
-        ) -> Any:
-            _ = inhibit_reason
+        ) -> pipeline.CalibrationRunResult:
+            _ = (episode_bank, inhibit_reason)
             order.append("compute")
             solver_ts.extend(int(ts) for ts in cols["ts_utc"])
-            return SimpleNamespace(accepted_any=True)
+            return pipeline.CalibrationRunResult(
+                plan=SimpleNamespace(accepted_any=True),  # type: ignore[arg-type]
+                episode_bank=None,
+                episode_bank_dict=None,
+            )
 
         def _spy_apply_plan(
             _plan: Any,
@@ -1368,13 +1401,17 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
                 "accepted_kantoor": True,
             }
 
-        monkeypatch.setattr(coord.engine, "compute_calibration_plan", _spy_compute)
+        monkeypatch.setattr(
+            pipeline,
+            "compute_calibration_plan",
+            _spy_compute,
+        )
         monkeypatch.setattr(coord.engine, "apply_calibration_plan", _spy_apply_plan)
     else:
         coord.engine.snapshot_stack.append(
             coord.engine._capture_snapshot(reason="lock_test")
         )
-        orig_compute_replay = DigitalTwinEngine.compute_48h_replay
+        orig_compute_replay = pipeline.compute_48h_replay
 
         def _spy_compute_replay(
             cols: Mapping[str, Sequence[float | int]],
@@ -1395,9 +1432,9 @@ async def test_calibration_and_param_mutation_wait_for_inflight_5m_tick(
             orig_apply_replay(replay, catchup_columns=catchup_columns)
 
         monkeypatch.setattr(
-            DigitalTwinEngine,
+            pipeline,
             "compute_48h_replay",
-            staticmethod(_spy_compute_replay),
+            _spy_compute_replay,
         )
         monkeypatch.setattr(coord.engine, "apply_48h_replay", _spy_apply_replay)
 

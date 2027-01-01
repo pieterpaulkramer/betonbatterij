@@ -10,10 +10,18 @@ _ENABLED_CODES: str = "ASYNC102,ASYNC103,ASYNC121,ASYNC200,ASYNC231,ASYNC232"
 
 _ASYNC200_BLOCKING_CALLS: tuple[str, ...] = (
     "*.replay_48h_from_columns->hass.async_add_executor_job",
+    "replay_48h_from_columns->hass.async_add_executor_job",
     "*.compute_48h_replay->hass.async_add_executor_job",
+    "compute_48h_replay->hass.async_add_executor_job",
     "*.from_state_dict->hass.async_add_executor_job",
     "*.compute_calibration_plan->hass.async_add_executor_job",
+    "compute_calibration_plan->hass.async_add_executor_job",
     "*.compute_14d_evaluation_reports->hass.async_add_executor_job",
+    "compute_14d_evaluation_reports->hass.async_add_executor_job",
+    "*.refresh_14d_evaluation->hass.async_add_executor_job",
+    "refresh_14d_evaluation->hass.async_add_executor_job",
+    "*.run_calibration->hass.async_add_executor_job",
+    "run_calibration->hass.async_add_executor_job",
     "*.run_planning_pipeline->hass.async_add_executor_job",
     "run_planning_pipeline->hass.async_add_executor_job",
     "*.SeasonalEpisodeBank.from_dict->hass.async_add_executor_job",

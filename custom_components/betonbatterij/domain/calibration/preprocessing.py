@@ -10,8 +10,9 @@ hindcast evaluation, COP calibration, and batch parameter identification:
 - Single-source waterside `Q_fh` scaling/harvest (`compute_khx_scaling`,
   `compute_step_q_fh_w`, `step_q_fh_for_params`).
 
-Does not own single-row live telemetry parsing (`raw_step.py`), Kalman filter
-recursion (`zoh_kalman.py`, `kalman_tape.py`), hindcast scoring
+Does not own single-row live telemetry parsing (`domain/twin/raw_step.py`),
+Kalman filter recursion (`domain/twin/zoh_kalman.py`, `kalman_tape.py`),
+hindcast scoring
 (`evaluation.py`), or file/JSON I/O (`telemetry/telemetry_export.py`).
 
 Units: timestamps in UTC seconds, temperatures in °C, thermal/electrical powers
@@ -35,7 +36,7 @@ from ..physics import (
     building,
     solar_weather,
 )
-from . import (
+from ..twin import (
     hydraulics,
     live_hindcast,
     priors,

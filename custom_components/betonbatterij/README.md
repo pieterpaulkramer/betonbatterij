@@ -1,7 +1,7 @@
 # BetonBatterij Custom Integration (`custom_components/betonbatterij/`)
 
-Home Assistant custom integration implementing the **BetonBatterij Digital Twin
-& EPEX Controller** (version and minimum Home Assistant requirement live in
+This Home Assistant custom integration implements the **BetonBatterij Digital
+Twin & EPEX Controller** (version and minimum Home Assistant requirement live in
 [`manifest.json`](manifest.json) and [`../../hacs.json`](../../hacs.json)). It
 coordinates 9-zone hydronic underfloor heating, Panasonic Aquarea T-CAP
 direct-mode control, 300 L DHW/legionella scheduling, and hybrid attic-office
@@ -36,9 +36,10 @@ flowchart TD
     domain --> root_cfg
 ```
 
-Inside `domain/`, only `domain/physics/solar_weather.py` and `domain/twin/`
-modules may import `const.py`. Meanwhile, `house_config.py` uses pure Python
-stdlib with zero `domain/`, `homeassistant.*`, or `voluptuous` imports.
+Inside `domain/`, only `domain/physics/solar_weather.py`, `domain/twin/`, and
+`domain/calibration/` modules may import `const.py`. Meanwhile,
+`house_config.py` uses pure Python stdlib with zero `domain/`,
+`homeassistant.*`, or `voluptuous` imports.
 
 ### AST-Enforced Invariants (`tests/test_architectural_boundaries.py`)
 
@@ -54,7 +55,7 @@ stdlib with zero `domain/`, `homeassistant.*`, or `voluptuous` imports.
   (even under `TYPE_CHECKING`), while top-level integration and platform files
   never import `telemetry` or `twin`. Database access is isolated to
   `telemetry/telemetry_db.py`, the sole module allowed to import `sqlite3`
-  (wrapped behind `TelemetryStorageError`). See
+  (which wraps `sqlite3.Error` into `TelemetryStorageError`). See
   [`telemetry/README.md`](telemetry/README.md).
 - **Acyclic `runtime/` DAG & root/platform allowlist:** Intra-package imports
   inside `runtime/` form a strictly acyclic DAG (including `TYPE_CHECKING`
@@ -88,11 +89,25 @@ stdlib with zero `domain/`, `homeassistant.*`, or `voluptuous` imports.
     `DHW only`, never `Heat+DHW`). Z1 `climate` and DHW `water_heater` are used
     strictly for `set_temperature` and state reads. See
     [`runtime/README.md`](runtime/README.md).
+- **Single-point `domain/calibration/` isolation
+  (`test_single_point_calibration_isolation`):** Outside `domain/calibration/`
+  (the isolated offline batch package), only `runtime/maintenance.py` and
+  `telemetry/telemetry_export.py` (strictly `calibration.preprocessing` only,
+  100% read-only) may import `domain/calibration/`. `domain/twin/` (the 6-module
+  online 5m estimator package) and `runtime/bootstrap.py` carry zero
+  `episode_bank` / `SeasonalEpisodeBank` references. See
+  [`domain/calibration/README.md`](domain/calibration/README.md) and
+  [`domain/twin/README.md`](domain/twin/README.md).
 - **Task, typing & translation hygiene:** Background tasks must use Home
   Assistant's config-entry task API (no raw `create_task` or `ensure_future`).
-  To enforce clean contracts, platforms and diagnostics forbid untyped
-  `getattr(..., 'last_*')`, `domain/` forbids `getattr(twin, ...)`, and
-  `config_flow.py` forbids `except ImportError` fallback stubs.
+  `tests/check_flake8_async.py` enforces bare and qualified `ASYNC200` guards
+  for all 6 heavy `domain/calibration/pipeline.py` functions
+  (`compute_calibration_plan`, `compute_48h_replay`, `replay_48h_from_columns`,
+  `compute_14d_evaluation_reports`, `refresh_14d_evaluation`, `run_calibration`)
+  plus `*.from_state_dict`. To enforce clean contracts, platforms and
+  diagnostics forbid untyped `getattr(..., 'last_*')`, `domain/` forbids
+  `getattr(twin, ...)`, and `config_flow.py` forbids `except ImportError`
+  fallback stubs.
 - **Localization & privacy hygiene:** `strings.json` matches
   `translations/en.json` byte-for-byte with full key parity against
   `translations/nl.json`, and tracked files are scanned to prevent PII, hardware
@@ -126,10 +141,13 @@ stdlib with zero `domain/`, `homeassistant.*`, or `voluptuous` imports.
   `betonbatterij.get_telemetry_snapshot` is an admin-only
   `SupportsResponse.ONLY` service registered in `async_setup`. Because it
   resolves the loaded config entry dynamically, integration reloads never break
-  its registration when returning a gzip+base64 columnar snapshot from SQLite.
-  Separately, `diagnostics.py` emits a JSON-sanitized, redacted snapshot where
-  `TO_REDACT` strips coordinates, unique and entity IDs, schedule entity IDs,
-  and optional API keys.
+  its registration. It returns a gzip+base64 columnar snapshot from SQLite
+  (`include_episode_bank=True` encodes a valid empty
+  `SeasonalEpisodeBank().to_dict()` in `json_gzip_b64` on fresh install;
+  `include_episode_bank=False` sets `episode_bank` to `null` and skips loading
+  `episode_store`). Separately, `diagnostics.py` emits a JSON-sanitized,
+  redacted snapshot where `TO_REDACT` strips coordinates, unique and entity IDs,
+  schedule entity IDs, and optional API keys.
 
 ## 3. Local Entity Override Contract (`betonbatterij_local.json`)
 
@@ -150,6 +168,6 @@ names; instead, site-specific bindings live outside `custom_components/` in
 - Top-level `"room_sensors"` accepts an object containing `temp_entity_id`,
   optional `humidity_entity_id`, positive `resolution_c` (commonly `0.01` or
   `0.1`), and optional sensor-swap history (`pre_swap_temp_entity_id`,
-  `swap_timestamp_utc`) for seamless backfill continuity.
+  `swap_timestamp_utc`) for backfill continuity.
 - `diagnostics.py` exposes only `"local_config_loaded": bool(...)` alongside
   redacted telemetry, never raw entity-ID mappings.

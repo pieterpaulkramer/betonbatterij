@@ -4,11 +4,11 @@ Owns nocturnal P1 electrical power bias identification
 (`calibrate_p1_power_bias`) and Huber IRLS/LM parameter fitting
 (`fit_cop_parameters`).
 
-Live expected CV-COP evaluation from raw telemetry lives in `raw_step.py`.
+Live expected CV-COP evaluation from raw telemetry lives in `domain/twin/raw_step.py`.
 Forward Carnot COP, frost penalty, T-CAP minimum thermal output, and electrical
 power correction live in `domain/physics/cop.py`. Does not own zone thermal
-2R2C dynamics (`zoh_kalman.py`), waterside manifold hydraulics
-(`hydraulics.py`), or Home Assistant sensor publishing.
+2R2C dynamics (`domain/twin/zoh_kalman.py`), waterside manifold hydraulics
+(`domain/twin/hydraulics.py`), or Home Assistant sensor publishing.
 
 Units: temperatures in °C, relative humidity in %, electrical/thermal powers in
 W, compressor frequency in Hz, COP dimensionless (`>= 1.0`).
@@ -34,10 +34,8 @@ from ..physics import (
     cop,
     solar_weather,
 )
-from . import (
-    preprocessing,
-    priors,
-)
+from ..twin import priors
+from . import preprocessing
 
 MIN_CV_RUN_STEPS: int = 12  # >= 60 min steady CV run (incl. 15 min startup).
 DHW_FIT_MAX_TEMP_C: float = 50.5
