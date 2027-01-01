@@ -7,18 +7,18 @@ requires-python = ">=3.12"
 [dependency-groups]
 e2e = [
     "pytest==9.2.0",
-    "voluptuous==0.15.2",
+    "voluptuous==0.16.0",
 ]
 dev = [
     { include-group = "e2e" },
     "anyio==4.16.0",
-    "ruff==0.17.6",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "mdformat==1.0.0",
     "mdformat-gfm==1.0.0",
     "flake8-async==26.8.1",
     "blockbuster==1.5.29",
-    "numpy==2.5.5",
+    "numpy==2.6.0",
     "scipy==1.18.1",
     "vulture==2.17",
     "pre-commit==4.7.0",
