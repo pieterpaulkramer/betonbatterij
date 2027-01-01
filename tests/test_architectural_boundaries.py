@@ -67,17 +67,6 @@ def parsed_sources() -> _ParsedSourceCache:
     return cache
 
 
-_DOMAIN_LEAF_ALLOWED_DEPS: Mapping[str, frozenset[str]] = {
-    "primitives": frozenset(),
-    "time_utils": frozenset(),
-    "zones": frozenset(),
-    "contracts": frozenset({"primitives"}),
-    "control_contracts": frozenset({"contracts", "primitives", "time_utils", "zones"}),
-    "state_codec": frozenset({"control_contracts", "primitives", "zones"}),
-}
-_PLANNING_PIPELINE_ALLOWED_CONTROL: frozenset[str] = frozenset(
-    {"control.mode_controller", "control.zone_arbiter", "control.hybrid_office"}
-)
 _ROOT_ALLOWED_RUNTIME_MODULES: frozenset[str] = frozenset(
     {"coordinator", "snapshot", "status_formatting"}
 )
@@ -113,339 +102,6 @@ _FORBIDDEN_HW_TOKEN_DIGESTS: frozenset[str] = frozenset(
         "8d7343a6aba5543c746dbe67362208ff2d099040b64a7d60a377657ce5c71808",
     }
 )
-
-
-def _find_forbidden_imports(
-    nodes: Iterable[ast.AST], filename: str, forbidden_modules: set[str]
-) -> list[str]:
-    """Return violation messages for forbidden imports in `nodes`."""
-    violations: list[str] = []
-    for node in nodes:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if set(alias.name.split(".")) & forbidden_modules:
-                    violations.append(
-                        f"{filename}:{node.lineno} imports {alias.name!r}"
-                    )
-        elif isinstance(node, ast.ImportFrom):
-            mod_parts = set(node.module.split(".")) if node.module else set()
-            if mod_parts & forbidden_modules:
-                violations.append(
-                    f"{filename}:{node.lineno} imports from {node.module!r}"
-                )
-            for alias in node.names:
-                if alias.name.split(".")[0] in forbidden_modules:
-                    violations.append(
-                        f"{filename}:{node.lineno} imports {alias.name!r} "
-                        f"from {node.module!r}"
-                    )
-    return violations
-
-
-def _find_import_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
-    """Detect all directed cycles in `graph` via 3-color DFS."""
-    color: dict[str, int] = dict.fromkeys(graph, 0)
-    cycles: list[list[str]] = []
-
-    def _dfs(node_name: str, stack: list[str]) -> None:
-        color[node_name] = 1
-        stack.append(node_name)
-        for dep in sorted(graph[node_name]):
-            if color[dep] == 1:
-                cycles.append([*stack[stack.index(dep) :], dep])
-            elif color[dep] == 0:
-                _dfs(dep, stack)
-        stack.pop()
-        color[node_name] = 2
-
-    for name in sorted(graph):
-        if color[name] == 0:
-            _dfs(name, [])
-    return cycles
-
-
-def _domain_mod_id(py_file: Path) -> str:
-    """Return dotted module id relative to `domain/` (e.g. `twin.engine`)."""
-    parts = list(py_file.relative_to(_DOMAIN_DIR).with_suffix("").parts)
-    if parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts) if parts else "__init__"
-
-
-_DOMAIN_SUBPACKAGES: frozenset[str] = frozenset(
-    {"physics", "twin", "calibration", "forecast", "planner", "control"}
-)
-
-
-def _resolve_import_from_base(
-    node: ast.ImportFrom, cur_pkg_parts: list[str], domain_pkg: str
-) -> str | None:
-    if node.level == 0:
-        if node.module == domain_pkg:
-            return ""
-        if node.module and node.module.startswith(f"{domain_pkg}."):
-            return node.module[len(domain_pkg) + 1 :]
-        return None
-    full_cur = [*domain_pkg.split("."), *cur_pkg_parts]
-    up = node.level - 1
-    if up > len(full_cur):
-        return None
-    prefix = full_cur[: len(full_cur) - up]
-    mod_parts = node.module.split(".") if node.module else []
-    resolved_full = ".".join([*prefix, *mod_parts])
-    if resolved_full == domain_pkg:
-        return ""
-    if resolved_full.startswith(f"{domain_pkg}."):
-        return resolved_full[len(domain_pkg) + 1 :]
-    return None
-
-
-def _is_type_checking_guard(node: ast.If) -> bool:
-    t = node.test
-    return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
-        isinstance(t, ast.Attribute)
-        and t.attr == "TYPE_CHECKING"
-        and isinstance(t.value, ast.Name)
-        and t.value.id == "typing"
-    )
-
-
-def _extract_intra_domain_deps(
-    tree: ast.Module,
-    current_mod_id: str,
-    known_mod_ids: set[str],
-    domain_pkg: str,
-    *,
-    include_type_checking: bool = False,
-) -> set[str]:
-    """Extract qualified intra-domain module dependencies (abs + relative)."""
-    deps: set[str] = set()
-    cur_pkg_parts = (
-        [] if current_mod_id == "__init__" else current_mod_id.split(".")[:-1]
-    )
-
-    def _record(candidate: str) -> None:
-        parts = candidate.split(".")
-        while parts:
-            key = ".".join(parts)
-            if key in known_mod_ids:
-                deps.add(key)
-                return
-            parts.pop()
-
-    def _visit(node: ast.AST) -> None:
-        if (
-            not include_type_checking
-            and isinstance(node, ast.If)
-            and _is_type_checking_guard(node)
-        ):
-            for stmt in node.orelse:
-                _visit(stmt)
-            return
-        if isinstance(node, ast.ImportFrom):
-            base_rel = _resolve_import_from_base(node, cur_pkg_parts, domain_pkg)
-            if base_rel is not None:
-                for alias in node.names:
-                    _record(f"{base_rel}.{alias.name}" if base_rel else alias.name)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith(f"{domain_pkg}."):
-                    _record(alias.name[len(domain_pkg) + 1 :])
-        for child in ast.iter_child_nodes(node):
-            _visit(child)
-
-    _visit(tree)
-    return deps
-
-
-def _in_subpkg(dep: str, prefixes: tuple[str, ...]) -> bool:
-    """Return True if `dep` is one of `prefixes` or a submodule inside one."""
-    return any(dep == p or dep.startswith(f"{p}.") for p in prefixes)
-
-
-def _check_subpackage_direction(
-    mod_id: str, rel_label: str, all_deps: set[str]
-) -> list[str]:
-    """Enforce DAG across `domain/{leafs,physics,twin,calibration,forecast,planner}`."""
-    if mod_id in _DOMAIN_LEAF_ALLOWED_DEPS:
-        extra = all_deps - _DOMAIN_LEAF_ALLOWED_DEPS[mod_id]
-        return (
-            [f"Leaf {rel_label} imports unexpected: {sorted(extra)}"] if extra else []
-        )
-
-    violations: list[str] = []
-    if mod_id == "physics.solar_geometry":
-        if all_deps:
-            violations.append(
-                f"Physics leaf {rel_label} imports unexpected: {sorted(all_deps)}"
-            )
-    elif mod_id.startswith("physics."):
-        bad = {
-            d
-            for d in all_deps
-            if _in_subpkg(d, ("twin", "calibration", "forecast", "planner", "control"))
-        }
-        if bad:
-            violations.append(
-                f"Physics {rel_label} imports twin/calibration/forecast/planner/"
-                f"control: {sorted(bad)}"
-            )
-    elif mod_id.startswith("twin."):
-        bad = {
-            d
-            for d in all_deps
-            if _in_subpkg(d, ("calibration", "forecast", "planner", "control"))
-        }
-        if bad:
-            violations.append(
-                f"Twin {rel_label} imports calibration/forecast/planner/control: "
-                f"{sorted(bad)}"
-            )
-    elif mod_id.startswith("calibration."):
-        bad = {d for d in all_deps if _in_subpkg(d, ("forecast", "planner", "control"))}
-        if bad:
-            violations.append(
-                f"Calibration {rel_label} imports forecast/planner/control: "
-                f"{sorted(bad)}"
-            )
-    elif mod_id.startswith("control."):
-        bad = {
-            d
-            for d in all_deps
-            if _in_subpkg(d, ("twin", "calibration", "forecast", "planner"))
-        }
-        if bad:
-            violations.append(f"Control {rel_label} imports forbidden: {sorted(bad)}")
-    elif mod_id.startswith("forecast."):
-        bad = {
-            d
-            for d in all_deps
-            if _in_subpkg(d, ("twin", "calibration", "planner", "control"))
-            or (_in_subpkg(d, ("physics",)) and d != "physics.solar_geometry")
-            or (mod_id != "forecast.horizon" and _in_subpkg(d, ("forecast",)))
-        }
-        if bad:
-            violations.append(f"Forecast {rel_label} imports forbidden: {sorted(bad)}")
-    elif mod_id.startswith("planner."):
-        allowed_ctrl = (
-            _PLANNING_PIPELINE_ALLOWED_CONTROL
-            if mod_id == "planner.planning_pipeline"
-            else frozenset()
-        )
-        bad = {
-            d
-            for d in all_deps
-            if _in_subpkg(d, ("twin", "calibration"))
-            or (_in_subpkg(d, ("control",)) and d not in allowed_ctrl)
-        }
-        if bad:
-            violations.append(f"Planner {rel_label} imports forbidden: {sorted(bad)}")
-    return violations
-
-
-def test_domain_purity_acyclic_dag_and_layer_direction(
-    parsed_sources: _ParsedSourceCache,
-) -> None:
-    """AST guards: domain purity, zero barrel imports, acyclic DAG & house_config."""
-    all_py = sorted(
-        p for p in _DOMAIN_DIR.rglob("*.py") if "__pycache__" not in p.parts
-    )
-    assert all_py
-    forbidden_modules = {
-        "homeassistant",
-        "runtime",
-        "telemetry",
-        "house_config",
-        "numpy",
-        "scipy",
-        "aiohttp",
-        "requests",
-        "urllib",
-        "socket",
-        "subprocess",
-        "pathlib",
-        "os",
-        "csv",
-        "gzip",
-        "sqlite3",
-        "asyncio",
-        "threading",
-        "concurrent",
-        "multiprocessing",
-    }
-
-    init_files = [p for p in all_py if p.name == "__init__.py"]
-    py_files = [p for p in all_py if p.name != "__init__.py"]
-    known_mod_ids = {_domain_mod_id(p) for p in py_files}
-
-    barrel_violations = [
-        f"{f.relative_to(_PKG_DIR).as_posix()}:{n.lineno} has forbidden barrel import"
-        for f in init_files
-        for n in parsed_sources.nodes(f)
-        if isinstance(n, (ast.Import, ast.ImportFrom))
-    ]
-    assert barrel_violations == []
-
-    actual_leafs = {m for m in known_mod_ids if "." not in m}
-    assert actual_leafs == set(_DOMAIN_LEAF_ALLOWED_DEPS)
-    assert all(
-        m.split(".")[0] in _DOMAIN_SUBPACKAGES for m in known_mod_ids if "." in m
-    )
-
-    domain_pkg = "custom_components.betonbatterij.domain"
-    direction_known_ids = known_mod_ids | _DOMAIN_SUBPACKAGES
-    graph: dict[str, set[str]] = {}
-    purity_violations: list[str] = []
-    direction_violations: list[str] = []
-
-    for py_file in py_files:
-        mod_id = _domain_mod_id(py_file)
-        rel_label = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = parsed_sources.tree(py_file)
-        nodes = parsed_sources.nodes(py_file)
-        purity_violations.extend(
-            _find_forbidden_imports(nodes, rel_label, forbidden_modules)
-        )
-        for node in nodes:
-            ident: str | None = None
-            if isinstance(node, ast.Name):
-                ident = node.id
-            elif isinstance(node, ast.Attribute):
-                ident = node.attr
-            elif isinstance(node, ast.arg):
-                ident = node.arg
-            elif isinstance(node, ast.alias):
-                ident = node.name
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                ident = node.value
-            if ident is not None and (
-                "api_key" in ident.lower()
-                or ident in (const.CONF_JEROEN_API_KEY, "CONF_JEROEN_API_KEY")
-            ):
-                purity_violations.append(
-                    f"{rel_label}:{getattr(node, 'lineno', 0)} references "
-                    f"forbidden secret/API-key token {ident!r}"
-                )
-        runtime_deps = _extract_intra_domain_deps(
-            tree, mod_id, known_mod_ids, domain_pkg, include_type_checking=False
-        )
-        runtime_deps.discard(mod_id)
-        graph[mod_id] = runtime_deps
-
-        all_deps = _extract_intra_domain_deps(
-            tree, mod_id, direction_known_ids, domain_pkg, include_type_checking=True
-        )
-        all_deps.discard(mod_id)
-        direction_violations.extend(
-            _check_subpackage_direction(mod_id, rel_label, all_deps)
-        )
-
-    assert purity_violations == []
-    assert direction_violations == []
-    assert _find_import_cycles(graph) == []
-
-    hc_nodes = parsed_sources.nodes(_PKG_DIR / "house_config.py")
-    assert _find_forbidden_imports(hc_nodes, "house_config.py", {"domain"}) == []
 
 
 def _extract_root_runtime_submodules(
@@ -486,149 +142,62 @@ def _extract_root_runtime_submodules(
     return imported
 
 
-def test_telemetry_and_runtime_layer_boundaries(
+def test_barrel_init_secret_tokens_and_root_runtime_allowlist(
     parsed_sources: _ParsedSourceCache,
 ) -> None:
-    """AST guards: telemetry/ & runtime/ DAG, zero barrels, allowlists & sqlite3."""
-    telemetry_dir = _PKG_DIR / "telemetry"
-    runtime_dir = _PKG_DIR / "runtime"
-
-    # 1. Zero barrel imports in telemetry/__init__.py and runtime/__init__.py.
-    barrel_violations: list[str] = []
-    for init_path in (telemetry_dir / "__init__.py", runtime_dir / "__init__.py"):
-        assert init_path.is_file()
-        for node in parsed_sources.nodes(init_path):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                rel = init_path.relative_to(_PKG_DIR).as_posix()
-                barrel_violations.append(f"{rel}:{node.lineno} has barrel import")
+    """Checks not covered by import-linter: zero barrels, secret tokens, allowlist."""
+    init_files = [
+        *sorted(
+            p for p in _DOMAIN_DIR.rglob("__init__.py") if "__pycache__" not in p.parts
+        ),
+        _PKG_DIR / "telemetry" / "__init__.py",
+        _PKG_DIR / "runtime" / "__init__.py",
+    ]
+    barrel_violations = [
+        f"{f.relative_to(_PKG_DIR).as_posix()}:{n.lineno} has forbidden barrel import"
+        for f in init_files
+        for n in parsed_sources.nodes(f)
+        if isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
     assert barrel_violations == []
 
-    # 2. One-way telemetry/ layer (zero runtime imports) + acyclic intra-package DAG.
-    telemetry_py = sorted(
-        p
-        for p in telemetry_dir.rglob("*.py")
-        if "__pycache__" not in p.parts and p.name != "__init__.py"
-    )
-    assert telemetry_py
-    known_telemetry_ids = {
-        ".".join(p.relative_to(telemetry_dir).with_suffix("").parts)
-        for p in telemetry_py
-    }
-    telemetry_pkg = "custom_components.betonbatterij.telemetry"
-    telemetry_graph: dict[str, set[str]] = {}
-    direction_violations: list[str] = []
-
-    for py_file in telemetry_py:
-        mod_id = ".".join(py_file.relative_to(telemetry_dir).with_suffix("").parts)
-        rel_label = py_file.relative_to(_PKG_DIR).as_posix()
-        tree = parsed_sources.tree(py_file)
-        direction_violations.extend(
-            _find_forbidden_imports(
-                parsed_sources.nodes(py_file), rel_label, {"runtime"}
-            )
-        )
-        runtime_deps = _extract_intra_domain_deps(
-            tree,
-            mod_id,
-            known_telemetry_ids,
-            telemetry_pkg,
-            include_type_checking=False,
-        )
-        runtime_deps.discard(mod_id)
-        telemetry_graph[mod_id] = runtime_deps
-
-    assert direction_violations == []
-    assert _find_import_cycles(telemetry_graph) == []
-
-    # 3. Acyclic runtime/ DAG (including TYPE_CHECKING imports) + pure leaf
-    # runtime/ha_reader.py and coordinator/runner isolation invariants.
-    runtime_py = sorted(
-        p
-        for p in runtime_dir.rglob("*.py")
-        if "__pycache__" not in p.parts and p.name != "__init__.py"
-    )
-    assert runtime_py
-    known_runtime_ids = {
-        ".".join(p.relative_to(runtime_dir).with_suffix("").parts) for p in runtime_py
-    }
-    runtime_pkg = "custom_components.betonbatterij.runtime"
-    runtime_graph: dict[str, set[str]] = {}
-
-    for py_file in runtime_py:
-        mod_id = ".".join(py_file.relative_to(runtime_dir).with_suffix("").parts)
-        tree = parsed_sources.tree(py_file)
-        intra_runtime_deps = _extract_intra_domain_deps(
-            tree,
-            mod_id,
-            known_runtime_ids,
-            runtime_pkg,
-            include_type_checking=True,
-        )
-        intra_runtime_deps.discard(mod_id)
-        runtime_graph[mod_id] = intra_runtime_deps
-
-    assert _find_import_cycles(runtime_graph) == []
-    assert runtime_graph["ha_reader"] == set()
-    assert "coordinator" not in runtime_graph["maintenance"]
-    assert runtime_graph["twin_runtime"].isdisjoint(
-        {"coordinator", "maintenance", "planning_runner", "execution_runner"}
-    )
-
-    # 4. Top-level integration/platform modules: zero telemetry/twin/calibration imports
-    # and strict runtime/ allowlist ({coordinator, snapshot, status_formatting}).
-    root_layer_violations: list[str] = []
-    root_runtime_violations: list[str] = []
-    for py_file in sorted(_PKG_DIR.glob("*.py")):
-        nodes = parsed_sources.nodes(py_file)
-        root_layer_violations.extend(
-            _find_forbidden_imports(
-                nodes, py_file.name, {"telemetry", "twin", "calibration"}
-            )
-        )
-        for lineno, submod in _extract_root_runtime_submodules(nodes, runtime_pkg):
-            if submod not in _ROOT_ALLOWED_RUNTIME_MODULES:
-                root_runtime_violations.append(
-                    f"{py_file.name}:{lineno} imports disallowed runtime.{submod}"
-                )
-    assert root_layer_violations == []
-    assert root_runtime_violations == []
-
-    # 5. Single-point sqlite3 exclusivity & package-wide zero numpy/scipy ban.
-    sqlite_violations: list[str] = []
-    numpy_scipy_violations: list[str] = []
-    telemetry_db_imports_sqlite = False
-    for py_file in sorted(_PKG_DIR.rglob("*.py")):
-        if "__pycache__" in py_file.parts:
+    secret_violations: list[str] = []
+    for py_file in sorted(_DOMAIN_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts or py_file.name == "__init__.py":
             continue
-        rel = py_file.relative_to(_PKG_DIR).as_posix()
-        nodes = parsed_sources.nodes(py_file)
-        sqlite_hits = _find_forbidden_imports(nodes, rel, {"sqlite3"})
-        if rel == "telemetry/telemetry_db.py":
-            telemetry_db_imports_sqlite = bool(sqlite_hits)
-        else:
-            sqlite_violations.extend(sqlite_hits)
-        numpy_scipy_violations.extend(
-            _find_forbidden_imports(nodes, rel, {"numpy", "scipy"})
-        )
+        rel_label = py_file.relative_to(_PKG_DIR).as_posix()
+        for node in parsed_sources.nodes(py_file):
+            ident: str | None = None
+            if isinstance(node, ast.Name):
+                ident = node.id
+            elif isinstance(node, ast.Attribute):
+                ident = node.attr
+            elif isinstance(node, ast.arg):
+                ident = node.arg
+            elif isinstance(node, ast.alias):
+                ident = node.name
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                ident = node.value
+            if ident is not None and (
+                "api_key" in ident.lower()
+                or ident in (const.CONF_JEROEN_API_KEY, "CONF_JEROEN_API_KEY")
+            ):
+                secret_violations.append(
+                    f"{rel_label}:{getattr(node, 'lineno', 0)} references "
+                    f"forbidden secret/API-key token {ident!r}"
+                )
+    assert secret_violations == []
 
-    assert telemetry_db_imports_sqlite is True
-    assert sqlite_violations == []
-    assert numpy_scipy_violations == []
-
-    # 6. Pure-domain closed-loop simulator: zero runtime/telemetry/HA imports.
-    tests_dir = Path(__file__).resolve().parent
-    sim_violations: list[str] = []
-    for sim_name in ("sim_harness.py", "test_closed_loop_sim.py"):
-        sim_path = tests_dir / sim_name
-        assert sim_path.is_file()
-        sim_violations.extend(
-            _find_forbidden_imports(
-                parsed_sources.nodes(sim_path),
-                f"tests/{sim_name}",
-                {"runtime", "telemetry", "calibration", "homeassistant"},
-            )
+    runtime_pkg = "custom_components.betonbatterij.runtime"
+    root_runtime_violations = [
+        f"{py_file.name}:{lineno} imports disallowed runtime.{submod}"
+        for py_file in sorted(_PKG_DIR.glob("*.py"))
+        for lineno, submod in _extract_root_runtime_submodules(
+            parsed_sources.nodes(py_file), runtime_pkg
         )
-    assert sim_violations == []
+        if submod not in _ROOT_ALLOWED_RUNTIME_MODULES
+    ]
+    assert root_runtime_violations == []
 
 
 def _extract_calibration_import_targets(
@@ -1346,3 +915,177 @@ def test_vulture_exemptions_are_strictly_scoped(
         "Serialized-field exemptions missing from domain/ class fields: "
         f"{sorted(serialized_fields - domain_class_fields)}"
     )
+
+
+_HA_ENTITY_BASES: frozenset[str] = frozenset(
+    {
+        "BetonBatterijEntity",
+        "SensorEntity",
+        "BinarySensorEntity",
+        "SwitchEntity",
+        "ButtonEntity",
+        "ClimateEntity",
+        "NumberEntity",
+        "SelectEntity",
+        "DateTimeEntity",
+        "CoordinatorEntity",
+        "RestoreEntity",
+    }
+)
+# Exact per-class caps for PLR0902 (`too-many-instance-attributes`).
+# Migrate to `[tool.ruff.lint] select = [..., "PLR0902"]` once Ruff supports it.
+_PLR0902_MAX_DEFAULT: int = 20
+_PLR0902_RATCHET: Mapping[str, int] = {
+    "domain/control/hp_executor.py::HpExecutor": 29,
+    "runtime/coordinator.py::BetonBatterijCoordinator": 25,
+}
+
+
+def _iter_assigned_self_attrs(target: ast.AST) -> Iterable[str]:
+    """Yield `self.<attr>` names assigned in `target`, including unpacking."""
+    if (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "self"
+    ):
+        yield target.attr
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_assigned_self_attrs(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_assigned_self_attrs(target.value)
+
+
+def _is_dataclass(cls_node: ast.ClassDef) -> bool:
+    """Return True if `cls_node` carries a `@dataclass` decorator."""
+    for dec in cls_node.decorator_list:
+        expr = dec.func if isinstance(dec, ast.Call) else dec
+        if (isinstance(expr, ast.Name) and expr.id == "dataclass") or (
+            isinstance(expr, ast.Attribute) and expr.attr == "dataclass"
+        ):
+            return True
+    return False
+
+
+def _is_ha_entity_class(cls_node: ast.ClassDef) -> bool:
+    """Return True if `cls_node` directly inherits a known HA entity base."""
+    for base in cls_node.bases:
+        name = (
+            base.id
+            if isinstance(base, ast.Name)
+            else base.attr
+            if isinstance(base, ast.Attribute)
+            else None
+        )
+        if name in _HA_ENTITY_BASES:
+            return True
+    return False
+
+
+def _collect_method_self_attrs(
+    method: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[int, str]]:
+    """Collect `(lineno, attr)` assignments to `self.<attr>` inside `method`."""
+    found: list[tuple[int, str]] = []
+    stack: list[ast.AST] = list(method.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.ClassDef):
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for attr in _iter_assigned_self_attrs(target):
+                    found.append((node.lineno, attr))
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def test_ast_plw0201_attribute_defined_outside_init(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Custom AST check for `PLW0201` (`attribute-defined-outside-init`).
+
+    Migrate to `[tool.ruff.lint] select` once Ruff implements `PLW0201`.
+    """
+    violations: list[str] = []
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        for cls_node in parsed_sources.nodes(py_file):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            cls_attrs: set[str] = set()
+            init_attrs: set[str] = set()
+            other_assigns: list[tuple[str, int, str]] = []
+            for stmt in cls_node.body:
+                if isinstance(stmt, ast.AnnAssign) and isinstance(
+                    stmt.target, ast.Name
+                ):
+                    cls_attrs.add(stmt.target.id)
+                elif isinstance(stmt, ast.Assign):
+                    cls_attrs.update(
+                        t.id for t in stmt.targets if isinstance(t, ast.Name)
+                    )
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    assigns = _collect_method_self_attrs(stmt)
+                    if stmt.name in ("__init__", "__post_init__", "__new__"):
+                        init_attrs.update(attr for _, attr in assigns)
+                    else:
+                        other_assigns.extend(
+                            (stmt.name, lineno, attr) for lineno, attr in assigns
+                        )
+            is_entity = _is_ha_entity_class(cls_node)
+            for fname, lineno, attr in other_assigns:
+                if attr in init_attrs or attr in cls_attrs:
+                    continue
+                if is_entity and attr.startswith("_attr_"):
+                    continue
+                violations.append(
+                    f"{rel}:{lineno} {cls_node.name}.{fname} defines "
+                    f"self.{attr} outside __init__ (PLW0201)"
+                )
+
+    assert violations == []
+
+
+def test_ast_plr0902_too_many_instance_attributes(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Custom AST check for `PLR0902` (`too-many-instance-attributes`).
+
+    Migrate to `[tool.ruff.lint] select` and
+    `[tool.ruff.lint.pylint] max-instance-attributes` once Ruff implements `PLR0902`.
+    """
+    counts: dict[str, int] = {}
+    violations: list[str] = []
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        for cls_node in parsed_sources.nodes(py_file):
+            if not isinstance(cls_node, ast.ClassDef) or _is_dataclass(cls_node):
+                continue
+            inst_attrs = {
+                attr
+                for stmt in cls_node.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for _, attr in _collect_method_self_attrs(stmt)
+            }
+            key = f"{rel}::{cls_node.name}"
+            counts[key] = len(inst_attrs)
+            cap = _PLR0902_RATCHET.get(key, _PLR0902_MAX_DEFAULT)
+            if len(inst_attrs) > cap:
+                violations.append(
+                    f"{key} has {len(inst_attrs)} instance attributes "
+                    f"(cap {cap}, PLR0902)"
+                )
+
+    stale_ratchet = [
+        f"{key} (count={counts.get(key)}, default={_PLR0902_MAX_DEFAULT})"
+        for key in sorted(_PLR0902_RATCHET)
+        if counts.get(key, 0) <= _PLR0902_MAX_DEFAULT
+    ]
+    assert violations == []
+    assert stale_ratchet == [], f"Remove stale PLR0902 ratchet entries: {stale_ratchet}"

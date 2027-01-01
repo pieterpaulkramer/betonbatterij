@@ -43,12 +43,14 @@ jobs:
         run: python -m mypy custom_components/betonbatterij tests local_ha_test/scripts
       - name: Dead code check (Vulture)
         run: python -m vulture
+      - name: Architecture import contracts (import-linter)
+        run: lint-imports --no-cache
       - name: Markdown format check (mdformat)
         run: python -m mdformat --check --wrap 80 README.md REFERENCE_SETUP.md local_ha_test/README.md custom_components/betonbatterij/README.md custom_components/betonbatterij/domain/README.md custom_components/betonbatterij/domain/control/README.md custom_components/betonbatterij/domain/forecast/README.md custom_components/betonbatterij/domain/physics/README.md custom_components/betonbatterij/domain/planner/README.md custom_components/betonbatterij/domain/twin/README.md custom_components/betonbatterij/domain/calibration/README.md custom_components/betonbatterij/runtime/README.md custom_components/betonbatterij/telemetry/README.md
       - name: Run offline unit tests
         env:
           PYTHONASYNCIODEBUG: "1"
-        run: python -m pytest -v
+        run: python -m pytest -v --timeout=60 --allow-hosts=127.0.0.1,::1
 
   hassfest:
     name: Home Assistant Hassfest
@@ -76,8 +78,10 @@ jobs:
           python-version: "3.13"
           cache: "pip"
           cache-dependency-path: pyproject.toml
-      - name: Install pytest
-        run: python -m pip install --upgrade pip pytest==9.2.0 voluptuous==0.15.2
+      - name: Install E2E test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group e2e
       - name: Prepare writable export directory for Linux bind mount
         run: |
           mkdir -p local_ha_test/share/betonbatterij_export

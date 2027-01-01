@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: Ruff format check
+        entry: python -m ruff format --check
+        language: system
+        types: [python]
+        files: ^(custom_components|tests|local_ha_test/scripts)/
+      - id: ruff-check
+        name: Ruff lint check
+        entry: python -m ruff check
+        language: system
+        types: [python]
+        files: ^(custom_components|tests|local_ha_test/scripts)/
+      - id: vulture
+        name: Vulture dead code check
+        entry: python -m vulture
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: import-linter
+        name: Import contracts check (import-linter)
+        entry: lint-imports
+        language: system
+        types: [python]
+        pass_filenames: false

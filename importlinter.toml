@@ -1,0 +1,251 @@
+root_packages = ["custom_components.betonbatterij", "tests"]
+include_external_packages = true
+exclude_type_checking_imports = false
+
+[[contracts]]
+name = "Domain purity (no HA, runtime, telemetry, house_config, IO, or NumPy/SciPy)"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain"]
+forbidden_modules = [
+    "homeassistant",
+    "custom_components.betonbatterij.runtime",
+    "custom_components.betonbatterij.telemetry",
+    "custom_components.betonbatterij.house_config",
+    "numpy",
+    "scipy",
+    "aiohttp",
+    "requests",
+    "urllib",
+    "socket",
+    "subprocess",
+    "pathlib",
+    "os",
+    "csv",
+    "gzip",
+    "sqlite3",
+    "asyncio",
+    "threading",
+    "concurrent",
+    "multiprocessing",
+]
+
+[[contracts]]
+name = "house_config does not import domain"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.house_config"]
+forbidden_modules = ["custom_components.betonbatterij.domain"]
+
+[[contracts]]
+name = "Domain leaf dependency direction"
+type = "forbidden"
+source_modules = [
+    "custom_components.betonbatterij.domain.primitives",
+    "custom_components.betonbatterij.domain.time_utils",
+    "custom_components.betonbatterij.domain.zones",
+    "custom_components.betonbatterij.domain.physics.solar_geometry",
+]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain contracts/control_contracts/state_codec isolation"
+type = "forbidden"
+source_modules = [
+    "custom_components.betonbatterij.domain.contracts",
+    "custom_components.betonbatterij.domain.control_contracts",
+    "custom_components.betonbatterij.domain.state_codec",
+]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.physics",
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.forecast",
+    "custom_components.betonbatterij.domain.planner",
+    "custom_components.betonbatterij.domain.control",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain physics does not import twin, calibration, forecast, planner, or control"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.physics"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.forecast",
+    "custom_components.betonbatterij.domain.planner",
+    "custom_components.betonbatterij.domain.control",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain twin does not import calibration, forecast, planner, or control"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.twin"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.forecast",
+    "custom_components.betonbatterij.domain.planner",
+    "custom_components.betonbatterij.domain.control",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain calibration does not import forecast, planner, or control"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.calibration"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.forecast",
+    "custom_components.betonbatterij.domain.planner",
+    "custom_components.betonbatterij.domain.control",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain control does not import twin, calibration, forecast, or planner"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.control"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.forecast",
+    "custom_components.betonbatterij.domain.planner",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Domain forecast imports only solar_geometry from physics and no twin/calibration/planner/control"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.forecast"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.planner",
+    "custom_components.betonbatterij.domain.control",
+    "custom_components.betonbatterij.domain.physics",
+]
+allow_indirect_imports = true
+ignored_imports = [
+    "custom_components.betonbatterij.domain.forecast.* -> custom_components.betonbatterij.domain.physics.solar_geometry",
+]
+
+[[contracts]]
+name = "Domain planner does not import twin, calibration, or control (except planning_pipeline allowlist)"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.domain.planner"]
+forbidden_modules = [
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+    "custom_components.betonbatterij.domain.control",
+]
+allow_indirect_imports = true
+ignored_imports = [
+    "custom_components.betonbatterij.domain.planner.planning_pipeline -> custom_components.betonbatterij.domain.control.mode_controller",
+    "custom_components.betonbatterij.domain.planner.planning_pipeline -> custom_components.betonbatterij.domain.control.zone_arbiter",
+    "custom_components.betonbatterij.domain.planner.planning_pipeline -> custom_components.betonbatterij.domain.control.hybrid_office",
+]
+
+[[contracts]]
+name = "Acyclic intra-package graphs (domain, telemetry, runtime)"
+type = "acyclic_siblings"
+ancestors = [
+    "custom_components.betonbatterij.domain",
+    "custom_components.betonbatterij.telemetry",
+    "custom_components.betonbatterij.runtime",
+]
+depth = 10
+# TYPE_CHECKING-only annotation cycle in domain/calibration.
+ignored_imports = [
+    "custom_components.betonbatterij.domain.calibration.preprocessing -> custom_components.betonbatterij.domain.calibration.kalman_tape",
+]
+
+[[contracts]]
+name = "Telemetry does not import runtime"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.telemetry"]
+forbidden_modules = ["custom_components.betonbatterij.runtime"]
+
+[[contracts]]
+name = "Runtime isolation invariants (ha_reader leaf, maintenance, twin_runtime)"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.runtime.ha_reader"]
+forbidden_modules = ["custom_components.betonbatterij.runtime"]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Runtime maintenance does not import coordinator"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.runtime.maintenance"]
+forbidden_modules = ["custom_components.betonbatterij.runtime.coordinator"]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Runtime twin_runtime isolation"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij.runtime.twin_runtime"]
+forbidden_modules = [
+    "custom_components.betonbatterij.runtime.coordinator",
+    "custom_components.betonbatterij.runtime.maintenance",
+    "custom_components.betonbatterij.runtime.planning_runner",
+    "custom_components.betonbatterij.runtime.execution_runner",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Root integration modules do not import telemetry, twin, or calibration"
+type = "forbidden"
+source_modules = [
+    "custom_components.betonbatterij",
+    "custom_components.betonbatterij.binary_sensor",
+    "custom_components.betonbatterij.button",
+    "custom_components.betonbatterij.climate",
+    "custom_components.betonbatterij.config_flow",
+    "custom_components.betonbatterij.const",
+    "custom_components.betonbatterij.datetime",
+    "custom_components.betonbatterij.diagnostics",
+    "custom_components.betonbatterij.entity",
+    "custom_components.betonbatterij.house_config",
+    "custom_components.betonbatterij.number",
+    "custom_components.betonbatterij.select",
+    "custom_components.betonbatterij.sensor",
+    "custom_components.betonbatterij.switch",
+]
+as_packages = false
+forbidden_modules = [
+    "custom_components.betonbatterij.telemetry",
+    "custom_components.betonbatterij.domain.twin",
+    "custom_components.betonbatterij.domain.calibration",
+]
+allow_indirect_imports = true
+
+[[contracts]]
+name = "Single-point sqlite3 exclusivity in telemetry_db"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij"]
+forbidden_modules = ["sqlite3"]
+allow_indirect_imports = true
+ignored_imports = [
+    "custom_components.betonbatterij.telemetry.telemetry_db -> sqlite3",
+]
+
+[[contracts]]
+name = "Package-wide zero numpy/scipy"
+type = "forbidden"
+source_modules = ["custom_components.betonbatterij"]
+forbidden_modules = ["numpy", "scipy"]
+
+[[contracts]]
+name = "Pure-domain closed-loop simulator"
+type = "forbidden"
+source_modules = [
+    "tests.sim_harness",
+    "tests.test_closed_loop_sim",
+]
+forbidden_modules = [
+    "custom_components.betonbatterij.runtime",
+    "custom_components.betonbatterij.telemetry",
+    "custom_components.betonbatterij.domain.calibration",
+    "homeassistant",
+]

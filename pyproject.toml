@@ -5,10 +5,13 @@ description = "BetonBatterij — Slimme Vloerverwarming & Warmtepomp Regeling"
 requires-python = ">=3.12"
 
 [dependency-groups]
-dev = [
+e2e = [
     "pytest==9.2.0",
-    "anyio==4.16.0",
     "voluptuous==0.15.2",
+]
+dev = [
+    { include-group = "e2e" },
+    "anyio==4.16.0",
     "ruff==0.17.6",
     "mypy==2.4.1",
     "mdformat==1.0.0",
@@ -18,6 +21,11 @@ dev = [
     "numpy==2.5.5",
     "scipy==1.18.1",
     "vulture==2.17",
+    "pre-commit==4.7.0",
+    "pytest-randomly==5.1.0",
+    "pytest-timeout==2.4.0",
+    "pytest-socket==0.8.1",
+    "import-linter==2.18",
 ]
 
 [tool.pytest.ini_options]
@@ -50,9 +58,7 @@ select = [
     "RUF",
     "G",
     "FBT",
-    "S101",
-    "S110",
-    "S112",
+    "S",
     "C901",
     "SIM",
     "PIE",
@@ -64,6 +70,10 @@ select = [
     "SLF001",
     "ARG",
     "PLR0913",
+    "A",
+    "LOG",
+    "PGH",
+    "FLY",
 ]
 
 [tool.ruff.lint.mccabe]
@@ -73,7 +83,8 @@ max-complexity = 20
 max-args = 10
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "SLF001", "PLR0913"]
+"tests/**" = ["SLF001", "PLR0913", "S101", "S105", "S603", "S608"]
+"local_ha_test/scripts/**" = ["S105", "S310"]
 
 [tool.mypy]
 python_version = "3.12"

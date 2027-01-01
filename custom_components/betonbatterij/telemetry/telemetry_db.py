@@ -54,18 +54,20 @@ _CREATE_TABLE_SQL: str = (
     + ", ".join(f"{col} REAL" for col in RINGBUFFER_FLOAT_COLS)
     + ")"
 )
+# Queries below interpolate only static module constants plus `?` placeholders.
 _INSERT_REPLACE_SQL: str = (
-    f"INSERT OR REPLACE INTO {TELEMETRY_DB_TABLE} "
+    f"INSERT OR REPLACE INTO {TELEMETRY_DB_TABLE} "  # noqa: S608
     f"({_SELECT_COLS_SQL}) VALUES ({_PLACEHOLDERS_SQL})"
 )
 _STATS_SQL: str = (
-    f"SELECT COUNT(*), COALESCE(MIN(ts_utc), 0), COALESCE(MAX(ts_utc), 0) "
+    f"SELECT COUNT(*), COALESCE(MIN(ts_utc), 0), COALESCE(MAX(ts_utc), 0) "  # noqa: S608
     f"FROM {TELEMETRY_DB_TABLE}"
 )
 _LATEST_ROW_SQL: str = (
-    f"SELECT {_SELECT_COLS_SQL} FROM {TELEMETRY_DB_TABLE} ORDER BY ts_utc DESC LIMIT 1"
+    f"SELECT {_SELECT_COLS_SQL} FROM {TELEMETRY_DB_TABLE} "  # noqa: S608
+    "ORDER BY ts_utc DESC LIMIT 1"
 )
-_DELETE_OLDER_SQL: str = f"DELETE FROM {TELEMETRY_DB_TABLE} WHERE ts_utc < ?"
+_DELETE_OLDER_SQL: str = f"DELETE FROM {TELEMETRY_DB_TABLE} WHERE ts_utc < ?"  # noqa: S608
 
 __all__ = [
     "HATelemetryStore",
@@ -397,7 +399,7 @@ class TelemetryDatabase:
             where_sql = " WHERE ts_utc <= ?"
             params.append(int(max_ts_utc))
         sql = (
-            f"SELECT {_SELECT_COLS_SQL} FROM {TELEMETRY_DB_TABLE}"
+            f"SELECT {_SELECT_COLS_SQL} FROM {TELEMETRY_DB_TABLE}"  # noqa: S608
             f"{where_sql} ORDER BY ts_utc DESC LIMIT ?"
         )
         params.append(int(max_rows))
