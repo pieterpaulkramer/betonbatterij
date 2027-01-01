@@ -1522,11 +1522,10 @@ def _run_debounced_plan_timer(
     """Invoke a captured debounced plan timer and return its background task."""
     before_count = len(hass.created_bg_tasks)
     timer[1](dt_util.utcnow())
-    return next(
-        task
-        for task in reversed(hass.created_bg_tasks[before_count:])
-        if task.get_name().endswith("debounced_plan_tick")
-    )
+    for task in hass.created_bg_tasks[before_count:][::-1]:
+        if task.get_name().endswith("debounced_plan_tick"):
+            return task
+    raise StopIteration
 
 
 @pytest.mark.anyio
