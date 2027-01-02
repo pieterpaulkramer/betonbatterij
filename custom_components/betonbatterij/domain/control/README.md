@@ -70,7 +70,7 @@ diagnostic targets from actual per-tick dispatch deltas:
   blocks a requested CV start (outside frost-guard, PVC-trip, or cooldown) or a
   planned `DHW` start.
 
-## 3. Hydraulic Decoupling & 3-Layer `HpExecutor` (`hp_executor.py`, `hp_guards.py`)
+## 3. Hydraulic Decoupling & 3-Layer `HpExecutor` (`hp_executor.py`, `hp_guards.py`, `hydraulic_sequencer.py`)
 
 The 200 L parallel buffer physically decouples the **primary loop** (the
 `Panasonic Aquarea T-CAP` heat pump plus 3-way valve enforcing `Room XOR Tank`)
@@ -81,9 +81,10 @@ sits `IDLE`, the secondary loop can run `Buffer-Harvesting`
 `Room XOR Tank`.
 
 Every tick, `HpExecutor.step()` reconciles live `ExecutionTelemetry` against
-`ControlIntent` across three strictly ordered internal stages inside
-`HpExecutor` (the labels `Layer 1`–`Layer 3` below are internal to
-`HpExecutor.step()`):
+`ControlIntent` across three strictly ordered stages — Layer 1 and Layer 2A/2B
+inside `HpExecutor` (delegating single-owner guards to `EepromBudget`,
+`DhwSessionTracker`, and `BufferHarvestGuard` in `hp_guards.py`) and Layer 3 in
+`HydraulicSequencer` (`hydraulic_sequencer.py`):
 
 ```mermaid
 flowchart TD
@@ -117,11 +118,14 @@ Any active Layer-1 veto exits immediately with `SecondaryActivity.HOLD`:
   `>= max_surface_temp_c + 0.1 °C` immediately or `> max_surface_temp_c` for 2
   consecutive ticks.
 
-### Layer 2A: Primary Heat-Pump Reconciler (`_reconcile_primary`)
+### Layer 2A: Primary Heat-Pump Reconciler (`_reconcile_primary`, `DhwSessionTracker`)
 
 Layer 2A drives two orthogonal `Panasonic Aquarea T-CAP` / `HeishaMon`
 registers: `wp_heatpump_state_switch` (soft-standby, keeping anti-freeze active)
-and `wp_operating_mode` (`"heat_only"` or `"dhw_only"` — never `"Heat+DHW"`):
+and `wp_operating_mode` (`"heat_only"` or `"dhw_only"` — never `"Heat+DHW"`).
+`DhwSessionTracker` (`hp_guards.py`) owns the active `DHW` session, completion
+latch, start-timeout retry backoff, and Force-DHW pulse pacing, while
+`HpExecutor` retains register writes and `_comp_stopped_mono`:
 
 - **`DHW` (`DHW`):** Starts planned `DHW` (respecting `defer_planned_dhw`,
   `sonoff_heater_on is not True`, retry backoff/latch, CV `min_run_s` outside
@@ -183,10 +187,16 @@ and `wp_operating_mode` (`"heat_only"` or `"dhw_only"` — never `"Heat+DHW"`):
   the EC pump (`300 s`).
 - **Idle (`IDLE`):** Turns the pump off and closes all valves.
 
-### Layer 3: Universal Hydraulic Sequencer (`_reconcile_hydraulics`)
+### Layer 3: Universal Hydraulic Sequencer (`HydraulicSequencer` in `hydraulic_sequencer.py`)
 
-CV, `Buffer-Harvesting`, and summer exercise share Layer 3 so the EC pump never
-deadheads against closed wax valves:
+CV, `Buffer-Harvesting`, and summer exercise share the single-owner
+`HydraulicSequencer` (`hydraulic_sequencer.py`) so the EC pump never deadheads
+against closed wax valves. `HydraulicSequencer` owns `_valve_opened_mono` and
+`_drain_started_mono`, returning a frozen `HydraulicStepOutcome` (`activity`,
+`ec_pump_cmd`, `valve_cmds`, `follow_up_s`) without mutating `HpExecutor` or
+`BufferHarvestGuard` state; `HpExecutor` commits `ReasonCode.BUFFER_HARVEST` /
+`harvest_zones` (or clears newly activated harvest state) from
+`outcome.activity`:
 
 - **`228 s` wax-valve preopen (`VALVE_PREOPEN_S`):** Holds the pump off until at
   least one desired valve has been open `>= 228 s`.
@@ -195,17 +205,19 @@ deadheads against closed wax valves:
   safe already-open valve open (preferring `wk` if safe, else oldest preopened;
   **never holds PVC-tripped `wk`**).
 - **`5 s` / `10 s` pump-stop drain (`_step_drain`):** Stops the pump
-  (`DRAINING`), clears `harvest_zones`, emits short `follow_up_delay_s`, and
+  (`DRAINING`), emits short `follow_up_s` (`follow_up_delay_s` on the plan), and
   waits `>= 5 s` with `ec_pump_on is False` confirmed (or `10 s` max wait)
-  before closing departing valves.
+  before closing departing valves (while `HpExecutor` withholds `harvest_zones`
+  and `ReasonCode.BUFFER_HARVEST` during `DRAINING`).
 
 ### Non-Obvious Executor & Guard Mechanics
 
-- **DHW re-trigger latch & timeout backoff:** Because the planner ticks every 15
-  min while the executor ticks every 1 min, finishing or timing out `DHW`
-  latches `intent.generated_utc` (`_dhw_completed_intent_utc`) so stale intents
-  cannot immediately re-trigger `DHW`. A `900 s` pre-Tank timeout also adds an
-  `1800 s` monotonic retry backoff (`DHW_RETRY_BACKOFF_S`).
+- **DHW re-trigger latch & timeout backoff (`DhwSessionTracker` in
+  `hp_guards.py`):** Because the planner ticks every 15 min while the executor
+  ticks every 1 min, finishing or timing out `DHW` latches
+  `intent.generated_utc` so stale intents cannot immediately re-trigger `DHW`. A
+  `900 s` pre-Tank timeout also adds an `1800 s` monotonic retry backoff
+  (`DHW_RETRY_BACKOFF_S`).
 - **EEPROM budget (`EepromBudget`):** Caps routine mainboard writes at
   `eeprom_daily_cap` per rolling 24 h (warning at `80 %`); stop/safety commands
   bypass the cap.

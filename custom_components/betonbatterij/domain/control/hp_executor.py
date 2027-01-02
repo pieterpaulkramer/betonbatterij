@@ -26,7 +26,6 @@ Pure Python (`"requirements": []`) with zero `homeassistant.*`, `numpy`,
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
@@ -45,7 +44,6 @@ from ..control_contracts import (
     ValveIntentKind,
     WpOperatingModeCommand,
 )
-from ..physics import building
 from . import hp_guards
 from .hp_guards import (
     TEMP_EPS_C,
@@ -54,14 +52,15 @@ from .hp_guards import (
     EepromBudget,
     elapsed_at_least,
 )
+from .hydraulic_sequencer import (
+    HydraulicSequencer,
+    HydraulicStepOutcome,
+    SecondaryMode,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_BUFFER_OFFSETS: contracts.BufferSensorOffsets = contracts.BufferSensorOffsets()
 
-VALVE_PREOPEN_S: float = building.WAX_VALVE_OPEN_TIME_S
-PUMP_STOP_DRAIN_S: float = 5.0
-PUMP_STOP_DRAIN_MAX_WAIT_S: float = 10.0
-PUMP_STOP_DRAIN_RETRY_S: float = 2.0
 DEFROST_RECOVERY_S: float = 300.0
 PVC_IMMEDIATE_DELTA_C: float = 0.1
 PVC_DEBOUNCE_TICKS: Final[int] = 2
@@ -100,16 +99,6 @@ def _is_heishamon_direct_ready(telemetry: ExecutionTelemetry) -> bool:
     return _is_heishamon_available(telemetry) and telemetry.wp_heating_mode == "direct"
 
 
-def _drain_follow_up_s(now_mono: float, drain_start_mono: float) -> float:
-    """Computes follow-up delay during pump-stop drain (`2.0 s` retry >= 5 s)."""
-    elapsed_s = now_mono - drain_start_mono
-    if elapsed_at_least(now_mono, drain_start_mono, PUMP_STOP_DRAIN_S):
-        return min(
-            PUMP_STOP_DRAIN_RETRY_S, max(0.0, PUMP_STOP_DRAIN_MAX_WAIT_S - elapsed_s)
-        )
-    return max(0.5, PUMP_STOP_DRAIN_S - elapsed_s)
-
-
 @dataclass(slots=True)
 class _StepContext:
     """Per-tick working scratchpad for `HpExecutor.step`."""
@@ -124,12 +113,9 @@ class _StepContext:
     z1_target_c: int | None = None
     operating_mode: WpOperatingModeCommand | None = None
     dhw_target_c: int | None = None
-    ec_pump_on: bool | None = None
-    follow_up_s: float | None = None
     open_online_zones: list[zones.ZoneKey] = field(default_factory=list)
     requested_online_zones: list[zones.ZoneKey] = field(default_factory=list)
     online_zones: list[zones.ZoneKey] = field(default_factory=list)
-    valve_commands: dict[zones.ZoneKey, bool] = field(default_factory=dict)
     harvest_zones: tuple[zones.ZoneKey, ...] = ()
     reasons: list[ReasonCode] = field(default_factory=list)
     compressor_freq_hz: float = 0.0
@@ -159,7 +145,7 @@ class _PrimaryDecision:
 class _SecondaryDecision:
     """Output of Layer 2B secondary EC-pump and floor-valve reconciliation."""
 
-    mode: Literal["cv", "harvest", "exercise", "idle"]
+    mode: SecondaryMode
     desired_valves: tuple[zones.ZoneKey, ...] = ()
     want_pump: bool = False
 
@@ -221,11 +207,10 @@ class HpExecutor:
 
         self._dhw: DhwSessionTracker = DhwSessionTracker()
 
-        self._drain_started_mono: float | None = None
         self._last_exercise_utc: int | None = None
         self._exercise: _ExerciseState | None = None
 
-        self._valve_opened_mono: dict[zones.ZoneKey, float] = {}
+        self._hydraulics: HydraulicSequencer = HydraulicSequencer()
         self._eeprom: EepromBudget = EepromBudget()
         self._harvest: BufferHarvestGuard = BufferHarvestGuard()
 
@@ -389,8 +374,9 @@ class HpExecutor:
                 or harvest.active
                 or tel.ec_pump_on is True
             )
-            anchor = mono_now - VALVE_PREOPEN_S if flow_active else mono_now
-            executor._valve_opened_mono = {z: anchor for z in open_online}
+            executor._hydraulics.seed_open_valves(
+                open_online, mono_now, preopened=flow_active
+            )
 
         executor._primary_activity, executor._secondary_activity = (
             executor._derive_restored_activities(mono_now, tel)
@@ -502,12 +488,27 @@ class HpExecutor:
         secondary = self._reconcile_secondary(ctx, primary)
 
         # Layer 3: Universal hydraulic invariant enforcement.
-        secondary_activity = self._reconcile_hydraulics(
-            ctx, secondary, was_harvest_active=was_harvest_active
+        hydraulic = self._hydraulics.reconcile(
+            mode=secondary.mode,
+            desired_valves=secondary.desired_valves,
+            want_pump=secondary.want_pump,
+            open_online_zones=ctx.open_online_zones,
+            telemetry=ctx.telemetry,
+            pvc_overtemp_trip=ctx.pvc_overtemp_trip,
+            monotonic_s=ctx.monotonic_s,
         )
+        if secondary.mode == "harvest":
+            if hydraulic.activity is SecondaryActivity.DRAINING:
+                if not was_harvest_active:
+                    self._harvest.clear_active()
+            else:
+                ctx.add_reason(ReasonCode.BUFFER_HARVEST)
+                ctx.harvest_zones = secondary.desired_valves
 
         self._apply_pending_dhw_target(ctx)
-        return self._finalize_plan(ctx, primary.activity, secondary_activity)
+        return self._finalize_plan(
+            ctx, primary.activity, hydraulic.activity, hydraulic=hydraulic
+        )
 
     def _prepare_step(
         self,
@@ -550,13 +551,10 @@ class HpExecutor:
         if len(ctx.online_zones) < len(zones.CANONICAL_ZONE_KEYS):
             ctx.add_reason(ReasonCode.MANIFOLD_OFFLINE)
 
-        online_set = set(ctx.online_zones)
-        for z in zones.CANONICAL_ZONE_KEYS:
-            if z in online_set and telemetry.valve_open_by_zone.get(z, False):
-                ctx.open_online_zones.append(z)
-                self._valve_opened_mono.setdefault(z, monotonic_s)
-            else:
-                self._valve_opened_mono.pop(z, None)
+        ctx.open_online_zones = [
+            z for z in ctx.online_zones if telemetry.valve_open_by_zone.get(z, False)
+        ]
+        self._hydraulics.sync_open_valves(ctx.open_online_zones, monotonic_s)
 
         ctx.requested_online_zones = [
             z
@@ -625,7 +623,7 @@ class HpExecutor:
             self._cv = None
             self._dhw.clear_session()
             self._clear_exercise()
-            self._drain_started_mono = None
+            self._hydraulics.clear_drain()
             self._harvest.clear_active()
             ctx.add_reason(ReasonCode.WP_COOLING)
             return PrimaryActivity.COOLING_PASSTHROUGH
@@ -699,7 +697,7 @@ class HpExecutor:
                     hp_guards.normalize_operating_mode(ctx.telemetry.wp_operating_mode)
                     != "heat_only"
                 )
-                if needs_heat_only or not self._preopen_ready(
+                if needs_heat_only or not self._hydraulics.is_preopen_ready(
                     ctx.requested_online_zones, ctx.monotonic_s
                 ):
                     self._write_heatpump(ctx, desired=False, is_stop_or_safety=True)
@@ -1002,8 +1000,6 @@ class HpExecutor:
         )
         if harvest_zones:
             self._clear_exercise()
-            ctx.add_reason(ReasonCode.BUFFER_HARVEST)
-            ctx.harvest_zones = tuple(harvest_zones)
             return _SecondaryDecision(
                 mode="harvest",
                 desired_valves=tuple(harvest_zones),
@@ -1041,20 +1037,15 @@ class HpExecutor:
 
         exercise = self._exercise
         if exercise.phase == "preopen":
-            all_open_ready = all(
-                elapsed_at_least(
-                    ctx.monotonic_s,
-                    self._valve_opened_mono.get(z),
-                    SUMMER_EXERCISE_PREOPEN_S,
-                )
-                for z in ctx.online_zones
+            all_open_ready = self._hydraulics.all_open_for(
+                ctx.online_zones, ctx.monotonic_s, SUMMER_EXERCISE_PREOPEN_S
             )
             preopen_elapsed = elapsed_at_least(
                 ctx.monotonic_s, exercise.phase_mono, SUMMER_EXERCISE_PREOPEN_S
             )
             ready_to_pump = all_open_ready or (
                 preopen_elapsed
-                and self._preopen_ready(ctx.online_zones, ctx.monotonic_s)
+                and self._hydraulics.is_preopen_ready(ctx.online_zones, ctx.monotonic_s)
             )
             if preopen_elapsed and not ready_to_pump:
                 self._clear_exercise()
@@ -1082,129 +1073,6 @@ class HpExecutor:
             desired_valves=tuple(ctx.online_zones),
             want_pump=True,
         )
-
-    def _reconcile_hydraulics(
-        self,
-        ctx: _StepContext,
-        secondary: _SecondaryDecision,
-        *,
-        was_harvest_active: bool,
-    ) -> SecondaryActivity:
-        """Layer 3: Enforces 228 s preopen, hot-swap overlap, and 5 s drain."""
-        desired_valves = secondary.desired_valves
-        desired_set = set(desired_valves)
-        desired_ready = self._preopen_ready(desired_valves, ctx.monotonic_s)
-        pump_is_on = ctx.telemetry.ec_pump_on is True
-        active_map: dict[str, SecondaryActivity] = {
-            "cv": SecondaryActivity.CV_FLOW,
-            "harvest": SecondaryActivity.BUFFER_HARVEST,
-            "exercise": SecondaryActivity.SUMMER_EXERCISE,
-        }
-        stopped_activity = (
-            SecondaryActivity.SUMMER_EXERCISE
-            if secondary.mode == "exercise"
-            else (
-                SecondaryActivity.PREOPENING
-                if desired_valves
-                else SecondaryActivity.IDLE
-            )
-        )
-
-        # Desired flow ready: cancel any active drain and drive pump immediately.
-        if secondary.want_pump and desired_ready:
-            self._drain_started_mono = None
-            self._set_outputs(
-                ctx,
-                pump=True,
-                open_zones=desired_valves,
-                close_zones=[z for z in ctx.open_online_zones if z not in desired_set],
-            )
-            return active_map[secondary.mode]
-
-        # Hot-swap overlap while pump is running (only with a safe >= 228 s valve).
-        if (
-            secondary.want_pump
-            and pump_is_on
-            and self._drain_started_mono is None
-            and (held_zone := self._select_overlap_valve(ctx)) is not None
-        ):
-            self._set_outputs(
-                ctx,
-                pump=True,
-                open_zones=desired_valves,
-                close_zones=[
-                    z
-                    for z in ctx.open_online_zones
-                    if z not in desired_set and z is not held_zone
-                ],
-            )
-            return active_map[secondary.mode]
-
-        # Pump on (or draining) with no safe hot-swap path: 5 s / 10 s drain.
-        if self._drain_started_mono is not None or (
-            pump_is_on and bool(ctx.open_online_zones)
-        ):
-            if not self._step_drain(ctx):
-                ctx.harvest_zones = ()
-                if secondary.mode == "harvest":
-                    if ReasonCode.BUFFER_HARVEST in ctx.reasons:
-                        ctx.reasons.remove(ReasonCode.BUFFER_HARVEST)
-                    if not was_harvest_active:
-                        self._harvest.clear_active()
-                return SecondaryActivity.DRAINING
-            self._set_outputs(
-                ctx,
-                pump=False,
-                open_zones=desired_valves,
-                close_zones=[z for z in ctx.open_online_zones if z not in desired_set],
-            )
-            return stopped_activity
-
-        # Pump is off (or no valves are open): apply desired valve diff directly.
-        self._set_outputs(
-            ctx,
-            pump=False,
-            open_zones=desired_valves,
-            close_zones=[z for z in ctx.open_online_zones if z not in desired_set],
-        )
-        return stopped_activity
-
-    def _select_overlap_valve(self, ctx: _StepContext) -> zones.ZoneKey | None:
-        """Selects a safe `>= 228 s` preopened valve to hold during hot-swap."""
-        if not ctx.open_online_zones:
-            return None
-        if (
-            not ctx.pvc_overtemp_trip
-            and zones.ZoneKey.WK in ctx.open_online_zones
-            and self._preopen_ready((zones.ZoneKey.WK,), ctx.monotonic_s)
-        ):
-            return zones.ZoneKey.WK
-        preopened = [
-            z
-            for z in ctx.open_online_zones
-            if not (ctx.pvc_overtemp_trip and z is zones.ZoneKey.WK)
-            and self._preopen_ready((z,), ctx.monotonic_s)
-        ]
-        if not preopened:
-            return None
-        return min(
-            preopened, key=lambda z: self._valve_opened_mono.get(z, ctx.monotonic_s)
-        )
-
-    def _step_drain(self, ctx: _StepContext) -> bool:
-        """Advances pump-stop coast-down drain; returns True when safe to close."""
-        if self._drain_started_mono is None:
-            self._drain_started_mono = ctx.monotonic_s
-        start = self._drain_started_mono
-        if elapsed_at_least(ctx.monotonic_s, start, PUMP_STOP_DRAIN_S) and (
-            ctx.telemetry.ec_pump_on is False
-            or elapsed_at_least(ctx.monotonic_s, start, PUMP_STOP_DRAIN_MAX_WAIT_S)
-        ):
-            self._drain_started_mono = None
-            return True
-        self._set_outputs(ctx, pump=False)
-        ctx.follow_up_s = _drain_follow_up_s(ctx.monotonic_s, start)
-        return False
 
     def _apply_pending_dhw_target(self, ctx: _StepContext) -> None:
         target_c = ctx.intent.dhw_target_temp_c
@@ -1307,16 +1175,6 @@ class HpExecutor:
             monotonic_s, self._comp_stopped_mono, self.options.min_off_s
         )
 
-    def _preopen_ready(
-        self, zone_keys: Sequence[zones.ZoneKey], monotonic_s: float
-    ) -> bool:
-        return any(
-            elapsed_at_least(
-                monotonic_s, self._valve_opened_mono.get(z), VALVE_PREOPEN_S
-            )
-            for z in zone_keys
-        )
-
     def _authorize_eeprom(
         self,
         ctx: _StepContext,
@@ -1398,41 +1256,23 @@ class HpExecutor:
         self._last_z1_target_c = clamped
         return True
 
-    def _set_outputs(
-        self,
-        ctx: _StepContext,
-        *,
-        pump: bool | None,
-        open_zones: Sequence[zones.ZoneKey] = (),
-        close_zones: Sequence[zones.ZoneKey] = (),
-    ) -> None:
-        for zone_list, desired_open in ((open_zones, True), (close_zones, False)):
-            for z in zone_list:
-                if z.manifold_node_id in ctx.telemetry.offline_manifolds:
-                    continue
-                if (
-                    bool(ctx.telemetry.valve_open_by_zone.get(z, False))
-                    is not desired_open
-                ):
-                    ctx.valve_commands[z] = desired_open
-                if desired_open:
-                    self._valve_opened_mono.setdefault(z, ctx.monotonic_s)
-                else:
-                    self._valve_opened_mono.pop(z, None)
-
-        if pump is not None and ctx.telemetry.ec_pump_on is not pump:
-            ctx.ec_pump_on = pump
-
     def _finalize_plan(
         self,
         ctx: _StepContext,
         primary_activity: PrimaryActivity,
         secondary_activity: SecondaryActivity,
+        *,
+        hydraulic: HydraulicStepOutcome | None = None,
     ) -> ActuatorStepPlan:
         self._primary_activity = primary_activity
         self._secondary_activity = secondary_activity
         tel = ctx.telemetry
         cap = self.options.eeprom_daily_cap
+        ec_pump_cmd = hydraulic.ec_pump_cmd if hydraulic is not None else None
+        valve_cmds = (
+            hydraulic.valve_cmds if hydraulic is not None else primitives.EMPTY_MAPPING
+        )
+        follow_up_s = hydraulic.follow_up_s if hydraulic is not None else None
         desired = DesiredActuatorState(
             wp_z1_target_c=(
                 ctx.z1_target_c
@@ -1440,7 +1280,7 @@ class HpExecutor:
                 else tel.wp_z1_target_temp_c
             ),
             ec_pump_on=(
-                ctx.ec_pump_on if ctx.ec_pump_on is not None else bool(tel.ec_pump_on)
+                ec_pump_cmd if ec_pump_cmd is not None else bool(tel.ec_pump_on)
             ),
             sonoff_heater_on=bool(tel.dhw.sonoff_heater_on),
         )
@@ -1453,10 +1293,10 @@ class HpExecutor:
             wp_operating_mode_cmd=ctx.operating_mode,
             wp_force_dhw_cmd=ctx.force_dhw_pulse,
             wp_dhw_target_cmd=ctx.dhw_target_c,
-            ec_pump_cmd=ctx.ec_pump_on,
-            valve_cmds=dict(ctx.valve_commands),
+            ec_pump_cmd=ec_pump_cmd,
+            valve_cmds=valve_cmds,
             harvest_zones=ctx.harvest_zones,
-            follow_up_delay_s=ctx.follow_up_s,
+            follow_up_delay_s=follow_up_s,
             eeprom_writes_24h=self._eeprom.writes_24h,
             eeprom_cap_hit=self._eeprom.is_cap_hit(cap),
             eeprom_blocked_demand=ctx.eeprom_blocked_demand,
