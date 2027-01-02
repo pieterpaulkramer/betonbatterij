@@ -451,7 +451,8 @@ def resolve_active_cv_state(
         not live_telemetry.wp_cooling_active
         and live_telemetry.dhw.threeway_valve != "Tank"
         and primitives.is_finite_float(live_telemetry.wp_compressor_freq_hz)
-        and float(live_telemetry.wp_compressor_freq_hz) >= 15.0
+        and float(live_telemetry.wp_compressor_freq_hz)
+        >= hp_executor.COMPRESSOR_RUNNING_HZ
     )
     z1_target_c = live_telemetry.wp_z1_target_temp_c
     if (

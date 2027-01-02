@@ -1,7 +1,9 @@
-"""Typed hardware guards, EEPROM budget, buffer-harvest guard, and helpers.
+"""Typed hardware guards, EEPROM budget, DHW tracker, buffer-harvest guard, and helpers.
 
 Supports `hp_executor.py` with cohesive typed guards and helpers for:
 - Rolling 24-hour Panasonic EEPROM write-cap tracking
+- DHW session lifecycle tracking (completion latch, start timeout, retry
+  backoff, defrost-duration shift, and Force-DHW pulse pacing)
 - 200 L buffer-harvesting valve filtering, per-zone `T_floor_ref`, Schmitt
   trigger, room hysteresis, per-zone 60 s debounce, and 25-minute cooldown
 - Conservative NTP restart anchor reconstruction and operating-mode parsing
@@ -16,6 +18,7 @@ import logging
 import math
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final
 
@@ -33,6 +36,9 @@ _LOGGER = logging.getLogger(__name__)
 
 EEPROM_WINDOW_S: int = 86_400
 EEPROM_WARNING_RATIO: float = 0.80
+DHW_FORCE_PULSE_INTERVAL_S: float = 300.0
+DHW_START_TIMEOUT_S: float = 900.0
+DHW_RETRY_BACKOFF_S: float = 1800.0
 BUFFER_HARVEST_START_MARGIN_C: float = 2.5
 BUFFER_HARVEST_STOP_MARGIN_C: float = primitives.BUFFER_HARVEST_MARGIN_C
 BUFFER_HARVEST_MIN_START_TEMP_C: float = 22.0
@@ -214,6 +220,180 @@ class EepromBudget:
 
     def is_warning(self, daily_cap: int) -> bool:
         return len(self._timestamps) >= max(1, int(daily_cap * EEPROM_WARNING_RATIO))
+
+
+@dataclass(frozen=True, slots=True)
+class _DhwSession:
+    """Active DHW session state (guarantees non-None `started_mono`)."""
+
+    started_mono: float
+    comp_ran: bool = False
+    seen_tank: bool = False
+    last_pulse_mono: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DhwExitOutcome:
+    """Result of a completed, cancelled, or timed-out DHW session."""
+
+    comp_ran: bool
+
+
+class DhwSessionTracker:
+    """Tracks active DHW sessions, completion latches, and timeout backoff."""
+
+    __slots__ = (
+        "_completed_intent_utc",
+        "_just_completed",
+        "_retry_after_mono",
+        "_session",
+    )
+
+    def __init__(self) -> None:
+        self._session: _DhwSession | None = None
+        self._just_completed: bool = False
+        self._completed_intent_utc: int | None = None
+        self._retry_after_mono: float | None = None
+
+    @classmethod
+    def from_restored_session(
+        cls,
+        *,
+        started_mono: float,
+        seen_tank: bool,
+        comp_ran: bool,
+    ) -> DhwSessionTracker:
+        """Constructs a tracker restored into an active live DHW session."""
+        tracker = cls()
+        tracker._session = _DhwSession(
+            started_mono=started_mono,
+            comp_ran=comp_ran,
+            seen_tank=seen_tank,
+        )
+        return tracker
+
+    @property
+    def active(self) -> bool:
+        """True while a DHW session is active."""
+        return self._session is not None
+
+    @property
+    def just_completed(self) -> bool:
+        """True iff the most recent tick finished DHW after seeing `'Tank'`."""
+        return self._just_completed
+
+    def begin_tick(self, intent: ControlIntent) -> None:
+        """Resets per-tick completion flag and clears stale latches for `intent`."""
+        self._just_completed = False
+        # Planner refreshes every 15 min while executor ticks every 1 min: latch
+        # the completed intent timestamp so stale `dhw_run_requested` cannot
+        # immediately re-trigger DHW until a newer intent arrives.
+        if (
+            self._completed_intent_utc is not None
+            and intent.generated_utc != self._completed_intent_utc
+        ):
+            self._completed_intent_utc = None
+        if not intent.dhw_run_requested:
+            self._retry_after_mono = None
+
+    def shift_for_defrost(self, dur_s: float) -> None:
+        """Shifts pre-Tank start anchor forward by defrost duration."""
+        if self._session is not None and not self._session.seen_tank:
+            self._session = replace(
+                self._session, started_mono=self._session.started_mono + dur_s
+            )
+
+    def clear_session(self) -> None:
+        """Clears active DHW session state while preserving cross-tick latches."""
+        self._session = None
+
+    def is_start_blocked(self, intent: ControlIntent, monotonic_s: float) -> bool:
+        """True when completion latch or timeout backoff blocks a planned start."""
+        return self._completed_intent_utc == intent.generated_utc or (
+            self._retry_after_mono is not None
+            and monotonic_s < self._retry_after_mono - MONO_EPS_S
+        )
+
+    def check_exit(
+        self,
+        *,
+        threeway_valve: str,
+        dhw_run_requested: bool,
+        intent_generated_utc: int,
+        comp_running: bool,
+        monotonic_s: float,
+    ) -> DhwExitOutcome | None:
+        """Exits an active DHW session on completion, cancellation, or timeout."""
+        session = self._session
+        if session is None or threeway_valve != "Room":
+            return None
+        timed_out = not session.seen_tank and elapsed_at_least(
+            monotonic_s, session.started_mono, DHW_START_TIMEOUT_S
+        )
+        if not (session.seen_tank or not dhw_run_requested or timed_out):
+            return None
+        if timed_out:
+            _LOGGER.warning(
+                "DHW start timed out after %.0f s waiting for 3-way valve Tank",
+                monotonic_s - session.started_mono,
+            )
+        comp_ran = session.comp_ran or comp_running
+        self._session = None
+        if session.seen_tank:
+            self._just_completed = True
+            self._completed_intent_utc = intent_generated_utc
+            self._retry_after_mono = None
+        elif timed_out:
+            self._completed_intent_utc = intent_generated_utc
+            self._retry_after_mono = monotonic_s + DHW_RETRY_BACKOFF_S
+        return DhwExitOutcome(comp_ran=comp_ran)
+
+    def observe_active(
+        self,
+        *,
+        monotonic_s: float,
+        live_tank: bool,
+        comp_running: bool,
+    ) -> None:
+        """Starts or updates the active DHW session from live telemetry."""
+        session = self._session
+        if session is None:
+            self._session = _DhwSession(
+                started_mono=monotonic_s,
+                comp_ran=comp_running,
+                seen_tank=live_tank,
+            )
+        else:
+            self._session = replace(
+                session,
+                seen_tank=session.seen_tank or live_tank,
+                comp_ran=session.comp_ran or comp_running,
+            )
+
+    def should_force_pulse(
+        self,
+        *,
+        threeway_valve: str,
+        force_pulse_requested: bool,
+        monotonic_s: float,
+    ) -> bool:
+        """True when a Force-DHW pulse should be emitted on this tick."""
+        session = self._session
+        if session is None or threeway_valve == "Tank":
+            return False
+        auto_fallback_due = threeway_valve == "Room" and elapsed_at_least(
+            monotonic_s, session.started_mono, DHW_FORCE_PULSE_INTERVAL_S
+        )
+        if not (force_pulse_requested or auto_fallback_due):
+            return False
+        return session.last_pulse_mono is None or elapsed_at_least(
+            monotonic_s, session.last_pulse_mono, DHW_FORCE_PULSE_INTERVAL_S
+        )
+
+    def mark_pulse(self, monotonic_s: float) -> None:
+        """Records the monotonic timestamp of an emitted Force-DHW pulse."""
+        if self._session is not None:
+            self._session = replace(self._session, last_pulse_mono=monotonic_s)
 
 
 class BufferHarvestGuard:

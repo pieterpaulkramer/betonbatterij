@@ -936,7 +936,6 @@ _HA_ENTITY_BASES: frozenset[str] = frozenset(
 # Migrate to `[tool.ruff.lint] select = [..., "PLR0902"]` once Ruff supports it.
 _PLR0902_MAX_DEFAULT: int = 20
 _PLR0902_RATCHET: Mapping[str, int] = {
-    "domain/control/hp_executor.py::HpExecutor": 29,
     "runtime/coordinator.py::BetonBatterijCoordinator": 25,
 }
 
@@ -1223,7 +1222,6 @@ _NON_FROZEN_DATACLASS_ALLOWLIST: frozenset[str] = frozenset(
         "domain/calibration/kalman_tape.py::_KalmanStepState",
         "domain/control/hp_executor.py::_StepContext",
         "domain/control/hp_executor.py::_DefrostState",
-        "domain/control/hp_executor.py::_StartKickState",
         "domain/control/hp_executor.py::_ExerciseState",
         "domain/control_contracts.py::DispatchReport",
         "domain/planner/rollout_evaluator.py::_RolloutState",

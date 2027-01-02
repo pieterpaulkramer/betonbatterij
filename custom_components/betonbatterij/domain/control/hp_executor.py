@@ -27,8 +27,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import dataclass, field, replace
+from typing import Final, Literal
 
 from .. import contracts, primitives, zones
 from ..control_contracts import (
@@ -50,6 +50,7 @@ from . import hp_guards
 from .hp_guards import (
     TEMP_EPS_C,
     BufferHarvestGuard,
+    DhwSessionTracker,
     EepromBudget,
     elapsed_at_least,
 )
@@ -62,10 +63,8 @@ PUMP_STOP_DRAIN_S: float = 5.0
 PUMP_STOP_DRAIN_MAX_WAIT_S: float = 10.0
 PUMP_STOP_DRAIN_RETRY_S: float = 2.0
 DEFROST_RECOVERY_S: float = 300.0
-DHW_FORCE_PULSE_INTERVAL_S: float = 300.0
-DHW_START_TIMEOUT_S: float = 900.0
-DHW_RETRY_BACKOFF_S: float = 1800.0
 PVC_IMMEDIATE_DELTA_C: float = 0.1
+PVC_DEBOUNCE_TICKS: Final[int] = 2
 SUMMER_EXERCISE_INTERVAL_S: int = primitives.SUMMER_EXERCISE_INTERVAL_S
 COMPRESSOR_RUNNING_HZ: float = 15.0
 START_KICK_TIMEOUT_S: float = 900.0
@@ -75,6 +74,30 @@ STEP_DOWN_INTERVAL_S: float = 300.0
 STEP_DOWN_OUTLET_MARGIN_C: float = 0.50
 SUMMER_EXERCISE_PREOPEN_S: float = 240.0
 SUMMER_EXERCISE_PUMP_S: float = 300.0
+
+
+def _finite_compressor_freq_hz(telemetry: ExecutionTelemetry) -> float:
+    """Returns finite compressor frequency in Hz, defaulting to `0.0`."""
+    return (
+        float(telemetry.wp_compressor_freq_hz)
+        if primitives.is_finite_float(telemetry.wp_compressor_freq_hz)
+        else 0.0
+    )
+
+
+def _is_heishamon_available(telemetry: ExecutionTelemetry) -> bool:
+    """True when HeishaMon is online with heating mode, power, and op mode."""
+    return (
+        telemetry.heishamon_online
+        and telemetry.wp_heating_mode is not None
+        and telemetry.wp_heatpump_on is not None
+        and telemetry.wp_operating_mode is not None
+    )
+
+
+def _is_heishamon_direct_ready(telemetry: ExecutionTelemetry) -> bool:
+    """True when HeishaMon is available and in direct flow-temperature mode."""
+    return _is_heishamon_available(telemetry) and telemetry.wp_heating_mode == "direct"
 
 
 def _drain_follow_up_s(now_mono: float, drain_start_mono: float) -> float:
@@ -149,13 +172,22 @@ class _DefrostState:
     ended_mono: float | None = None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _StartKickState:
-    """Active warm-inlet Start-Kick session (excludes post-kick `_kick_stepdown`)."""
+    """Active warm-inlet Start-Kick session (excludes post-kick `kick_stepdown`)."""
 
     started_mono: float
     target_c: int
     comp_mono: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CvSession:
+    """Active CV heating or Start-Kick session state."""
+
+    started_mono: float | None = None
+    kick: _StartKickState | None = None
+    kick_stepdown: bool = False
 
 
 @dataclass(slots=True)
@@ -181,23 +213,13 @@ class HpExecutor:
         self._defrost: _DefrostState | None = None
         self._last_defrost_ended_mono: float | None = None
 
-        self._cv_active: bool = False
-        self._cv_started_mono: float | None = None
+        self._cv: _CvSession | None = None
         self._comp_stopped_mono: float | None = None
-        self._kick: _StartKickState | None = None
-        self._kick_stepdown: bool = False
         self._last_z1_write_mono: float | None = None
         self._last_z1_target_c: int | None = None
         self._step_down_mono: float | None = None
 
-        self._dhw_active: bool = False
-        self._dhw_started_mono: float | None = None
-        self._dhw_comp_ran: bool = False
-        self._dhw_seen_tank: bool = False
-        self._dhw_just_completed: bool = False
-        self._dhw_completed_intent_utc: int | None = None
-        self._dhw_retry_after_mono: float | None = None
-        self._last_dhw_pulse_mono: float | None = None
+        self._dhw: DhwSessionTracker = DhwSessionTracker()
 
         self._drain_started_mono: float | None = None
         self._last_exercise_utc: int | None = None
@@ -220,24 +242,11 @@ class HpExecutor:
     @property
     def dhw_just_completed(self) -> bool:
         """True iff the most recent `step()` finished DHW after seeing `'Tank'`."""
-        return self._dhw_just_completed
+        return self._dhw.just_completed
 
     def update_options(self, options: UserPlannerOptions) -> None:
         """Updates active user planner options."""
         self.options = options
-
-    def _clear_cv_state(self) -> None:
-        self._cv_active = False
-        self._cv_started_mono = None
-        self._kick = None
-        self._kick_stepdown = False
-
-    def _clear_dhw_state(self) -> None:
-        self._dhw_active = False
-        self._dhw_started_mono = None
-        self._dhw_comp_ran = False
-        self._dhw_seen_tank = False
-        self._last_dhw_pulse_mono = None
 
     def _clear_exercise(self) -> None:
         self._exercise = None
@@ -253,80 +262,69 @@ class HpExecutor:
         live_telemetry: ExecutionTelemetry | None = None,
     ) -> HpExecutor:
         """Constructs an executor restored with conservative `±60 s` NTP margins."""
-        executor = cls(options)
-        executor._last_clock = (mono_now, utc_now)
-        executor._cv_started_mono = hp_guards.reconstruct_min_guard_mono(
+        restored_cv_started_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.run_started_utc, utc_now, mono_now
         )
-        executor._comp_stopped_mono = hp_guards.reconstruct_min_guard_mono(
+        comp_stopped_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.run_stopped_utc, utc_now, mono_now
         )
         restored_defrost_ended_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.defrost_ended_utc, utc_now, mono_now
         )
-        executor._last_defrost_ended_mono = restored_defrost_ended_mono
-        executor._last_z1_write_mono = hp_guards.reconstruct_min_guard_mono(
+        last_defrost_ended_mono = restored_defrost_ended_mono
+        last_z1_write_mono = hp_guards.reconstruct_min_guard_mono(
             persisted.last_z1_write_utc, utc_now, mono_now
         )
-        executor._last_z1_target_c = persisted.last_z1_target_c
-        executor._last_exercise_utc = persisted.last_summer_exercise_utc
-        executor._eeprom = EepromBudget.from_persisted(
+        eeprom = EepromBudget.from_persisted(
             persisted.eeprom_write_timestamps_24h, utc_now
         )
 
         in_defrost_recovery = restored_defrost_ended_mono is not None and not (
             elapsed_at_least(mono_now, restored_defrost_ended_mono, DEFROST_RECOVERY_S)
         )
+        defrost: _DefrostState | None = None
         if live_telemetry is not None and live_telemetry.wp_defrosting:
-            executor._defrost = _DefrostState(started_mono=mono_now, ended_mono=None)
-            executor._last_defrost_ended_mono = None
+            defrost = _DefrostState(started_mono=mono_now, ended_mono=None)
+            last_defrost_ended_mono = None
         elif in_defrost_recovery:
-            executor._defrost = _DefrostState(
+            defrost = _DefrostState(
                 started_mono=mono_now,
                 ended_mono=restored_defrost_ended_mono,
             )
 
         tel = live_telemetry
         open_online: list[zones.ZoneKey] = []
+        cv: _CvSession | None = None
+        dhw = DhwSessionTracker()
         if tel is None:
-            executor._cv_active = persisted.wp_currently_running
+            if persisted.wp_currently_running:
+                cv = _CvSession(started_mono=restored_cv_started_mono)
             restore_harvest = persisted.harvest_started_utc is not None
         else:
-            f_comp = (
-                float(tel.wp_compressor_freq_hz)
-                if primitives.is_finite_float(tel.wp_compressor_freq_hz)
-                else 0.0
-            )
+            f_comp = _finite_compressor_freq_hz(tel)
             open_online = [
                 z
                 for z in zones.CANONICAL_ZONE_KEYS
                 if z.manifold_node_id not in tel.offline_manifolds
                 and tel.valve_open_by_zone.get(z) is True
             ]
-            heishamon_ready = (
-                tel.heishamon_online
-                and tel.wp_heating_mode is not None
-                and tel.wp_heatpump_on is not None
-                and tel.wp_operating_mode is not None
-            )
             op_mode = hp_guards.normalize_operating_mode(tel.wp_operating_mode)
-            if (
-                not tel.wp_cooling_active
-                and heishamon_ready
-                and tel.wp_heating_mode == "direct"
-            ):
+            if not tel.wp_cooling_active and _is_heishamon_direct_ready(tel):
                 if tel.dhw.threeway_valve == "Tank":
-                    executor._dhw_active = True
-                    executor._dhw_started_mono = mono_now
-                    executor._dhw_seen_tank = True
-                    executor._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
+                    dhw = DhwSessionTracker.from_restored_session(
+                        started_mono=mono_now,
+                        seen_tank=True,
+                        comp_ran=f_comp >= COMPRESSOR_RUNNING_HZ,
+                    )
                 elif tel.wp_heatpump_on is True and op_mode == "dhw_only":
-                    executor._dhw_active = True
-                    executor._dhw_started_mono = mono_now
-                    executor._dhw_seen_tank = False
-                    executor._dhw_comp_ran = f_comp >= COMPRESSOR_RUNNING_HZ
-                elif executor._defrost is not None:
-                    executor._cv_active = persisted.wp_currently_running
+                    dhw = DhwSessionTracker.from_restored_session(
+                        started_mono=mono_now,
+                        seen_tank=False,
+                        comp_ran=f_comp >= COMPRESSOR_RUNNING_HZ,
+                    )
+                elif defrost is not None:
+                    if persisted.wp_currently_running:
+                        cv = _CvSession(started_mono=restored_cv_started_mono)
                 elif (
                     tel.wp_heatpump_on is True
                     and op_mode in ("heat_only", "heat_dhw")
@@ -335,34 +333,34 @@ class HpExecutor:
                         or (tel.ec_pump_on is True and persisted.wp_currently_running)
                     )
                 ):
-                    executor._cv_active = True
-                    if (
-                        f_comp >= COMPRESSOR_RUNNING_HZ
-                        and executor._cv_started_mono is None
-                    ):
-                        executor._cv_started_mono = mono_now
+                    cv_started = (
+                        mono_now
+                        if f_comp >= COMPRESSOR_RUNNING_HZ
+                        and restored_cv_started_mono is None
+                        else restored_cv_started_mono
+                    )
+                    cv = _CvSession(started_mono=cv_started)
                 elif (
                     persisted.wp_currently_running
                     and tel.wp_heatpump_on is not True
                     and f_comp < COMPRESSOR_RUNNING_HZ
                 ):
-                    executor._comp_stopped_mono = mono_now
-                    executor._cv_started_mono = None
+                    comp_stopped_mono = mono_now
             elif (
                 not tel.wp_cooling_active
-                and (executor._defrost is not None or not heishamon_ready)
+                and (defrost is not None or not _is_heishamon_available(tel))
                 and persisted.wp_currently_running
             ):
-                executor._cv_active = True
+                cv = _CvSession(started_mono=restored_cv_started_mono)
 
             restore_harvest = (
                 persisted.harvest_started_utc is not None
                 and tel.ec_pump_on is True
-                and not executor._cv_active
+                and cv is None
                 and not tel.wp_cooling_active
             )
 
-        executor._harvest = BufferHarvestGuard.from_persisted(
+        harvest = BufferHarvestGuard.from_persisted(
             persisted.harvest_started_utc,
             persisted.harvest_stopped_utc,
             utc_now,
@@ -370,12 +368,25 @@ class HpExecutor:
             active_on_restore=restore_harvest,
             open_zones=open_online,
         )
+
+        executor = cls(options)
+        executor._eeprom = eeprom
+        executor._harvest = harvest
+        executor._dhw = dhw
+        executor._last_clock = (mono_now, utc_now)
+        executor._defrost = defrost
+        executor._last_defrost_ended_mono = last_defrost_ended_mono
+        executor._cv = cv
+        executor._comp_stopped_mono = comp_stopped_mono
+        executor._last_z1_write_mono = last_z1_write_mono
+        executor._last_z1_target_c = persisted.last_z1_target_c
+        executor._last_exercise_utc = persisted.last_summer_exercise_utc
         if tel is not None:
             flow_active = (
-                executor._defrost is not None
-                or executor._dhw_active
-                or executor._cv_active
-                or executor._harvest.active
+                defrost is not None
+                or dhw.active
+                or cv is not None
+                or harvest.active
                 or tel.ec_pump_on is True
             )
             anchor = mono_now - VALVE_PREOPEN_S if flow_active else mono_now
@@ -394,16 +405,11 @@ class HpExecutor:
         if tel is not None:
             if tel.wp_cooling_active:
                 return PrimaryActivity.COOLING_PASSTHROUGH, SecondaryActivity.HOLD
-            if (
-                not tel.heishamon_online
-                or tel.wp_heating_mode != "direct"
-                or tel.wp_heatpump_on is None
-                or tel.wp_operating_mode is None
-            ):
+            if not _is_heishamon_direct_ready(tel):
                 return PrimaryActivity.SAFE_HOLD, SecondaryActivity.HOLD
-        if self._dhw_active:
+        if self._dhw.active:
             primary = PrimaryActivity.DHW
-        elif self._cv_active:
+        elif self._cv is not None:
             primary = PrimaryActivity.CV_HEATING
         elif self._comp_stopped_mono is not None and not self._cooldown_ok(
             mono_now, frost_active=False
@@ -411,7 +417,7 @@ class HpExecutor:
             primary = PrimaryActivity.COOLDOWN
         else:
             primary = PrimaryActivity.IDLE
-        if self._cv_active:
+        if self._cv is not None:
             secondary = SecondaryActivity.CV_FLOW
         elif self._harvest.active:
             secondary = SecondaryActivity.BUFFER_HARVEST
@@ -437,8 +443,10 @@ class HpExecutor:
             return int(ref_utc - round(max(0.0, ref_mono_s - anchor_mono)))
 
         return ExecutionPersistenceState(
-            wp_currently_running=self._cv_active,
-            run_started_utc=_mono_to_utc(self._cv_started_mono),
+            wp_currently_running=self._cv is not None,
+            run_started_utc=_mono_to_utc(
+                self._cv.started_mono if self._cv is not None else None
+            ),
             run_stopped_utc=_mono_to_utc(self._comp_stopped_mono),
             harvest_started_utc=_mono_to_utc(self._harvest.started_mono),
             harvest_stopped_utc=_mono_to_utc(self._harvest.stopped_mono),
@@ -469,18 +477,8 @@ class HpExecutor:
     ) -> ActuatorStepPlan:
         """Executes one deterministic 1-minute tick and emits a step plan."""
         self._last_clock = (monotonic_s, now_utc)
-        self._dhw_just_completed = False
+        self._dhw.begin_tick(intent)
         self._eeprom.prune(now_utc)
-        # Planner refreshes every 15 min while executor ticks every 1 min: latch
-        # the completed intent timestamp so stale `dhw_run_requested` cannot
-        # immediately re-trigger DHW until a newer intent arrives.
-        if (
-            self._dhw_completed_intent_utc is not None
-            and intent.generated_utc != self._dhw_completed_intent_utc
-        ):
-            self._dhw_completed_intent_utc = None
-        if not intent.dhw_run_requested:
-            self._dhw_retry_after_mono = None
 
         ctx = self._prepare_step(
             intent,
@@ -539,7 +537,7 @@ class HpExecutor:
         )
         ctx.pvc_overtemp_trip = primitives.is_finite_float(surf_wk) and (
             surf_wk >= max_surf + PVC_IMMEDIATE_DELTA_C - TEMP_EPS_C
-            or self._pvc_ticks >= 2
+            or self._pvc_ticks >= PVC_DEBOUNCE_TICKS
         )
         if ctx.pvc_overtemp_trip:
             ctx.add_reason(ReasonCode.PVC_FLOOR_CAP)
@@ -579,11 +577,7 @@ class HpExecutor:
         if ctx.frost_guard_active:
             ctx.add_reason(ReasonCode.FROST_GUARD)
 
-        ctx.compressor_freq_hz = (
-            float(telemetry.wp_compressor_freq_hz)
-            if primitives.is_finite_float(telemetry.wp_compressor_freq_hz)
-            else 0.0
-        )
+        ctx.compressor_freq_hz = _finite_compressor_freq_hz(telemetry)
         return ctx
 
     def _evaluate_global_vetoes(self, ctx: _StepContext) -> PrimaryActivity | None:
@@ -597,8 +591,10 @@ class HpExecutor:
             else:
                 self._defrost.ended_mono = None
             self._last_defrost_ended_mono = None
-            if self._kick is not None:
-                self._kick.comp_mono = None
+            if self._cv is not None and self._cv.kick is not None:
+                self._cv = replace(
+                    self._cv, kick=replace(self._cv.kick, comp_mono=None)
+                )
             ctx.add_reason(ReasonCode.DEFROST_ACTIVE)
             return PrimaryActivity.DEFROST_HOLD
 
@@ -612,17 +608,22 @@ class HpExecutor:
                 ctx.add_reason(ReasonCode.DEFROST_ACTIVE)
                 return PrimaryActivity.DEFROST_HOLD
             defrost_dur_s = max(0.0, ctx.monotonic_s - defrost.started_mono)
-            if self._kick is not None:
-                self._kick.started_mono += defrost_dur_s
-            if self._dhw_started_mono is not None and not self._dhw_seen_tank:
-                self._dhw_started_mono += defrost_dur_s
+            if self._cv is not None and self._cv.kick is not None:
+                self._cv = replace(
+                    self._cv,
+                    kick=replace(
+                        self._cv.kick,
+                        started_mono=self._cv.kick.started_mono + defrost_dur_s,
+                    ),
+                )
+            self._dhw.shift_for_defrost(defrost_dur_s)
             self._last_defrost_ended_mono = defrost.ended_mono
             self._defrost = None
 
         # Cooling passthrough: hands off actuators cleanly to native cooling.
         if tel.wp_cooling_active:
-            self._clear_cv_state()
-            self._clear_dhw_state()
+            self._cv = None
+            self._dhw.clear_session()
             self._clear_exercise()
             self._drain_started_mono = None
             self._harvest.clear_active()
@@ -632,12 +633,7 @@ class HpExecutor:
         # Safe Hold: compensation-curve mode interprets Z1 writes as curve
         # shifts (-5..+5) instead of absolute °C targets, and unavailable
         # heatpump_state or operating_mode cannot be reconciled safely.
-        if (
-            not tel.heishamon_online
-            or tel.wp_heating_mode != "direct"
-            or tel.wp_heatpump_on is None
-            or tel.wp_operating_mode is None
-        ):
+        if not _is_heishamon_direct_ready(tel):
             ctx.heating_mode_mismatch = tel.wp_heating_mode != "direct" and (
                 tel.heishamon_online or tel.wp_heating_mode is not None
             )
@@ -648,9 +644,9 @@ class HpExecutor:
                 and ctx.pvc_overtemp_trip
             ):
                 self._write_heatpump(ctx, desired=False, is_stop_or_safety=True)
-                if self._cv_active:
+                if self._cv is not None:
                     self._comp_stopped_mono = ctx.monotonic_s
-                self._clear_cv_state()
+                self._cv = None
             return PrimaryActivity.SAFE_HOLD
 
         return None
@@ -659,12 +655,12 @@ class HpExecutor:
         """Layer 2A: Reconciles primary heat-pump circuit (DHW vs. CV vs. idle)."""
         # Latch CV compressor start before checking min-run for planned DHW.
         if (
-            self._cv_active
-            and self._kick is None
-            and self._cv_started_mono is None
+            self._cv is not None
+            and self._cv.kick is None
+            and self._cv.started_mono is None
             and ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ
         ):
-            self._cv_started_mono = ctx.monotonic_s
+            self._cv = replace(self._cv, started_mono=ctx.monotonic_s)
             self._comp_stopped_mono = None
 
         # Priority 1: DHW (completion/timeout, live Tank, active, or planned).
@@ -674,8 +670,8 @@ class HpExecutor:
 
         # Priority 2: CV (currently active or newly requested).
         cv_just_stopped = False
-        if self._cv_active:
-            active_decision = self._step_active_cv(ctx)
+        if self._cv is not None:
+            active_decision = self._step_active_cv(ctx, self._cv)
             if active_decision is not None:
                 return active_decision
             cv_just_stopped = True
@@ -737,100 +733,63 @@ class HpExecutor:
         )
 
     def _reconcile_dhw(self, ctx: _StepContext) -> _PrimaryDecision | None:
-        """Reconciles DHW exit/timeout, entry/hold, and outside-DHW cleanup."""
+        """Reconciles DHW exit/timeout and active or planned DHW entry/hold."""
         # First detect DHW completion, cancellation, or 900 s start timeout so
         # the same tick can continue cleanly.
-        dhw_start_timed_out = (
-            self._dhw_active
-            and not self._dhw_seen_tank
-            and ctx.telemetry.dhw.threeway_valve == "Room"
-            and self._dhw_started_mono is not None
-            and elapsed_at_least(
-                ctx.monotonic_s, self._dhw_started_mono, DHW_START_TIMEOUT_S
-            )
+        comp_running = ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ
+        exit_outcome = self._dhw.check_exit(
+            threeway_valve=ctx.telemetry.dhw.threeway_valve,
+            dhw_run_requested=ctx.intent.dhw_run_requested,
+            intent_generated_utc=ctx.intent.generated_utc,
+            comp_running=comp_running,
+            monotonic_s=ctx.monotonic_s,
         )
-        if (
-            self._dhw_active
-            and ctx.telemetry.dhw.threeway_valve == "Room"
-            and (
-                self._dhw_seen_tank
-                or not ctx.intent.dhw_run_requested
-                or dhw_start_timed_out
-            )
-        ):
-            if dhw_start_timed_out and self._dhw_started_mono is not None:
-                _LOGGER.warning(
-                    "DHW start timed out after %.0f s waiting for 3-way valve Tank",
-                    ctx.monotonic_s - self._dhw_started_mono,
-                )
-            completed_via_tank = self._dhw_seen_tank
-            comp_ran = self._dhw_comp_ran or (
-                ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ
-            )
-            self._clear_dhw_state()
-            if completed_via_tank:
-                self._dhw_just_completed = True
-                self._dhw_completed_intent_utc = ctx.intent.generated_utc
-                self._dhw_retry_after_mono = None
-            elif dhw_start_timed_out:
-                self._dhw_completed_intent_utc = ctx.intent.generated_utc
-                self._dhw_retry_after_mono = ctx.monotonic_s + DHW_RETRY_BACKOFF_S
+        if exit_outcome is not None:
             self._write_heatpump(ctx, desired=False, is_stop_or_safety=True)
-            if comp_ran:
+            if exit_outcome.comp_ran:
                 self._comp_stopped_mono = ctx.monotonic_s
 
         live_tank = ctx.telemetry.dhw.threeway_valve == "Tank"
-        enter_dhw = live_tank or self._dhw_active
+        enter_dhw = live_tank or self._dhw.active
         if not enter_dhw and self._can_start_planned_dhw(ctx):
-            self._clear_dhw_state()
             enter_dhw = self._ensure_dhw_hw_on(ctx)
             if not enter_dhw and self._eeprom.is_cap_hit(self.options.eeprom_daily_cap):
                 ctx.eeprom_blocked_demand = True
-        if enter_dhw:
-            cv_just_stopped = False
-            was_cv_running = False
-            if self._cv_active:
-                was_cv_running = (
-                    self._cv_started_mono is not None
-                    or ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ
-                )
-                self._clear_cv_state()
-                cv_just_stopped = True
-            if not self._dhw_active:
-                self._dhw_started_mono = ctx.monotonic_s
-                self._dhw_comp_ran = False
-                self._dhw_seen_tank = False
-                self._last_dhw_pulse_mono = None
-            self._dhw_active = True
-            if self._dhw_started_mono is None:
-                self._dhw_started_mono = ctx.monotonic_s
-            if live_tank:
-                self._dhw_seen_tank = True
-            self._dhw_comp_ran = (
-                self._dhw_comp_ran
-                or was_cv_running
-                or (ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ)
-            )
-            self._activate_dhw(ctx)
-            ctx.add_reason(ReasonCode.DHW_ACTIVE)
-            return _PrimaryDecision(
-                activity=PrimaryActivity.DHW,
-                cv_just_stopped=cv_just_stopped,
-            )
+        if not enter_dhw:
+            return None
 
-        return None
+        cv_just_stopped = False
+        was_cv_running = False
+        if self._cv is not None:
+            was_cv_running = self._cv.started_mono is not None or comp_running
+            self._cv = None
+            cv_just_stopped = True
+        self._dhw.observe_active(
+            monotonic_s=ctx.monotonic_s,
+            live_tank=live_tank,
+            comp_running=was_cv_running or comp_running,
+        )
+        self._activate_dhw(ctx)
+        ctx.add_reason(ReasonCode.DHW_ACTIVE)
+        return _PrimaryDecision(
+            activity=PrimaryActivity.DHW,
+            cv_just_stopped=cv_just_stopped,
+        )
 
-    def _step_active_cv(self, ctx: _StepContext) -> _PrimaryDecision | None:
+    def _step_active_cv(
+        self, ctx: _StepContext, cv: _CvSession
+    ) -> _PrimaryDecision | None:
         """Steps an active CV Start-Kick or CV heating session; `None` if stopped."""
-        if self._kick is not None:
-            kick_decision = self._step_start_kick(ctx, self._kick)
+        if cv.kick is not None:
+            kick_decision = self._step_start_kick(ctx, cv, cv.kick)
             if kick_decision is not None:
                 return kick_decision
-            if not self._cv_active:
+            if self._cv is None:
                 return None
+            cv = self._cv
 
-        min_run_ok = self._cv_started_mono is None or elapsed_at_least(
-            ctx.monotonic_s, self._cv_started_mono, self.options.min_run_s
+        min_run_ok = cv.started_mono is None or elapsed_at_least(
+            ctx.monotonic_s, cv.started_mono, self.options.min_run_s
         )
         if (
             ctx.pvc_overtemp_trip
@@ -838,11 +797,11 @@ class HpExecutor:
             or (not ctx.intent.cv_run_requested and min_run_ok)
         ):
             self._comp_stopped_mono = ctx.monotonic_s
-            self._clear_cv_state()
+            self._cv = None
             return None
 
         self._ensure_cv_hw_on(ctx)
-        self._apply_cv_z1_target(ctx)
+        self._apply_cv_z1_target(ctx, cv)
         return _PrimaryDecision(
             activity=PrimaryActivity.CV_HEATING,
             cv_wants_valves=True,
@@ -851,14 +810,14 @@ class HpExecutor:
         )
 
     def _step_start_kick(
-        self, ctx: _StepContext, kick: _StartKickState
+        self, ctx: _StepContext, cv: _CvSession, kick: _StartKickState
     ) -> _PrimaryDecision | None:
         """Steps Start-Kick; returns decision if still kicking, else `None`."""
         if ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ:
             if kick.comp_mono is None:
-                kick.comp_mono = ctx.monotonic_s
-        else:
-            kick.comp_mono = None
+                kick = replace(kick, comp_mono=ctx.monotonic_s)
+        elif kick.comp_mono is not None:
+            kick = replace(kick, comp_mono=None)
 
         timed_out = (
             elapsed_at_least(ctx.monotonic_s, kick.started_mono, START_KICK_TIMEOUT_S)
@@ -880,15 +839,15 @@ class HpExecutor:
                     ctx.compressor_freq_hz,
                 )
             self._comp_stopped_mono = ctx.monotonic_s
-            self._clear_cv_state()
+            self._cv = None
             return None
 
         if elapsed_at_least(ctx.monotonic_s, kick.comp_mono, START_KICK_CONFIRM_S):
-            self._cv_started_mono = kick.comp_mono
-            self._kick = None
+            self._cv = replace(cv, started_mono=kick.comp_mono, kick=None)
             self._comp_stopped_mono = None
             return None
 
+        self._cv = replace(cv, kick=kick)
         self._ensure_cv_hw_on(ctx)
 
         ctx.add_reason(ReasonCode.START_KICK)
@@ -940,9 +899,6 @@ class HpExecutor:
         else:
             inlet_c = None
 
-        self._clear_cv_state()
-        self._cv_active = True
-
         # Warm-inlet Start-Kick: Panasonic direct mode keeps the compressor off
         # when T_inlet is within ~3 °C of target; temporarily lift Z1 target to
         # ceil(inlet + 3.5) until compressor holds >= 15 Hz for 120 s (900 s cap).
@@ -954,15 +910,19 @@ class HpExecutor:
             init_t = hp_guards.compute_start_kick_target_c(
                 target_c, inlet_c, self.options.t_sup_min_c, self.options.t_sup_max_c
             )
-            self._kick = _StartKickState(started_mono=ctx.monotonic_s, target_c=init_t)
-            self._kick_stepdown = init_t > target_c
+            self._cv = _CvSession(
+                kick=_StartKickState(started_mono=ctx.monotonic_s, target_c=init_t),
+                kick_stepdown=init_t > target_c,
+            )
             activity = PrimaryActivity.CV_START_KICK
             ctx.add_reason(ReasonCode.START_KICK)
         else:
             init_t = target_c
+            started_mono: float | None = None
             if ctx.compressor_freq_hz >= COMPRESSOR_RUNNING_HZ:
-                self._cv_started_mono = ctx.monotonic_s
+                started_mono = ctx.monotonic_s
                 self._comp_stopped_mono = None
+            self._cv = _CvSession(started_mono=started_mono)
             activity = PrimaryActivity.CV_HEATING
 
         self._write_z1_target(
@@ -975,7 +935,7 @@ class HpExecutor:
             cv_running_or_kicking=True,
         )
 
-    def _apply_cv_z1_target(self, ctx: _StepContext) -> None:
+    def _apply_cv_z1_target(self, ctx: _StepContext, cv: _CvSession) -> None:
         applied = (
             ctx.telemetry.wp_z1_target_temp_c
             if ctx.telemetry.wp_z1_target_temp_c is not None
@@ -990,7 +950,8 @@ class HpExecutor:
         )
 
         if applied is None or target_c >= applied:
-            self._kick_stepdown = False
+            if cv.kick_stepdown:
+                self._cv = replace(cv, kick_stepdown=False)
             if applied is None or target_c > applied:
                 self._write_z1_target(ctx, target_c, is_safety=ctx.frost_guard_active)
             return
@@ -1008,10 +969,10 @@ class HpExecutor:
             and step_down_ready
         ):
             next_t = max(self.options.t_sup_min_c, applied - 1)
-            if self._write_z1_target(ctx, next_t, bypass_min=self._kick_stepdown):
+            if self._write_z1_target(ctx, next_t, bypass_min=cv.kick_stepdown):
                 self._step_down_mono = ctx.monotonic_s
-                if self._kick_stepdown and next_t <= target_c:
-                    self._kick_stepdown = False
+                if cv.kick_stepdown and next_t <= target_c:
+                    self._cv = replace(cv, kick_stepdown=False)
 
     def _reconcile_secondary(
         self, ctx: _StepContext, primary: _PrimaryDecision
@@ -1251,7 +1212,7 @@ class HpExecutor:
             return
         raw = ctx.telemetry.dhw.heishamon_dhw_target_c
         cur = round(raw) if primitives.is_finite_float(raw) else None
-        if ctx.dhw_target_c == target_c or cur == target_c:
+        if target_c in (ctx.dhw_target_c, cur):
             return
         if self._authorize_eeprom(ctx, f"dhw_target_c={target_c}"):
             ctx.dhw_target_c = target_c
@@ -1275,26 +1236,13 @@ class HpExecutor:
             == "dhw_only"
             and ctx.telemetry.dhw.threeway_valve != "Tank"
         )
-        if not hw_ready_for_force:
-            return
-        auto_fallback_due = (
-            ctx.telemetry.dhw.threeway_valve == "Room"
-            and self._dhw_started_mono is not None
-            and elapsed_at_least(
-                ctx.monotonic_s, self._dhw_started_mono, DHW_FORCE_PULSE_INTERVAL_S
-            )
-        )
-        pulse_wanted = ctx.intent.dhw_force_pulse or auto_fallback_due
-        if pulse_wanted and (
-            self._last_dhw_pulse_mono is None
-            or elapsed_at_least(
-                ctx.monotonic_s,
-                self._last_dhw_pulse_mono,
-                DHW_FORCE_PULSE_INTERVAL_S,
-            )
+        if hw_ready_for_force and self._dhw.should_force_pulse(
+            threeway_valve=ctx.telemetry.dhw.threeway_valve,
+            force_pulse_requested=ctx.intent.dhw_force_pulse,
+            monotonic_s=ctx.monotonic_s,
         ):
             ctx.force_dhw_pulse = True
-            self._last_dhw_pulse_mono = ctx.monotonic_s
+            self._dhw.mark_pulse(ctx.monotonic_s)
 
     def _has_safe_cv_sink(self, ctx: _StepContext) -> bool:
         candidates = list(
@@ -1338,18 +1286,14 @@ class HpExecutor:
             not ctx.intent.dhw_run_requested
             or ctx.defer_planned_dhw
             or ctx.telemetry.dhw.sonoff_heater_on is True
-            or self._dhw_completed_intent_utc == ctx.intent.generated_utc
-            or (
-                self._dhw_retry_after_mono is not None
-                and ctx.monotonic_s < self._dhw_retry_after_mono - hp_guards.MONO_EPS_S
-            )
+            or self._dhw.is_start_blocked(ctx.intent, ctx.monotonic_s)
         ):
             return False
-        if self._cv_active:
-            if self._kick is not None:
+        if self._cv is not None:
+            if self._cv.kick is not None:
                 return False
-            return self._cv_started_mono is None or elapsed_at_least(
-                ctx.monotonic_s, self._cv_started_mono, self.options.min_run_s
+            return self._cv.started_mono is None or elapsed_at_least(
+                ctx.monotonic_s, self._cv.started_mono, self.options.min_run_s
             )
         if not self._cooldown_ok(ctx.monotonic_s, frost_active=False):
             ctx.add_reason(ReasonCode.MIN_OFF_COOLDOWN)
@@ -1411,7 +1355,7 @@ class HpExecutor:
         is_stop_or_safety: bool = False,
     ) -> bool:
         cur = hp_guards.normalize_operating_mode(ctx.telemetry.wp_operating_mode)
-        if ctx.operating_mode == desired or cur == desired:
+        if desired in (ctx.operating_mode, cur):
             return True
         if not self._authorize_eeprom(
             ctx, f"operating_mode={desired}", is_stop_or_safety=is_stop_or_safety

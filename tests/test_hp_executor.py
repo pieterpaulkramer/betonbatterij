@@ -4712,3 +4712,222 @@ def test_build_startup_hold_intent_maps_primary_activities() -> None:
             and zi.reason is cc.ReasonCode.ON_TARGET
             for zi in intent.zone_intents.values()
         )
+
+
+def test_dhw_session_tracker_lifecycle_latches_timeout_and_defrost_shift() -> None:
+    """`DhwSessionTracker` manages session state, pulse pacing, timeout, and latches."""
+    tracker = hp_guards.DhwSessionTracker()
+    dhw_intent_1 = _intent(ts_utc=BASE_UTC, dhw_run=True)
+    dhw_intent_2 = _intent(ts_utc=BASE_UTC + 900, dhw_run=True)
+    idle_intent = _intent(ts_utc=BASE_UTC + 900, dhw_run=False)
+
+    # Idle tracker does not exit or emit pulses.
+    assert tracker.active is False
+    assert tracker.just_completed is False
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Room", force_pulse_requested=True, monotonic_s=0.0
+        )
+        is False
+    )
+    assert (
+        tracker.check_exit(
+            threeway_valve="Room",
+            dhw_run_requested=True,
+            intent_generated_utc=BASE_UTC,
+            comp_running=False,
+            monotonic_s=0.0,
+        )
+        is None
+    )
+
+    # Planned start before Tank: explicit pulse pacing and auto-fallback after 300 s.
+    tracker.begin_tick(dhw_intent_1)
+    tracker.observe_active(monotonic_s=100.0, live_tank=False, comp_running=False)
+    assert tracker.active is True
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Room", force_pulse_requested=False, monotonic_s=100.0
+        )
+        is False
+    )
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Room", force_pulse_requested=True, monotonic_s=100.0
+        )
+        is True
+    )
+    tracker.mark_pulse(100.0)
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Room", force_pulse_requested=True, monotonic_s=399.0
+        )
+        is False
+    )
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Room", force_pulse_requested=False, monotonic_s=400.0
+        )
+        is True
+    )
+
+    # Defrost shift delays the 900 s pre-Tank start timeout by defrost duration.
+    tracker.shift_for_defrost(240.0)
+    assert (
+        tracker.check_exit(
+            threeway_valve="Room",
+            dhw_run_requested=True,
+            intent_generated_utc=BASE_UTC,
+            comp_running=False,
+            monotonic_s=1239.0,
+        )
+        is None
+    )
+
+    # Seeing Tank disables force pulses; Room then exits with completion latch.
+    tracker.observe_active(monotonic_s=1240.0, live_tank=True, comp_running=True)
+    assert (
+        tracker.should_force_pulse(
+            threeway_valve="Tank", force_pulse_requested=True, monotonic_s=1240.0
+        )
+        is False
+    )
+    exit_done = tracker.check_exit(
+        threeway_valve="Room",
+        dhw_run_requested=True,
+        intent_generated_utc=BASE_UTC,
+        comp_running=False,
+        monotonic_s=1300.0,
+    )
+    assert exit_done == hp_guards.DhwExitOutcome(comp_ran=True)
+    assert tracker.active is False
+    assert tracker.just_completed is True
+    assert tracker.is_start_blocked(dhw_intent_1, 1300.0) is True
+
+    # Same stale intent stays blocked on next tick; newer intent clears the latch.
+    tracker.begin_tick(dhw_intent_1)
+    assert tracker.just_completed is False
+    assert tracker.is_start_blocked(dhw_intent_1, 1360.0) is True
+    tracker.begin_tick(dhw_intent_2)
+    assert tracker.is_start_blocked(dhw_intent_2, 1360.0) is False
+
+    # Pre-Tank timeout (900 s) sets 1800 s backoff blocking even newer intents.
+    tracker.observe_active(monotonic_s=2000.0, live_tank=False, comp_running=False)
+    exit_to = tracker.check_exit(
+        threeway_valve="Room",
+        dhw_run_requested=True,
+        intent_generated_utc=dhw_intent_2.generated_utc,
+        comp_running=False,
+        monotonic_s=2900.0,
+    )
+    assert exit_to == hp_guards.DhwExitOutcome(comp_ran=False)
+    assert tracker.just_completed is False
+    dhw_intent_3 = _intent(ts_utc=BASE_UTC + 1800, dhw_run=True)
+    tracker.begin_tick(dhw_intent_3)
+    assert tracker.is_start_blocked(dhw_intent_3, 4699.0) is True
+    assert tracker.is_start_blocked(dhw_intent_3, 4700.0) is False
+
+    # Dropping dhw_run_requested clears backoff immediately; clear_session drops active.
+    tracker.begin_tick(idle_intent)
+    assert tracker.is_start_blocked(dhw_intent_3, 3000.0) is False
+    restored = hp_guards.DhwSessionTracker.from_restored_session(
+        started_mono=5000.0, seen_tank=False, comp_ran=False
+    )
+    assert restored.active is True
+    exit_cancel = restored.check_exit(
+        threeway_valve="Room",
+        dhw_run_requested=False,
+        intent_generated_utc=BASE_UTC,
+        comp_running=False,
+        monotonic_s=5060.0,
+    )
+    assert exit_cancel == hp_guards.DhwExitOutcome(comp_ran=False)
+    assert restored.active is False
+    assert restored.just_completed is False
+    restored.observe_active(monotonic_s=5100.0, live_tank=True, comp_running=True)
+    restored.clear_session()
+    assert restored.active is False
+
+
+def test_executor_from_persistence_live_tank_clears_stale_cv_run_started_utc() -> None:
+    """Restoring into live DHW drops stale persisted `run_started_utc`."""
+    persisted_cv = cc.ExecutionPersistenceState(
+        wp_currently_running=True,
+        run_started_utc=BASE_UTC - 600,
+    )
+
+    ex_tank = hp_executor.HpExecutor.from_persistence(
+        persisted_cv,
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(
+            wp_threeway_valve="Tank",
+            f_comp=30.0,
+            hp_on=True,
+            op_mode="Heat+DHW",
+        ),
+    )
+    assert ex_tank.primary_activity is _PA.DHW
+    assert ex_tank.secondary_activity is _SA.IDLE
+    exp_tank = ex_tank.export_persistence(utc_now=BASE_UTC, mono_now=1000.0)
+    assert exp_tank.wp_currently_running is False
+    assert exp_tank.run_started_utc is None
+
+    ex_dhw_only = hp_executor.HpExecutor.from_persistence(
+        persisted_cv,
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(
+            wp_threeway_valve="Room",
+            f_comp=0.0,
+            hp_on=True,
+            op_mode="DHW only",
+        ),
+    )
+    assert ex_dhw_only.primary_activity is _PA.DHW
+    exp_dhw_only = ex_dhw_only.export_persistence(utc_now=BASE_UTC, mono_now=1000.0)
+    assert exp_dhw_only.wp_currently_running is False
+    assert exp_dhw_only.run_started_utc is None
+
+
+def test_executor_from_persistence_compensation_mode_stays_non_cv() -> None:
+    """Online compensation-mode restore does not activate CV, unlike offline outage."""
+    persisted_cv = cc.ExecutionPersistenceState(
+        wp_currently_running=True,
+        run_started_utc=BASE_UTC - 600,
+    )
+
+    ex_comp = hp_executor.HpExecutor.from_persistence(
+        persisted_cv,
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(
+            heishamon_online=True,
+            wp_heating_mode="compensation",
+            hp_on=True,
+            f_comp=25.0,
+            op_mode="Heat only",
+        ),
+    )
+    assert ex_comp.primary_activity is _PA.SAFE_HOLD
+    assert ex_comp.secondary_activity is _SA.HOLD
+    exp_comp = ex_comp.export_persistence(utc_now=BASE_UTC, mono_now=1000.0)
+    assert exp_comp.wp_currently_running is False
+    assert exp_comp.run_started_utc is None
+
+    ex_offline = hp_executor.HpExecutor.from_persistence(
+        persisted_cv,
+        BASE_UTC,
+        1000.0,
+        live_telemetry=_tel(
+            heishamon_online=False,
+            wp_heating_mode="direct",
+            hp_on=None,
+            op_mode=None,
+        ),
+    )
+    assert ex_offline.primary_activity is _PA.SAFE_HOLD
+    assert ex_offline.secondary_activity is _SA.HOLD
+    exp_offline = ex_offline.export_persistence(utc_now=BASE_UTC, mono_now=1000.0)
+    assert exp_offline.wp_currently_running is True
+    assert exp_offline.run_started_utc is not None
