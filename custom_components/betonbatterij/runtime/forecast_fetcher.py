@@ -302,6 +302,25 @@ def _parse_solar_response(
     return points, period_s
 
 
+def _normalize_schedule_block(time_block: Any) -> Any:
+    if not isinstance(time_block, Mapping):
+        return time_block
+    return {
+        field_name: (
+            field_value.strftime("%H:%M:%S")
+            if isinstance(field_value, dt_time)
+            else field_value
+        )
+        for field_name, field_value in time_block.items()
+    }
+
+
+def _normalize_schedule_day_blocks(blocks: Any) -> Any:
+    if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes)):
+        return blocks
+    return [_normalize_schedule_block(time_block) for time_block in blocks]
+
+
 def _parse_schedules_response(response: Any) -> dict[str, WeeklySchedule]:
     """Parse `schedule.get_schedule` payload into typed `WeeklySchedule`s."""
     if not isinstance(response, Mapping):
@@ -310,26 +329,10 @@ def _parse_schedules_response(response: Any) -> dict[str, WeeklySchedule]:
     for entity_id, day_map in response.items():
         if not isinstance(entity_id, str) or not isinstance(day_map, Mapping):
             continue
-        normalized_days: dict[Any, Any] = {}
-        for day_name, blocks in day_map.items():
-            if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
-                normalized_blocks: list[Any] = []
-                for time_block in blocks:
-                    if isinstance(time_block, Mapping):
-                        normalized_block: dict[Any, Any] = {}
-                        for field_name, field_value in time_block.items():
-                            if isinstance(field_value, dt_time):
-                                normalized_block[field_name] = field_value.strftime(
-                                    "%H:%M:%S"
-                                )
-                            else:
-                                normalized_block[field_name] = field_value
-                        normalized_blocks.append(normalized_block)
-                    else:
-                        normalized_blocks.append(time_block)
-                normalized_days[day_name] = normalized_blocks
-            else:
-                normalized_days[day_name] = blocks
+        normalized_days = {
+            day_name: _normalize_schedule_day_blocks(blocks)
+            for day_name, blocks in day_map.items()
+        }
         parsed[entity_id] = state_codec.decode_weekly_schedule(normalized_days)
     return parsed
 

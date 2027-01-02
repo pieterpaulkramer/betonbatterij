@@ -74,6 +74,9 @@ select = [
     "LOG",
     "PGH",
     "FLY",
+    "PYI064",
+    "PLC0205",
+    "SLOT",
 ]
 
 [tool.ruff.lint.mccabe]
@@ -102,7 +105,12 @@ strict_equality = true
 extra_checks = true
 warn_return_any = true
 warn_unreachable = true
-enable_error_code = ["unused-awaitable", "ignore-without-code", "truthy-bool"]
+enable_error_code = [
+    "unused-awaitable",
+    "ignore-without-code",
+    "truthy-bool",
+    "mutable-override",
+]
 
 [[tool.mypy.overrides]]
 module = ["custom_components.betonbatterij.domain.*"]

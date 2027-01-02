@@ -12,7 +12,8 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from types import MappingProxyType
+from typing import Final, Literal
 
 from . import (
     contracts,
@@ -475,11 +476,13 @@ class ZoneProfile:
         return self.schedule_entity_id is not None or not self.weekly_schedule.is_empty
 
 
-_DEFAULT_SCHEDULES: Mapping[ZoneKey, tuple[str, bool]] = {
-    ZoneKey.WK: ("schedule.woonkamer", False),
-    ZoneKey.WERKKAMER_1E: ("schedule.werkkamer_1e_werktijden", True),
-    ZoneKey.KANTOOR: ("schedule.kantoor_werktijden", True),
-}
+_DEFAULT_SCHEDULES: Final[Mapping[ZoneKey, tuple[str, bool]]] = MappingProxyType(
+    {
+        ZoneKey.WK: ("schedule.woonkamer", False),
+        ZoneKey.WERKKAMER_1E: ("schedule.werkkamer_1e_werktijden", True),
+        ZoneKey.KANTOOR: ("schedule.kantoor_werktijden", True),
+    }
+)
 
 
 def default_zone_profiles() -> dict[ZoneKey, ZoneProfile]:

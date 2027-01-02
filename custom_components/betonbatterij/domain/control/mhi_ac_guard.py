@@ -11,8 +11,10 @@ post-override reacquisition. Pure Python (`"requirements": []`) with zero
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, cast
+from types import MappingProxyType
+from typing import Final, Literal
 
 from ..control_contracts import (
     HARDWARE_OVERRIDE_DURATION_S,
@@ -27,6 +29,13 @@ from ..control_contracts import (
 MHI_ECHO_GRACE_S: float = 15.0
 MHI_TEMP_TOLERANCE_C: float = 0.25
 _OFFLINE_MODES: frozenset[str] = frozenset({"unavailable", "unknown"})
+_VALID_FAN_MODES: Final[Mapping[str, FanModeLiteral]] = MappingProxyType(
+    {
+        "quiet": "quiet",
+        "low": "low",
+        "medium": "medium",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +74,9 @@ def _live_as_command(
     if hvac_mode == "off":
         return MhiAcCommand(hvac_mode="off")
     if hvac_mode == "heat":
-        if fan_mode in ("quiet", "low", "medium"):
-            valid_fan_mode: FanModeLiteral | None = cast(FanModeLiteral, fan_mode)
-        else:
-            valid_fan_mode = None
+        valid_fan_mode: FanModeLiteral | None = (
+            _VALID_FAN_MODES.get(fan_mode) if fan_mode is not None else None
+        )
         if target_temp_c is not None and math.isfinite(target_temp_c):
             valid_target_temp_c: float | None = target_temp_c
         else:

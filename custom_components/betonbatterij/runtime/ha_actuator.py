@@ -14,7 +14,8 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Final, Literal
 
 from homeassistant.core import HomeAssistant
 
@@ -37,10 +38,14 @@ from .ha_reader import get_state
 _LOGGER = logging.getLogger(__name__)
 _ACTUATOR_CALL_TIMEOUT_S: float = 15.0
 _ACTUATOR_APPLY_BUDGET_S: float = 20.0
-_OP_MODE_MATCH: Mapping[WpOperatingModeCommand, tuple[tuple[str, ...], str]] = {
-    "heat_only": (("heat", "heatonly"), "Heat only"),
-    "dhw_only": (("dhw", "dhwonly", "tank", "tankonly"), "DHW only"),
-}
+_OP_MODE_MATCH: Final[Mapping[WpOperatingModeCommand, tuple[tuple[str, ...], str]]] = (
+    MappingProxyType(
+        {
+            "heat_only": (("heat", "heatonly"), "Heat only"),
+            "dhw_only": (("dhw", "dhwonly", "tank", "tankonly"), "DHW only"),
+        }
+    )
+)
 
 
 _ReportField = Literal[

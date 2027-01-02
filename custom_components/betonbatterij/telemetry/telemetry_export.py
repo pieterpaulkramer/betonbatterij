@@ -134,7 +134,7 @@ def _atomic_write_text(
         raise
 
 
-def _write_csv_and_report(  # noqa: PLR0913
+def _write_csv_and_report(
     export_dir: str | pathlib.Path,
     columns: Mapping[str, Sequence[float | int]],
     fit_report: Mapping[str, Any],
@@ -144,9 +144,7 @@ def _write_csv_and_report(  # noqa: PLR0913
     buffer_offsets: contracts.BufferSensorOffsets,
     params_wk: contracts.ZoneParameters,
     params_kt: contracts.ZoneParameters,
-    lat_deg: float,
-    lon_deg: float,
-    pv_geometry: contracts.PvGeometry | None,
+    site_geometry: contracts.SiteGeometry,
 ) -> tuple[str, str]:
     """Atomically writes 31-column `telemetry_5m.csv` and `fit_report.json`."""
     out_dir = pathlib.Path(export_dir)
@@ -164,10 +162,10 @@ def _write_csv_and_report(  # noqa: PLR0913
         flow_rates_l_min=flow_map,
         k_hx_by_group=k_hx_map,
         eta_ac_ref=params_kt.eta_ac,
-        lat_deg=lat_deg,
-        lon_deg=lon_deg,
+        lat_deg=site_geometry.latitude_deg,
+        lon_deg=site_geometry.longitude_deg,
         buffer_offsets=buffer_offsets,
-        pv_geometry=pv_geometry,
+        pv_geometry=site_geometry.pv_geometry,
     )
 
     n = hist.n_rows
@@ -330,9 +328,11 @@ def export_csv_and_report(
         buffer_offsets=buf_offsets,
         params_wk=params_wk,
         params_kt=params_kt,
-        lat_deg=lat_deg,
-        lon_deg=lon_deg,
-        pv_geometry=pv_geometry,
+        site_geometry=contracts.SiteGeometry(
+            latitude_deg=lat_deg,
+            longitude_deg=lon_deg,
+            pv_geometry=pv_geometry,
+        ),
     )
 
 
@@ -352,9 +352,7 @@ def export_engine_diagnostics(
         buffer_offsets=engine.hydraulics.buffer_offsets,
         params_wk=engine.zone_runtime("wk").params,
         params_kt=engine.zone_runtime("kantoor").params,
-        lat_deg=engine.latitude_deg,
-        lon_deg=engine.longitude_deg,
-        pv_geometry=engine.pv_geometry,
+        site_geometry=engine.site_geometry,
     )
 
 

@@ -18,7 +18,8 @@ import collections
 import dataclasses
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, NamedTuple
+from types import MappingProxyType
+from typing import Any, Final, NamedTuple
 
 from custom_components.betonbatterij import const
 
@@ -40,7 +41,9 @@ _LEAKING_1E_GROUPS: tuple[str, ...] = (
     "werkkamer_1e",
 )
 
-_ZERO_GROUP_POWERS: dict[str, float] = {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
+_ZERO_GROUP_POWERS: Final[Mapping[str, float]] = MappingProxyType(
+    {g: 0.0 for g in const.ALL_HYDRAULIC_GROUPS}
+)
 
 
 class _ProxySpec(NamedTuple):
@@ -577,7 +580,7 @@ class HydraulicModel:
                     proxies[g] = alpha * proxies[g] + (1.0 - alpha) * t_air_g
 
         return HydraulicStepResult(
-            q_fh_by_group_w=_ZERO_GROUP_POWERS.copy(),
+            q_fh_by_group_w=dict(_ZERO_GROUP_POWERS),
             q_fh_wk_w=0.0,
             q_fh_kt_w=0.0,
             q_leak_1e_to_wk_w=0.0,

@@ -12,7 +12,8 @@ from __future__ import annotations
 import bisect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 
 from .. import (
     primitives,
@@ -36,46 +37,52 @@ DEFAULT_RH_PCT: float = 80.0
 DEFAULT_WIND_MS: float = 3.0
 DEFAULT_CLOUD_COVER_FRAC: float = 0.50
 
-RH_CONDITION_MAP: Mapping[str, float] = {
-    "fog": 96.0,
-    "mist": 96.0,
-    "rainy": 92.0,
-    "pouring": 92.0,
-    "snowy-rainy": 92.0,
-    "hail": 92.0,
-    "snowy": 85.0,
-    "cloudy": 85.0,
-    "partlycloudy": 78.0,
-    "sunny": 70.0,
-    "clear-night": 70.0,
-}
-CLOUD_CONDITION_MAP: Mapping[str, float] = {
-    "sunny": 0.05,
-    "clear-night": 0.05,
-    "partlycloudy": 0.45,
-    "cloudy": 0.85,
-    "rainy": 0.95,
-    "pouring": 0.95,
-    "fog": 0.95,
-    "mist": 0.95,
-    "snowy": 0.95,
-    "snowy-rainy": 0.95,
-    "hail": 0.95,
-}
-_WIND_UNIT_TO_MS_SCALE: Mapping[str, float] = {
-    "m/s": 1.0,
-    "mps": 1.0,
-    "km/h": 1.0 / 3.6,
-    "kmh": 1.0 / 3.6,
-    "kph": 1.0 / 3.6,
-    "mph": 0.44704,
-    "mi/h": 0.44704,
-    "kn": 0.514444,
-    "kt": 0.514444,
-    "kts": 0.514444,
-    "knots": 0.514444,
-    "ft/s": 0.3048,
-}
+RH_CONDITION_MAP: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "fog": 96.0,
+        "mist": 96.0,
+        "rainy": 92.0,
+        "pouring": 92.0,
+        "snowy-rainy": 92.0,
+        "hail": 92.0,
+        "snowy": 85.0,
+        "cloudy": 85.0,
+        "partlycloudy": 78.0,
+        "sunny": 70.0,
+        "clear-night": 70.0,
+    }
+)
+CLOUD_CONDITION_MAP: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "sunny": 0.05,
+        "clear-night": 0.05,
+        "partlycloudy": 0.45,
+        "cloudy": 0.85,
+        "rainy": 0.95,
+        "pouring": 0.95,
+        "fog": 0.95,
+        "mist": 0.95,
+        "snowy": 0.95,
+        "snowy-rainy": 0.95,
+        "hail": 0.95,
+    }
+)
+_WIND_UNIT_TO_MS_SCALE: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "m/s": 1.0,
+        "mps": 1.0,
+        "km/h": 1.0 / 3.6,
+        "kmh": 1.0 / 3.6,
+        "kph": 1.0 / 3.6,
+        "mph": 0.44704,
+        "mi/h": 0.44704,
+        "kn": 0.514444,
+        "kt": 0.514444,
+        "kts": 0.514444,
+        "knots": 0.514444,
+        "ft/s": 0.3048,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

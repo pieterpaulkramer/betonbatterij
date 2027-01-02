@@ -9,7 +9,7 @@ Summer or Cooling mode.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -364,7 +364,12 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Toggle `"boost"` (*Nu warm*, until 23:00) or `"none"`."""
-        if preset_mode not in ("none", "boost"):
+        preset_lit: Literal["none", "boost"]
+        if preset_mode == "none":
+            preset_lit = "none"
+        elif preset_mode == "boost":
+            preset_lit = "boost"
+        else:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="unsupported_preset_mode",
@@ -374,17 +379,20 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
                 },
             )
         if self._is_global_stop(self.snapshot):
-            if preset_mode == "boost":
+            if preset_lit == "boost":
                 self._ensure_heating_allowed()
             return
-        await self.coordinator.async_set_zone_preset(
-            self._zone_key, cast(Literal["none", "boost"], preset_mode)
-        )
+        await self.coordinator.async_set_zone_preset(self._zone_key, preset_lit)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Switch this zone between `"heat"` and `"off"` (until local 23:00)."""
         mode_str = str(hvac_mode)
-        if mode_str not in (HVACMode.HEAT, HVACMode.OFF):
+        mode_lit: Literal["heat", "off"]
+        if mode_str == HVACMode.HEAT:
+            mode_lit = "heat"
+        elif mode_str == HVACMode.OFF:
+            mode_lit = "off"
+        else:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="unsupported_hvac_mode",
@@ -393,13 +401,11 @@ class BetonBatterijClimateEntity(BetonBatterijEntity, ClimateEntity):
                     "zone": self._zone_key.value,
                 },
             )
-        if mode_str == HVACMode.HEAT:
+        if mode_lit == "heat":
             self._ensure_heating_allowed()
         elif self._is_global_stop(self.snapshot):
             return
-        await self.coordinator.async_set_zone_hvac_mode(
-            self._zone_key, cast(Literal["heat", "off"], mode_str)
-        )
+        await self.coordinator.async_set_zone_hvac_mode(self._zone_key, mode_lit)
 
     async def async_turn_on(self) -> None:
         """Turn heating on for this zone (clears manual OFF override)."""

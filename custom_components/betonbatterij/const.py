@@ -12,6 +12,10 @@ import it directly without Home Assistant installed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+
 DOMAIN: str = "betonbatterij"
 VERSION: str = "0.3.16"
 
@@ -58,31 +62,35 @@ ALL_HYDRAULIC_GROUPS: tuple[str, ...] = (
     "logeerkamer",
 )
 
-FLOW_OPTION_KEYS: dict[str, str] = {
-    "wk": "flow_wk_l_min",
-    "gang": "flow_gang_l_min",
-    "slaapkamer": "flow_slaapkamer_l_min",
-    "badkamer": "flow_badkamer_l_min",
-    "werkkamer_1e": "flow_werkkamer_1e_l_min",
-    "kamer_1e_midden": "flow_kamer_1e_midden_l_min",
-    "kamer_1e_zuid": "flow_kamer_1e_zuid_l_min",
-    "kantoor": "flow_kantoor_l_min",
-    "badkamer_boven": "flow_badkamer_boven_l_min",
-    "logeerkamer": "flow_logeerkamer_l_min",
-}
+FLOW_OPTION_KEYS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "wk": "flow_wk_l_min",
+        "gang": "flow_gang_l_min",
+        "slaapkamer": "flow_slaapkamer_l_min",
+        "badkamer": "flow_badkamer_l_min",
+        "werkkamer_1e": "flow_werkkamer_1e_l_min",
+        "kamer_1e_midden": "flow_kamer_1e_midden_l_min",
+        "kamer_1e_zuid": "flow_kamer_1e_zuid_l_min",
+        "kantoor": "flow_kantoor_l_min",
+        "badkamer_boven": "flow_badkamer_boven_l_min",
+        "logeerkamer": "flow_logeerkamer_l_min",
+    }
+)
 
-DEFAULT_FLOW_RATES_L_MIN: dict[str, float] = {
-    "wk": 5.0,
-    "gang": 2.0,
-    "slaapkamer": 2.0,
-    "badkamer": 1.0,
-    "werkkamer_1e": 1.0,
-    "kamer_1e_midden": 1.0,
-    "kamer_1e_zuid": 1.0,
-    "kantoor": 1.0,
-    "badkamer_boven": 1.0,
-    "logeerkamer": 1.0,
-}
+DEFAULT_FLOW_RATES_L_MIN: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "wk": 5.0,
+        "gang": 2.0,
+        "slaapkamer": 2.0,
+        "badkamer": 1.0,
+        "werkkamer_1e": 1.0,
+        "kamer_1e_midden": 1.0,
+        "kamer_1e_zuid": 1.0,
+        "kantoor": 1.0,
+        "badkamer_boven": 1.0,
+        "logeerkamer": 1.0,
+    }
+)
 
 FLAG_VALID_WK: int = 1 << 0
 FLAG_VALID_KT: int = 1 << 1
@@ -192,29 +200,33 @@ CANONICAL_ZONE_KEYS: tuple[str, ...] = (
     "logeerkamer",
 )
 
-ZONE_DISPLAY_NAMES_NL: dict[str, str] = {
-    "wk": "Woonkamer",
-    "slaapkamer": "Slaapkamer",
-    "badkamer": "Badkamer",
-    "werkkamer_1e": "Werkkamer 1e",
-    "kamer_1e_midden": "Kamer 1e midden",
-    "kamer_1e_zuid": "Kamer 1e zuid",
-    "kantoor": "Kantoor",
-    "badkamer_boven": "Badkamer boven",
-    "logeerkamer": "Logeerkamer",
-}
+ZONE_DISPLAY_NAMES_NL: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "wk": "Woonkamer",
+        "slaapkamer": "Slaapkamer",
+        "badkamer": "Badkamer",
+        "werkkamer_1e": "Werkkamer 1e",
+        "kamer_1e_midden": "Kamer 1e midden",
+        "kamer_1e_zuid": "Kamer 1e zuid",
+        "kantoor": "Kantoor",
+        "badkamer_boven": "Badkamer boven",
+        "logeerkamer": "Logeerkamer",
+    }
+)
 
-ZONE_DISPLAY_NAMES_EN: dict[str, str] = {
-    "wk": "Living room",
-    "slaapkamer": "Master bedroom",
-    "badkamer": "Bathroom",
-    "werkkamer_1e": "1st-floor study",
-    "kamer_1e_midden": "1st-floor middle room",
-    "kamer_1e_zuid": "1st-floor south room",
-    "kantoor": "Attic office",
-    "badkamer_boven": "Upper bathroom",
-    "logeerkamer": "Guest room",
-}
+ZONE_DISPLAY_NAMES_EN: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "wk": "Living room",
+        "slaapkamer": "Master bedroom",
+        "badkamer": "Bathroom",
+        "werkkamer_1e": "1st-floor study",
+        "kamer_1e_midden": "1st-floor middle room",
+        "kamer_1e_zuid": "1st-floor south room",
+        "kantoor": "Attic office",
+        "badkamer_boven": "Upper bathroom",
+        "logeerkamer": "Guest room",
+    }
+)
 
 DT_PLAN_S: int = 900
 HORIZON_MIN_SLOTS: int = 4
@@ -252,8 +264,10 @@ COMFORT_VALUE_MIN_CT_H: float = 5.0
 COMFORT_VALUE_MAX_CT_H: float = 100.0
 COMFORT_VALUE_STEP_CT_H: float = 5.0
 COMFORT_VALUE_DEFAULT_CT_H: float = 25.0
-COMFORT_PRESETS_CT_H: dict[str, float] = {
-    "trui_aan": 10.0,
-    "gebalanceerd": 25.0,
-    "strak": 50.0,
-}
+COMFORT_PRESETS_CT_H: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "trui_aan": 10.0,
+        "gebalanceerd": 25.0,
+        "strak": 50.0,
+    }
+)

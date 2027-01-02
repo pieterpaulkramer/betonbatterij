@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 __all__ = [
     "HOUSE_ENTITIES",
@@ -192,44 +192,46 @@ class HouseEntityConfig:
         return self._zone_valves
 
 
-ROOM_SENSORS: dict[str, RoomSensorConfig] = {
-    "wk": RoomSensorConfig(
-        temp_entity_id="sensor.thermostaat_woonkamer_temperatuur",
-        humidity_entity_id="sensor.thermostaat_woonkamer_luchtvochtigheid",
-    ),
-    "slaapkamer": RoomSensorConfig(
-        temp_entity_id="sensor.thermostaat_slaapkamer_temperatuur",
-        humidity_entity_id="sensor.thermostaat_slaapkamer_luchtvochtigheid",
-    ),
-    "badkamer": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_badkamer_temperatuur",
-        humidity_entity_id="sensor.thermometer_badkamer_luchtvochtigheid",
-    ),
-    "werkkamer_1e": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_werkkamer_1e_temperatuur",
-        humidity_entity_id="sensor.thermometer_werkkamer_1e_luchtvochtigheid",
-    ),
-    "kamer_1e_midden": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_kamer_1e_midden_temperatuur",
-        humidity_entity_id="sensor.thermometer_kamer_1e_midden_luchtvochtigheid",
-    ),
-    "kamer_1e_zuid": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_kamer_1e_zuid_temperatuur",
-        humidity_entity_id="sensor.thermometer_kamer_1e_zuid_luchtvochtigheid",
-    ),
-    "kantoor": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_kantoor_temperatuur",
-        humidity_entity_id="sensor.thermometer_kantoor_luchtvochtigheid",
-    ),
-    "badkamer_boven": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_badkamer_boven_temperatuur",
-        humidity_entity_id="sensor.thermometer_badkamer_boven_luchtvochtigheid",
-    ),
-    "logeerkamer": RoomSensorConfig(
-        temp_entity_id="sensor.thermometer_logeerkamer_temperatuur",
-        humidity_entity_id="sensor.thermometer_logeerkamer_luchtvochtigheid",
-    ),
-}
+ROOM_SENSORS: Final[Mapping[str, RoomSensorConfig]] = MappingProxyType(
+    {
+        "wk": RoomSensorConfig(
+            temp_entity_id="sensor.thermostaat_woonkamer_temperatuur",
+            humidity_entity_id="sensor.thermostaat_woonkamer_luchtvochtigheid",
+        ),
+        "slaapkamer": RoomSensorConfig(
+            temp_entity_id="sensor.thermostaat_slaapkamer_temperatuur",
+            humidity_entity_id="sensor.thermostaat_slaapkamer_luchtvochtigheid",
+        ),
+        "badkamer": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_badkamer_temperatuur",
+            humidity_entity_id="sensor.thermometer_badkamer_luchtvochtigheid",
+        ),
+        "werkkamer_1e": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_werkkamer_1e_temperatuur",
+            humidity_entity_id="sensor.thermometer_werkkamer_1e_luchtvochtigheid",
+        ),
+        "kamer_1e_midden": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_kamer_1e_midden_temperatuur",
+            humidity_entity_id="sensor.thermometer_kamer_1e_midden_luchtvochtigheid",
+        ),
+        "kamer_1e_zuid": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_kamer_1e_zuid_temperatuur",
+            humidity_entity_id="sensor.thermometer_kamer_1e_zuid_luchtvochtigheid",
+        ),
+        "kantoor": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_kantoor_temperatuur",
+            humidity_entity_id="sensor.thermometer_kantoor_luchtvochtigheid",
+        ),
+        "badkamer_boven": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_badkamer_boven_temperatuur",
+            humidity_entity_id="sensor.thermometer_badkamer_boven_luchtvochtigheid",
+        ),
+        "logeerkamer": RoomSensorConfig(
+            temp_entity_id="sensor.thermometer_logeerkamer_temperatuur",
+            humidity_entity_id="sensor.thermometer_logeerkamer_luchtvochtigheid",
+        ),
+    }
+)
 
 HOUSE_ENTITIES: HouseEntityConfig = HouseEntityConfig()
 
@@ -246,11 +248,15 @@ _OPTIONAL_ENTITY_FIELDS: frozenset[str] = frozenset(
         "esphome_2e_status",
     }
 )
-_OPTIONAL_FLOAT_BOUNDS: dict[str, tuple[float, float | None, bool]] = {
-    "pv_forecast_peak_kwp": (0.0, None, True),
-    "pv_forecast_tilt_deg": (0.0, 90.0, False),
-    "pv_forecast_azimuth_deg": (0.0, 360.0, False),
-}
+_OPTIONAL_FLOAT_BOUNDS: Final[Mapping[str, tuple[float, float | None, bool]]] = (
+    MappingProxyType(
+        {
+            "pv_forecast_peak_kwp": (0.0, None, True),
+            "pv_forecast_tilt_deg": (0.0, 90.0, False),
+            "pv_forecast_azimuth_deg": (0.0, 360.0, False),
+        }
+    )
+)
 _VALID_ENTITY_FIELDS: frozenset[str] = frozenset(
     f.name
     for f in fields(HouseEntityConfig)

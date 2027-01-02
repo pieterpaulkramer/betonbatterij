@@ -15,7 +15,9 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from types import MappingProxyType
+from typing import Final
 
 from .. import contracts, primitives, zones
 from ..control_contracts import (
@@ -53,20 +55,22 @@ _BLOCKED_HARVEST_REASONS: frozenset[ReasonCode] = frozenset(
     }
 )
 
-_OPERATING_MODE_MAP: dict[str, DhwOperatingModeIntent] = {
-    "heat": "heat_only",
-    "heatonly": "heat_only",
-    "heat+dhw": "heat_dhw",
-    "heatdhw": "heat_dhw",
-    "heatplusdhw": "heat_dhw",
-    "heatanddhw": "heat_dhw",
-    "heat+tank": "heat_dhw",
-    "heattank": "heat_dhw",
-    "dhw": "dhw_only",
-    "dhwonly": "dhw_only",
-    "tank": "dhw_only",
-    "tankonly": "dhw_only",
-}
+_OPERATING_MODE_MAP: Final[Mapping[str, DhwOperatingModeIntent]] = MappingProxyType(
+    {
+        "heat": "heat_only",
+        "heatonly": "heat_only",
+        "heat+dhw": "heat_dhw",
+        "heatdhw": "heat_dhw",
+        "heatplusdhw": "heat_dhw",
+        "heatanddhw": "heat_dhw",
+        "heat+tank": "heat_dhw",
+        "heattank": "heat_dhw",
+        "dhw": "dhw_only",
+        "dhwonly": "dhw_only",
+        "tank": "dhw_only",
+        "tankonly": "dhw_only",
+    }
+)
 
 
 def elapsed_at_least(

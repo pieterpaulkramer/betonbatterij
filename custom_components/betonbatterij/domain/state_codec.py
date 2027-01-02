@@ -10,7 +10,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Literal
+from types import MappingProxyType
+from typing import Final, Literal
 
 from . import (
     primitives,
@@ -44,29 +45,31 @@ from .control_contracts import (
     default_zone_profiles,
 )
 
-_WEEKDAY_MAP: Mapping[str, int] = {
-    "0": 0,
-    "mon": 0,
-    "monday": 0,
-    "1": 1,
-    "tue": 1,
-    "tuesday": 1,
-    "2": 2,
-    "wed": 2,
-    "wednesday": 2,
-    "3": 3,
-    "thu": 3,
-    "thursday": 3,
-    "4": 4,
-    "fri": 4,
-    "friday": 4,
-    "5": 5,
-    "sat": 5,
-    "saturday": 5,
-    "6": 6,
-    "sun": 6,
-    "sunday": 6,
-}
+_WEEKDAY_MAP: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "0": 0,
+        "mon": 0,
+        "monday": 0,
+        "1": 1,
+        "tue": 1,
+        "tuesday": 1,
+        "2": 2,
+        "wed": 2,
+        "wednesday": 2,
+        "3": 3,
+        "thu": 3,
+        "thursday": 3,
+        "4": 4,
+        "fri": 4,
+        "friday": 4,
+        "5": 5,
+        "sat": 5,
+        "saturday": 5,
+        "6": 6,
+        "sun": 6,
+        "sunday": 6,
+    }
+)
 
 
 def _parse_int(raw: object) -> int | None:

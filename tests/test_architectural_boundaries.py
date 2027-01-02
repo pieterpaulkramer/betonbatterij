@@ -1089,3 +1089,112 @@ def test_ast_plr0902_too_many_instance_attributes(
     ]
     assert violations == []
     assert stale_ratchet == [], f"Remove stale PLR0902 ratchet entries: {stale_ratchet}"
+
+
+_MUTABLE_GLOBAL_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "dict",
+        "list",
+        "set",
+        "defaultdict",
+        "deque",
+        "OrderedDict",
+        "Counter",
+        "ChainMap",
+    }
+)
+_MUTABLE_GLOBAL_ATTR_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "defaultdict",
+        "deque",
+        "OrderedDict",
+        "Counter",
+        "ChainMap",
+    }
+)
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """Return True if `test` is `TYPE_CHECKING` or `typing.TYPE_CHECKING`."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _iter_module_level_stmts(stmts: Iterable[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield module-level statements, skipping `if TYPE_CHECKING:` blocks."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            if not _is_type_checking_guard(stmt.test):
+                yield from _iter_module_level_stmts(stmt.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            yield from _iter_module_level_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_module_level_stmts(handler.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+            yield from _iter_module_level_stmts(stmt.finalbody)
+        else:
+            yield stmt
+
+
+def _mutable_global_kind(value: ast.expr) -> str | None:
+    """Return a short kind label if `value` constructs a mutable container."""
+    if isinstance(
+        value,
+        (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp),
+    ):
+        return type(value).__name__
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Name) and func.id in _MUTABLE_GLOBAL_CONSTRUCTORS:
+            return f"{func.id}()"
+        if isinstance(func, ast.Attribute):
+            if func.attr in _MUTABLE_GLOBAL_ATTR_CONSTRUCTORS:
+                return f"{ast.unparse(func)}()"
+            if (
+                isinstance(func.value, ast.Name)
+                and func.value.id == "dict"
+                and func.attr == "fromkeys"
+            ):
+                return "dict.fromkeys()"
+    return None
+
+
+def test_ast_no_mutable_module_globals(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Forbid bare mutable module-level globals (`dict`/`list`/`set`/`deque`).
+
+    Module-level lookup tables must use `MappingProxyType`, `tuple`, or
+    `frozenset` (excluding `__all__` and `if TYPE_CHECKING:` blocks).
+    """
+    violations: list[str] = []
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        tree = parsed_sources.tree(py_file)
+        for stmt in _iter_module_level_stmts(tree.body):
+            if isinstance(stmt, ast.Assign):
+                targets = stmt.targets
+                value: ast.expr | None = stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                targets = [stmt.target]
+                value = stmt.value
+            else:
+                continue
+            if value is None:
+                continue
+            names = [t.id for t in targets if isinstance(t, ast.Name)]
+            if names == ["__all__"]:
+                continue
+            kind = _mutable_global_kind(value)
+            if kind is not None:
+                target_label = ", ".join(ast.unparse(t) for t in targets)
+                violations.append(
+                    f"{rel}:{stmt.lineno} mutable module global "
+                    f"'{target_label}' ({kind})"
+                )
+
+    assert violations == []

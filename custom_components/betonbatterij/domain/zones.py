@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Literal
+from typing import Final, Literal
 
 ManifoldNodeId = Literal["bg_heishamon", "verdeler_1e", "verdeler_2e"]
 
@@ -166,7 +166,7 @@ _ZONE_SPECS: tuple[ZoneSpec, ...] = (
     ),
 )
 
-ZONE_REGISTRY: Mapping[ZoneKey, ZoneSpec] = MappingProxyType(
+ZONE_REGISTRY: Final[Mapping[ZoneKey, ZoneSpec]] = MappingProxyType(
     {spec.key: spec for spec in _ZONE_SPECS}
 )
 CANONICAL_ZONE_KEYS: tuple[ZoneKey, ...] = tuple(ZoneKey)

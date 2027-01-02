@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 from .. import const
 from ..domain import (
@@ -43,7 +43,7 @@ from .snapshot import CoordinatorSnapshot
 MAX_HA_STATE_LEN: int = 255
 _DEFAULT_NL: str = "Status onbekend"
 
-REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
+REASON_CODE_NL: Final[Mapping[ReasonCode, str]] = MappingProxyType(
     {
         ReasonCode.SUMMER: "Zomerstand actief",
         ReasonCode.WP_COOLING: "Warmtepomp koelt — verwarming gepauzeerd",
@@ -88,7 +88,7 @@ REASON_CODE_NL: Mapping[ReasonCode, str] = MappingProxyType(
         ReasonCode.PVC_FLOOR_CAP: "Vloer op PVC-limiet",
     }
 )
-_SWW_IDLE_LABELS: Mapping[str, str] = MappingProxyType(
+_SWW_IDLE_LABELS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "skip_already_hot": "Boiler op temperatuur",
         "skip_away": "Gepauzeerd (afwezig)",
