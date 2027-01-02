@@ -34,6 +34,7 @@ from . import (
     buffer_calibration,
     cop_calibration,
     evaluation,
+    kalman_tape,
     preprocessing,
     zone_calibration,
 )
@@ -76,13 +77,13 @@ def _evaluate_both_zones_14d(
     *,
     site_geometry: contracts.SiteGeometry,
     buffer_offsets: contracts.BufferSensorOffsets,
-    history_cache: preprocessing.HistoryCache | None = None,
+    history_cache: kalman_tape.HistoryCache | None = None,
 ) -> tuple[contracts.ZoneEvaluationReport, contracts.ZoneEvaluationReport]:
     """Computes 14d `ZoneEvaluationReport`s for `wk` and `kantoor` purely."""
     cache = (
         history_cache
         if history_cache is not None
-        else preprocessing.HistoryCache(
+        else kalman_tape.HistoryCache(
             columns,
             flow_rates_l_min=flow_rates_l_min,
             site_geometry=site_geometry,
@@ -242,7 +243,7 @@ def _next_k_hx_after_calibration(
 
 
 def _resolve_post_calibration_eval_14d(
-    cache: preprocessing.HistoryCache,
+    cache: kalman_tape.HistoryCache,
     train_end: int,
     *,
     out_wk: contracts.CalibrationZoneOutcome,
@@ -434,7 +435,7 @@ def compute_calibration_plan(
     flow_rates = dict(context.flow_rates_l_min)
     k_hx_in = dict(context.k_hx_by_group_w_k)
     buf_in = context.buffer_offsets
-    cache = preprocessing.HistoryCache(
+    cache = kalman_tape.HistoryCache(
         columns,
         flow_rates_l_min=flow_rates,
         site_geometry=geom,

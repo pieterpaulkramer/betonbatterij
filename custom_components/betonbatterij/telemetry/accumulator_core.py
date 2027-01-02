@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from ..const import (
@@ -598,11 +599,11 @@ class WindowCloseResult:
 
 @dataclass(frozen=True, slots=True)
 class _EntityBindings:
-    zone_valves: dict[str, tuple[str, ...]]
-    binary_signals: dict[str, str]
-    float_signals: dict[str, str]
-    power_signals: dict[str, tuple[str, str]]
-    screen_signals: dict[str, str]
+    zone_valves: Mapping[str, tuple[str, ...]]
+    binary_signals: Mapping[str, str]
+    float_signals: Mapping[str, str]
+    power_signals: Mapping[str, tuple[str, str]]
+    screen_signals: Mapping[str, str]
     extra_entity_ids: tuple[str, ...]
 
 
@@ -657,18 +658,26 @@ def _build_entity_bindings(entities: HouseEntityConfig) -> _EntityBindings:
         e.bg_manifold_return_temp,
     )
     return _EntityBindings(
-        zone_valves=zone_valves,
-        binary_signals={eid: sig for eid, sig in binary_signals.items() if eid},
-        float_signals={eid: sig for eid, sig in float_candidates if eid},
-        power_signals={eid: (sig, unit) for eid, sig, unit in power_candidates if eid},
-        screen_signals={
-            eid: sig
-            for eid, sig in (
-                (e.screen_small_cover, "screen_small_pos"),
-                (e.screen_large_cover, "screen_large_pos"),
-            )
-            if eid
-        },
+        zone_valves=MappingProxyType(zone_valves),
+        binary_signals=MappingProxyType(
+            {eid: sig for eid, sig in binary_signals.items() if eid}
+        ),
+        float_signals=MappingProxyType(
+            {eid: sig for eid, sig in float_candidates if eid}
+        ),
+        power_signals=MappingProxyType(
+            {eid: (sig, unit) for eid, sig, unit in power_candidates if eid}
+        ),
+        screen_signals=MappingProxyType(
+            {
+                eid: sig
+                for eid, sig in (
+                    (e.screen_small_cover, "screen_small_pos"),
+                    (e.screen_large_cover, "screen_large_pos"),
+                )
+                if eid
+            }
+        ),
         extra_entity_ids=tuple(eid for eid in extra_candidates if eid),
     )
 

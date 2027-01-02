@@ -292,7 +292,7 @@ class TimeBlock:
 class WeeklySchedule:
     """Typed weekly schedule keyed by ISO weekday (`0=Mon .. 6=Sun`)."""
 
-    days: Mapping[int, tuple[TimeBlock, ...]] = field(default_factory=dict)
+    days: Mapping[int, tuple[TimeBlock, ...]] = primitives.EMPTY_MAPPING
 
     @property
     def is_empty(self) -> bool:
@@ -369,8 +369,8 @@ class KpiDayRecord:
     epex_price_sum_ct: float = 0.0
     epex_price_count: int = 0
     starts_today: int = 0
-    comfort_hits_by_zone: Mapping[ZoneKey, int] = field(default_factory=dict)
-    comfort_total_by_zone: Mapping[ZoneKey, int] = field(default_factory=dict)
+    comfort_hits_by_zone: Mapping[ZoneKey, int] = primitives.EMPTY_MAPPING
+    comfort_total_by_zone: Mapping[ZoneKey, int] = primitives.EMPTY_MAPPING
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,18 +426,18 @@ class ForecastSlot:
 class ForecastCacheSnapshot:
     """Persistent raw forecast cache keyed by UTC epoch seconds."""
 
-    epex_prices_eur_kwh: Mapping[int, float] = field(default_factory=dict)
+    epex_prices_eur_kwh: Mapping[int, float] = primitives.EMPTY_MAPPING
     epex_resolution: PriceResolution = "quarter"
     epex_fetched_utc: int | None = None
-    price_forecast_eur_kwh: Mapping[int, float] = field(default_factory=dict)
+    price_forecast_eur_kwh: Mapping[int, float] = primitives.EMPTY_MAPPING
     price_forecast_fetched_utc: int | None = None
     price_forecast_rate_limit_reset_utc: int | None = None
     weather_anchors: tuple[WeatherAnchor, ...] = ()
     weather_fetched_utc: int | None = None
-    solar_wh_by_ts: Mapping[int, float] = field(default_factory=dict)
+    solar_wh_by_ts: Mapping[int, float] = primitives.EMPTY_MAPPING
     solar_period_s: int = 3600
     solar_fetched_utc: int | None = None
-    schedules_by_entity: Mapping[str, WeeklySchedule] = field(default_factory=dict)
+    schedules_by_entity: Mapping[str, WeeklySchedule] = primitives.EMPTY_MAPPING
 
 
 @dataclass(frozen=True, slots=True)
@@ -847,7 +847,7 @@ class ActuatorStepPlan:
     wp_force_dhw_cmd: bool = False
     wp_dhw_target_cmd: int | None = None
     ec_pump_cmd: bool | None = None
-    valve_cmds: Mapping[ZoneKey, bool] = field(default_factory=dict)
+    valve_cmds: Mapping[ZoneKey, bool] = primitives.EMPTY_MAPPING
     harvest_zones: tuple[ZoneKey, ...] = ()
     sonoff_cmd: bool | None = None
     mhi_ac_cmd: MhiAcCommand | None = None

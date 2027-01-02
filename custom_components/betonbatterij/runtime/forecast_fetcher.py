@@ -66,7 +66,7 @@ _KEY_QUERY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
 class JeroenFetchOutcome:
     """Outcome of one Jeroen.nl bare-EPEX price forecast HTTP poll."""
 
-    prices_eur_kwh: dict[int, float] | None = None
+    prices_eur_kwh: Mapping[int, float] | None = None
     fetched_utc: int | None = None
     rate_limit_reset_utc: int | None = None
 
@@ -934,7 +934,7 @@ class ForecastFetcher:
             price_forecast_result is not None
             and self._jeroen_api_key == jeroen_key_snap
         ):
-            new_price_forecast: dict[int, float] | None = (
+            new_price_forecast: Mapping[int, float] | None = (
                 price_forecast_result.prices_eur_kwh
             )
             price_forecast_fetched_utc: int | None = price_forecast_result.fetched_utc

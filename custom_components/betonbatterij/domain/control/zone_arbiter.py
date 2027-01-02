@@ -246,9 +246,9 @@ def _eval_sink_w(
 class _SoloZoneClassification:
     """Classified solo upper-floor demand buckets before Sink-Gate evaluation."""
 
-    urgent_zones: dict[zones.ZoneKey, ZoneIntent]
-    waiting_zones: dict[zones.ZoneKey, ZoneIntent]
-    office_piggyback_zones: dict[zones.ZoneKey, ZoneIntent]
+    urgent_zones: Mapping[zones.ZoneKey, ZoneIntent]
+    waiting_zones: Mapping[zones.ZoneKey, ZoneIntent]
+    office_piggyback_zones: Mapping[zones.ZoneKey, ZoneIntent]
     frost_override: bool
 
 

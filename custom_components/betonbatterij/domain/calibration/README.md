@@ -14,9 +14,8 @@ the BetonBatterij Digital Twin, keeping the online filter layer
 
 Every module in `domain/calibration/` uses **only the Python standard library**
 (`"requirements": []` in `manifest.json`) with an intentionally empty
-`__init__.py` (zero barrel imports). Runtime dependencies form a strictly
-acyclic DAG (`preprocessing.py` imports `kalman_tape` only under
-`TYPE_CHECKING`); the diagram below gives a primary overview:
+`__init__.py` (zero barrel imports). Runtime and type-checking imports form a
+strictly acyclic DAG; the diagram below gives a primary overview:
 
 - **Shared SSOT:** `domain/twin/priors.py` serves as the single source of truth
   (SSOT) for Bayesian Day-1 thermal/`COP`/hydraulic priors, buffer sensor offset
@@ -37,7 +36,7 @@ acyclic DAG (`preprocessing.py` imports `kalman_tape` only under
 
 ```mermaid
 flowchart TD
-    raw["RingBuffer columns"] --> prep["preprocessing.py (batch ETL, HistoryCache, Q_fh SSOT)"]
+    raw["RingBuffer columns"] --> prep["preprocessing.py (batch ETL, Q_fh SSOT)"]
     raw --> buf["buffer_calibration.py (0 Hz sniffing offsets)"]
     priors["domain/twin/priors.py (shared SSOT)"] --> prep
     priors --> buf
@@ -45,7 +44,7 @@ flowchart TD
     lh["domain/twin/live_hindcast.py (horizons & report codec)"] --> prep
     lh --> eval["evaluation.py (14d holdout)"]
     lh --> bank["episode_bank.py (365d stratified episodes)"]
-    zoh["domain/twin/zoh_kalman.py (3x3 ZOH reference)"] --> tape["kalman_tape.py (PrecomputedZoneTape)"]
+    zoh["domain/twin/zoh_kalman.py (3x3 ZOH reference)"] --> tape["kalman_tape.py (PrecomputedZoneTape, HistoryCache)"]
     prep --> tape
     tape --> eval
     tape --> bank
@@ -62,6 +61,7 @@ flowchart TD
     zcal --> pipe
     eval --> pipe
     bank --> pipe
+    tape --> pipe
     prep --> pipe
     eng["domain/twin/engine.py (online facade)"] --> pipe
 ```
@@ -81,12 +81,13 @@ flowchart TD
   contrast, `t_bg_ret_c` is pre-offset at ingestion in
   `telemetry/accumulator_core.py` via `bg_manifold_return_offset_c`, so it is
   not offset again in `hydraulics.py` or `preprocessing.py`.
-- **Single-source ETL (`preprocessing.py`):** `HistoryCache` caches parsed
-  columns and recomputes hydraulics only when `K_hx` or buffer offsets change,
-  keeping batch ETL in exact parity with `HydraulicModel`.
-  `compute_train_holdout_split()` partitions chronology into train and holdout
-  slices (creating a 14-day holdout once `>= 28 d` of raw Recorder data exist)
-  while keeping raw non-LTS rows in both slices.
+- **Single-source ETL (`preprocessing.py`):** `preprocess_history_columns()` and
+  `recompute_history_for_khx()` produce frozen `PreprocessedHistory` snapshots
+  in exact parity with `HydraulicModel`, recomputing hydraulics only when `K_hx`
+  or buffer offsets change. `compute_train_holdout_split()` partitions
+  chronology into train and holdout slices (creating a 14-day holdout once
+  `>= 28 d` of raw Recorder data exist) while keeping raw non-LTS rows in both
+  slices.
 
 ## 3. Calibration Fast-Path Tape (`kalman_tape.py`)
 
@@ -95,12 +96,15 @@ cannot afford per-step object allocations or repeated hydraulic passes inside
 each residual evaluation. `kalman_tape.py` removes both bottlenecks while
 preserving exact algebraic parity with `domain/twin/zoh_kalman.py`:
 
-- **`PrecomputedZoneTape`:** Precomputes parameter-independent 1D arrays
-  (`MeasMode`, `WindowSpec`, slopes, and process-noise base terms). It also
-  builds a `fast_300` boolean mask marking nominal `300 s`, non-harvest,
-  direct-measurement steps (without surface readings, cold-start caps, or draft
-  slopes) so those steps reuse cached `(A_d, B_d, Q_d)` without
-  re-discretization.
+- **`PrecomputedZoneTape` & `HistoryCache`:** `PrecomputedZoneTape` precomputes
+  parameter-independent 1D arrays (`MeasMode`, `WindowSpec`, slopes, and
+  process-noise base terms) plus a `fast_300` boolean mask marking nominal
+  `300 s`, non-harvest, direct-measurement steps (without surface readings,
+  cold-start caps, or draft slopes) so those steps reuse cached
+  `(A_d, B_d, Q_d)` without re-discretization. `HistoryCache` owns both cached
+  `PreprocessedHistory` slices and `(history, zone)` tapes, using
+  `clone_zone_tape_for_history()` to refresh hydraulic series in O(1) across
+  `K_hx` and buffer-offset sweeps.
 - **Unrolled scalar Joseph path:** `run_kalman_on_tape()` unrolls the 3×3
   algebra into scalar locals—algebraically identical to `ZoneKalmanEstimator`,
   with zero per-step allocations.

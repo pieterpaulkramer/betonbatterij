@@ -83,18 +83,20 @@ def _make_stub_lm_result(theta: Sequence[float]) -> huber_lm.SolverResult:
     """Builds a minimal successful `SolverResult` centered at `theta`."""
     p = len(theta)
     return huber_lm.SolverResult(
-        theta=list(theta),
+        theta=tuple(float(v) for v in theta),
         success=True,
         n_iter=1,
         n_fev=1,
         cost=0.1,
-        posterior_std=[1.0] * p,
-        posterior_cov=[[1.0 if i == j else 0.0 for j in range(p)] for i in range(p)],
-        fisher_diag=[1.0] * p,
-        correlation_matrix=[
-            [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-        ],
-        collinearity_pairs=[],
+        posterior_std=(1.0,) * p,
+        posterior_cov=tuple(
+            tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+        ),
+        fisher_diag=(1.0,) * p,
+        correlation_matrix=tuple(
+            tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+        ),
+        collinearity_pairs=(),
         message="stubbed",
     )
 
@@ -152,7 +154,7 @@ def _make_zone_outcome(
         params_applied=params,
         posterior_std={"h_loss_w_k": 1.0},
         correlation_matrix={"h_loss_w_k": {"h_loss_w_k": 1.0}},
-        collinearity_warnings=[],
+        collinearity_warnings=(),
         holdout_before=rep_b,
         holdout_after=rep_a,
     )
@@ -916,13 +918,13 @@ def test_freeze_unexcited_params_bound_warnings_khx_cap_and_heat_guard(
     assert out_kt_b.accepted is True
     assert any("h_loss_w_k" in w for w in out_kt_b.bound_warnings)
     diag_kt = eng_b.get_zone_fit_diagnostics("kantoor")
-    assert diag_kt["bound_warnings"] == out_kt_b.bound_warnings
+    assert diag_kt["bound_warnings"] == list(out_kt_b.bound_warnings)
 
     # Survives state serialization round-trip
     eng_b2 = engine.DigitalTwinEngine.from_state_dict(
         json.loads(json.dumps(eng_b.to_state_dict()))
     )
-    assert eng_b2.get_zone_fit_diagnostics("kantoor")["bound_warnings"] == (
+    assert eng_b2.get_zone_fit_diagnostics("kantoor")["bound_warnings"] == list(
         out_kt_b.bound_warnings
     )
 
@@ -1348,9 +1350,11 @@ def test_zero_holdout_windows_rejected_and_symmetric_ref_d_filtering(
         hist: preprocessing.PreprocessedHistory,
         zone: contracts.ZoneId,
         params: contracts.ZoneParameters,
+        *,
+        history_cache: kalman_tape.HistoryCache | None = None,
     ) -> list[tuple[float, float, float]]:
         reconstruct_params.append(params)
-        return orig_reconstruct(hist, zone, params)
+        return orig_reconstruct(hist, zone, params, history_cache=history_cache)
 
     monkeypatch.setattr(kalman_tape, "reconstruct_states_tuples", _spy_reconstruct)
     monkeypatch.setattr(
@@ -1403,7 +1407,7 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
         accepted: bool,
         params: contracts.ZoneParameters,
         std_val: float,
-        collin: list[str],
+        collin: tuple[str, ...],
     ) -> contracts.CalibrationZoneOutcome:
         return contracts.CalibrationZoneOutcome(
             zone=zone,
@@ -1437,14 +1441,14 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
             accepted=False,
             params=priors.DAY1_PRIORS_WK,
             std_val=9.9,
-            collin=["bad"],
+            collin=("bad",),
         ),
         outcome_kantoor=_make_outcome(
             "kantoor",
             accepted=False,
             params=priors.DAY1_PRIORS_KT,
             std_val=9.9,
-            collin=["bad"],
+            collin=("bad",),
         ),
         new_cop=priors.DAY1_COP_PARAMS,
         cop_diagnostics={},
@@ -1475,7 +1479,7 @@ def test_rejected_zones_gate_offsets_and_preserve_or_rollback_diags() -> None:
         accepted=True,
         params=priors.DAY1_PRIORS_WK,
         std_val=0.42,
-        collin=["new_collin"],
+        collin=("new_collin",),
     )
     plan_acc = dataclasses.replace(
         plan_rej,
@@ -1543,10 +1547,12 @@ def test_eval_report_epoch_guard_and_episode_bank_clone_isolation() -> None:
     bank._buckets["wk"]["night"].append(ep)
 
     cloned = bank.clone()
-    cloned_ep = cloned._buckets["wk"]["night"][0]
-    assert cloned_ep is not ep
-    cloned_ep.clean_verified = True
-    assert ep.clean_verified is False
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ep.clean_verified = True  # type: ignore[misc]
+    verified_eps = cloned.get_episodes("wk")
+    assert len(verified_eps) == 1
+    assert verified_eps[0].clean_verified is True
+    assert bank._buckets["wk"]["night"][0].clean_verified is False
 
     d1 = bank.to_dict()
     d1["extra"] = "mutated"
@@ -1805,20 +1811,20 @@ def test_auto_weekly_khx_single_damping_consistency(
     ) -> huber_lm.SolverResult:
         p = len(theta0)
         return huber_lm.SolverResult(
-            theta=list(theta0),
+            theta=tuple(float(v) for v in theta0),
             success=True,
             n_iter=1,
             n_fev=1,
             cost=0.1,
-            posterior_std=[1.0] * p,
-            posterior_cov=[
-                [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-            ],
-            fisher_diag=[1.0] * p,
-            correlation_matrix=[
-                [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-            ],
-            collinearity_pairs=[],
+            posterior_std=(1.0,) * p,
+            posterior_cov=tuple(
+                tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+            ),
+            fisher_diag=(1.0,) * p,
+            correlation_matrix=tuple(
+                tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+            ),
+            collinearity_pairs=(),
             message="stubbed",
         )
 

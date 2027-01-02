@@ -7,8 +7,9 @@ Owns:
   acceptance gating (`calibrate_zone`).
 
 Uses `huber_lm.py` for Box-Projected Huber-LM optimization, `episode_bank.py`
-for regime window mining and 365-day seasonal replay, `preprocessing.HistoryCache`
-for shared history reuse, and `evaluation.py` for holdout hindcast scoring.
+for regime window mining and 365-day seasonal replay, `kalman_tape.HistoryCache`
+for shared history and zone-tape reuse, and `evaluation.py` for holdout
+hindcast scoring.
 """
 
 from __future__ import annotations
@@ -391,7 +392,7 @@ def calibrate_k_hx_robust(
     *,
     site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
-    history_cache: preprocessing.HistoryCache | None = None,
+    history_cache: kalman_tape.HistoryCache | None = None,
 ) -> dict[str, float]:
     """Calibrates `K_hx` [W/K] on steady `18..25 Hz` runs (`>= 40 min`, `dT >= 2 K`)."""
     flows = dict(const.DEFAULT_FLOW_RATES_L_MIN)
@@ -415,7 +416,7 @@ def calibrate_k_hx_robust(
     cache = (
         history_cache
         if history_cache is not None
-        else preprocessing.HistoryCache(
+        else kalman_tape.HistoryCache(
             columns, flow_rates_l_min=flows, site_geometry=site_geometry
         )
     )
@@ -425,12 +426,14 @@ def calibrate_k_hx_robust(
         hist,
         "wk",
         dataclasses.replace(priors.DAY1_PRIORS_WK, k_hx_w_k=out_khx["wk"]),
+        history_cache=cache,
     )
     tf_wk = [s[1] for s in st_wk]
     st_kt = kalman_tape.reconstruct_states_tuples(
         hist,
         "kantoor",
         dataclasses.replace(priors.DAY1_PRIORS_KT, k_hx_w_k=out_khx["kantoor"]),
+        history_cache=cache,
     )
     tf_kt = [s[1] for s in st_kt]
 
@@ -643,7 +646,7 @@ def _make_rejected_outcome(
         correlation_matrix={
             k: {m: (1.0 if k == m else 0.0) for m in param_names} for k in param_names
         },
-        collinearity_warnings=[],
+        collinearity_warnings=(),
         holdout_before=rep,
         holdout_after=rep,
     )
@@ -682,7 +685,7 @@ def _load_external_episode_tapes(
             pv_geometry=site_geometry.pv_geometry,
         )
         if ep_hist.n_rows > ep.spinup_steps + 12:
-            ext_episodes.append((ep, kalman_tape.get_zone_tape(ep_hist, zone)))
+            ext_episodes.append((ep, kalman_tape.build_zone_tape(ep_hist, zone)))
     return ext_episodes
 
 
@@ -810,8 +813,8 @@ def _build_calibration_diagnostics(
 ) -> tuple[
     dict[str, float],
     dict[str, dict[str, float]],
-    list[str],
-    list[str],
+    tuple[str, ...],
+    tuple[str, ...],
 ]:
     """Formats posterior std, correlation matrix, collinearity, and bound warnings."""
     fit_idx_map = {name: i for i, name in enumerate(fit_param_names)}
@@ -860,7 +863,7 @@ def _build_calibration_diagnostics(
                 f"{name} at upper bound ({val_applied:.4g} >= {b.upper:.4g})"
             )
 
-    return post_std_dict, corr_dict, collin_warns, bound_warns
+    return post_std_dict, corr_dict, tuple(collin_warns), tuple(bound_warns)
 
 
 def _partition_excited_params(
@@ -886,8 +889,7 @@ def _partition_excited_params(
 
 
 def _fit_zone_map_parameters(
-    hist_train: preprocessing.PreprocessedHistory,
-    zone: contracts.ZoneId,
+    train_tape: kalman_tape.PrecomputedZoneTape | None,
     current_params: contracts.ZoneParameters,
     cand_khx: float,
     train_windows: Sequence[episode_bank_mod.TrainingWindow],
@@ -912,7 +914,6 @@ def _fit_zone_map_parameters(
         for reg, cnt in reg_counts.items()
     }
 
-    train_tape = kalman_tape.get_zone_tape(hist_train, zone) if train_windows else None
     train_specs: list[kalman_tape.WindowSpec] = [
         kalman_tape.WindowSpec(
             k0=w.k0,
@@ -1012,7 +1013,7 @@ def _fit_zone_map_parameters(
 
 
 def _score_holdout_before_and_after(
-    cache: preprocessing.HistoryCache,
+    cache: kalman_tape.HistoryCache,
     zone: contracts.ZoneId,
     holdout_slice_start: int,
     holdout_steps: int,
@@ -1062,13 +1063,13 @@ def _score_holdout_before_and_after(
     ref_d_before = [
         s[2]
         for s in kalman_tape.reconstruct_states_tuples(
-            hist_hold_before, zone, current_params
+            hist_hold_before, zone, current_params, history_cache=cache
         )
     ]
     ref_d_after = [
         s[2]
         for s in kalman_tape.reconstruct_states_tuples(
-            hist_hold_after, zone, params_candidate
+            hist_hold_after, zone, params_candidate, history_cache=cache
         )
     ]
     ref_pair = (ref_d_before, ref_d_after)
@@ -1114,7 +1115,7 @@ def calibrate_zone(  # noqa: PLR0913
     site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     baseline: CalibrationBaseline | None = None,
-    history_cache: preprocessing.HistoryCache | None = None,
+    history_cache: kalman_tape.HistoryCache | None = None,
     inhibit_reason: str | None = None,
 ) -> contracts.CalibrationZoneOutcome:
     """Runs Joint Multi-Horizon Trajectory MAP + Out-of-Sample Holdout Gate."""
@@ -1136,7 +1137,7 @@ def calibrate_zone(  # noqa: PLR0913
     cache = (
         history_cache
         if history_cache is not None
-        else preprocessing.HistoryCache(
+        else kalman_tape.HistoryCache(
             columns,
             flow_rates_l_min=flow_rates_l_min,
             site_geometry=site_geometry,
@@ -1210,7 +1211,7 @@ def calibrate_zone(  # noqa: PLR0913
     d_init = [
         st[2]
         for st in kalman_tape.reconstruct_states_tuples(
-            hist_train, zone, current_params
+            hist_train, zone, current_params, history_cache=cache
         )
     ]
     min_spin_train = min(
@@ -1243,9 +1244,9 @@ def calibrate_zone(  # noqa: PLR0913
             _eval_fallback(eval_steps_arg=holdout_steps),
         )
 
+    train_tape = cache.get_zone_tape(hist_train, zone) if train_windows else None
     params_map_raw, fit_param_names, sol = _fit_zone_map_parameters(
-        hist_train,
-        zone,
+        train_tape,
         current_params,
         cand_khx,
         train_windows,

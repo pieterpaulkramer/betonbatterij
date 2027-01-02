@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 
 from .. import (
@@ -62,8 +62,8 @@ class ScheduleContext:
     options: UserPlannerOptions
     live_states: Mapping[zones.ZoneKey, ZoneLiveState]
     zone_overrides: Sequence[ZoneOverride] = ()
-    schedules_by_entity: Mapping[str, WeeklySchedule] = field(default_factory=dict)
-    workdays_by_date: Mapping[date, bool] = field(default_factory=dict)
+    schedules_by_entity: Mapping[str, WeeklySchedule] = primitives.EMPTY_MAPPING
+    workdays_by_date: Mapping[date, bool] = primitives.EMPTY_MAPPING
     guests_active: bool = False
     guests_until_utc: int | None = None
     vacation_return_utc: int | None = None

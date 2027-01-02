@@ -498,7 +498,7 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
     site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
     buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
     ref_d_pair: tuple[Sequence[float], Sequence[float] | None] | None = None,
-    history_cache: preprocessing.HistoryCache | None = None,
+    history_cache: kalman_tape.HistoryCache | None = None,
     eval_steps: int = EVAL_14D_STEPS,
 ) -> contracts.ZoneEvaluationReport:
     """Evaluates 14-day (or custom tail) 6h & `kantoor` 1h AC open-loop hindcast.
@@ -555,7 +555,7 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
     cache = (
         history_cache
         if history_cache is not None
-        else preprocessing.HistoryCache(
+        else kalman_tape.HistoryCache(
             columns,
             flow_rates_l_min=flow_rates_l_min,
             site_geometry=site_geometry,
@@ -583,11 +583,9 @@ def evaluate_14d_hindcast(  # noqa: PLR0913
         buffer_offsets=priors.DAY1_BUFFER_OFFSETS,
     )
 
-    tape_eval = kalman_tape.get_zone_tape(hist_eval, zone)
+    tape_eval = cache.get_zone_tape(hist_eval, zone)
     tape_prior = (
-        tape_eval
-        if hist_prior is hist_eval
-        else kalman_tape.get_zone_tape(hist_prior, zone)
+        tape_eval if hist_prior is hist_eval else cache.get_zone_tape(hist_prior, zone)
     )
     states_eval = kalman_tape.reconstruct_states_on_tape(tape_eval, params_eval)
     states_prior = kalman_tape.reconstruct_states_on_tape(tape_prior, params_prior)

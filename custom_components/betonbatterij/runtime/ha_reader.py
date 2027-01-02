@@ -47,7 +47,7 @@ class LiveTelemetryBundle:
     """Complete typed live Home Assistant snapshot collected in one pass."""
 
     telemetry: ExecutionTelemetry
-    live_zones: dict[ZoneKey, ZoneLiveState]
+    live_zones: Mapping[ZoneKey, ZoneLiveState]
     dhw_live: DhwLiveState
     t_out_live_c: float | None
     wp_ops_counter: int | None

@@ -106,9 +106,9 @@ class RawStepParsed:
     screen_large_pos: float
     t_air_wk_c: float
     t_air_kt_c: float
-    room_temps: dict[str, float | None]
+    room_temps: Mapping[str, float | None]
     u_pump_sec: float
-    u_valves: dict[str, float]
+    u_valves: Mapping[str, float]
     threeway_room: bool
     wp_defrost: bool
     v_prim_l_min: float

@@ -454,7 +454,7 @@ class ZoneEvaluationReport:
     zone: ZoneId
     ts_evaluated_utc: int
     overall_6h: RegimeHindcastMetrics
-    by_regime: dict[str, RegimeHindcastMetrics]
+    by_regime: Mapping[str, RegimeHindcastMetrics]
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,12 +469,12 @@ class CalibrationZoneOutcome:
     params_old: ZoneParameters
     params_candidate: ZoneParameters
     params_applied: ZoneParameters
-    posterior_std: dict[str, float]
-    correlation_matrix: dict[str, dict[str, float]]
-    collinearity_warnings: list[str]
+    posterior_std: Mapping[str, float]
+    correlation_matrix: Mapping[str, Mapping[str, float]]
+    collinearity_warnings: tuple[str, ...]
     holdout_before: ZoneEvaluationReport
     holdout_after: ZoneEvaluationReport
-    bound_warnings: list[str] = field(default_factory=list)
+    bound_warnings: tuple[str, ...] = ()
 
 
 @runtime_checkable

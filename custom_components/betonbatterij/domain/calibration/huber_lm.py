@@ -30,16 +30,16 @@ class SolverResult:
         message: Human-readable solver termination summary.
     """
 
-    theta: list[float]
+    theta: tuple[float, ...]
     success: bool
     n_iter: int
     n_fev: int
     cost: float
-    posterior_std: list[float]
-    posterior_cov: list[list[float]]
-    fisher_diag: list[float]
-    correlation_matrix: list[list[float]]
-    collinearity_pairs: list[tuple[int, int, float]]
+    posterior_std: tuple[float, ...]
+    posterior_cov: tuple[tuple[float, ...], ...]
+    fisher_diag: tuple[float, ...]
+    correlation_matrix: tuple[tuple[float, ...], ...]
+    collinearity_pairs: tuple[tuple[int, int, float], ...]
     message: str
 
 
@@ -459,15 +459,15 @@ def solve_box_huber_lm(
     )
 
     return SolverResult(
-        theta=theta,
+        theta=tuple(theta),
         success=converged,
         n_iter=n_iter,
         n_fev=n_fev,
         cost=cost,
-        posterior_std=post_std,
-        posterior_cov=post_cov,
-        fisher_diag=fisher_diag,
-        correlation_matrix=corr_mat,
-        collinearity_pairs=collinear,
+        posterior_std=tuple(post_std),
+        posterior_cov=tuple(tuple(row) for row in post_cov),
+        fisher_diag=tuple(fisher_diag),
+        correlation_matrix=tuple(tuple(row) for row in corr_mat),
+        collinearity_pairs=tuple(collinear),
         message=msg,
     )

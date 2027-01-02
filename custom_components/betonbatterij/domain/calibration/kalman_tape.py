@@ -1,9 +1,9 @@
 """Precomputed 1D exogenous tape and unrolled scalar Kalman/ZOH fast paths.
 
-Owns `MeasMode`, `WindowSpec`, `PrecomputedZoneTape`, `build_zone_tape`,
-`get_zone_tape`, `run_kalman_on_tape`, `evaluate_windows_on_tape`,
-`reconstruct_states_on_tape`, `reconstruct_states_tuples`, and
-`rollout_open_loop_window_fast`.
+Owns `MeasMode`, `WindowSpec`, `PrecomputedZoneTape`, `HistoryCache`,
+`build_zone_tape`, `clone_zone_tape_for_history`, `run_kalman_on_tape`,
+`evaluate_windows_on_tape`, `reconstruct_states_on_tape`,
+`reconstruct_states_tuples`, and `rollout_open_loop_window_fast`.
 
 This module is co-designed with `domain/twin/zoh_kalman.py` to execute the
 exact same 3x3
@@ -24,7 +24,7 @@ import collections
 import dataclasses
 import enum
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from custom_components.betonbatterij import const
@@ -38,7 +38,10 @@ from ..physics import (
     building,
     solar_weather,
 )
-from ..twin import zoh_kalman
+from ..twin import (
+    priors,
+    zoh_kalman,
+)
 from . import preprocessing
 
 
@@ -79,31 +82,31 @@ class PrecomputedZoneTape:
     zone: contracts.ZoneId
     n_rows: int
     hyd_k_hx: float
-    dt_s: list[float]
-    t_meas: list[float]
-    u_pump: list[float]
-    u_prod: list[float]
-    t_buf_top: list[float]
-    q_fh_hyd: list[float]
-    is_harvest: list[bool]
-    ac_eff_el: list[float]
-    q_ac_fixed: list[float]
-    t_out: list[float]
-    i_sol: list[float]
-    t_down: list[float]
-    q_int: list[float]
-    t_up: list[float]
-    sigma_d_sq2: list[float]
-    qc11_pump_base: list[float]
-    r_v: list[float]
-    obs_slope: list[float]
-    meas_mode: list[int]
-    y_obs: list[float]
-    cold_cap_active: list[bool]
-    t_surf_meas: list[float | None]
+    dt_s: Sequence[float]
+    t_meas: Sequence[float]
+    u_pump: Sequence[float]
+    u_prod: Sequence[float]
+    t_buf_top: Sequence[float]
+    q_fh_hyd: Sequence[float]
+    is_harvest: Sequence[bool]
+    ac_eff_el: Sequence[float]
+    q_ac_fixed: Sequence[float]
+    t_out: Sequence[float]
+    i_sol: Sequence[float]
+    t_down: Sequence[float]
+    q_int: Sequence[float]
+    t_up: Sequence[float]
+    sigma_d_sq2: Sequence[float]
+    qc11_pump_base: Sequence[float]
+    r_v: Sequence[float]
+    obs_slope: Sequence[float]
+    meas_mode: Sequence[int]
+    y_obs: Sequence[float]
+    cold_cap_active: Sequence[bool]
+    t_surf_meas: Sequence[float | None]
     has_surf_meas: bool
-    fast_300: list[bool]
-    gamma_cal: list[float]
+    fast_300: Sequence[bool]
+    gamma_cal: Sequence[float]
 
 
 class _ExogAndAcFields(NamedTuple):
@@ -145,13 +148,13 @@ class _KalmanStepState:
     open_window_active: bool = False
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _SlowStepContext:
     """Parameter-level constants and caches shared across slow Kalman steps."""
 
     tape: PrecomputedZoneTape
     params: contracts.ZoneParameters
-    vent_params: contracts.ZoneParameters | None
+    vent_params: contracts.ZoneParameters
     ad_std: zoh_kalman.Mat3
     bd_std: zoh_kalman.Mat3x7
     g0_std: zoh_kalman.Mat3
@@ -389,15 +392,15 @@ def build_zone_tape(
     """Precomputes 1D parameter-independent arrays for fast LM calibration."""
     n = hist.n_rows
     is_wk = zone == "wk"
-    dt_s = list(hist.dt_s)
-    t_meas = list(hist.t_air_wk_c if is_wk else hist.t_air_kt_c)
-    u_pump = list(hist.u_pump_sec)
-    t_out = list(hist.t_out_c)
-    t_surf_meas: list[float | None] = (
-        list(hist.t_surf_meas_wk_c) if is_wk else [None] * n
-    )
+    dt_s = hist.dt_s
+    t_meas = hist.t_air_wk_c if is_wk else hist.t_air_kt_c
+    u_pump = hist.u_pump_sec
+    t_out = hist.t_out_c
+    t_surf_meas: Sequence[float | None] = hist.t_surf_meas_wk_c if is_wk else [None] * n
     has_surf_meas = is_wk and any(primitives.is_finite_float(v) for v in t_surf_meas)
-    gamma_cal = list(hist.gamma_cal) if len(hist.gamma_cal) == n else [1.0] * n
+    gamma_cal: Sequence[float] = (
+        hist.gamma_cal if len(hist.gamma_cal) == n else [1.0] * n
+    )
     exog = _compute_exog_and_ac_fields(
         hist, zone, u_pump=u_pump, t_out=t_out, is_wk=is_wk
     )
@@ -418,16 +421,16 @@ def build_zone_tape(
         t_meas=t_meas,
         u_pump=u_pump,
         u_prod=exog.u_prod,
-        t_buf_top=list(hist.t_buf_top_c),
-        q_fh_hyd=list(hist.q_fh_wk_hyd_w if is_wk else hist.q_fh_kt_hyd_w),
+        t_buf_top=hist.t_buf_top_c,
+        q_fh_hyd=hist.q_fh_wk_hyd_w if is_wk else hist.q_fh_kt_hyd_w,
         is_harvest=exog.is_harvest,
         ac_eff_el=exog.ac_eff_el,
         q_ac_fixed=exog.q_ac_fixed,
         t_out=t_out,
-        i_sol=list(hist.i_sol_wk_wm2 if is_wk else hist.i_sol_kt_wm2),
-        t_down=list(hist.t_down_wk_c if is_wk else hist.t_down_kt_c),
-        q_int=list(hist.q_int_wk_w if is_wk else hist.q_int_kt_w),
-        t_up=list(hist.t_up_wk_c) if is_wk else [0.0] * n,
+        i_sol=hist.i_sol_wk_wm2 if is_wk else hist.i_sol_kt_wm2,
+        t_down=hist.t_down_wk_c if is_wk else hist.t_down_kt_c,
+        q_int=hist.q_int_wk_w if is_wk else hist.q_int_kt_w,
+        t_up=hist.t_up_wk_c if is_wk else [0.0] * n,
         sigma_d_sq2=exog.sigma_d_sq2,
         qc11_pump_base=exog.qc11_pump_base,
         r_v=sched.r_v,
@@ -442,18 +445,190 @@ def build_zone_tape(
     )
 
 
-def get_zone_tape(
+def clone_zone_tape_for_history(
+    base_tape: PrecomputedZoneTape,
     hist: preprocessing.PreprocessedHistory,
-    zone: contracts.ZoneId,
 ) -> PrecomputedZoneTape:
-    """Returns cached `PrecomputedZoneTape` attached to `hist` for `zone`."""
-    if zone == "wk":
-        if hist.tape_wk is None:
-            hist.tape_wk = build_zone_tape(hist, "wk")
-        return hist.tape_wk
-    if hist.tape_kt is None:
-        hist.tape_kt = build_zone_tape(hist, "kantoor")
-    return hist.tape_kt
+    """Clones `base_tape`, refreshing only hydraulic-pass series from `hist`."""
+    gamma_cal: Sequence[float] = (
+        hist.gamma_cal if len(hist.gamma_cal) == hist.n_rows else [1.0] * hist.n_rows
+    )
+    if base_tape.zone == "wk":
+        return dataclasses.replace(
+            base_tape,
+            hyd_k_hx=hist.hyd_k_hx_wk,
+            t_buf_top=hist.t_buf_top_c,
+            q_fh_hyd=hist.q_fh_wk_hyd_w,
+            q_int=hist.q_int_wk_w,
+            gamma_cal=gamma_cal,
+        )
+    return dataclasses.replace(
+        base_tape,
+        hyd_k_hx=hist.hyd_k_hx_kt,
+        t_buf_top=hist.t_buf_top_c,
+        q_fh_hyd=hist.q_fh_kt_hyd_w,
+        gamma_cal=gamma_cal,
+    )
+
+
+class HistoryCache:
+    """Caches `PreprocessedHistory` slices and `PrecomputedZoneTape` objects.
+
+    Keyed by `(start, end, khx_by_group, buffer_offsets, site_geometry)` and
+    automatically reuses already-computed weather/solar/interfloor columns via
+    `recompute_history_for_khx` whenever only `K_hx` or `buffer_offsets` vary
+    for the same `(start, end)` slice. Split-AC `eta_ac` is applied per
+    `ZoneParameters` in `step_q_ac_for_params` and `kalman_tape`, so cached
+    histories are invariant to `eta_ac`.
+
+    Zone tapes are cached per `(id(hist), zone)` for managed histories and
+    cloned in O(1) via `clone_zone_tape_for_history` whenever a prototype tape
+    already exists for the same `(start, end, site_geometry)` slice.
+    """
+
+    def __init__(
+        self,
+        columns: Mapping[str, Sequence[float | int]],
+        *,
+        flow_rates_l_min: Mapping[str, float] | None = None,
+        site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
+    ) -> None:
+        self._columns = columns
+        self._n_total = len(columns.get("ts_utc", ()))
+        self._flow_rates_l_min = flow_rates_l_min
+        self._site_geometry = site_geometry
+        self._slices: dict[tuple[int, int], Mapping[str, Sequence[float | int]]] = {}
+        self._entries: dict[
+            tuple[int, int, tuple[float, ...], float, float, contracts.SiteGeometry],
+            preprocessing.PreprocessedHistory,
+        ] = {}
+        self._base_by_slice: dict[
+            tuple[int, int, contracts.SiteGeometry],
+            preprocessing.PreprocessedHistory,
+        ] = {}
+        self._slice_of_hist: dict[int, tuple[int, int, contracts.SiteGeometry]] = {}
+        self._tapes: dict[tuple[int, contracts.ZoneId], PrecomputedZoneTape] = {}
+        self._base_tape_by_slice: dict[
+            tuple[tuple[int, int, contracts.SiteGeometry], contracts.ZoneId],
+            PrecomputedZoneTape,
+        ] = {}
+        self._is_lts_row: list[bool] | None = None
+
+    @property
+    def columns(self) -> Mapping[str, Sequence[float | int]]:
+        """Underlying full column mapping."""
+        return self._columns
+
+    @property
+    def flow_rates_l_min(self) -> Mapping[str, float] | None:
+        """Rotameter flow rates [L/min] associated with cached histories."""
+        return self._flow_rates_l_min
+
+    @property
+    def site_geometry(self) -> contracts.SiteGeometry:
+        """Site coordinates and PV geometry associated with cached histories."""
+        return self._site_geometry
+
+    @property
+    def n_total(self) -> int:
+        """Total number of rows in the underlying column mapping."""
+        return self._n_total
+
+    @property
+    def is_lts_row(self) -> list[bool]:
+        """Lazily computed LTS backfill mask over the full column mapping."""
+        if self._is_lts_row is None:
+            self._is_lts_row = preprocessing.detect_lts_and_missing_prim_rows(
+                self._columns
+            )[0]
+        return self._is_lts_row
+
+    def get_slice(self, start: int, end: int) -> Mapping[str, Sequence[float | int]]:
+        """Returns cached `[start:end]` column slice (zero-copy when full)."""
+        if start == 0 and end == self._n_total:
+            return self._columns
+        key = (start, end)
+        sub = self._slices.get(key)
+        if sub is None:
+            sub = preprocessing.slice_columns(self._columns, start, end)
+            self._slices[key] = sub
+        return sub
+
+    def get(
+        self,
+        start: int,
+        end: int,
+        *,
+        k_hx_by_group: Mapping[str, float] | None = None,
+        buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
+    ) -> preprocessing.PreprocessedHistory:
+        """Returns cached or incrementally recomputed `PreprocessedHistory`."""
+        _, k_hx_map, khx_tuple = preprocessing.resolve_flows_and_khx(
+            self._flow_rates_l_min, k_hx_by_group
+        )
+        key = (
+            start,
+            end,
+            khx_tuple,
+            float(buffer_offsets.buf_top_offset_c),
+            float(buffer_offsets.buf_bot_offset_c),
+            self._site_geometry,
+        )
+        cached = self._entries.get(key)
+        if cached is not None:
+            return cached
+
+        sub_cols = self.get_slice(start, end)
+        base_key = (start, end, self._site_geometry)
+        base = self._base_by_slice.get(base_key)
+        if base is not None:
+            hist = preprocessing.recompute_history_for_khx(
+                base,
+                sub_cols,
+                flow_rates_l_min=self._flow_rates_l_min,
+                k_hx_by_group=k_hx_map,
+                buffer_offsets=buffer_offsets,
+            )
+        else:
+            hist = preprocessing.preprocess_history_columns(
+                sub_cols,
+                flow_rates_l_min=self._flow_rates_l_min,
+                k_hx_by_group=k_hx_map,
+                lat_deg=self._site_geometry.latitude_deg,
+                lon_deg=self._site_geometry.longitude_deg,
+                buffer_offsets=buffer_offsets,
+                pv_geometry=self._site_geometry.pv_geometry,
+            )
+            self._base_by_slice[base_key] = hist
+        self._entries[key] = hist
+        self._slice_of_hist[id(hist)] = base_key
+        return hist
+
+    def get_zone_tape(
+        self,
+        hist: preprocessing.PreprocessedHistory,
+        zone: contracts.ZoneId,
+    ) -> PrecomputedZoneTape:
+        """Returns cached or O(1)-cloned `PrecomputedZoneTape` for `(hist, zone)`."""
+        hist_id = id(hist)
+        tape_key = (hist_id, zone)
+        cached = self._tapes.get(tape_key)
+        if cached is not None:
+            return cached
+
+        base_key = self._slice_of_hist.get(hist_id)
+        if base_key is not None:
+            proto_key = (base_key, zone)
+            prototype = self._base_tape_by_slice.get(proto_key)
+            if prototype is not None:
+                tape = clone_zone_tape_for_history(prototype, hist)
+            else:
+                tape = build_zone_tape(hist, zone)
+                self._base_tape_by_slice[proto_key] = tape
+            self._tapes[tape_key] = tape
+            return tape
+
+        return build_zone_tape(hist, zone)
 
 
 def _cold_start_step_state(
@@ -547,10 +722,6 @@ def _predict_slow_step(
     elif use_fast_vent:
         # Mirror `ZoneKalmanEstimator.step` asymmetric vent-decay row split:
         # accelerated `TAU_D_VENT_S` on air/disturbance/P, nominal on floor row.
-        if ctx.vent_params is None:
-            ctx.vent_params = dataclasses.replace(
-                ctx.params, tau_d_h=zoh_kalman.TAU_D_VENT_S / 3600.0
-            )
         ad_k, bd_k, _, _, _ = zoh_kalman.discretize_ab_cached(ctx.vent_params, step_s)
         g0_k, g1_k, g2_k = zoh_kalman.discretize_qd_basis_cached(
             ctx.vent_params, step_s
@@ -866,7 +1037,9 @@ def run_kalman_on_tape(
     slow_ctx = _SlowStepContext(
         tape=tape,
         params=params,
-        vent_params=None,
+        vent_params=dataclasses.replace(
+            params, tau_d_h=zoh_kalman.TAU_D_VENT_S / 3600.0
+        ),
         ad_std=ad_std,
         bd_std=bd_std,
         g0_std=g0_std,
@@ -1087,9 +1260,16 @@ def reconstruct_states_tuples(
     hist: preprocessing.PreprocessedHistory,
     zone: contracts.ZoneId,
     params: contracts.ZoneParameters,
+    *,
+    history_cache: HistoryCache | None = None,
 ) -> list[tuple[float, float, float]]:
     """Fast scalar Kalman state reconstruction returning `(t_air, t_floor, d)`."""
-    return reconstruct_states_on_tape(get_zone_tape(hist, zone), params)
+    tape = (
+        history_cache.get_zone_tape(hist, zone)
+        if history_cache is not None
+        else build_zone_tape(hist, zone)
+    )
+    return reconstruct_states_on_tape(tape, params)
 
 
 def rollout_open_loop_window_fast(

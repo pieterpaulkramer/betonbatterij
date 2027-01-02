@@ -956,15 +956,32 @@ def _iter_assigned_self_attrs(target: ast.AST) -> Iterable[str]:
         yield from _iter_assigned_self_attrs(target.value)
 
 
-def _is_dataclass(cls_node: ast.ClassDef) -> bool:
-    """Return True if `cls_node` carries a `@dataclass` decorator."""
+def _dataclass_decorator(cls_node: ast.ClassDef) -> ast.expr | None:
+    """Return the `@dataclass` decorator node if present, else `None`."""
     for dec in cls_node.decorator_list:
         expr = dec.func if isinstance(dec, ast.Call) else dec
         if (isinstance(expr, ast.Name) and expr.id == "dataclass") or (
             isinstance(expr, ast.Attribute) and expr.attr == "dataclass"
         ):
-            return True
-    return False
+            return dec
+    return None
+
+
+def _is_dataclass(cls_node: ast.ClassDef) -> bool:
+    """Return True if `cls_node` carries a `@dataclass` decorator."""
+    return _dataclass_decorator(cls_node) is not None
+
+
+def _is_frozen_dataclass_decorator(dec: ast.expr) -> bool:
+    """Return True if `@dataclass(...)` explicitly sets `frozen=True`."""
+    if not isinstance(dec, ast.Call):
+        return False
+    return any(
+        kw.arg == "frozen"
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value is True
+        for kw in dec.keywords
+    )
 
 
 def _is_ha_entity_class(cls_node: ast.ClassDef) -> bool:
@@ -1198,3 +1215,262 @@ def test_ast_no_mutable_module_globals(
                 )
 
     assert violations == []
+
+
+# Legitimately mutable runtime/hot-loop state structs exempt from frozen=True.
+_NON_FROZEN_DATACLASS_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "domain/calibration/kalman_tape.py::_KalmanStepState",
+        "domain/control/hp_executor.py::_StepContext",
+        "domain/control/hp_executor.py::_DefrostState",
+        "domain/control/hp_executor.py::_StartKickState",
+        "domain/control/hp_executor.py::_ExerciseState",
+        "domain/control_contracts.py::DispatchReport",
+        "domain/planner/rollout_evaluator.py::_RolloutState",
+        "domain/twin/engine.py::ZoneRuntime",
+        "domain/twin/live_hindcast.py::_HindcastEntry",
+        "telemetry/accumulator_core.py::_RoomTracker",
+    }
+)
+
+# Intentional memoization cache and HA/JSON/SQLite boundary payload fields
+# exempt from the frozen-dataclass immutable-container guard.
+_FROZEN_MUTABLE_FIELD_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "domain/calibration/pipeline.py::CalibrationRunResult.episode_bank_dict",
+        "domain/planner/rollout_evaluator.py::CompiledPlanContext._tcap_cache",
+        "runtime/ha_actuator.py::_ServiceCall.payload",
+        "runtime/maintenance.py::MaintenanceOutcome.outcome",
+        "runtime/persistence.py::EpisodeBankLoadResult.data",
+        "runtime/persistence.py::Layer1LoadedData.latest_row",
+        "telemetry/accumulator_core.py::WindowCloseResult.raw_row",
+        "telemetry/backfill.py::RecorderBackfillData.lts_points",
+        "telemetry/backfill.py::RecorderBackfillData.lts_units",
+        "telemetry/backfill.py::RecorderBackfillData.raw_events",
+    }
+)
+
+_MUTABLE_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "list",
+        "dict",
+        "set",
+        "deque",
+        "defaultdict",
+        "OrderedDict",
+        "Counter",
+        "ChainMap",
+        "List",
+        "Dict",
+        "Set",
+        "Deque",
+        "DefaultDict",
+        "MutableMapping",
+        "MutableSequence",
+        "MutableSet",
+    }
+)
+
+
+def _annotation_base_name(node: ast.expr) -> str | None:
+    """Return the trailing identifier name for a `Name` or `Attribute` node."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _is_classvar_annotation(node: ast.expr) -> bool:
+    """Return True if `node` is a `ClassVar` / `ClassVar[...]` annotation."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            node = ast.parse(node.value, mode="eval").body
+        except SyntaxError:
+            return False
+    if isinstance(node, ast.Subscript):
+        return _annotation_base_name(node.value) == "ClassVar"
+    return _annotation_base_name(node) == "ClassVar"
+
+
+def _find_mutable_container_types(node: ast.expr) -> list[str]:
+    """Return mutable container type annotations nested inside `node`.
+
+    Ignores `Callable[..., ...]` parameter/return annotations (such as HA
+    entity description `attrs_fn` callbacks), `Literal[...]` values, and
+    metadata arguments of `Annotated[T, ...]`.
+    """
+    if isinstance(node, ast.Subscript):
+        base = _annotation_base_name(node.value)
+        if base in ("Callable", "Literal"):
+            return []
+        if base == "Annotated":
+            inner = (
+                node.slice.elts[0]
+                if isinstance(node.slice, ast.Tuple) and node.slice.elts
+                else node.slice
+            )
+            return _find_mutable_container_types(inner)
+        if base in _MUTABLE_CONTAINER_TYPE_NAMES:
+            return [ast.unparse(node)]
+        return _find_mutable_container_types(node.slice)
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        base = _annotation_base_name(node)
+        return [ast.unparse(node)] if base in _MUTABLE_CONTAINER_TYPE_NAMES else []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _find_mutable_container_types(node.left) + _find_mutable_container_types(
+            node.right
+        )
+    if isinstance(node, ast.Tuple):
+        hits: list[str] = []
+        for elt in node.elts:
+            hits.extend(_find_mutable_container_types(elt))
+        return hits
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            parsed = ast.parse(node.value, mode="eval").body
+        except SyntaxError:
+            return []
+        return _find_mutable_container_types(parsed)
+    return []
+
+
+def _mutable_default_factory_kind(value: ast.expr | None) -> str | None:
+    """Return mutable factory description if `value` is a mutable `field(...)`."""
+    if not isinstance(value, ast.Call):
+        return None
+    if _annotation_base_name(value.func) != "field":
+        return None
+    for kw in value.keywords:
+        if kw.arg != "default_factory":
+            continue
+        factory_name = _annotation_base_name(kw.value)
+        if factory_name in _MUTABLE_GLOBAL_CONSTRUCTORS:
+            return f"default_factory={factory_name}"
+        if isinstance(kw.value, ast.Lambda):
+            body_kind = _mutable_global_kind(kw.value.body)
+            if body_kind is not None:
+                return f"default_factory=lambda:{body_kind}"
+    return None
+
+
+def test_ast_frozen_dataclasses_by_default(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Require `frozen=True` on production dataclasses outside the ratchet allowlist."""
+    violations: list[str] = []
+    seen_non_frozen: set[str] = set()
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        for cls_node in parsed_sources.nodes(py_file):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            dec = _dataclass_decorator(cls_node)
+            if dec is None or _is_frozen_dataclass_decorator(dec):
+                continue
+            key = f"{rel}::{cls_node.name}"
+            seen_non_frozen.add(key)
+            if key not in _NON_FROZEN_DATACLASS_ALLOWLIST:
+                violations.append(
+                    f"{rel}:{cls_node.lineno} dataclass '{cls_node.name}' "
+                    "is missing frozen=True"
+                )
+
+    stale_allowlist = sorted(_NON_FROZEN_DATACLASS_ALLOWLIST - seen_non_frozen)
+    assert violations == []
+    assert stale_allowlist == [], (
+        f"Remove stale non-frozen dataclass allowlist entries: {stale_allowlist}"
+    )
+
+
+def test_ast_no_mutable_containers_on_frozen_dataclasses(
+    parsed_sources: _ParsedSourceCache,
+) -> None:
+    """Forbid mutable container annotations/factories on `frozen=True` dataclasses."""
+    violations: list[str] = []
+    seen_mutable_fields: set[str] = set()
+    for py_file in sorted(_PKG_DIR.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        rel = py_file.relative_to(_PKG_DIR).as_posix()
+        for cls_node in parsed_sources.nodes(py_file):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            dec = _dataclass_decorator(cls_node)
+            if dec is None or not _is_frozen_dataclass_decorator(dec):
+                continue
+            for stmt in cls_node.body:
+                if not (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                ):
+                    continue
+                if _is_classvar_annotation(stmt.annotation):
+                    continue
+                reasons = _find_mutable_container_types(stmt.annotation)
+                factory_hit = _mutable_default_factory_kind(stmt.value)
+                if factory_hit is not None:
+                    reasons.append(factory_hit)
+                if not reasons:
+                    continue
+                key = f"{rel}::{cls_node.name}.{stmt.target.id}"
+                seen_mutable_fields.add(key)
+                if key not in _FROZEN_MUTABLE_FIELD_ALLOWLIST:
+                    violations.append(
+                        f"{rel}:{stmt.lineno} frozen dataclass field '{key}' "
+                        f"uses mutable container ({', '.join(reasons)})"
+                    )
+
+    stale_allowlist = sorted(_FROZEN_MUTABLE_FIELD_ALLOWLIST - seen_mutable_fields)
+    assert violations == []
+    assert stale_allowlist == [], (
+        "Remove stale frozen-dataclass mutable-field allowlist entries: "
+        f"{stale_allowlist}"
+    )
+
+
+def test_ast_mutable_container_guard_helpers() -> None:
+    """Verify positive and negative cases for frozen-dataclass AST helpers."""
+
+    def _expr(src: str) -> ast.expr:
+        return ast.parse(src, mode="eval").body
+
+    # Negative cases: string literals inside Literal/Annotated, Callable, ClassVar.
+    assert _find_mutable_container_types(_expr('Literal["set", "clear"]')) == []
+    assert _find_mutable_container_types(_expr('Literal["list", "dict"]')) == []
+    assert _find_mutable_container_types(_expr('Annotated[int, "dict"]')) == []
+    assert (
+        _find_mutable_container_types(_expr("Callable[[list[int]], dict[str, int]]"))
+        == []
+    )
+    assert _is_classvar_annotation(_expr("ClassVar[dict[str, int]]")) is True
+    assert _is_classvar_annotation(_expr('"ClassVar[dict[str, int]]"')) is True
+    assert _mutable_default_factory_kind(_expr("field(default_factory=tuple)")) is None
+    assert (
+        _mutable_default_factory_kind(
+            _expr("field(default_factory=lambda: MappingProxyType({}))")
+        )
+        is None
+    )
+
+    # Positive cases: nested mutable types, Annotated inner type, string forward-ref,
+    # and mutable field default factories.
+    assert _find_mutable_container_types(_expr("Mapping[str, list[int]]")) == [
+        "list[int]"
+    ]
+    assert _find_mutable_container_types(_expr('Annotated[list[int], "meta"]')) == [
+        "list[int]"
+    ]
+    assert _find_mutable_container_types(_expr('"dict[str, float] | None"')) == [
+        "dict[str, float]"
+    ]
+    assert (
+        _mutable_default_factory_kind(_expr("field(default_factory=dict)"))
+        == "default_factory=dict"
+    )
+    assert (
+        _mutable_default_factory_kind(_expr("field(default_factory=lambda: [])"))
+        == "default_factory=lambda:List"
+    )

@@ -13,7 +13,13 @@ import math
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from enum import StrEnum
-from typing import Any, TypeGuard
+from types import MappingProxyType
+from typing import Any, Final, TypeGuard
+
+# Shared read-only empty mapping for frozen dataclass defaults.
+# Do NOT pass into structs serialized with `dataclasses.asdict()` (which
+# attempts `copy.deepcopy()` on `mappingproxy`).
+EMPTY_MAPPING: Final[Mapping[Any, Any]] = MappingProxyType({})
 
 # House-wide minimum / frost-guard air floor [°C] (active, inactive, Away;
 # never applied to ManualOff) and release margin (15.0 -> 15.5 °C).

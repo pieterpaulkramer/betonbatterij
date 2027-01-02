@@ -6,7 +6,7 @@ Covers three independent cross-verification layers 100% inside `tests/`:
 2. 2x Tobit deadband parity (`zoh_kalman` vs `scipy.stats.truncnorm`, covering
    unclipped interior, clipped, and extreme tail cases).
 3. 2x Internal `domain/twin/` Kalman & open-loop rollout parity (`matrix_ref` vs
-   `kalman_tape`) across all 11 operational regimes and `get_zone_tape` caching.
+   `kalman_tape`) across all 11 operational regimes and `HistoryCache` caching.
 """
 
 from __future__ import annotations
@@ -649,7 +649,7 @@ class TestKalmanTapeCompatibility:
 
         for zone, cand_p in (("wk", cand_wk), ("kantoor", cand_kt)):
             z_id: contracts.ZoneId = "wk" if zone == "wk" else "kantoor"
-            tape = kalman_tape.get_zone_tape(hist, z_id)
+            tape = kalman_tape.build_zone_tape(hist, z_id)
 
             # Contract 1: Full Kalman state reconstruction parity.
             traj_ref = _reconstruct_trajectory("matrix_ref", hist, z_id, cand_p)
@@ -724,16 +724,36 @@ class TestKalmanTapeCompatibility:
         )
         _assert_trajectories_match(traj_ref, traj_fast)
 
-        # `get_zone_tape` returns the exact cached tape object per zone.
-        assert kalman_tape.get_zone_tape(hist, "wk") is kalman_tape.get_zone_tape(
-            hist, "wk"
+        # `HistoryCache.get_zone_tape` caches per `(hist, zone)` and clones
+        # non-hydraulic arrays in O(1) across `K_hx` sweeps.
+        cache = kalman_tape.HistoryCache(cols)
+        cached_hist = cache.get(0, 48)
+        tape_wk = cache.get_zone_tape(cached_hist, "wk")
+        assert tape_wk is cache.get_zone_tape(cached_hist, "wk")
+        tape_kt = cache.get_zone_tape(cached_hist, "kantoor")
+        assert tape_kt is cache.get_zone_tape(cached_hist, "kantoor")
+        assert tape_wk is not tape_kt
+
+        hist_khx = cache.get(
+            0,
+            48,
+            k_hx_by_group={
+                **priors.DAY1_K_HX_BY_GROUP_W_K,
+                "wk": priors.DAY1_K_HX_BY_GROUP_W_K["wk"] * 1.15,
+            },
         )
-        assert kalman_tape.get_zone_tape(hist, "kantoor") is kalman_tape.get_zone_tape(
-            hist, "kantoor"
-        )
-        assert kalman_tape.get_zone_tape(hist, "wk") is not kalman_tape.get_zone_tape(
-            hist, "kantoor"
-        )
+        tape_khx = cache.get_zone_tape(hist_khx, "wk")
+        assert tape_khx is cache.get_zone_tape(hist_khx, "wk")
+        assert tape_khx is not tape_wk
+        assert tape_khx.dt_s is tape_wk.dt_s
+        assert tape_khx.meas_mode is tape_wk.meas_mode
+        assert tape_khx.fast_300 is tape_wk.fast_300
+        assert tape_khx.hyd_k_hx == hist_khx.hyd_k_hx_wk
+        assert tape_khx.q_fh_hyd is hist_khx.q_fh_wk_hyd_w
+        assert tape_khx.t_buf_top is hist_khx.t_buf_top_c
+        assert tape_khx.q_int is hist_khx.q_int_wk_w
+        assert tape_khx.gamma_cal is hist_khx.gamma_cal
+        assert tape_khx == kalman_tape.build_zone_tape(hist_khx, "wk")
 
     def test_regime_5_tobit_deadband_resolution_switch_and_heartbeat(self) -> None:
         """Regime 5: Coarse 0.1 degC Tobit plateau -> fine 0.01 degC -> heartbeat."""

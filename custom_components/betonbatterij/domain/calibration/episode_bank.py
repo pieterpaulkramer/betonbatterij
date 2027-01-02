@@ -41,7 +41,7 @@ SUMMER_OR_COOLING_FLAGS: int = (
 )
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class TrainingWindow:
     """Clean excitation window `[k0, k0 + length_steps]` in a history slice.
 
@@ -58,7 +58,7 @@ class TrainingWindow:
     quality_score: float
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class StoredEpisode:
     """Curated `24h` spin-up + `6h` window seasonal episode in `SeasonalEpisodeBank`.
 
@@ -81,7 +81,7 @@ class StoredEpisode:
     spinup_steps: int
     window_steps: int
     quality_score: float
-    columns: dict[str, list[float | int]]
+    columns: Mapping[str, Sequence[float | int]]
     clean_verified: bool = False
 
 
@@ -538,43 +538,45 @@ class SeasonalEpisodeBank:
         for z_id in ("wk", "kantoor"):
             zone: contracts.ZoneId = "wk" if z_id == "wk" else "kantoor"
             copy_bank._buckets[zone] = {
-                reg: [dataclasses.replace(ep) for ep in ep_list]
-                for reg, ep_list in self._buckets[zone].items()
+                reg: list(ep_list) for reg, ep_list in self._buckets[zone].items()
             }
         if self._cached_dict is not None:
             copy_bank._cached_dict = self._cached_dict
         return copy_bank
 
     @staticmethod
-    def _is_episode_clean_for_regime(ep: StoredEpisode) -> bool:
-        """Filters out episodes contaminated by summer/cooling or LTS rows."""
+    def _verify_episode_clean(ep: StoredEpisode) -> StoredEpisode | None:
+        """Returns clean verified episode or `None` if contaminated."""
         if ep.clean_verified:
-            return True
+            return ep
         flags_seq = ep.columns.get("flags")
         if flags_seq is not None:
             eval_start = max(0, min(len(flags_seq), int(ep.spinup_steps)))
             for raw_fl in flags_seq[eval_start:]:
                 if raw_fl is not None and (int(raw_fl) & SUMMER_OR_COOLING_FLAGS) != 0:
-                    return False
+                    return None
         if ep.regime not in ("heat", "ac"):
-            ep.clean_verified = True
-            return True
+            return dataclasses.replace(ep, clean_verified=True)
         is_lts, missing_prim = preprocessing.detect_lts_and_missing_prim_rows(
             ep.columns
         )
         if any(is_lts):
-            return False
+            return None
         if ep.regime == "heat" and any(missing_prim):
-            return False
-        ep.clean_verified = True
-        return True
+            return None
+        return dataclasses.replace(ep, clean_verified=True)
 
     def get_episodes(self, zone: contracts.ZoneId) -> list[StoredEpisode]:
         """Returns all clean stored episodes for `zone`."""
         z_map = self._buckets[zone]
         out: list[StoredEpisode] = []
         for ep_list in z_map.values():
-            out.extend(ep for ep in ep_list if self._is_episode_clean_for_regime(ep))
+            for idx, ep in enumerate(ep_list):
+                verified = self._verify_episode_clean(ep)
+                if verified is not None:
+                    if verified is not ep:
+                        ep_list[idx] = verified
+                    out.append(verified)
         return out
 
     def _prune_zone_buckets(
@@ -584,12 +586,13 @@ class SeasonalEpisodeBank:
         by_reg = self._buckets[zone]
         for reg_key in list(by_reg.keys()):
             old_list = by_reg[reg_key]
-            pruned = [
-                ep
-                for ep in old_list
-                if ep.start_ts_utc >= cutoff_ts
-                and self._is_episode_clean_for_regime(ep)
-            ]
+            pruned: list[StoredEpisode] = []
+            for ep in old_list:
+                if ep.start_ts_utc < cutoff_ts:
+                    continue
+                verified = self._verify_episode_clean(ep)
+                if verified is not None:
+                    pruned.append(verified)
             if len(pruned) != len(old_list):
                 self._cached_dict = None
             by_reg[reg_key] = pruned
@@ -644,10 +647,8 @@ class SeasonalEpisodeBank:
             columns=preprocessing.slice_columns(columns, s_idx, e_idx),
             clean_verified=(has_hist_lts and has_hist_miss),
         )
-        if not (has_hist_lts and has_hist_miss) and not (
-            self._is_episode_clean_for_regime(ep)
-        ):
-            return None
+        if not (has_hist_lts and has_hist_miss):
+            return self._verify_episode_clean(ep)
         return ep
 
     def _merge_episode(
@@ -673,7 +674,7 @@ class SeasonalEpisodeBank:
         *,
         site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
         buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
-        history_cache: preprocessing.HistoryCache | None = None,
+        history_cache: kalman_tape.HistoryCache | None = None,
     ) -> int:
         """Scans `columns` and retains top-K cleanest episodes over 365 days."""
         ts_seq = columns.get("ts_utc", ())
@@ -685,7 +686,7 @@ class SeasonalEpisodeBank:
         cache = (
             history_cache
             if history_cache is not None
-            else preprocessing.HistoryCache(
+            else kalman_tape.HistoryCache(
                 columns,
                 flow_rates_l_min=flow_rates_l_min,
                 site_geometry=site_geometry,
@@ -706,7 +707,10 @@ class SeasonalEpisodeBank:
             zone: contracts.ZoneId = "wk" if z_id == "wk" else "kantoor"
             day1 = priors.DAY1_PRIORS_WK if zone == "wk" else priors.DAY1_PRIORS_KT
             d_init = [
-                st[2] for st in kalman_tape.reconstruct_states_tuples(hist, zone, day1)
+                st[2]
+                for st in kalman_tape.reconstruct_states_tuples(
+                    hist, zone, day1, history_cache=cache
+                )
             ]
             wins = extract_clean_regime_windows(
                 hist,
@@ -849,8 +853,9 @@ class SeasonalEpisodeBank:
                         quality_score=qs_val,
                         columns=cls._deserialize_episode_columns(item["columns"]),
                     )
-                    if cls._is_episode_clean_for_regime(cand_ep):
-                        restored.append(cand_ep)
+                    verified = cls._verify_episode_clean(cand_ep)
+                    if verified is not None:
+                        restored.append(verified)
                 bank._buckets[z_id][reg] = (list(bank._buckets[z_id][reg]) + restored)[
                     : bank._max_per_regime
                 ]

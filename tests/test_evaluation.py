@@ -31,6 +31,7 @@ from custom_components.betonbatterij import const
 from custom_components.betonbatterij.domain import contracts
 from custom_components.betonbatterij.domain.calibration import (
     evaluation,
+    kalman_tape,
     pipeline,
     preprocessing,
 )
@@ -829,7 +830,7 @@ def test_buffer_offsets_hindcast_export_and_flow_khx_scaling(
     )
 
     # Shared HistoryCache isolates entries by `(buffer_offsets, k_hx)` cleanly
-    shared_cache = preprocessing.HistoryCache(cols_shifted)
+    shared_cache = kalman_tape.HistoryCache(cols_shifted)
     # Prime cache with Day-1 offsets and calibrated offsets in reversed roles
     shared_cache.get(
         0,

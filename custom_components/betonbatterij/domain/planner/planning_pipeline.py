@@ -88,7 +88,7 @@ class PlanningPipelineInput:
     runtime: RuntimePersistenceState
     options: UserPlannerOptions
     ha_workday_today: bool | None = None
-    live_zones: Mapping[ZoneKey, ZoneLiveState] = field(default_factory=dict)
+    live_zones: Mapping[ZoneKey, ZoneLiveState] = primitives.EMPTY_MAPPING
     dhw_live: DhwLiveState = field(default_factory=_empty_dhw_live)
     t_out_live_c: float | None = None
     t_buf_top_cal_c: float | None = None
@@ -101,7 +101,7 @@ class PlanningPipelineInput:
     current_screen_large_pos: float = 100.0
     q_int_kt_now_w: float = 0.0
     ac_defrosting: bool = False
-    was_solo_active: Mapping[ZoneKey, bool] = field(default_factory=dict)
+    was_solo_active: Mapping[ZoneKey, bool] = primitives.EMPTY_MAPPING
     prev_office_intent: OfficeAcIntent | None = None
     previous_plan: DayPlan | None = None
     previous_dhw_plan: DhwPlan | None = None

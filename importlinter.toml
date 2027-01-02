@@ -156,10 +156,6 @@ ancestors = [
     "custom_components.betonbatterij.runtime",
 ]
 depth = 10
-# TYPE_CHECKING-only annotation cycle in domain/calibration.
-ignored_imports = [
-    "custom_components.betonbatterij.domain.calibration.preprocessing -> custom_components.betonbatterij.domain.calibration.kalman_tape",
-]
 
 [[contracts]]
 name = "Telemetry does not import runtime"

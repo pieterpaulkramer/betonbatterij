@@ -585,20 +585,20 @@ class TestExternalInhibitAndFlagSummerFiltering:
         def _stub_lm(*_args: Any, theta0: Any, **_kwargs: Any) -> huber_lm.SolverResult:
             p = len(theta0)
             return huber_lm.SolverResult(
-                theta=list(theta0),
+                theta=tuple(float(v) for v in theta0),
                 success=True,
                 n_iter=1,
                 n_fev=1,
                 cost=0.1,
-                posterior_std=[1.0] * p,
-                posterior_cov=[
-                    [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-                ],
-                fisher_diag=[1.0] * p,
-                correlation_matrix=[
-                    [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)
-                ],
-                collinearity_pairs=[],
+                posterior_std=(1.0,) * p,
+                posterior_cov=tuple(
+                    tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+                ),
+                fisher_diag=(1.0,) * p,
+                correlation_matrix=tuple(
+                    tuple(1.0 if i == j else 0.0 for j in range(p)) for i in range(p)
+                ),
+                collinearity_pairs=(),
                 message="stub",
             )
 

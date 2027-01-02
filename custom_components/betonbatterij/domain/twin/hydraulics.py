@@ -312,7 +312,7 @@ class HydraulicStepResult:
         f_flow_kt: Rotameter flow fraction of `kantoor` among open loops [-].
     """
 
-    q_fh_by_group_w: dict[str, float]
+    q_fh_by_group_w: Mapping[str, float]
     q_fh_wk_w: float
     q_fh_kt_w: float
     q_leak_1e_to_wk_w: float
@@ -580,7 +580,7 @@ class HydraulicModel:
                     proxies[g] = alpha * proxies[g] + (1.0 - alpha) * t_air_g
 
         return HydraulicStepResult(
-            q_fh_by_group_w=dict(_ZERO_GROUP_POWERS),
+            q_fh_by_group_w=_ZERO_GROUP_POWERS,
             q_fh_wk_w=0.0,
             q_fh_kt_w=0.0,
             q_leak_1e_to_wk_w=0.0,

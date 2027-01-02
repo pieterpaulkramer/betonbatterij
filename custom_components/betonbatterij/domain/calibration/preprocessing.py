@@ -24,7 +24,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from custom_components.betonbatterij import const
 
@@ -42,9 +42,6 @@ from ..twin import (
     priors,
 )
 
-if TYPE_CHECKING:
-    from . import kalman_tape
-
 EVAL_14D_STEPS: int = 14 * const.STEPS_PER_DAY  # 4,032 steps
 COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
 
@@ -52,7 +49,7 @@ COOLING_TAIL_STEPS: int = 24  # 2.0 hours post-cooling exclusion
 # ============================================================================
 # LTS Detection, Train/Holdout Split, and Columnar History Preprocessing
 # ============================================================================
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PreprocessedHistory:
     """Precomputed exogenous, hydraulic, and flag series over a column slice.
 
@@ -109,60 +106,54 @@ class PreprocessedHistory:
     """
 
     n_rows: int
-    ts_utc: list[int]
-    flags: list[int]
-    dt_s: list[float]
-    t_out_c: list[float]
-    v_wind_ms: list[float]
-    i_sol_wk_wm2: list[float]
-    i_sol_kt_wm2: list[float]
-    tau_screen_wk: list[float]
-    pv_fallback: list[bool]
-    t_up_wk_c: list[float]
-    t_down_wk_c: list[float]
-    t_down_kt_c: list[float]
-    q_int_wk_w: list[float]
-    q_int_kt_w: list[float]
-    q_ac_base_kt_w: list[float]
-    p_el_ac_kt_w: list[float]
-    ac_mode_code: list[float]
-    p_desk_kt_w: list[float]
-    pir_occ_kt: list[float]
-    u_pump_sec: list[float]
-    u_eff_wk: list[float]
-    u_eff_kt: list[float]
-    t_buf_top_c: list[float]
-    t_buf_bot_cal_c: list[float]
-    t_sup_sec_c: list[float]
-    f_comp_hz: list[float]
-    p_prim_th_w: list[float]
-    q_fh_wk_hyd_w: list[float]
-    q_fh_kt_hyd_w: list[float]
-    q_sec_tot_w: list[float]
-    f_flow_wk: list[float]
-    f_flow_kt: list[float]
-    t_air_wk_c: list[float]
-    t_air_kt_c: list[float]
-    t_surf_meas_wk_c: list[float | None]
-    d_est_col_wk_w: list[float]
-    d_est_col_kt_w: list[float]
-    cooling_or_tail: list[bool]
+    ts_utc: Sequence[int]
+    flags: Sequence[int]
+    dt_s: Sequence[float]
+    t_out_c: Sequence[float]
+    v_wind_ms: Sequence[float]
+    i_sol_wk_wm2: Sequence[float]
+    i_sol_kt_wm2: Sequence[float]
+    tau_screen_wk: Sequence[float]
+    pv_fallback: Sequence[bool]
+    t_up_wk_c: Sequence[float]
+    t_down_wk_c: Sequence[float]
+    t_down_kt_c: Sequence[float]
+    q_int_wk_w: Sequence[float]
+    q_int_kt_w: Sequence[float]
+    q_ac_base_kt_w: Sequence[float]
+    p_el_ac_kt_w: Sequence[float]
+    ac_mode_code: Sequence[float]
+    p_desk_kt_w: Sequence[float]
+    pir_occ_kt: Sequence[float]
+    u_pump_sec: Sequence[float]
+    u_eff_wk: Sequence[float]
+    u_eff_kt: Sequence[float]
+    t_buf_top_c: Sequence[float]
+    t_buf_bot_cal_c: Sequence[float]
+    t_sup_sec_c: Sequence[float]
+    f_comp_hz: Sequence[float]
+    p_prim_th_w: Sequence[float]
+    q_fh_wk_hyd_w: Sequence[float]
+    q_fh_kt_hyd_w: Sequence[float]
+    q_sec_tot_w: Sequence[float]
+    f_flow_wk: Sequence[float]
+    f_flow_kt: Sequence[float]
+    t_air_wk_c: Sequence[float]
+    t_air_kt_c: Sequence[float]
+    t_surf_meas_wk_c: Sequence[float | None]
+    d_est_col_wk_w: Sequence[float]
+    d_est_col_kt_w: Sequence[float]
+    cooling_or_tail: Sequence[bool]
     hyd_k_hx_wk: float
     hyd_k_hx_kt: float
-    p_wp_raw_el_w: list[float]
-    is_lts_row: list[bool]
-    missing_prim_th: list[bool]
-    tape_wk: kalman_tape.PrecomputedZoneTape | None = dataclasses.field(
-        default=None, repr=False, compare=False
-    )
-    tape_kt: kalman_tape.PrecomputedZoneTape | None = dataclasses.field(
-        default=None, repr=False, compare=False
-    )
-    gamma_cal: list[float] = dataclasses.field(default_factory=list)
+    p_wp_raw_el_w: Sequence[float]
+    is_lts_row: Sequence[bool]
+    missing_prim_th: Sequence[bool]
+    gamma_cal: Sequence[float] = ()
     buf_top_offset_c: float = 0.0
     buf_bot_offset_c: float = priors.BUF_BOT_SENSOR_OFFSET_C
     final_gamma_cal: float = 1.0
-    final_t_floor_proxy_c: dict[str, float] = dataclasses.field(default_factory=dict)
+    final_t_floor_proxy_c: Mapping[str, float] = primitives.EMPTY_MAPPING
     final_proxy_initialized: frozenset[str] = frozenset()
     hyd_k_hx_by_group: tuple[float, ...] = ()
 
@@ -440,7 +431,7 @@ def _prep_float_col_fallback(
     return out
 
 
-def _resolve_flows_and_khx(
+def resolve_flows_and_khx(
     flow_rates_l_min: Mapping[str, float] | None,
     k_hx_by_group: Mapping[str, float] | None,
 ) -> tuple[dict[str, float], dict[str, float], tuple[float, ...]]:
@@ -474,25 +465,25 @@ class _HydraulicsBaseSeries:
     f_comp_hz: Sequence[float]
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _HydraulicsPassResult:
     """Outputs of the shared waterside hydraulic & optional interfloor pass."""
 
-    t_buf_top_c: list[float]
-    t_buf_bot_cal_c: list[float]
-    t_sup_sec_c: list[float]
-    q_fh_wk_hyd_w: list[float]
-    q_fh_kt_hyd_w: list[float]
-    q_sec_tot_w: list[float]
-    f_flow_wk: list[float]
-    f_flow_kt: list[float]
-    gamma_cal: list[float]
-    q_int_wk_w: list[float]
+    t_buf_top_c: Sequence[float]
+    t_buf_bot_cal_c: Sequence[float]
+    t_sup_sec_c: Sequence[float]
+    q_fh_wk_hyd_w: Sequence[float]
+    q_fh_kt_hyd_w: Sequence[float]
+    q_sec_tot_w: Sequence[float]
+    f_flow_wk: Sequence[float]
+    f_flow_kt: Sequence[float]
+    gamma_cal: Sequence[float]
+    q_int_wk_w: Sequence[float]
     final_gamma_cal: float
-    final_t_floor_proxy_c: dict[str, float]
+    final_t_floor_proxy_c: Mapping[str, float]
     final_proxy_initialized: frozenset[str]
-    t_up_wk_c: list[float]
-    t_down_kt_c: list[float]
+    t_up_wk_c: Sequence[float]
+    t_down_kt_c: Sequence[float]
 
 
 def _run_hydraulics_pass(
@@ -683,19 +674,19 @@ def _run_hydraulics_pass(
     )
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _WeatherSolarSeries:
     """Precomputed time, flag, outdoor weather, and solar irradiance columns."""
 
-    ts_utc: list[int]
-    flags: list[int]
-    dt_s: list[float]
-    t_out_c: list[float]
-    v_wind_ms: list[float]
-    i_sol_wk_wm2: list[float]
-    i_sol_kt_wm2: list[float]
-    tau_screen_wk: list[float]
-    pv_fallback: list[bool]
+    ts_utc: Sequence[int]
+    flags: Sequence[int]
+    dt_s: Sequence[float]
+    t_out_c: Sequence[float]
+    v_wind_ms: Sequence[float]
+    i_sol_wk_wm2: Sequence[float]
+    i_sol_kt_wm2: Sequence[float]
+    tau_screen_wk: Sequence[float]
+    pv_fallback: Sequence[bool]
 
 
 def _extract_weather_and_solar_series(
@@ -815,18 +806,18 @@ def _extract_weather_and_solar_series(
     )
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _OfficeAndCoolingSeries:
     """Precomputed office internal/AC loads, surface temp, and cooling mask."""
 
-    q_int_kt_w: list[float]
-    q_ac_base_kt_w: list[float]
-    p_el_ac_kt_w: list[float]
-    ac_mode_code: list[float]
-    p_desk_kt_w: list[float]
-    pir_occ_kt: list[float]
-    t_surf_meas_wk_c: list[float | None]
-    cooling_or_tail: list[bool]
+    q_int_kt_w: Sequence[float]
+    q_ac_base_kt_w: Sequence[float]
+    p_el_ac_kt_w: Sequence[float]
+    ac_mode_code: Sequence[float]
+    p_desk_kt_w: Sequence[float]
+    pir_occ_kt: Sequence[float]
+    t_surf_meas_wk_c: Sequence[float | None]
+    cooling_or_tail: Sequence[bool]
 
 
 def _extract_office_and_cooling_series(
@@ -927,7 +918,7 @@ def preprocess_history_columns(
     """
     ts_seq = columns.get("ts_utc", ())
     n = len(ts_seq)
-    flows, k_hx_map, khx_tuple = _resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
+    flows, k_hx_map, khx_tuple = resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
     eta_ref = priors.DAY1_PRIORS_KT.eta_ac if eta_ac_ref is None else eta_ac_ref
     pv = (
         pv_geometry
@@ -1043,7 +1034,7 @@ def recompute_history_for_khx(
     buffer_offsets: contracts.BufferSensorOffsets | None = None,
 ) -> PreprocessedHistory:
     """Recomputes only hydraulic fields on `base_hist` for updated `k_hx`/offsets."""
-    flows, k_hx_map, khx_tuple = _resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
+    flows, k_hx_map, khx_tuple = resolve_flows_and_khx(flow_rates_l_min, k_hx_by_group)
     eff_offsets = (
         buffer_offsets
         if buffer_offsets is not None
@@ -1084,30 +1075,6 @@ def recompute_history_for_khx(
         compute_interfloor=False,
     )
 
-    cloned_tape_wk = (
-        dataclasses.replace(
-            base_hist.tape_wk,
-            hyd_k_hx=float(k_hx_map["wk"]),
-            t_buf_top=hyd_pass.t_buf_top_c,
-            q_fh_hyd=hyd_pass.q_fh_wk_hyd_w,
-            q_int=hyd_pass.q_int_wk_w,
-            gamma_cal=hyd_pass.gamma_cal,
-        )
-        if base_hist.tape_wk is not None
-        else None
-    )
-    cloned_tape_kt = (
-        dataclasses.replace(
-            base_hist.tape_kt,
-            hyd_k_hx=float(k_hx_map["kantoor"]),
-            t_buf_top=hyd_pass.t_buf_top_c,
-            q_fh_hyd=hyd_pass.q_fh_kt_hyd_w,
-            gamma_cal=hyd_pass.gamma_cal,
-        )
-        if base_hist.tape_kt is not None
-        else None
-    )
-
     return dataclasses.replace(
         base_hist,
         q_int_wk_w=hyd_pass.q_int_wk_w,
@@ -1122,8 +1089,6 @@ def recompute_history_for_khx(
         hyd_k_hx_wk=float(k_hx_map["wk"]),
         hyd_k_hx_kt=float(k_hx_map["kantoor"]),
         hyd_k_hx_by_group=khx_tuple,
-        tape_wk=cloned_tape_wk,
-        tape_kt=cloned_tape_kt,
         gamma_cal=hyd_pass.gamma_cal,
         buf_top_offset_c=eff_offsets.buf_top_offset_c,
         buf_bot_offset_c=eff_offsets.buf_bot_offset_c,
@@ -1131,126 +1096,6 @@ def recompute_history_for_khx(
         final_t_floor_proxy_c=hyd_pass.final_t_floor_proxy_c,
         final_proxy_initialized=hyd_pass.final_proxy_initialized,
     )
-
-
-class HistoryCache:
-    """Caches `PreprocessedHistory` slices across calibration and evaluation.
-
-    Keyed by `(start, end, khx_by_group, buffer_offsets, site_geometry)` and
-    automatically reuses already-computed weather/solar/interfloor columns via
-    `recompute_history_for_khx` whenever only `K_hx` or `buffer_offsets` vary
-    for the same `(start, end)` slice. Split-AC `eta_ac` is applied per
-    `ZoneParameters` in `step_q_ac_for_params` and `kalman_tape`, so cached
-    histories are invariant to `eta_ac`.
-    """
-
-    def __init__(
-        self,
-        columns: Mapping[str, Sequence[float | int]],
-        *,
-        flow_rates_l_min: Mapping[str, float] | None = None,
-        site_geometry: contracts.SiteGeometry = building.DEFAULT_SITE_GEOMETRY,
-    ) -> None:
-        self._columns = columns
-        self._n_total = len(columns.get("ts_utc", ()))
-        self._flow_rates_l_min = flow_rates_l_min
-        self._site_geometry = site_geometry
-        self._slices: dict[tuple[int, int], Mapping[str, Sequence[float | int]]] = {}
-        self._entries: dict[
-            tuple[int, int, tuple[float, ...], float, float, contracts.SiteGeometry],
-            PreprocessedHistory,
-        ] = {}
-        self._base_by_slice: dict[
-            tuple[int, int, contracts.SiteGeometry], PreprocessedHistory
-        ] = {}
-        self._is_lts_row: list[bool] | None = None
-
-    @property
-    def columns(self) -> Mapping[str, Sequence[float | int]]:
-        """Underlying full column mapping."""
-        return self._columns
-
-    @property
-    def flow_rates_l_min(self) -> Mapping[str, float] | None:
-        """Rotameter flow rates [L/min] associated with cached histories."""
-        return self._flow_rates_l_min
-
-    @property
-    def site_geometry(self) -> contracts.SiteGeometry:
-        """Site coordinates and PV geometry associated with cached histories."""
-        return self._site_geometry
-
-    @property
-    def n_total(self) -> int:
-        """Total number of rows in the underlying column mapping."""
-        return self._n_total
-
-    @property
-    def is_lts_row(self) -> list[bool]:
-        """Lazily computed LTS backfill mask over the full column mapping."""
-        if self._is_lts_row is None:
-            self._is_lts_row = detect_lts_and_missing_prim_rows(self._columns)[0]
-        return self._is_lts_row
-
-    def get_slice(self, start: int, end: int) -> Mapping[str, Sequence[float | int]]:
-        """Returns cached `[start:end]` column slice (zero-copy when full)."""
-        if start == 0 and end == self._n_total:
-            return self._columns
-        key = (start, end)
-        sub = self._slices.get(key)
-        if sub is None:
-            sub = slice_columns(self._columns, start, end)
-            self._slices[key] = sub
-        return sub
-
-    def get(
-        self,
-        start: int,
-        end: int,
-        *,
-        k_hx_by_group: Mapping[str, float] | None = None,
-        buffer_offsets: contracts.BufferSensorOffsets = priors.DAY1_BUFFER_OFFSETS,
-    ) -> PreprocessedHistory:
-        """Returns cached or incrementally recomputed `PreprocessedHistory`."""
-        _, k_hx_map, khx_tuple = _resolve_flows_and_khx(
-            self._flow_rates_l_min, k_hx_by_group
-        )
-        key = (
-            start,
-            end,
-            khx_tuple,
-            float(buffer_offsets.buf_top_offset_c),
-            float(buffer_offsets.buf_bot_offset_c),
-            self._site_geometry,
-        )
-        cached = self._entries.get(key)
-        if cached is not None:
-            return cached
-
-        sub_cols = self.get_slice(start, end)
-        base_key = (start, end, self._site_geometry)
-        base = self._base_by_slice.get(base_key)
-        if base is not None:
-            hist = recompute_history_for_khx(
-                base,
-                sub_cols,
-                flow_rates_l_min=self._flow_rates_l_min,
-                k_hx_by_group=k_hx_map,
-                buffer_offsets=buffer_offsets,
-            )
-        else:
-            hist = preprocess_history_columns(
-                sub_cols,
-                flow_rates_l_min=self._flow_rates_l_min,
-                k_hx_by_group=k_hx_map,
-                lat_deg=self._site_geometry.latitude_deg,
-                lon_deg=self._site_geometry.longitude_deg,
-                buffer_offsets=buffer_offsets,
-                pv_geometry=self._site_geometry.pv_geometry,
-            )
-            self._base_by_slice[base_key] = hist
-        self._entries[key] = hist
-        return hist
 
 
 def build_zone_exog_list(
